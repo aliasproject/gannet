@@ -461,11 +461,17 @@ impl Ctx {
                 | (TEXT, "SetCaretOffset" | "AddSelection" | "SetSelection" | "RemoveSelection")
                 | (EDITABLE_TEXT, "SetTextContents" | "InsertText" | "CutText" | "DeleteText" | "PasteText")
         );
-        // A passphrase is typed with the keyboard only: its text here is dots, which mustn't
-        // become the passphrase.
-        let passphrase = matches!(&target, Target::Fixed(n) if n.role == Role::PasswordText);
-        if (behind || passphrase) && request {
+        if behind && request {
             return self.reply(&h, &(false,));
+        }
+        // A passphrase can be typed into, and its caret moved, but it's never copied or cut out:
+        // its text here is only dots, and the passphrase stays in the app. Pasting is refused too.
+        if matches!(&target, Target::Fixed(n) if n.role == Role::PasswordText) {
+            match (iface, member.as_str()) {
+                (EDITABLE_TEXT, "CopyText") => return self.reply(&h, &()),
+                (EDITABLE_TEXT, "CutText" | "PasteText") => return self.reply(&h, &(false,)),
+                _ => {}
+            }
         }
         match (iface, member.as_str()) {
             (PROPS, "Get") => {
@@ -918,18 +924,27 @@ impl Ctx {
 
     /// A column heading's sort order, as Orca reads it, the folder shown as the current part of
     /// the path, and the sidebar's headings' level.
-    fn attributes(&self, target: &Target<'_>, snap: &Snapshot) -> HashMap<&'static str, &'static str> {
-        let mut a = HashMap::from([("toolkit", "Gannet")]);
+    fn attributes(&self, target: &Target<'_>, snap: &Snapshot) -> HashMap<&'static str, String> {
+        let mut a = HashMap::from([("toolkit", "Gannet".to_string())]);
         match target {
             Target::Fixed(n) if n.role == Role::ColumnHeader => {
                 let (column, descending) = snap.rows.sort;
-                a.insert("sort", if column.heading() != n.id { "none" } else if descending { "descending" } else { "ascending" });
+                a.insert("sort", (if column.heading() != n.id { "none" } else if descending { "descending" } else { "ascending" }).into());
             }
             Target::Fixed(n) if n.role == Role::Link && n.selected => {
-                a.insert("current", "location");
+                a.insert("current", "location".into());
             }
             Target::Fixed(n) if n.role == Role::Heading => {
-                a.insert("level", "2");
+                a.insert("level", "2".into());
+            }
+            // How many places there are, and where each is among them, counting those scrolled
+            // out of the sidebar: a screen reader would otherwise count only those showing.
+            Target::Fixed(n) if n.id == a11y::SIDEBAR || Self::is_place(n) => {
+                let places: Vec<u64> = snap.get(a11y::SIDEBAR).map(|s| s.children.iter().copied().filter(|&c| snap.get(c).is_some_and(Self::is_place)).collect()).unwrap_or_default();
+                a.insert("setsize", places.len().to_string());
+                if let Some(i) = places.iter().position(|&c| c == n.id) {
+                    a.insert("posinset", (i + 1).to_string());
+                }
             }
             _ => {}
         }
