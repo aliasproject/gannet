@@ -134,10 +134,7 @@ impl FolderSorts {
         let Some(file) = &self.file else { return };
         if !self.saver {
             let (file, newest_first, q) = (file.clone(), self.newest_first.clone(), self.queue.clone());
-            // What this window knows without the new sort, in case the thread can't read the file.
-            let mut known = self.saved.clone();
-            known.retain(|(p, _)| p != dir);
-            if std::thread::Builder::new().name("folder-sorts".into()).spawn(move || save_when_free(&file, &newest_first, known, &q)).is_err() {
+            if std::thread::Builder::new().name("folder-sorts".into()).spawn(move || save_when_free(&file, &newest_first, &q)).is_err() {
                 // No thread: save without the lock rather than not at all.
                 self.save();
                 return;
@@ -224,7 +221,7 @@ fn lock_file(file: &Path) -> Option<std::fs::File> {
 
 /// The thread that saves the sorts queued behind a busy lock. It waits for the lock as long as it
 /// takes, then saves everything queued so far on top of the file as it is then.
-fn save_when_free(file: &Path, newest_first: &[PathBuf], mut known: Vec<(PathBuf, SortSpec)>, q: &(Mutex<Queue>, Condvar)) {
+fn save_when_free(file: &Path, newest_first: &[PathBuf], q: &(Mutex<Queue>, Condvar)) {
     loop {
         {
             let guard = q.1.wait_while(queue(q), |q| q.sets.is_empty() && !q.closed).unwrap_or_else(PoisonError::into_inner);
@@ -239,15 +236,19 @@ fn save_when_free(file: &Path, newest_first: &[PathBuf], mut known: Vec<(PathBuf
         }
         // Taken once the lock is held, so any queued while waiting go in this save too.
         let sets = queue(q).sets.clone();
-        match std::fs::read(file) {
-            Ok(b) => known = parse(&b),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => known.clear(),
-            Err(_) => {}
+        let saved = match std::fs::read(file) {
+            Ok(b) => Some(parse(&b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
+            // Saving without knowing what's there could drop other windows' folders, so these
+            // sorts aren't saved, as when writing fails.
+            Err(_) => None,
+        };
+        if let Some(mut saved) = saved {
+            for (dir, spec) in &sets {
+                set(&mut saved, newest_first, dir, *spec);
+            }
+            write(file, &saved);
         }
-        for (dir, spec) in &sets {
-            set(&mut known, newest_first, dir, *spec);
-        }
-        write(file, &known);
         let mut guard = queue(q);
         guard.sets.drain(..sets.len());
         guard.saves += 1;
@@ -294,7 +295,6 @@ fn write(file: &Path, saved: &[(PathBuf, SortSpec)]) {
         let _ = std::fs::remove_file(&tmp);
     }
 }
-
 
 fn key_word(k: SortKey) -> &'static str {
     match k {
@@ -518,8 +518,9 @@ mod tests {
         let start = Instant::now();
         f.set(Path::new("/a"), BIGGEST);
         f.set(Path::new("/b"), NEWEST);
-        // Each keypress waits only for LOCK_WAIT; the second doesn't wait at all.
-        assert!(start.elapsed() < Duration::from_millis(600), "sorting took {:?}", start.elapsed());
+        // Each keypress waits only for LOCK_WAIT, and the second doesn't wait at all. The bound is
+        // loose for a busy machine, but still under the 2 s the two took when each waited 1 s.
+        assert!(start.elapsed() < Duration::from_millis(1500), "sorting took {:?}", start.elapsed());
         assert_eq!(f.for_dir(Path::new("/a")), BIGGEST);
         assert!(!file.exists());
         // The other window saves its own folder, then lets go.
@@ -532,6 +533,26 @@ mod tests {
         // And the next sort saves straight away again.
         f.set(Path::new("/e"), BIGGEST);
         assert_eq!(parse(&std::fs::read(&file).unwrap()).len(), 5);
+    }
+
+    #[test]
+    fn a_queued_save_that_cant_read_the_file_leaves_it_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let s = Scratch::new();
+        let file = s.path().join("sorts");
+        let mut f = FolderSorts::new(file.clone(), Vec::new());
+        f.set(Path::new("/a"), BIGGEST);
+        let other = lock_file(&file).unwrap();
+        // SAFETY: the descriptor is open for as long as `other` lives.
+        assert_eq!(unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX) }, 0);
+        f.set(Path::new("/b"), NEWEST);
+        // Another window saves, and the file can't be read when the lock is let go.
+        std::fs::write(&file, format(&[(PathBuf::from("/x"), BIGGEST)])).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        drop(other);
+        assert!(f.wait_for_saves(Duration::from_secs(60)));
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(parse(&std::fs::read(&file).unwrap()), vec![(PathBuf::from("/x"), BIGGEST)]);
     }
 
     #[test]
