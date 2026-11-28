@@ -4716,7 +4716,8 @@ impl App {
         // A click on the rename or new folder field, or on the error under it, leaves it open,
         // with what's typed and why it can't be used.
         // A row scrolled out of view has its field outside the list, and that isn't the field.
-        if self.layout().list.contains(x, y) && [self.name_field_rect(), self.name_error_rect()].into_iter().flatten().any(|r| r.contains(x, y)) {
+        // The list's scroll bar is drawn over the error, and works there.
+        if self.layout().list.contains(x, y) && !matches!(hit, Hit::Scrollbar(_)) && [self.name_field_rect(), self.name_error_rect()].into_iter().flatten().any(|r| r.contains(x, y)) {
             return;
         }
         // A click anywhere else ends an edit and keeps what was typed for a filter.
@@ -6875,6 +6876,12 @@ mod tests {
         r.key(k::KEY_Return, "\r");
         let (f, e) = (r.app.name_field_rect().unwrap(), r.app.name_error_rect().unwrap());
         assert!(e.y >= f.bottom() && e.y <= f.bottom() + 2 && (e.x, e.w, e.h) == (list.x, list.w, r.app.layout().row_h), "the row under the field: {f:?} {e:?}");
+        // The scroll bar's thumb, drawn over the error's row, can still be taken.
+        r.app.input(Input::Move { x: (list.right() - 3) as f64, y: (e.y + e.h / 2) as f64 });
+        assert_eq!(r.app.hit(list.right() - 3, e.y + e.h / 2), Hit::Scrollbar(Pane::List), "precondition: the thumb is there");
+        r.app.input(Input::Button { button: BTN_LEFT, pressed: true });
+        assert!(r.app.drag_scroll.is_some(), "the thumb is taken");
+        r.app.input(Input::Button { button: BTN_LEFT, pressed: false });
         r.key(k::KEY_Escape, "");
         // The last row that shows whole.
         let last = (list.h / r.app.layout().row_h - 1) as usize;
@@ -6886,8 +6893,6 @@ mod tests {
         assert!(e.bottom() <= f.y && e.bottom() >= f.y - 2 && e.y >= list.y, "the row above the field: {f:?} {e:?} in {list:?}");
     }
 
-    /// The error under the field is red text and a red icon on the window's colour: WCAG 2.2 AA
-    /// asks 4.5:1 of the text, in the built-in themes and every aliasOS theme installed.
     #[test]
     fn a_field_scrolled_out_of_view_doesnt_swallow_clicks_where_it_would_be() {
         let mut r = Rig::new("rename-scrolled-away");
@@ -6909,8 +6914,20 @@ mod tests {
         r.app.input(Input::Button { button: BTN_LEFT, pressed: false });
         assert!(matches!(r.app.edit, Edit::None), "the click reached what's there");
         assert_eq!(r.app.notices, ["“f01” is already in this folder, so “f00” wasn't renamed"]);
+        // Scrolled just past the field, its error would show a sliver at the list's top: neither shows.
+        r.app.scroll_to(0.0);
+        r.app.move_cursor(0, Mods::default());
+        r.key(k::KEY_F2, "");
+        set_name(&mut r, "f01");
+        r.key(k::KEY_Return, "\r");
+        r.app.scroll_to(row_h as f64 + 4.0);
+        let (f, list) = (r.app.name_field_rect().unwrap(), r.app.layout().list);
+        assert!(f.bottom() <= list.y && f.y - 1 + 2 * row_h > list.y, "precondition: the row under the field is partly in view: {f:?} {list:?}");
+        assert_eq!(r.app.name_error_rect(), None);
     }
 
+    /// The error under the field is red text and a red icon on the window's colour: WCAG 2.2 AA
+    /// asks 4.5:1 of the text, in the built-in themes and every aliasOS theme installed.
     #[test]
     fn a_refused_names_error_is_readable_in_every_theme() {
         use gannet_core::theme::{builtin, luminance, parse_colors};

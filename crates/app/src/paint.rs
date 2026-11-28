@@ -264,8 +264,9 @@ impl App {
     /// that row, so the error can't be read as the row's name.
     pub(crate) fn name_error_rect(&self) -> Option<Rect> {
         self.name_field()?.error.as_ref()?;
-        let field = self.name_field_rect()?;
         let l = self.layout();
+        // Not for a field scrolled out of view, whose error would show only in part.
+        let field = self.name_field_rect().filter(|f| f.intersects(l.list))?;
         // The field sits a pixel inside its row.
         let below = Rect::new(l.list.x, field.y - 1 + l.row_h, l.list.w, l.row_h);
         let above = Rect::new(l.list.x, field.y - 1 - l.row_h, l.list.w, l.row_h);

@@ -557,9 +557,9 @@ is. The sidebar with its headings, the path bar, the column headings (which sort
 filter, search and rename fields, menus, questions such as "Delete for good?", the rename
 dialog, notices and the progress of copies are read too, and changes are announced as they
 happen. A name the rename or new folder field can't use is announced on Enter, and is the
-field's description while it shows, which changes as the name is typed. The drive-unlock prompt reads its passphrase as dots and never gives it out. The
-preview, the Open and Save dialogs and Open With are windows of their own and read the same
-way.
+field's description while it shows, which changes as the name is typed. The drive-unlock
+prompt reads its passphrase as dots and never gives it out. The preview, the Open and Save
+dialogs and Open With are windows of their own and read the same way.
 
 Typing echo and Orca's own key commands depend on the desktop passing keys to Orca, which not
 every Wayland compositor does. F6 moves the keyboard to the sidebar and back, and the
