@@ -4085,7 +4085,8 @@ impl App {
     }
 
     /// Ends an edit as a click elsewhere does. That commits a rename or new folder, as other
-    /// file managers do, drops a typed path, and keeps what was typed for a filter.
+    /// file managers do, or drops a name that can't be used and says why; it drops a typed
+    /// path, and keeps what was typed for a filter.
     fn leave_field(&mut self) {
         match self.edit {
             Edit::None => {}
@@ -4720,8 +4721,9 @@ impl App {
         if self.layout().list.contains(x, y) && !matches!(hit, Hit::Scrollbar(_)) && [self.name_field_rect(), self.name_error_rect()].into_iter().flatten().any(|r| r.contains(x, y)) {
             return;
         }
-        // A click anywhere else ends an edit and keeps what was typed for a filter.
-        if !matches!(hit, Hit::PathBar | Hit::FilterBox) {
+        // A click anywhere else ends an edit and keeps what was typed for a filter. Not one on
+        // a scroll bar: scrolling to look, as the wheel does, keeps a name being typed.
+        if !matches!(hit, Hit::PathBar | Hit::FilterBox | Hit::Scrollbar(_)) {
             self.leave_field();
         }
         if button == BTN_RIGHT {
@@ -6882,6 +6884,7 @@ mod tests {
         r.app.input(Input::Button { button: BTN_LEFT, pressed: true });
         assert!(r.app.drag_scroll.is_some(), "the thumb is taken");
         r.app.input(Input::Button { button: BTN_LEFT, pressed: false });
+        assert!(matches!(&r.app.edit, Edit::Rename { field, .. } if field.text == "f01" && field.error.is_some()), "and the name being typed stays");
         r.key(k::KEY_Escape, "");
         // The last row that shows whole.
         let last = (list.h / r.app.layout().row_h - 1) as usize;
