@@ -1983,6 +1983,14 @@ def a_screen_reader_reads_and_edits_the_text_fields(h):
         assert not any(x["type"] == "object:property-change:accessible-description" for x in e), "heard once, not twice"
         f = one("Rename")
         assert (f["text"], f["description"], f["invalid"], f["focused"]) == ("apricot.txt", "“apricot.txt” is already in this folder", True, True), f
+        # Typed into, a new reason is heard as the description changes.
+        sr.ask("events")
+        a.type("/")
+        a.wait(lambda s: s["name_error"] == "A name can't contain “/”", "a new reason")
+        e = heard("object:property-change:accessible-description")
+        assert [x["source"] for x in e if x["type"] == "object:property-change:accessible-description"] == ["Rename pear.txt"], e
+        assert announced(e) == [], "not announced as well"
+        assert one("Rename")["description"] == "A name can't contain “/”"
         a.key("Escape")
         sr.until("fields", lambda fs: fs == [], "the field gone")
 

@@ -334,7 +334,8 @@ were.
 F2 renames the item under the cursor in its row, and Ctrl+Shift+N names a new folder at the
 top of the list. Enter on a name that can't be used, such as an empty one, one with a `/` or
 one already in the folder, keeps the field open with what you typed, and says why under it
-until the name will do. Escape, or a click elsewhere, leaves the name as it was.
+until the name will do. Escape leaves the name as it was. A click elsewhere uses the name, or
+drops one that can't be used and says why.
 
 ## Renaming several files
 
@@ -555,8 +556,8 @@ folder, its size and when it changed, and in Recent, the Trash and search result
 is. The sidebar with its headings, the path bar, the column headings (which sort), the path,
 filter, search and rename fields, menus, questions such as "Delete for good?", the rename
 dialog, notices and the progress of copies are read too, and changes are announced as they
-happen. A name the rename or new folder field can't use is announced, and is the field's
-description while it shows. The drive-unlock prompt reads its passphrase as dots and never gives it out. The
+happen. A name the rename or new folder field can't use is announced on Enter, and is the
+field's description while it shows, which changes as the name is typed. The drive-unlock prompt reads its passphrase as dots and never gives it out. The
 preview, the Open and Save dialogs and Open With are windows of their own and read the same
 way.
 

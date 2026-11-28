@@ -1276,9 +1276,10 @@ impl Ctx {
             // line is announced instead (`emit_dialog`): as a description change too, it would
             // be read twice, and a screen reader that reads the changes in turn can end on an
             // "Unlocking…" that's already over.
-            // So is a name refused in the rename or new folder field (`News::name_refused`), and
-            // the error changing as the name is typed isn't news.
-            if o.description != n.description && !(n.id == a11y::DIALOG && new.get(a11y::PASSPHRASE).is_some()) && n.id != a11y::NAME_FIELD {
+            // So is a name refused on Enter in the rename or new folder field
+            // (`News::name_refused`). The error changing or going as the name is typed is sent.
+            let refused = n.id == a11y::NAME_FIELD && new.news.name_refused.0 != old.news.name_refused.0;
+            if o.description != n.description && !(n.id == a11y::DIALOG && new.get(a11y::PASSPHRASE).is_some()) && !refused {
                 self.event(&path, OBJECT_EVENT, "PropertyChange", ("accessible-description", 0), Variant::from(n.description.clone()));
             }
             let invalid = |n: &Node| n.field.as_ref().is_some_and(|f| f.error.is_some());

@@ -4715,7 +4715,8 @@ impl App {
         }
         // A click on the rename or new folder field, or on the error under it, leaves it open,
         // with what's typed and why it can't be used.
-        if [self.name_field_rect(), self.name_error_rect()].into_iter().flatten().any(|r| r.contains(x, y)) {
+        // A row scrolled out of view has its field outside the list, and that isn't the field.
+        if self.layout().list.contains(x, y) && [self.name_field_rect(), self.name_error_rect()].into_iter().flatten().any(|r| r.contains(x, y)) {
             return;
         }
         // A click anywhere else ends an edit and keeps what was typed for a filter.
@@ -5731,8 +5732,6 @@ impl App {
     }
 }
 
-/// A folder's device, and whether its items can be deleted. In a sticky folder that isn't
-/// ours, like `/tmp`, only some of them can, so it counts as no.
 /// Whether something in `folder` already has `name`. Not when it's `from`, the item being
 /// renamed: on a disk that ignores case, `A.txt` finds `a.txt`, and changing only the case is fine.
 fn name_taken(folder: &Path, name: &str, from: Option<&Path>) -> bool {
@@ -5742,6 +5741,8 @@ fn name_taken(folder: &Path, name: &str, from: Option<&Path>) -> bool {
     !itself
 }
 
+/// A folder's device, and whether its items can be deleted. In a sticky folder that isn't
+/// ours, like `/tmp`, only some of them can, so it counts as no.
 fn source_facts(dir: &Path) -> Option<(u64, bool)> {
     use std::os::unix::fs::MetadataExt;
     let m = std::fs::metadata(dir).ok()?;
@@ -6887,6 +6888,29 @@ mod tests {
 
     /// The error under the field is red text and a red icon on the window's colour: WCAG 2.2 AA
     /// asks 4.5:1 of the text, in the built-in themes and every aliasOS theme installed.
+    #[test]
+    fn a_field_scrolled_out_of_view_doesnt_swallow_clicks_where_it_would_be() {
+        let mut r = Rig::new("rename-scrolled-away");
+        for i in 0..60 {
+            fs::write(r.work().join(format!("f{i:02}")), "").unwrap();
+        }
+        let w = r.work();
+        r.open(w);
+        r.app.move_cursor(0, Mods::default());
+        r.key(k::KEY_F2, "");
+        set_name(&mut r, "f01");
+        r.key(k::KEY_Return, "\r");
+        let row_h = r.app.layout().row_h;
+        r.app.scroll_to(row_h as f64 * 1.5);
+        let (f, list) = (r.app.name_field_rect().unwrap(), r.app.layout().list);
+        assert!(f.y < list.y && f.bottom() > list.y - row_h, "precondition: the field is just above the list, over the column headings: {f:?} {list:?}");
+        r.app.input(Input::Move { x: (f.x + 4) as f64, y: (list.y - 2) as f64 });
+        r.app.input(Input::Button { button: BTN_LEFT, pressed: true });
+        r.app.input(Input::Button { button: BTN_LEFT, pressed: false });
+        assert!(matches!(r.app.edit, Edit::None), "the click reached what's there");
+        assert_eq!(r.app.notices, ["“f01” is already in this folder, so “f00” wasn't renamed"]);
+    }
+
     #[test]
     fn a_refused_names_error_is_readable_in_every_theme() {
         use gannet_core::theme::{builtin, luminance, parse_colors};
