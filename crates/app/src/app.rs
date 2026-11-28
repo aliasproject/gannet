@@ -1684,8 +1684,9 @@ impl App {
             // The passphrase takes text as typing does, so dictation or a password filler that
             // works over AT-SPI can type it. Its dots have as many characters as it does, so the
             // offsets are the same. It's never copied or cut out, and it's left alone while it's
-            // being tried. One about a field since closed is dropped.
-            Act::EditText(PASSPHRASE, asked, op) if asked == edit_gen => {
+            // being tried. One about an earlier prompt, or asked before this one opened, is dropped:
+            // each prompt opening or closing starts a new edit.
+            Act::EditText(PASSPHRASE, asked, op) if asked == edit_gen && !guarded => {
                 use crate::a11y::TextEdit;
                 let Dialog::Unlock { field, waiting: false, .. } = d else { return };
                 match op {
@@ -2708,6 +2709,8 @@ impl App {
                 }
                 // Cancelled: if it was already being tried, the window stays where it is.
                 self.opening = None;
+                // Nor in a field that has the keyboard after it.
+                self.edit_gen += 1;
             }
             Dialog::ConfirmReplace { paths, .. } => {
                 if label == "Replace" {
@@ -2973,6 +2976,8 @@ impl App {
         if v.locked {
             // Another question, like a copy's, comes first.
             if self.dialog.is_none() {
+                // A paste asked for in an earlier prompt mustn't land in this one.
+                self.edit_gen += 1;
                 self.dialog = Some(Dialog::Unlock { volume: v, field: Field::new(""), at: 0, error: None, waiting: false });
                 self.invalidate_all();
             }
@@ -3030,6 +3035,10 @@ impl App {
 
     /// Closes the dialog, and shows the next question a job is waiting on, if there is one.
     fn close_dialog(&mut self) {
+        // A paste asked for in a passphrase prompt mustn't land in a field after it.
+        if matches!(self.dialog, Some(Dialog::Unlock { .. })) {
+            self.edit_gen += 1;
+        }
         self.dialog = None;
         if !self.pending_conflicts.is_empty() {
             let c = self.pending_conflicts.remove(0);
@@ -10770,6 +10779,27 @@ mod tests {
         }
         edit(&mut r, TextEdit::Replace(0, 6, "no".into()));
         assert_eq!(phrase(&r).0, "pAword");
+    }
+
+    #[test]
+    fn a_screen_readers_edit_for_one_prompt_doesnt_land_in_the_next() {
+        use crate::a11y::{Act, PASSPHRASE, TextEdit};
+        let mut r = drive_rig("a11y-unlock-stale");
+        let secret = stick(&r, Some("SECRETS"), None, true);
+        r.app.on_msg(Msg::Volumes(vec![secret]));
+        r.app.system_bus = Some("unix:path=/nonexistent".into());
+        r.app.open_place(1);
+        assert!(matches!(r.app.dialog, Some(Dialog::Unlock { .. })), "asked");
+        let first = r.app.edit_gen;
+        r.key(k::KEY_Escape, "");
+        assert!(r.app.dialog.is_none(), "cancelled");
+        r.app.open_place(1);
+        assert!(matches!(r.app.dialog, Some(Dialog::Unlock { .. })), "asked again");
+        r.app.on_msg(Msg::A11y(Act::EditText(PASSPHRASE, first, TextEdit::Replace(0, 0, "old".into()))));
+        assert!(matches!(&r.app.dialog, Some(Dialog::Unlock { field, .. }) if field.text.is_empty()), "the first prompt's edit dropped");
+        let now = r.app.edit_gen;
+        r.app.on_msg(Msg::A11y(Act::EditText(PASSPHRASE, now, TextEdit::Replace(0, 0, "new".into()))));
+        assert!(matches!(&r.app.dialog, Some(Dialog::Unlock { field, .. }) if field.text == "new"));
     }
 
     #[test]

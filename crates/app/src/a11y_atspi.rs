@@ -466,10 +466,14 @@ impl Ctx {
         }
         // A passphrase can be typed into, and its caret moved, but it's never copied or cut out:
         // its text here is only dots, and the passphrase stays in the app. Pasting is refused too.
-        if matches!(&target, Target::Fixed(n) if n.role == Role::PasswordText) {
+        // While it's being tried it's unavailable, and takes no edits.
+        if let Target::Fixed(n) = &target
+            && n.role == Role::PasswordText
+        {
             match (iface, member.as_str()) {
                 (EDITABLE_TEXT, "CopyText") => return self.reply(&h, &()),
                 (EDITABLE_TEXT, "CutText" | "PasteText") => return self.reply(&h, &(false,)),
+                _ if request && !n.enabled => return self.reply(&h, &(false,)),
                 _ => {}
             }
         }

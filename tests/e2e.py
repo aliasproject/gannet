@@ -2347,9 +2347,19 @@ def a_screen_reader_can_use_menus_and_dialogs(h):
         phrase = find(dialog, "password text")
         assert phrase["name"] == "Passphrase" and {"focused", "editable"} <= set(phrase["states"]), phrase
         sr.ask("events")
+        # Each waits for the last to show, as offsets are counted in the text as last shown.
+        def dots(text, caret, what):
+            sr.until("fields", lambda f: any(x["name"] == "Passphrase" and x["text"] == text and x["caret"] == caret for x in f), what)
         assert sr.ask("set_text Passphrase nape") is True, "typed over AT-SPI"
-        assert sr.ask("insert Passphrase 4 x") is True and sr.ask("delete Passphrase 1 2") is True and sr.ask("caret Passphrase 1") is True
-        sr.until("fields", lambda f: any(x["name"] == "Passphrase" and x["text"] == "••••" and x["caret"] == 1 for x in f), "the dots follow, with the caret")
+        dots("••••", 4, "set")
+        assert sr.ask("insert Passphrase 4 x") is True
+        dots("•••••", 5, "inserted")
+        assert sr.ask("delete Passphrase 1 2") is True
+        dots("••••", 1, "deleted")
+        assert sr.ask("caret Passphrase 4") is True
+        dots("••••", 4, "the caret moved")
+        assert sr.ask("caret Passphrase 1") is True
+        dots("••••", 1, "the caret back")
         assert sr.ask("cut Passphrase 0 4") is False and sr.ask("paste Passphrase 0") is False, "never cut out or pasted in"
         a.type("o")
         a.key("Return")
