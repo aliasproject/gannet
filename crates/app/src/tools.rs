@@ -9,7 +9,7 @@
 
 use std::ffi::OsString;
 use std::fs::File;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -50,7 +50,7 @@ pub fn jailed(argv: &[OsString], input: File, bind: Option<&str>) -> std::io::Re
         Some(ext) => {
             // An open file rather than its path, so it can't be swapped for another on the way in.
             rule("--ro-bind-fd", &[&FD_INPUT.to_string(), &format!("{JAILED_INPUT}{ext}")]);
-            Some(high(&input)?)
+            Some(gannet_core::jail::high(&input)?)
         }
         None => {
             command.stdin(Stdio::from(input));
@@ -90,17 +90,6 @@ pub fn jailed(argv: &[OsString], input: File, bind: Option<&str>) -> std::io::Re
         command.stdin(Stdio::null());
     }
     Ok(command)
-}
-
-/// A copy of `file` well away from the numbers the jail's descriptors are about to be given.
-fn high(file: &File) -> std::io::Result<OwnedFd> {
-    // SAFETY: duplicating a descriptor we hold, and only taking ownership of a good result.
-    let copy = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 64) };
-    if copy < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: a new descriptor from the call above, owned by nothing else.
-    Ok(unsafe { OwnedFd::from_raw_fd(copy) })
 }
 
 /// Where a PDF is inside the jail. It's bound there rather than given on stdin, so poppler can

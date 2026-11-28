@@ -74,7 +74,7 @@ At run time, Gannet uses these:
 | `fc-match` (fontconfig) | Finding fonts | Gannet can't find a font, so install this |
 | `xdg-open` | Opening files in other apps | Opening files fails |
 | `xdg-terminal-exec` | Open With for apps that run in a terminal, like Neovim | Open With says it's missing for those apps |
-| `bsdtar` (libarchive) | Extracting archives | Extracting says it's missing |
+| `bsdtar` (libarchive) and `bubblewrap` | Extracting archives | Extracting says what's missing |
 | `xdg-terminal-exec` | Open in terminal, in whichever terminal is set up | Open in terminal isn't offered |
 | `libmpv` (part of `mpv` on many systems) and `bubblewrap` | Video and sound previews | Videos show a message saying what's needed |
 | `udisks2` | Mounting, unlocking and ejecting drives | Only drives that are already mounted show |
@@ -524,6 +524,11 @@ asking for executable memory. The player can read the one video and system files
 already loaded, draw its frames, write to its own temporary folder, and use the sound socket.
 A sound server normally lets its clients record too, so with sound on that can include the
 microphone.
+
+**Extracting** runs `bsdtar` in the same bubblewrap jail, without the seccomp filter or any
+limits on memory, CPU time or output. It reads the archive on stdin and can write only to
+the hidden folder it unpacks into, which is handed in already open. Gannet still checks every
+link it made afterwards, as a second guard.
 
 ## Theme
 
