@@ -3125,6 +3125,8 @@ impl App {
                     *error = Some("That passphrase isn't right. Try again.".to_string());
                     *waiting = false;
                 }
+                // The field starts again, so an edit sent to the one that was tried is dropped.
+                self.edit_gen += 1;
             }
             // Cancelled while it was tried: a wrong passphrase isn't news any more.
             (Doing::Unlock(_), Err(DiskError::WrongPassphrase)) => {}
@@ -8867,9 +8869,13 @@ mod tests {
         r.key(0, "z");
         assert_eq!(typed(&r).0, "hunter", "typing waits too");
         // The answer: it was wrong.
+        let tried = r.app.edit_gen;
         r.app.on_msg(Msg::DiskDone { volume: secret.clone(), doing: Doing::Unlock(String::new()), result: Err(DiskError::WrongPassphrase) });
         let (text, waiting, error) = typed(&r);
         assert!(text.is_empty() && !waiting && error.is_some(), "cleared, to try again: {error:?}");
+        // A screen reader's edit sent to the passphrase that was tried doesn't land in the new one.
+        r.app.on_msg(Msg::A11y(crate::a11y::Act::EditText(crate::a11y::PASSPHRASE, tried, crate::a11y::TextEdit::Replace(0, 0, "hun".into()))));
+        assert!(typed(&r).0.is_empty(), "the tried one's edit dropped");
         // Typed again, and this time it works, and the window goes there.
         r.app.drives_busy.clear();
         r.key(0, "s");
