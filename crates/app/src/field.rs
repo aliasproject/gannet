@@ -6,11 +6,14 @@ pub struct Field {
     pub caret: usize,
     /// The other end of the selection; equals `caret` when nothing's selected.
     pub anchor: usize,
+    /// Why what's typed can't be used, once Enter has been pressed on it: shown under the field
+    /// and given to a screen reader as its description.
+    pub error: Option<String>,
 }
 
 impl Field {
     pub fn new(text: &str) -> Self {
-        Self { text: text.to_string(), caret: text.len(), anchor: text.len() }
+        Self { text: text.to_string(), caret: text.len(), anchor: text.len(), error: None }
     }
 
     pub fn has_selection(&self) -> bool {

@@ -609,6 +609,9 @@ pub struct App {
     pub notices: Vec<String>,
     /// How many notices have been posted, so a screen reader can tell which are new.
     pub notices_posted: u64,
+    /// How many times a name typed in the rename or new folder field has been refused, and why
+    /// the last was, so a screen reader hears each refusal, even one the same as the last.
+    pub name_refused: (u64, String),
     /// The last few jobs to end, each with whether it did all it was asked: not stopped, and
     /// without errors. A screen reader announces only those as finished.
     pub jobs_ended: Vec<(u64, bool)>,
@@ -777,6 +780,7 @@ impl App {
             menu: None,
             notices: Vec::new(),
             notices_posted: 0,
+            name_refused: (0, String::new()),
             jobs_ended: Vec::new(),
             engine,
             recent_file: trash_dir.parent().and_then(Path::parent).map_or_else(PathBuf::new, |d| d.join(gannet_core::recent::FILE)),
@@ -4066,6 +4070,14 @@ impl App {
     /// whatever made it: the filter narrows the list, and the rename dialog shows the new names.
     fn field_edited(&mut self) {
         self.apply_filter_field();
+        // Once a name has been refused, it's checked again as it's typed, so the error goes as
+        // soon as the name will do, and says what's wrong with it now.
+        if self.name_field().is_some_and(|f| f.error.is_some()) {
+            let now = self.name_problem();
+            if let Some(f) = self.name_field_mut() {
+                f.error = now;
+            }
+        }
         if let Some(Dialog::RenameMany(d)) = self.dialog.as_mut() {
             d.update();
         }
@@ -4078,9 +4090,51 @@ impl App {
         match self.edit {
             Edit::None => {}
             Edit::Path(_) => self.field_cancel(),
-            Edit::Rename { .. } | Edit::NewFolder(_) => self.field_commit(),
+            // A name that can't be used is dropped, as Escape drops it, and the notice says why.
+            Edit::Rename { .. } | Edit::NewFolder(_) => match self.name_problem() {
+                Some(why) => {
+                    let said = match &self.edit {
+                        Edit::Rename { name, .. } => format!("{why}, so “{}” wasn't renamed", String::from_utf8_lossy(name)),
+                        _ => format!("{why}, so no folder was made"),
+                    };
+                    self.set_edit(Edit::None);
+                    self.notice(said);
+                }
+                None => self.field_commit(),
+            },
             Edit::Filter(_) => self.set_edit(Edit::None),
         }
+    }
+
+    /// The rename or new folder field, while one is open.
+    pub(crate) fn name_field(&self) -> Option<&Field> {
+        match &self.edit {
+            Edit::Rename { field, .. } | Edit::NewFolder(field) => Some(field),
+            _ => None,
+        }
+    }
+
+    fn name_field_mut(&mut self) -> Option<&mut Field> {
+        match &mut self.edit {
+            Edit::Rename { field, .. } | Edit::NewFolder(field) => Some(field),
+            _ => None,
+        }
+    }
+
+    /// What's wrong with the name in the rename or new folder field, if anything: what
+    /// `validate_name` says of it, or that something in the folder already has it. A rename
+    /// left as it started isn't checked, as Enter on it changes nothing.
+    pub(crate) fn name_problem(&self) -> Option<String> {
+        let (folder, text, from) = match &self.edit {
+            Edit::Rename { initial, path, field, .. } if field.text != *initial => (path.parent()?, &field.text, Some(path.as_path())),
+            Edit::NewFolder(field) => (self.dir.as_path(), &field.text, None),
+            _ => return None,
+        };
+        if let Err(why) = ops::validate_name(text) {
+            return Some(why.to_string());
+        }
+        // Worded as the rename dialog words it.
+        name_taken(folder, text, from).then(|| format!("“{text}” is already in this folder"))
     }
 
     fn field_cancel(&mut self) {
@@ -4093,6 +4147,15 @@ impl App {
     }
 
     fn field_commit(&mut self) {
+        // A name that can't be used keeps the field open, with what was typed and why under it.
+        if let Some(why) = self.name_problem() {
+            if let Some(f) = self.name_field_mut() {
+                f.error = Some(why.clone());
+            }
+            self.name_refused = (self.name_refused.0 + 1, why);
+            self.invalidate_all();
+            return;
+        }
         match std::mem::replace(&mut self.edit, Edit::None) {
             Edit::Path(f) => self.commit_path(&f.text),
             Edit::Filter(_) => {
@@ -4106,21 +4169,13 @@ impl App {
                 // Against what the field started with: a name that isn't valid UTF-8 shows
                 // differently from its bytes, and pressing Enter on it must not rewrite it.
                 if field.text != initial {
-                    if let Err(e) = ops::validate_name(&field.text) {
-                        self.notice(e.to_string());
-                    } else {
-                        self.start_job(Request::Rename { from: path, to_name: field.text.into() });
-                    }
+                    self.start_job(Request::Rename { from: path, to_name: field.text.into() });
                 }
             }
             Edit::NewFolder(field) => {
                 self.invalidate_all();
-                if let Err(e) = ops::validate_name(&field.text) {
-                    self.notice(e.to_string());
-                } else {
-                    let parent = self.dir.clone();
-                    self.start_job(Request::NewFolder { parent, name: field.text.into() });
-                }
+                let parent = self.dir.clone();
+                self.start_job(Request::NewFolder { parent, name: field.text.into() });
             }
             Edit::None => {}
         }
@@ -4657,6 +4712,11 @@ impl App {
             BTN_SIDE => return self.go_back(),
             BTN_EXTRA => return self.go_forward(),
             _ => {}
+        }
+        // A click on the rename or new folder field, or on the error under it, leaves it open,
+        // with what's typed and why it can't be used.
+        if [self.name_field_rect(), self.name_error_rect()].into_iter().flatten().any(|r| r.contains(x, y)) {
+            return;
         }
         // A click anywhere else ends an edit and keeps what was typed for a filter.
         if !matches!(hit, Hit::PathBar | Hit::FilterBox) {
@@ -5673,6 +5733,15 @@ impl App {
 
 /// A folder's device, and whether its items can be deleted. In a sticky folder that isn't
 /// ours, like `/tmp`, only some of them can, so it counts as no.
+/// Whether something in `folder` already has `name`. Not when it's `from`, the item being
+/// renamed: on a disk that ignores case, `A.txt` finds `a.txt`, and changing only the case is fine.
+fn name_taken(folder: &Path, name: &str, from: Option<&Path>) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(there) = std::fs::symlink_metadata(folder.join(name)) else { return false };
+    let itself = from.and_then(|f| Some((std::fs::symlink_metadata(f).ok()?, f.file_name()?.to_string_lossy().to_lowercase()))).is_some_and(|(m, was)| m.dev() == there.dev() && m.ino() == there.ino() && was == name.to_lowercase());
+    !itself
+}
+
 fn source_facts(dir: &Path) -> Option<(u64, bool)> {
     use std::os::unix::fs::MetadataExt;
     let m = std::fs::metadata(dir).ok()?;
@@ -6629,6 +6698,211 @@ mod tests {
         r.key(k::KEY_Return, "\r");
         r.idle();
         assert!(raw.exists(), "the original bytes must survive");
+    }
+
+    /// Every name `validate_name` refuses, typed or put in the field, with what it says of it,
+    /// and a name already in the folder.
+    fn refused_names() -> Vec<(String, String)> {
+        let mut v: Vec<(String, String)> = ["", ".", "..", "a/b", "a\0b", &"x".repeat(256)].iter().map(|n| (n.to_string(), ops::validate_name(n).unwrap_err().to_string())).collect();
+        v.push(("taken.txt".into(), "“taken.txt” is already in this folder".into()));
+        v
+    }
+
+    /// Puts `text` in the rename or new folder field, as typing would.
+    fn set_name(r: &mut Rig, text: &str) {
+        r.ctrl(k::KEY_a);
+        r.key(k::KEY_BackSpace, "");
+        // A null can't be typed, so it goes in whole, as a screen reader can put it.
+        let f = r.app.name_field_mut().unwrap();
+        f.text = text.to_string();
+        (f.caret, f.anchor) = (text.len(), text.len());
+        r.app.field_edited();
+    }
+
+    fn name_rig(tag: &str) -> Rig {
+        let mut r = Rig::new(tag);
+        fs::write(r.work().join("a.txt"), "a").unwrap();
+        fs::write(r.work().join("taken.txt"), "t").unwrap();
+        let w = r.work();
+        r.open(w);
+        r
+    }
+
+    #[test]
+    fn a_bad_rename_keeps_the_field_open_with_what_was_typed_and_why() {
+        let mut r = name_rig("rename-refused");
+        for (n, (typed, why)) in refused_names().into_iter().enumerate() {
+            r.select("a.txt");
+            r.key(k::KEY_F2, "");
+            set_name(&mut r, &typed);
+            r.key(k::KEY_Return, "\r");
+            r.idle();
+            let Edit::Rename { field, .. } = &r.app.edit else { panic!("{typed:?} closed the field") };
+            assert_eq!((field.text.as_str(), field.error.as_deref()), (typed.as_str(), Some(why.as_str())), "{typed:?}");
+            assert_eq!(r.app.name_refused, (n as u64 + 1, why.clone()));
+            assert!(r.app.notices.is_empty() && r.app.jobs.is_empty(), "{typed:?} is said under the field, and nothing is started");
+            assert_eq!(fs::read_to_string(r.work().join("a.txt")).unwrap(), "a");
+            assert_eq!(fs::read_to_string(r.work().join("taken.txt")).unwrap(), "t");
+            r.key(k::KEY_Escape, "");
+            assert!(matches!(r.app.edit, Edit::None));
+        }
+    }
+
+    #[test]
+    fn a_bad_new_folder_name_keeps_the_field_open_with_what_was_typed_and_why() {
+        let mut r = name_rig("newfolder-refused");
+        for (typed, why) in refused_names() {
+            r.app.action(Action::NewFolder);
+            set_name(&mut r, &typed);
+            r.key(k::KEY_Return, "\r");
+            r.idle();
+            let Edit::NewFolder(field) = &r.app.edit else { panic!("{typed:?} closed the field") };
+            assert_eq!((field.text.as_str(), field.error.as_deref()), (typed.as_str(), Some(why.as_str())), "{typed:?}");
+            assert!(r.app.notices.is_empty() && r.app.jobs.is_empty(), "{typed:?}");
+            r.key(k::KEY_Escape, "");
+        }
+        assert_eq!(fs::read_dir(r.work()).unwrap().count(), 2, "nothing was made");
+        // A folder's name is taken as a file's is.
+        fs::create_dir(r.work().join("Made")).unwrap();
+        r.app.action(Action::NewFolder);
+        set_name(&mut r, "Made");
+        r.key(k::KEY_Return, "\r");
+        assert_eq!(r.app.name_field().and_then(|f| f.error.as_deref()), Some("“Made” is already in this folder"));
+    }
+
+    #[test]
+    fn a_refused_name_is_checked_again_as_it_is_typed_and_goes_once_it_will_do() {
+        let mut r = name_rig("rename-retyped");
+        r.select("a.txt");
+        r.key(k::KEY_F2, "");
+        set_name(&mut r, "x/");
+        // Not before Enter: a name half typed isn't wrong yet.
+        assert_eq!(r.app.name_field().unwrap().error, None);
+        r.key(k::KEY_Return, "\r");
+        assert_eq!(r.app.name_field().unwrap().error.as_deref(), Some("A name can't contain “/”"));
+        r.key(k::KEY_BackSpace, "");
+        assert_eq!(r.app.name_field().unwrap().error, None, "fixed, the error goes");
+        r.type_text("/y");
+        assert_eq!(r.app.name_field().unwrap().error, None, "and doesn't come back until Enter");
+        r.key(k::KEY_Return, "\r");
+        set_name(&mut r, "taken.txt");
+        assert_eq!(r.app.name_field().unwrap().error.as_deref(), Some("“taken.txt” is already in this folder"), "changed as it's typed");
+        r.type_text("2");
+        r.key(k::KEY_Return, "\r");
+        r.idle();
+        assert!(matches!(r.app.edit, Edit::None));
+        assert_eq!(fs::read_to_string(r.work().join("taken.txt2")).unwrap(), "a");
+        // Changing only the case isn't taken: it's the item itself.
+        r.select("taken.txt2");
+        r.key(k::KEY_F2, "");
+        set_name(&mut r, "TAKEN.txt2");
+        r.key(k::KEY_Return, "\r");
+        r.idle();
+        assert!(matches!(r.app.edit, Edit::None) && r.work().join("TAKEN.txt2").exists());
+    }
+
+    #[test]
+    fn a_click_elsewhere_drops_a_bad_name_and_says_why_but_a_click_on_the_field_keeps_it() {
+        let mut r = name_rig("rename-click-away");
+        r.select("a.txt");
+        r.key(k::KEY_F2, "");
+        set_name(&mut r, "taken.txt");
+        r.key(k::KEY_Return, "\r");
+        // On the field, and on its error, nothing changes.
+        for rect in [r.app.name_field_rect().unwrap(), r.app.name_error_rect().unwrap()] {
+            r.app.input(Input::Move { x: (rect.x + rect.w / 2) as f64, y: (rect.y + rect.h / 2) as f64 });
+            r.app.input(Input::Button { button: BTN_LEFT, pressed: true });
+            r.app.input(Input::Button { button: BTN_LEFT, pressed: false });
+            assert!(matches!(r.app.edit, Edit::Rename { .. }), "{rect:?}");
+        }
+        let l = r.app.layout();
+        r.app.input(Input::Move { x: (l.list.x + 40) as f64, y: (l.list.bottom() - 10) as f64 });
+        r.app.input(Input::Button { button: BTN_LEFT, pressed: true });
+        r.app.input(Input::Button { button: BTN_LEFT, pressed: false });
+        r.idle();
+        assert!(matches!(r.app.edit, Edit::None));
+        assert_eq!(r.app.notices, ["“taken.txt” is already in this folder, so “a.txt” wasn't renamed"]);
+        assert_eq!(fs::read_to_string(r.work().join("taken.txt")).unwrap(), "t");
+        // A new folder's name too.
+        r.app.notices.clear();
+        r.app.action(Action::NewFolder);
+        set_name(&mut r, "a/b");
+        r.app.input(Input::Button { button: BTN_LEFT, pressed: true });
+        assert_eq!(r.app.notices, ["A name can't contain “/”, so no folder was made"]);
+    }
+
+    #[test]
+    fn a_refused_name_is_the_fields_description_and_each_refusal_is_heard() {
+        use crate::a11y::NAME_FIELD;
+        let mut r = name_rig("rename-refused-a11y");
+        r.select("a.txt");
+        r.key(k::KEY_F2, "");
+        let s = a11y_snapshot(&mut r.app);
+        assert_eq!(s.get(NAME_FIELD).unwrap().description, "");
+        set_name(&mut r, "a/b");
+        r.key(k::KEY_Return, "\r");
+        let t = a11y_snapshot(&mut r.app);
+        let why = "A name can't contain “/”".to_string();
+        assert_eq!(t.get(NAME_FIELD).unwrap().description, why);
+        assert_eq!(t.get(NAME_FIELD).unwrap().field.as_ref().unwrap().error.as_ref(), Some(&why));
+        assert_eq!(t.news_since(&s), [(why.clone(), true)]);
+        // Enter again on the same name says it again.
+        r.key(k::KEY_Return, "\r");
+        let u = a11y_snapshot(&mut r.app);
+        assert_eq!(u.news_since(&t), [(why, true)]);
+        // Fixing it clears the description, and that isn't news.
+        r.key(k::KEY_BackSpace, "");
+        r.key(k::KEY_BackSpace, "");
+        let v = a11y_snapshot(&mut r.app);
+        assert_eq!(v.get(NAME_FIELD).unwrap().description, "");
+        assert!(v.news_since(&u).is_empty());
+    }
+
+    #[test]
+    fn a_refused_names_error_shows_under_the_field_or_above_it_on_the_last_row() {
+        let mut r = Rig::new("rename-error-place");
+        for i in 0..60 {
+            fs::write(r.work().join(format!("f{i:02}")), "").unwrap();
+        }
+        let w = r.work();
+        r.open(w);
+        let list = r.app.layout().list;
+        r.app.move_cursor(0, Mods::default());
+        r.key(k::KEY_F2, "");
+        assert_eq!(r.app.name_error_rect(), None, "no error, nothing shown");
+        set_name(&mut r, "f01");
+        r.key(k::KEY_Return, "\r");
+        let (f, e) = (r.app.name_field_rect().unwrap(), r.app.name_error_rect().unwrap());
+        assert!(e.y >= f.bottom() && e.y <= f.bottom() + 2 && (e.x, e.w, e.h) == (list.x, list.w, r.app.layout().row_h), "the row under the field: {f:?} {e:?}");
+        r.key(k::KEY_Escape, "");
+        // The last row that shows whole.
+        let last = (list.h / r.app.layout().row_h - 1) as usize;
+        r.app.move_cursor(last, Mods::default());
+        r.key(k::KEY_F2, "");
+        set_name(&mut r, "f01");
+        r.key(k::KEY_Return, "\r");
+        let (f, e) = (r.app.name_field_rect().unwrap(), r.app.name_error_rect().unwrap());
+        assert!(e.bottom() <= f.y && e.bottom() >= f.y - 2 && e.y >= list.y, "the row above the field: {f:?} {e:?} in {list:?}");
+    }
+
+    /// The error under the field is red text and a red icon on the window's colour: WCAG 2.2 AA
+    /// asks 4.5:1 of the text, in the built-in themes and every aliasOS theme installed.
+    #[test]
+    fn a_refused_names_error_is_readable_in_every_theme() {
+        use gannet_core::theme::{builtin, luminance, parse_colors};
+        let ratio = |a: u32, b: u32| {
+            let (x, y) = (luminance(a), luminance(b));
+            (x.max(y) + 0.05) / (x.min(y) + 0.05)
+        };
+        let mut themes = vec![("built-in light".to_string(), builtin(false)), ("built-in dark".to_string(), builtin(true))];
+        for e in fs::read_dir("/usr/share/aliasos/themes").into_iter().flatten().flatten() {
+            if let Some(c) = fs::read_to_string(e.path().join("colors.toml")).ok().and_then(|t| parse_colors(&t)) {
+                themes.push((e.file_name().to_string_lossy().into_owned(), c));
+            }
+        }
+        for (name, c) in themes {
+            assert!(ratio(c.danger, c.base) >= 4.5, "{name}: the error is {:.2}:1 on the window", ratio(c.danger, c.base));
+        }
     }
 
     #[test]

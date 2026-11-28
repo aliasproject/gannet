@@ -196,7 +196,8 @@ impl App {
     pub(crate) fn paint_field(&mut self, c: &mut Canvas, r: Rect, f: &Field, focused: bool) {
         let co = self.colors;
         c.rrect(r, self.px(5.0), co.base);
-        c.frame(r, 1, if focused { co.accent } else { co.border });
+        // Red while what's typed can't be used, as the error under it is.
+        c.frame(r, 1, if f.error.is_some() { co.danger } else if focused { co.accent } else { co.border });
         let inner = Rect::new(r.x + self.px(8.0), r.y, r.w - self.px(16.0), r.h);
         let y = self.baseline(r.y, r.h);
         let caret_x = self.text.measure(&f.text[..f.caret]);
@@ -256,6 +257,39 @@ impl App {
             }
             _ => None,
         }
+    }
+
+    /// Where the rename or new folder field's error is drawn, while it has one: the row under
+    /// the field, or the one above it when the field is on the last row that shows. It hides
+    /// that row, so the error can't be read as the row's name.
+    pub(crate) fn name_error_rect(&self) -> Option<Rect> {
+        self.name_field()?.error.as_ref()?;
+        let field = self.name_field_rect()?;
+        let l = self.layout();
+        // The field sits a pixel inside its row.
+        let below = Rect::new(l.list.x, field.y - 1 + l.row_h, l.list.w, l.row_h);
+        let above = Rect::new(l.list.x, field.y - 1 - l.row_h, l.list.w, l.row_h);
+        Some(if below.bottom() > l.list.bottom() && above.y >= l.list.y { above } else { below })
+    }
+
+    /// The rename or new folder field's error: an alert icon and why the name can't be used, in
+    /// the red text colour on the window's colour, in a box lined up with the field and outlined
+    /// in red, as the field is.
+    fn paint_name_error(&mut self, c: &mut Canvas) {
+        let (Some(row), Some(field), Some(why)) = (self.name_error_rect(), self.name_field_rect(), self.name_field().and_then(|f| f.error.clone())) else { return };
+        let co = self.colors;
+        c.fill(row, co.base);
+        // As wide as the field, or wider where the field is narrow, as when the window is.
+        let w = field.w.max(self.px(360.0)).min(row.right() - self.px(8.0) - field.x).max(field.w);
+        let r = Rect::new(field.x, row.y + 1, w, field.h);
+        c.rrect(r, self.px(5.0), co.base);
+        c.frame(r, 1, co.danger);
+        let icon = self.px(16.0);
+        let x = r.x + self.px(8.0);
+        self.icons.draw(c, Icon::Alert, x, r.y + (r.h - icon) / 2, icon, co.danger);
+        let tx = x + icon + self.px(6.0);
+        let by = self.baseline(r.y, r.h);
+        self.text.draw_fitted(c, &why, tx as f32, by, (r.right() - self.px(8.0) - tx) as f32, co.danger);
     }
 
     /// A pane's scroll bar thumb, with its right edge at `right`.
@@ -405,6 +439,7 @@ impl App {
             let name_x = area.x + self.px(38.0);
             let r = Rect::new(name_x - self.px(4.0), area.y + 1, self.px(300.0), l.row_h - self.px(2.0));
             self.paint_field(c, r, &f, true);
+            Self::with_clip(c, area, |c| self.paint_name_error(c));
             return;
         }
         if let Some((msg, error)) = self.list_message() {
@@ -506,6 +541,7 @@ impl App {
                 self.icons.draw(c, crate::icons::Icon::Folder, area.x + self.px(14.0), area.y + (row_h - icon) / 2, icon, co.accent);
                 self.paint_field(c, Rect::new(name_x - self.px(4.0), area.y + 1, name_max as i32 + self.px(8.0), row_h - self.px(2.0)), &f, true);
             }
+            self.paint_name_error(c);
             if thumb_room > 0 {
                 self.paint_scrollbar(c, Pane::List, area.right());
             }

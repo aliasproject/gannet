@@ -63,6 +63,7 @@ const STATE_FOCUSABLE: u32 = 11;
 const STATE_FOCUSED: u32 = 12;
 const STATE_MODAL: u32 = 16;
 const STATE_INDETERMINATE: u32 = 32;
+const STATE_INVALID_ENTRY: u32 = 36;
 const STATE_MULTISELECTABLE: u32 = 18;
 const STATE_SELECTABLE: u32 = 22;
 const STATE_SELECTED: u32 = 23;
@@ -613,6 +614,9 @@ impl Ctx {
                 }
                 if n.checked == Some(true) {
                     on.push(STATE_CHECKED);
+                }
+                if n.field.as_ref().is_some_and(|f| f.error.is_some()) {
+                    on.push(STATE_INVALID_ENTRY);
                 }
                 if focused(a11y::Focus::Node(n.id)) {
                     on.push(STATE_FOCUSED);
@@ -1272,8 +1276,14 @@ impl Ctx {
             // line is announced instead (`emit_dialog`): as a description change too, it would
             // be read twice, and a screen reader that reads the changes in turn can end on an
             // "Unlocking…" that's already over.
-            if o.description != n.description && !(n.id == a11y::DIALOG && new.get(a11y::PASSPHRASE).is_some()) {
+            // So is a name refused in the rename or new folder field (`News::name_refused`), and
+            // the error changing as the name is typed isn't news.
+            if o.description != n.description && !(n.id == a11y::DIALOG && new.get(a11y::PASSPHRASE).is_some()) && n.id != a11y::NAME_FIELD {
                 self.event(&path, OBJECT_EVENT, "PropertyChange", ("accessible-description", 0), Variant::from(n.description.clone()));
+            }
+            let invalid = |n: &Node| n.field.as_ref().is_some_and(|f| f.error.is_some());
+            if invalid(o) != invalid(n) {
+                state(&path, "invalid-entry", invalid(n));
             }
             if o.checked != n.checked {
                 state(&path, "checked", n.checked == Some(true));
