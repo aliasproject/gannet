@@ -287,8 +287,9 @@ fn write(file: &Path, saved: &[(PathBuf, SortSpec)]) {
     let Some(dir) = file.parent() else { return };
     let _ = std::fs::create_dir_all(dir);
     // Written beside it and renamed over it, so a reader never sees half a file. Flushed to the
-    // disk first, or a power cut after the rename could leave it empty. Only one save runs at a
-    // time with the lock held, so the name only has to differ between processes.
+    // disk first, or a power cut after the rename could leave it empty. With the lock held only
+    // one save runs at a time, so the name only differs between processes; two saves made
+    // without it, where locking doesn't work, can still trip over each other.
     let tmp = dir.join(format!(".sorts.{}", std::process::id()));
     let ok = std::fs::File::create(&tmp).and_then(|mut f| f.write_all(&format(saved)).and_then(|()| f.sync_all())).and_then(|()| std::fs::rename(&tmp, file));
     if ok.is_err() {
@@ -549,10 +550,14 @@ mod tests {
         // Another window saves, and the file can't be read when the lock is let go.
         std::fs::write(&file, format(&[(PathBuf::from("/x"), BIGGEST)])).unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root can read it anyway.
+        let unreadable = std::fs::File::open(&file).is_err();
         drop(other);
         assert!(f.wait_for_saves(Duration::from_secs(60)));
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert_eq!(parse(&std::fs::read(&file).unwrap()), vec![(PathBuf::from("/x"), BIGGEST)]);
+        if unreadable {
+            assert_eq!(parse(&std::fs::read(&file).unwrap()), vec![(PathBuf::from("/x"), BIGGEST)]);
+        }
     }
 
     #[test]
