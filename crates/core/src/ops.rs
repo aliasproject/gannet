@@ -1919,15 +1919,8 @@ pub struct ZipPlace {
 /// deepest folder that holds them all, each with its path from there. An item inside another
 /// that's also given is left to that one, so nothing is in the zip twice.
 pub fn zip_place(items: &[PathBuf]) -> Option<ZipPlace> {
-    let mut sorted: Vec<&PathBuf> = items.iter().filter(|p| p.parent().is_some_and(|d| !d.as_os_str().is_empty())).collect();
-    // Sorted by parts, everything inside an item comes right after it, so one pass drops it.
-    sorted.sort();
-    let mut kept: Vec<&PathBuf> = Vec::with_capacity(sorted.len());
-    for p in sorted {
-        if !kept.last().is_some_and(|last| p.starts_with(last)) {
-            kept.push(p);
-        }
-    }
+    let kept = outermost(items.iter().filter(|p| p.parent().is_some_and(|d| !d.as_os_str().is_empty())).cloned().collect());
+    let kept: Vec<&PathBuf> = kept.iter().collect();
     let mut folder = kept.first()?.parent()?.to_path_buf();
     for p in &kept[1..] {
         while !p.starts_with(&folder) {
@@ -1949,6 +1942,19 @@ pub fn zip_place(items: &[PathBuf]) -> Option<ZipPlace> {
     Some(ZipPlace { folder, stem, names })
 }
 
+/// `paths` without repeats or any inside another. Sorted by parts, everything inside a path comes
+/// right after it, so one pass drops it.
+fn outermost(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    paths.sort();
+    let mut kept: Vec<PathBuf> = Vec::with_capacity(paths.len());
+    for p in paths {
+        if !kept.last().is_some_and(|last| p.starts_with(last)) {
+            kept.push(p);
+        }
+    }
+    kept
+}
+
 /// The jail sees only the one folder the items meet in, as it really is, so a link on the way
 /// from there to an item is followed here, and each name becomes the item's real path inside
 /// it. The folder stays as it was reached, so the zip goes where the user is looking. When a
@@ -1968,7 +1974,8 @@ fn through_links(place: ZipPlace, items: &[PathBuf]) -> ZipPlace {
             .collect()
     };
     if let Some(names) = inside() {
-        return ZipPlace { names, ..place };
+        // Two ways to one file, as `Documents/a.txt` beside `docs/a.txt`, meet here.
+        return ZipPlace { names: outermost(names), ..place };
     }
     let real: Vec<PathBuf> = items
         .iter()
@@ -3652,6 +3659,11 @@ mod tests {
         assert!(done.errors.is_empty(), "{:?}", done.errors);
         assert_eq!(done.outcome.created, vec![s.path().join("proj/proj.zip")]);
         assert_eq!(zip_names(&s.path().join("proj/proj.zip")), ["b.txt", "docs/a.txt"]);
+        // The same file two ways goes in once.
+        e.start(Request::Compress { items: vec![s.path().join("proj/Documents/a.txt"), s.path().join("proj/docs/a.txt"), s.path().join("proj/b.txt")] });
+        let done = finish(&rx, vec![]);
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        assert_eq!(zip_names(&done.outcome.created[0]), ["b.txt", "docs/a.txt"]);
     }
 
     #[test]
