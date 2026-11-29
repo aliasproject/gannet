@@ -702,6 +702,17 @@ impl Run {
         if self.job.is_cancelled() {
             return;
         }
+        // Folders on the way to an item, as from search results or Recent, guard it too: a file
+        // other users could read in a folder they can't enter is still private.
+        for name in &place.names {
+            let mut dir = place.folder.clone();
+            for part in name.parent().into_iter().flat_map(Path::components) {
+                dir.push(part);
+                if fs::metadata(&dir).is_ok_and(|m| m.mode() & 0o005 != 0o005) {
+                    self.private_seen = true;
+                }
+            }
+        }
         let tmp = temp_name(&place.folder.join("zip"));
         // A zip holding anything other users can't read is only for its owner too.
         let mode = if self.private_seen { 0o600 } else { 0o666 };
@@ -3609,6 +3620,17 @@ mod tests {
         e.start(Request::Compress { items: vec![s.path().join("work/inner")] });
         finish(&rx, vec![]);
         assert_eq!(mode("work/inner.zip"), 0o600, "a private file inside");
+        // Items from different folders, as search results give, one behind a folder other users
+        // can't enter.
+        let a = s.file("proj/a/open.txt", b"a");
+        let b = s.file("proj/shut/also-open.txt", b"b");
+        for f in [&a, &b] {
+            fs::set_permissions(f, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        fs::set_permissions(s.path().join("proj/shut"), fs::Permissions::from_mode(0o700)).unwrap();
+        e.start(Request::Compress { items: vec![a, b] });
+        finish(&rx, vec![]);
+        assert_eq!(mode("proj/proj.zip"), 0o600, "a folder on the way is private");
     }
 
     #[test]
