@@ -1659,7 +1659,7 @@ impl App {
     /// What a screen reader asked of the dialog that's open: a button pressed, which waits out a
     /// new clash as a key does, the box ticked, or the keyboard moved to a part.
     fn a11y_dialog_act(&mut self, act: crate::a11y::Act) {
-        use crate::a11y::{Act, DIALOG_BUTTON0, DIALOG_CHECK, RENAME_FIND, RENAME_REPLACE};
+        use crate::a11y::{Act, DIALOG_BUTTON0, DIALOG_CHECK, PASSPHRASE, RENAME_FIND, RENAME_REPLACE};
         let guarded = self.dialog_guarded();
         let edit_gen = self.edit_gen;
         let Some(d) = self.dialog.as_mut() else { return };
@@ -1680,6 +1680,21 @@ impl App {
                 let Dialog::RenameMany(rm) = d else { return };
                 rm.focus = if id == RENAME_FIND { Focus::Find } else { Focus::Replace };
                 return self.a11y_edit(op);
+            }
+            // The passphrase takes text as typing does, so dictation or a password filler that
+            // works over AT-SPI can type it. Its dots have as many characters as it does, so the
+            // offsets are the same. It's never copied or cut out, and it's left alone while it's
+            // being tried. One about an earlier prompt, or asked before this one opened, is dropped:
+            // each prompt opening or closing starts a new edit.
+            Act::EditText(PASSPHRASE, asked, op) if asked == edit_gen && !guarded => {
+                use crate::a11y::TextEdit;
+                let Dialog::Unlock { field, waiting: false, .. } = d else { return };
+                match op {
+                    TextEdit::Caret(at) => field.select_chars(at, at),
+                    TextEdit::Select(from, to) => field.select_chars(from, to),
+                    TextEdit::Replace(from, to, with) => field.replace_chars(from, to, &with),
+                    TextEdit::Copy(..) | TextEdit::Cut(..) | TextEdit::Paste(_) => return,
+                }
             }
             Act::Focus(id) => {
                 let n = Self::dialog_buttons(d).len();
@@ -2694,6 +2709,8 @@ impl App {
                 }
                 // Cancelled: if it was already being tried, the window stays where it is.
                 self.opening = None;
+                // Nor in a field that has the keyboard after it.
+                self.edit_gen += 1;
             }
             Dialog::ConfirmReplace { paths, .. } => {
                 if label == "Replace" {
@@ -2959,6 +2976,8 @@ impl App {
         if v.locked {
             // Another question, like a copy's, comes first.
             if self.dialog.is_none() {
+                // A paste asked for in an earlier prompt mustn't land in this one.
+                self.edit_gen += 1;
                 self.dialog = Some(Dialog::Unlock { volume: v, field: Field::new(""), at: 0, error: None, waiting: false });
                 self.invalidate_all();
             }
@@ -3016,6 +3035,10 @@ impl App {
 
     /// Closes the dialog, and shows the next question a job is waiting on, if there is one.
     fn close_dialog(&mut self) {
+        // A paste asked for in a passphrase prompt mustn't land in a field after it.
+        if matches!(self.dialog, Some(Dialog::Unlock { .. })) {
+            self.edit_gen += 1;
+        }
         self.dialog = None;
         if !self.pending_conflicts.is_empty() {
             let c = self.pending_conflicts.remove(0);
@@ -3102,6 +3125,8 @@ impl App {
                     *error = Some("That passphrase isn't right. Try again.".to_string());
                     *waiting = false;
                 }
+                // The field starts again, so an edit sent to the one that was tried is dropped.
+                self.edit_gen += 1;
             }
             // Cancelled while it was tried: a wrong passphrase isn't news any more.
             (Doing::Unlock(_), Err(DiskError::WrongPassphrase)) => {}
@@ -8844,9 +8869,13 @@ mod tests {
         r.key(0, "z");
         assert_eq!(typed(&r).0, "hunter", "typing waits too");
         // The answer: it was wrong.
+        let tried = r.app.edit_gen;
         r.app.on_msg(Msg::DiskDone { volume: secret.clone(), doing: Doing::Unlock(String::new()), result: Err(DiskError::WrongPassphrase) });
         let (text, waiting, error) = typed(&r);
         assert!(text.is_empty() && !waiting && error.is_some(), "cleared, to try again: {error:?}");
+        // A screen reader's edit sent to the passphrase that was tried doesn't land in the new one.
+        r.app.on_msg(Msg::A11y(crate::a11y::Act::EditText(crate::a11y::PASSPHRASE, tried, crate::a11y::TextEdit::Replace(0, 0, "hun".into()))));
+        assert!(typed(&r).0.is_empty(), "the tried one's edit dropped");
         // Typed again, and this time it works, and the window goes there.
         r.app.drives_busy.clear();
         r.key(0, "s");
@@ -10716,6 +10745,67 @@ mod tests {
         }
         let s = snapshot(&mut r);
         assert!(!s.get(PASSPHRASE).unwrap().enabled && s.get(DIALOG).unwrap().description == "Unlocking…", "left alone while it's tried");
+    }
+
+    #[test]
+    fn a_screen_reader_types_the_passphrase_but_never_takes_it_out() {
+        use crate::a11y::{Act, PASSPHRASE, TextEdit};
+        let mut r = drive_rig("a11y-unlock-type");
+        let v = stick(&r, Some("SECRET"), None, true);
+        r.app.dialog = Some(Dialog::Unlock { volume: v, field: Field::new(""), at: 0, error: None, waiting: false });
+        let phrase = |r: &Rig| match &r.app.dialog {
+            Some(Dialog::Unlock { field, .. }) => (field.text.clone(), field.anchor, field.caret),
+            _ => panic!("the prompt closed"),
+        };
+        let edit = |r: &mut Rig, op| {
+            let edit_gen = r.app.edit_gen;
+            r.app.on_msg(Msg::A11y(Act::EditText(PASSPHRASE, edit_gen, op)));
+        };
+        // Counted in characters, as its dots are: ß is two bytes.
+        edit(&mut r, TextEdit::Replace(0, 0, "paß\nword".into()));
+        assert_eq!(phrase(&r), ("paßword".into(), 8, 8), "typed, with no line break");
+        edit(&mut r, TextEdit::Select(1, 3));
+        assert_eq!(phrase(&r), ("paßword".into(), 1, 4));
+        edit(&mut r, TextEdit::Replace(1, 3, "A".into()));
+        assert_eq!(phrase(&r).0, "pAword");
+        edit(&mut r, TextEdit::Caret(99));
+        assert_eq!(phrase(&r), ("pAword".into(), 6, 6), "a caret past the end stays at the end");
+        let cmds = r.app.cmds.len();
+        edit(&mut r, TextEdit::Copy(0, 6));
+        edit(&mut r, TextEdit::Cut(0, 6));
+        edit(&mut r, TextEdit::Paste(0));
+        assert_eq!(phrase(&r).0, "pAword", "never cut");
+        assert_eq!(r.app.cmds.len(), cmds, "nothing copied to the clipboard or read from it");
+        // One about an earlier field is dropped.
+        r.app.on_msg(Msg::A11y(Act::EditText(PASSPHRASE, r.app.edit_gen.wrapping_sub(1), TextEdit::Replace(0, 6, "no".into()))));
+        assert_eq!(phrase(&r).0, "pAword");
+        // Left alone while it's tried.
+        if let Some(Dialog::Unlock { waiting, .. }) = r.app.dialog.as_mut() {
+            *waiting = true;
+        }
+        edit(&mut r, TextEdit::Replace(0, 6, "no".into()));
+        assert_eq!(phrase(&r).0, "pAword");
+    }
+
+    #[test]
+    fn a_screen_readers_edit_for_one_prompt_doesnt_land_in_the_next() {
+        use crate::a11y::{Act, PASSPHRASE, TextEdit};
+        let mut r = drive_rig("a11y-unlock-stale");
+        let secret = stick(&r, Some("SECRETS"), None, true);
+        r.app.on_msg(Msg::Volumes(vec![secret]));
+        r.app.system_bus = Some("unix:path=/nonexistent".into());
+        r.app.open_place(1);
+        assert!(matches!(r.app.dialog, Some(Dialog::Unlock { .. })), "asked");
+        let first = r.app.edit_gen;
+        r.key(k::KEY_Escape, "");
+        assert!(r.app.dialog.is_none(), "cancelled");
+        r.app.open_place(1);
+        assert!(matches!(r.app.dialog, Some(Dialog::Unlock { .. })), "asked again");
+        r.app.on_msg(Msg::A11y(Act::EditText(PASSPHRASE, first, TextEdit::Replace(0, 0, "old".into()))));
+        assert!(matches!(&r.app.dialog, Some(Dialog::Unlock { field, .. }) if field.text.is_empty()), "the first prompt's edit dropped");
+        let now = r.app.edit_gen;
+        r.app.on_msg(Msg::A11y(Act::EditText(PASSPHRASE, now, TextEdit::Replace(0, 0, "new".into()))));
+        assert!(matches!(&r.app.dialog, Some(Dialog::Unlock { field, .. }) if field.text == "new"));
     }
 
     #[test]

@@ -29,6 +29,8 @@ each with a line of JSON, and keeps the events it hears for the "events" command
   set_text NAME TEXT   replaces a field's text through its EditableText interface
   insert NAME AT TEXT  inserts text at a character's place
   delete NAME A B      deletes the characters from A to B
+  cut NAME A B         cuts the characters from A to B to the clipboard
+  paste NAME AT        pastes the clipboard at a character's place
   caret NAME AT        moves the caret through the Text interface
   select_text NAME A B selects from A to B
   word NAME AT         the word at a character's place, as Orca reads one: [text, start, end]
@@ -121,6 +123,9 @@ def tree():
         "frame": frame.get_name(),
         "back_enabled": back.get_state_set().contains(Atspi.StateType.SENSITIVE),
         "places": [p.get_name() for p in children(places) if p.get_role_name() == "list item"],
+        # Each place's position among them and how many there are, and the count on the sidebar.
+        "places_set": [(p.get_attributes().get("posinset"), p.get_attributes().get("setsize")) for p in children(places) if p.get_role_name() == "list item"],
+        "places_size": places.get_attributes().get("setsize"),
         "places_showing": [p.get_name() for p in children(places) if p.get_role_name() == "list item" and p.get_state_set().contains(Atspi.StateType.SHOWING)],
         "sidebar": [(p.get_role_name(), p.get_name(), [c.get_name() for c in children(p)]) for p in children(places)],
         "rows": [r.get_name() for r in rows],
@@ -321,6 +326,12 @@ def run(cmd, arg):
     if cmd == "delete":
         name, a, b = arg.split(" ")
         return Atspi.EditableText.delete_text(field(name), int(a), int(b))
+    if cmd == "cut":
+        name, a, b = arg.split(" ")
+        return Atspi.EditableText.cut_text(field(name), int(a), int(b))
+    if cmd == "paste":
+        name, at = arg.split(" ")
+        return Atspi.EditableText.paste_text(field(name), int(at))
     if cmd == "caret":
         name, at = arg.split(" ")
         return Atspi.Text.set_caret_offset(field(name), int(at))
