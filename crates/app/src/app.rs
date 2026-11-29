@@ -611,7 +611,8 @@ pub struct App {
     pub menu: Option<Menu>,
     pub notices: Vec<String>,
     /// Notices that only tell, rather than say something went wrong, by their text: drawn
-    /// without the red, and read out politely. The last few, so it stays small.
+    /// without the red, and read out politely. Only `note` posts these texts, and no failure
+    /// says the same, so the text is enough to know one by.
     pub info_notices: Vec<String>,
     /// How many notices have been posted, so a screen reader can tell which are new.
     pub notices_posted: u64,
@@ -1425,9 +1426,10 @@ impl App {
 
     /// A notice that only tells the user something, such as where a zip went.
     pub fn note(&mut self, text: String) {
-        if self.info_notices.len() >= 8 {
-            self.info_notices.remove(0);
-        }
+        // Only those still showing are kept, so the list stays as short as the notices and none
+        // that shows is forgotten.
+        let notices = &self.notices;
+        self.info_notices.retain(|t| notices.contains(t));
         self.info_notices.push(text.clone());
         self.notice(text);
     }
@@ -9515,6 +9517,21 @@ mod tests {
         r.idle();
         assert!(!r.work().join("work.zip").exists());
         assert!(r.root.join("data/Trash/files/work.zip").exists());
+    }
+
+    #[test]
+    fn a_notice_that_only_tells_stays_one_however_many_come() {
+        let mut r = Rig::new("notes");
+        for i in 0..12 {
+            r.app.note(format!("Stopped: job {i}"));
+        }
+        r.app.notice("a.txt: Permission denied".into());
+        assert!(r.app.notices.iter().take(12).all(|n| r.app.info_notices.contains(n)), "the oldest showing is still news");
+        assert!(!r.app.info_notices.iter().any(|n| n.contains("Permission")));
+        // Dismissed ones are let go of the next time.
+        r.app.notices.clear();
+        r.app.note("Made “a.zip” in work".into());
+        assert_eq!(r.app.info_notices, ["Made “a.zip” in work"]);
     }
 
     #[test]

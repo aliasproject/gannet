@@ -695,6 +695,13 @@ impl Run {
     /// half-made zip never shows under the real name, and a failure leaves nothing. The folder
     /// on screen sees the hidden file appear, close and move: a few changes whatever the size.
     fn compress(&mut self, items: Vec<PathBuf>) {
+        // The jail sees only the one folder the items meet in, so a link on the way to one, as
+        // Recent's `~/Documents/a.txt` with `~/Documents` -> `/data/docs`, is followed here. An
+        // item that is a link itself stays one, and goes in the zip as a link.
+        let items: Vec<PathBuf> = items.into_iter().map(|p| match (p.parent().and_then(|d| d.canonicalize().ok()), p.file_name()) {
+            (Some(dir), Some(name)) => dir.join(name),
+            _ => p,
+        }).collect();
         let Some(place) = zip_place(&items) else { return };
         self.touched.push(place.folder.clone());
         let full: Vec<PathBuf> = place.names.iter().map(|n| place.folder.join(n)).collect();
@@ -1136,7 +1143,9 @@ impl Run {
             }
             let Ok(m) = fs::symlink_metadata(&p) else { continue };
             progress.total_items.fetch_add(1, Ordering::Relaxed);
-            self.private_seen |= !m.is_symlink() && m.mode() & 0o004 == 0;
+            // A folder others can see into but not enter keeps what's in it from them too.
+            let open_to_others = if m.is_dir() { 0o005 } else { 0o004 };
+            self.private_seen |= !m.is_symlink() && m.mode() & open_to_others != open_to_others;
             if m.is_dir() {
                 if let Ok(rd) = fs::read_dir(&p) {
                     stack.extend(rd.flatten().map(|e| e.path()));
@@ -3591,6 +3600,22 @@ mod tests {
     }
 
     #[test]
+    fn compress_of_items_reached_through_a_link_finds_them_in_the_jail() {
+        let s = Scratch::new();
+        let (e, rx) = engine(&s);
+        // As Recent can give them: one item through a linked folder, one not.
+        s.file("data/docs/a.txt", b"a");
+        let home = s.dir("home");
+        s.file("home/b.txt", b"b");
+        symlink(s.path().join("data/docs"), home.join("Documents")).unwrap();
+        e.start(Request::Compress { items: vec![home.join("Documents/a.txt"), home.join("b.txt")] });
+        let done = finish(&rx, vec![]);
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        let zip = done.outcome.created.first().expect("a zip").clone();
+        assert_eq!(zip_names(&zip), ["data/docs/a.txt", "home/b.txt"], "where they really are, from where they meet");
+    }
+
+    #[test]
     fn compress_works_through_a_folder_reached_by_a_link_and_pads_nothing() {
         let s = Scratch::new();
         let (e, rx) = engine(&s);
@@ -3631,6 +3656,13 @@ mod tests {
         e.start(Request::Compress { items: vec![a, b] });
         finish(&rx, vec![]);
         assert_eq!(mode("proj/proj.zip"), 0o600, "a folder on the way is private");
+        // A folder others can list but not enter keeps its files from them too.
+        let c = s.file("listed/inner/c.txt", b"c");
+        fs::set_permissions(&c, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(s.path().join("listed/inner"), fs::Permissions::from_mode(0o744)).unwrap();
+        e.start(Request::Compress { items: vec![s.path().join("listed/inner")] });
+        finish(&rx, vec![]);
+        assert_eq!(mode("listed/inner.zip"), 0o600, "a folder others can't enter");
     }
 
     #[test]

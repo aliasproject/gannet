@@ -568,8 +568,8 @@ impl App {
             let y = l.notices.y + (job_rows + i) as i32 * row;
             let r = Rect::new(l.notices.x, y, l.notices.w, row);
             // Red is for what went wrong. A notice that only tells takes the accent, as a job does.
-            let tint = if self.info_notices.contains(msg) { co.accent } else { co.danger };
-            c.fill(r, blend(co.base, tint, if tint == co.accent { 0.10 } else { 0.18 }));
+            let (tint, amount) = if self.info_notices.contains(msg) { (co.accent, 0.10) } else { (co.danger, 0.18) };
+            c.fill(r, blend(co.base, tint, amount));
             c.fill(Rect::new(r.x, r.y, self.px(3.0), r.h), tint);
             let by = self.baseline(y, row);
             let more = self.notices.len() - count;
