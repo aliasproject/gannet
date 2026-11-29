@@ -702,7 +702,6 @@ impl Run {
         if self.job.is_cancelled() {
             return;
         }
-        let about = if let [one] = full.as_slice() { one.clone() } else { place.folder.clone() };
         let tmp = temp_name(&place.folder.join("zip"));
         // A zip holding anything other users can't read is only for its owner too.
         let mode = if self.private_seen { 0o600 } else { 0o666 };
@@ -712,8 +711,7 @@ impl Run {
         };
         let (progress, sink, job, cancel) = (self.job.progress.clone(), self.sink.clone(), self.job.id, self.job.cancel.clone());
         let mut last = Instant::now();
-        // An entry, and its bytes, are counted once the next one starts, so progress says what's done.
-        let mut started: Option<u64> = None;
+        // bsdtar tells of an entry once it's done, so progress says what's done.
         let folder = place.folder.clone();
         let packed = crate::archive::pack(
             &self.extractor,
@@ -721,11 +719,9 @@ impl Run {
             &place.names,
             &file,
             |name| {
-                if let Some(bytes) = started {
-                    progress.done_bytes.fetch_add(bytes, Ordering::Relaxed);
-                    progress.done_items.fetch_add(1, Ordering::Relaxed);
-                }
-                started = Some(fs::symlink_metadata(folder.join(name)).map_or(0, |m| if m.is_dir() { 0 } else { m.len() }));
+                let bytes = fs::symlink_metadata(folder.join(name)).map_or(0, |m| if m.is_dir() { 0 } else { m.len() });
+                progress.done_bytes.fetch_add(bytes, Ordering::Relaxed);
+                progress.done_items.fetch_add(1, Ordering::Relaxed);
                 if let Ok(mut c) = progress.current.lock() {
                     *c = name.file_name().unwrap_or(name.as_os_str()).to_string_lossy().into_owned();
                 }
@@ -747,13 +743,10 @@ impl Run {
         if let Err(why) = packed {
             let _ = fs::remove_file(&tmp);
             if !matches!(why, crate::archive::Failed::Cancelled) {
-                self.report(&about, why.compress_message());
+                // The message names what failed, so no item goes in front of it.
+                self.report(Path::new(""), why.compress_message());
             }
             return;
-        }
-        if let Some(bytes) = started {
-            self.job.progress.done_bytes.fetch_add(bytes, Ordering::Relaxed);
-            self.job.progress.done_items.fetch_add(1, Ordering::Relaxed);
         }
         // Something could take the name between choosing it and the rename, so it tries again.
         let mut placed = Err(io::Error::from(io::ErrorKind::AlreadyExists));

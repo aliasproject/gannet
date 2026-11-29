@@ -230,19 +230,34 @@ pub fn pack(tool: &OsStr, from: &Path, names: &[PathBuf], out: &File, mut on_ent
     let args = ["-c", "-v", "--format", "zip", "-f", JAILED_ZIP, "-C", JAILED_OUT, "-s", ",^\\./,,S", "--null", "-T", "-"];
     let jailed = Jailed { tool, folder: (folder, true), file: Some(zip), args: &args, stdin: Stdio::piped(), feed: Some(feed) };
     let problems = jailed.run(
+        // bsdtar ends an entry's line only as the next one starts, so an entry heard is done. A
+        // failure partway through one is written straight after its name, on the same line.
         |line| match line.strip_prefix("a ") {
-            Some(name) => {
-                on_entry(Path::new(OsStr::from_bytes(&unescape(name))));
-                None
-            }
+            Some(rest) => match rest.find("bsdtar: ") {
+                Some(at) => Some(rest[at..].to_string()),
+                None => {
+                    on_entry(Path::new(OsStr::from_bytes(&unescape(rest))));
+                    None
+                }
+            },
             None => Some(line),
         },
         keep_going,
     )?;
     match problems {
         None => Ok(()),
-        Some(problems) => Err(Failed::from_pack_messages(&problems)),
+        // A full disk reads only as a write error: bsdtar doesn't say why. The half-made zip is
+        // still there, so the disk it's on is as full as it got.
+        Some(problems) => Err(match Failed::from_pack_messages(&problems) {
+            Failed::Unreadable if problems.iter().any(|l| l.contains("Write error")) && nearly_full(out) => Failed::NoSpace,
+            failed => failed,
+        }),
     }
+}
+
+/// Whether the disk `file` is on has less than a MiB left for the user.
+fn nearly_full(file: &File) -> bool {
+    rustix::fs::fstatvfs(file).is_ok_and(|s| s.f_bavail.saturating_mul(s.f_frsize) < 1 << 20)
 }
 
 /// A name as bsdtar printed it, with its escapes for unprintable bytes undone: `\n`-style
@@ -756,6 +771,21 @@ mod tests {
         let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         v.sort();
         v
+    }
+
+    #[test]
+    fn a_failure_partway_through_an_entry_is_heard_and_the_entry_isnt_counted() {
+        let s = crate::testutil::Scratch::new();
+        let from = s.dir("from");
+        // As bsdtar writes it: an entry's line ends only when the next starts, so an error
+        // partway through one follows its name on the same line.
+        let tool = s.file("bin/bsdtar", b"#!/bin/sh\ncat >/dev/null\nprintf 'a small\\na bigbsdtar: Can'\\''t open `./big'\\'': Permission denied\\n' >&2\nexit 1\n");
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = File::create(s.path().join(".partial")).unwrap();
+        let mut entries = Vec::new();
+        let got = pack(tool.as_os_str(), &from, &[PathBuf::from("small"), PathBuf::from("big")], &out, |n| entries.push(n.to_path_buf()), || true);
+        assert_eq!(entries, [PathBuf::from("small")]);
+        assert!(matches!(&got, Err(Failed::CantRead(n)) if n == "big"), "{got:?}");
     }
 
     #[test]
