@@ -712,6 +712,7 @@ mod bench {
         /// The folder whose rows have been reported. A fast load can finish between two
         /// paints, so a paint that isn't ready can't be relied on to mark a new one.
         rows_stamped: Option<std::path::PathBuf>,
+        loads_stamped: u64,
         /// The search results last reported: what for, how many, and whether they were all.
         search_stamped: Option<(String, usize, bool)>,
         thumbs_stamped: (usize, usize),
@@ -731,6 +732,7 @@ mod bench {
                 state_path: std::env::var("GANNET_STATE").ok().map(|p| format!("{p}{suffix}")),
                 last_state: String::new(),
                 rows_stamped: None,
+                loads_stamped: 0,
                 search_stamped: None,
                 thumbs_stamped: (0, 0),
             }
@@ -751,6 +753,11 @@ mod bench {
             }
             if !ready {
                 self.rows_stamped = None;
+            }
+            // Each time the folder is read again, as when a change to it is seen.
+            if app.loads() != self.loads_stamped {
+                self.loads_stamped = app.loads();
+                self.stamp(format!("load {} {:.1}", self.loads_stamped, mono_ms()));
             }
             // Search results as they're painted, timed from when the search started.
             if let Some((l, s)) = app.listing.as_ref().and_then(|l| Some((l, l.search()?))) {

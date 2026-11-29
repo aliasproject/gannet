@@ -74,7 +74,7 @@ At run time, Gannet uses these:
 | `fc-match` (fontconfig) | Finding fonts | Gannet can't find a font, so install this |
 | `xdg-open` | Opening files in other apps | Opening files fails |
 | `xdg-terminal-exec` | Open With for apps that run in a terminal, like Neovim | Open With says it's missing for those apps |
-| `bsdtar` (libarchive) | Extracting archives | Extracting says it's missing |
+| `bsdtar` (libarchive) and `bubblewrap` | Extracting archives and Compress to ZIP | Each says what's missing |
 | `xdg-terminal-exec` | Open in terminal, in whichever terminal is set up | Open in terminal isn't offered |
 | `libmpv` (part of `mpv` on many systems) and `bubblewrap` | Video and sound previews | Videos show a message saying what's needed |
 | `udisks2` | Mounting, unlocking and ejecting drives | Only drives that are already mounted show |
@@ -288,6 +288,18 @@ moves the folder to the Trash. A damaged archive, one with a password, or one wi
 would land outside its folder or links that point outside it leaves nothing behind and says why. In Open and Save dialogs,
 opening an archive picks it, as any other file. To open one in another app, use Open with….
 
+**Compress to ZIP**, next to Extract in the right-click menu, makes a zip of what's selected
+and, in a folder, selects it. From Recent, which isn't a folder it can show in, it says where
+the zip went. One item's zip goes beside it and is named after it, without the ending if it's
+a file: `report.pdf` makes `report.zip`. Several items make one zip named after the folder
+they're in, such as `Downloads.zip`. In search results and Recent, the zip goes in the deepest
+folder that holds everything chosen, with each item's path from there. A name that's taken gets a number,
+as in `Downloads (2).zip`. It uses bsdtar's usual compression, runs as a job you can stop, and
+Undo moves the zip to the Trash. Something that can't be read, or a folder the zip can't be
+made in, leaves nothing behind and says which. The zip is made under a hidden name and renamed when it's done, so a half-made one never
+shows. It isn't offered in the Trash or in Open and Save dialogs. A `\` in a name becomes
+a folder break in the zip, as zip names use `/` and Windows reads `\` as one too.
+
 ## Pinned folders
 
 Drag a folder between places in the sidebar to pin it there, under Pinned: below Trash, or
@@ -345,7 +357,7 @@ puts every name back.
 
 ## Undo and redo
 
-Ctrl+Z undoes a copy, move, rename, new folder, link, restore, extract or move to the Trash, and
+Ctrl+Z undoes a copy, move, rename, new folder, link, restore, extract, compress or move to the Trash, and
 Ctrl+Shift+Z redoes it. Undo never deletes anything: copies go to the Trash, and so does a
 new folder that something has been put in. An empty one is just removed. Undoing a Replace
 brings back the item it replaced. Gannet checks that each item is still the one the change
@@ -524,6 +536,16 @@ asking for executable memory. The player can read the one video and system files
 already loaded, draw its frames, write to its own temporary folder, and use the sound socket.
 A sound server normally lets its clients record too, so with sound on that can include the
 microphone.
+
+**Extracting** runs `bsdtar` in the same bubblewrap jail, without the seccomp filter or any
+limits on memory, CPU time or output. It reads the archive on stdin and can write only to
+the hidden folder it unpacks into, which is handed in already open, and to scratch space that
+exists only inside the jail. Gannet still checks every link it made afterwards, as a second guard.
+
+**Compress to ZIP** runs `bsdtar` in the same jail, with no limits either. It can read the
+folder the items are in, bound read-only and handed in already open, and nothing else of the
+user's. The names come in on stdin, and it writes the zip to a hidden file Gannet opened
+beside where the zip goes, bound in already open as the one file it can write.
 
 ## Theme
 

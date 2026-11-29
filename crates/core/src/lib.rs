@@ -12,6 +12,7 @@ pub mod disks;
 pub mod folder_sorts;
 pub mod foldersize;
 pub mod history;
+pub mod jail;
 pub mod listing;
 pub mod mime;
 pub mod mounts;

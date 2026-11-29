@@ -571,8 +571,10 @@ impl App {
         for (i, msg) in shown.iter().enumerate() {
             let y = l.notices.y + (job_rows + i) as i32 * row;
             let r = Rect::new(l.notices.x, y, l.notices.w, row);
-            c.fill(r, co.danger_tint);
-            c.fill(Rect::new(r.x, r.y, self.px(3.0), r.h), co.danger);
+            // Red is for what went wrong. A notice that only tells takes the accent, as a job does.
+            let (tint, bar) = if self.info_notices.contains(msg) { (co.info_tint, co.accent) } else { (co.danger_tint, co.danger) };
+            c.fill(r, tint);
+            c.fill(Rect::new(r.x, r.y, self.px(3.0), r.h), bar);
             let by = self.baseline(y, row);
             let more = self.notices.len() - count;
             let line = if more > 0 && i + 1 == count { format!("{msg} (and {more} more)") } else { msg.clone() };

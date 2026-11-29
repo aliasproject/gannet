@@ -91,6 +91,8 @@ pub struct Colors {
     pub on_danger: Rgb,
     /// Behind an error notice or a name that can't be used, with any text readable on it.
     pub danger_tint: Rgb,
+    /// Behind a notice that only tells, such as a finished or stopped job, with its text readable on it.
+    pub info_tint: Rgb,
     pub warning: Rgb,
 }
 
@@ -157,6 +159,7 @@ pub fn parse_colors(text: &str) -> Option<Colors> {
         danger,
         on_danger: readable_on(danger),
         danger_tint: toward(blend(surface, danger, 0.16), surface, |t| on_all(t, &[fg, muted, danger], TEXT_CONTRAST)),
+        info_tint: toward(blend(surface, accent, 0.10), surface, |t| on_all(t, &[fg, muted], TEXT_CONTRAST)),
         warning: get("color3").or_else(|| get("yellow")).unwrap_or(if luminance(bg) < 0.4 { 0xe5c07b } else { 0xb7791f }),
     })
 }
@@ -383,6 +386,8 @@ mod tests {
         check("a hovered default button's label", c.on_accent, c.accent_hover, TEXT_CONTRAST);
         check("a focused Delete button's label", c.on_danger, c.danger, TEXT_CONTRAST);
         check("an error notice", c.foreground, c.danger_tint, TEXT_CONTRAST);
+        check("a notice that only tells", c.foreground, c.info_tint, TEXT_CONTRAST);
+        check("a notice's close button", c.muted, c.info_tint, TEXT_CONTRAST);
         check("a rename's problem", c.danger, c.danger_tint, TEXT_CONTRAST);
         check("quieter text beside a rename's problem", c.muted, c.danger_tint, TEXT_CONTRAST);
         check("a link", c.link, c.base, TEXT_CONTRAST);
