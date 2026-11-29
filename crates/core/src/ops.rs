@@ -249,7 +249,7 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(trash: TrashConfig, sink: Sink) -> Self {
-        Self { trash, sink, next_id: Arc::new(AtomicU64::new(1)), force_exdev: false, force_sync_error: false, force_no_sendfile: false, extractor: "bsdtar".into() }
+        Self { trash, sink, next_id: Arc::new(AtomicU64::new(1)), force_exdev: false, force_sync_error: false, force_no_sendfile: false, extractor: crate::archive::BSDTAR.into() }
     }
 
     pub fn start(&self, request: Request) -> Job {

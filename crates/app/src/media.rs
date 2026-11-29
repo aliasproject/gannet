@@ -191,27 +191,7 @@ pub fn parts_for_test() -> (Remote, Frames) {
 }
 
 /// The jail every player gets, whatever the video: each bubblewrap option with its values.
-pub(crate) const JAIL_RULES: &[(&str, &[&str])] = &[
-    // The process: alone, without privileges, and gone when the app is.
-    ("--unshare-all", &[]),
-    ("--cap-drop", &["ALL"]),
-    ("--new-session", &[]),
-    ("--die-with-parent", &[]),
-    // System files, read-only. No /proc: /proc/self/mem would write to code pages without
-    // asking for executable memory.
-    ("--ro-bind", &["/usr", "/usr"]),
-    ("--symlink", &["usr/bin", "/bin"]),
-    ("--symlink", &["usr/lib", "/lib"]),
-    ("--symlink", &["usr/lib", "/lib64"]),
-    // Finding libraries without this works, but searches every folder for each one.
-    ("--ro-bind-try", &["/etc/ld.so.cache", "/etc/ld.so.cache"]),
-    ("--dev", &["/dev"]),
-    ("--tmpfs", &["/tmp"]),
-    // An environment with nothing of the user's in it.
-    ("--clearenv", &[]),
-    ("--setenv", &["HOME", "/tmp"]),
-    ("--setenv", &["LC_ALL", "C"]),
-];
+pub(crate) const JAIL_RULES: &[(&str, &[&str])] = gannet_core::jail::RULES;
 
 /// The command line for bubblewrap: what the player can see, and nothing else.
 pub fn jail_arguments(executable: &Path, sound_socket: Option<&Path>) -> Vec<String> {
