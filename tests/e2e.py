@@ -564,6 +564,51 @@ def opening_an_archive_extracts_it_in_gannet(h):
 
 
 @check
+def compress_to_zip_makes_a_zip_in_the_jail_and_selects_it(h):
+    fs = fresh_fs()
+    tree(fs, {"photos/a.jpg": "a", "photos/sub/b.jpg": "b", "notes.txt": "n"})
+    a = App(h, fs)
+    a.wait(lambda s: s["names"] == ["photos", "notes.txt"], "listed")
+    a.click(ROW_X, row_y(0), 0x111)
+    items = a.wait(lambda s: s["menu"], "the menu")["menu_items"]
+    assert items.index("Compress to ZIP") == items.index("Preview") + 1, items
+    a.shot("compress-menu")
+    menu_choose(a, "Compress to ZIP")
+    s = a.wait(lambda s: "photos.zip" in s["names"] and s["selected"] == ["photos.zip"] and not s["jobs"], "the zip appears, selected")
+    assert s["notices"] == [], s["notices"]
+    listed = subprocess.run(["bsdtar", "-tf", str(fs / "photos.zip")], capture_output=True, text=True, check=True).stdout.split()
+    assert sorted(listed) == ["photos/", "photos/a.jpg", "photos/sub/", "photos/sub/b.jpg"], listed
+    assert not [n for n in os.listdir(fs) if n.startswith(".gannet-partial")], os.listdir(fs)
+    a.shot("compress-done")
+    # Both items: named after the folder they're in.
+    a.key("a", mods=("ctrl",))
+    a.click(ROW_X, row_y(0), 0x111)
+    a.wait(lambda s: s["menu"], "the menu")
+    menu_choose(a, "Compress to ZIP")
+    zip_name = fs.name + ".zip"
+    a.wait(lambda s: zip_name in s["names"] and s["selected"] == [zip_name] and not s["jobs"], "the second zip")
+    # Undo sends it to the Trash.
+    a.key("z", mods=("ctrl",))
+    a.wait(lambda s: zip_name not in s["names"], "undone")
+    a.close()
+    # From Recent, which isn't a folder the zip shows in, a notice says where it went, drawn as
+    # news rather than as something gone wrong.
+    data = Path(App(h, fs, launch=False).env["XDG_DATA_HOME"])
+    data.mkdir(parents=True, exist_ok=True)
+    t = "2026-01-01T00:00:00Z"
+    (data / "recently-used.xbel").write_text(f'<?xml version="1.0"?><xbel version="1.0"><bookmark href="file://{fs}/notes.txt" added="{t}" modified="{t}" visited="{t}"/></xbel>')
+    a = App(h, data / "recently-used.xbel")
+    a.wait(lambda s: s["names"] == ["notes.txt"], "Recent")
+    a.click(ROW_X, row_y(0), 0x111)
+    a.wait(lambda s: s["menu"], "the menu")
+    menu_choose(a, "Compress to ZIP")
+    a.wait(lambda s: s["notices"] == [f"Made “notes.zip” in {fs.name}"] and not s["jobs"], "where it went")
+    assert (fs / "notes.zip").exists()
+    a.shot("compress-from-recent")
+    a.close()
+
+
+@check
 def open_in_terminal_asks_xdg_terminal_exec_for_the_folder(h):
     fs = fresh_fs()
     tree(fs, {"my project/readme": "r", "broken/x": "", "notes.txt": "n"})

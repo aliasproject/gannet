@@ -187,6 +187,8 @@ pub struct JobView {
     /// `App::change_epoch` when it started, so an undo that finishes after something new has
     /// begun doesn't offer a redo.
     change_epoch: u64,
+    /// Say where what it made went, when that won't show where it was started, as in Recent.
+    say_made: bool,
 }
 
 /// What a finished job means for undo and redo.
@@ -466,6 +468,7 @@ pub enum Action {
     SetBackground,
     /// Unpacks the archives selected, each into a folder beside it.
     Extract,
+    Compress,
     /// Opens the person's terminal in the folder selected, or the one on screen.
     OpenTerminal,
     /// For the pin whose menu it is.
@@ -607,6 +610,10 @@ pub struct App {
     pub edit: Edit,
     pub menu: Option<Menu>,
     pub notices: Vec<String>,
+    /// Notices that only tell, rather than say something went wrong, by their text: drawn
+    /// without the red, and read out politely. Only `note` posts these texts, and no failure
+    /// says the same, so the text is enough to know one by.
+    pub info_notices: Vec<String>,
     /// How many notices have been posted, so a screen reader can tell which are new.
     pub notices_posted: u64,
     /// How many times a name typed in the rename or new folder field has been refused, and why
@@ -779,6 +786,7 @@ impl App {
             edit: Edit::None,
             menu: None,
             notices: Vec::new(),
+            info_notices: Vec::new(),
             notices_posted: 0,
             name_refused: (0, String::new()),
             jobs_ended: Vec::new(),
@@ -1003,6 +1011,12 @@ impl App {
     #[cfg(feature = "bench")]
     pub fn load_elapsed(&self) -> Duration {
         self.load_started.elapsed()
+    }
+
+    /// How many times a folder has been read, for the benchmarks.
+    #[cfg_attr(not(feature = "bench"), allow(dead_code))]
+    pub fn loads(&self) -> u64 {
+        self.load_gen
     }
 
     pub fn reload(&mut self) {
@@ -1412,6 +1426,16 @@ impl App {
                 }
             }
         }
+    }
+
+    /// A notice that only tells the user something, such as where a zip went.
+    pub fn note(&mut self, text: String) {
+        // Only those still showing are kept, so the list stays as short as the notices and none
+        // that shows is forgotten.
+        let notices = &self.notices;
+        self.info_notices.retain(|t| notices.contains(t));
+        self.info_notices.push(text.clone());
+        self.notice(text);
     }
 
     pub fn notice(&mut self, text: String) {
@@ -2049,6 +2073,16 @@ impl App {
                     self.extract(archives);
                 }
             }
+            Action::Compress => {
+                if let Some(items) = self.compress_items() {
+                    self.start_job(Request::Compress { items });
+                    // Recent isn't a folder the zip can show in, so it says where the zip went.
+                    let recent = self.is_recent_view();
+                    if let Some(j) = self.jobs.last_mut() {
+                        j.say_made = recent;
+                    }
+                }
+            }
             Action::OpenWith => {
                 if let Some(files) = self.open_with_files() {
                     self.cmds.push(Cmd::OpenWith(files));
@@ -2368,7 +2402,7 @@ impl App {
             self.change_epoch += 1;
         }
         let job = self.engine.start(r);
-        self.jobs.push(JobView { job, started: Instant::now(), kind, selection_epoch: self.selection_epoch, change_epoch: self.change_epoch });
+        self.jobs.push(JobView { job, started: Instant::now(), kind, selection_epoch: self.selection_epoch, change_epoch: self.change_epoch, say_made: false });
     }
 
     /// Goes to the folder the row under the cursor is in, or the first one selected, with it
@@ -2510,8 +2544,13 @@ impl App {
                 }
             }
             ops::Event::Error { path, message, .. } => {
-                let name = path.file_name().map_or_else(|| path.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned());
-                self.notice(format!("{name}: {message}"));
+                // A message about no one item comes without a path.
+                if path.as_os_str().is_empty() {
+                    self.notice(message);
+                } else {
+                    let name = path.file_name().map_or_else(|| path.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned());
+                    self.notice(format!("{name}: {message}"));
+                }
             }
             ops::Event::Finished(o) => {
                 self.answer_drop(&o);
@@ -2524,7 +2563,16 @@ impl App {
                 if o.cancelled
                     && let Some(v) = &view
                 {
-                    self.notice(format!("Stopped: {}", v.job.label));
+                    // The user asked for it, so it only tells.
+                    self.note(format!("Stopped: {}", v.job.label));
+                }
+                if let (Some(v), [made]) = (&view, o.created.as_slice())
+                    && v.say_made
+                    && !o.cancelled
+                {
+                    let file = made.file_name().unwrap_or_default().to_string_lossy();
+                    let folder = made.parent().map_or_else(String::new, |d| d.file_name().map_or_else(|| d.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned()));
+                    self.note(format!("Made “{file}” in {folder}"));
                 }
                 let kind = view.as_ref().map(|v| v.kind);
                 let changed_since = view.as_ref().is_some_and(|v| v.change_epoch != self.change_epoch);
@@ -3525,8 +3573,8 @@ impl App {
         Some(Rect::new(l.sidebar.right() - self.px(7.0) - self.side_bar_room() - w, self.place_top(i), w, self.px(30.0)))
     }
 
-    /// The list's menu, with "Open with…" after Open, "Extract" and "Set as background" after
-    /// Preview when they apply, and "Open in terminal" last.
+    /// The list's menu, with "Open with…" after Open, "Extract", "Compress to ZIP" and "Set as
+    /// background" after Preview when they apply, and "Open in terminal" last.
     fn context_items(&self) -> Vec<MenuItem> {
         let mut items = self.view_menu_items();
         if self.open_with_files().is_some() {
@@ -3536,6 +3584,10 @@ impl App {
         if self.selected_archives().is_some() {
             let at = items.iter().position(|m| m.action == Action::Preview).map_or(items.len(), |p| p + 1);
             items.insert(at, MenuItem { label: "Extract", keys: "", action: Action::Extract, enabled: true });
+        }
+        if self.can_compress() {
+            let at = items.iter().position(|m| m.action == Action::Extract).or_else(|| items.iter().position(|m| m.action == Action::Preview)).map_or(items.len(), |p| p + 1);
+            items.insert(at, MenuItem { label: "Compress to ZIP", keys: "", action: Action::Compress, enabled: true });
         }
         if self.background_picture().is_some() {
             let at = items.iter().position(|m| m.action == Action::Preview).map_or(items.len(), |p| p + 1);
@@ -3603,6 +3655,23 @@ impl App {
         let l = self.listing.as_ref()?;
         let ids = self.selected_ids();
         ids.iter().all(|&i| is_archive(l, i)).then(|| ids.iter().map(|&i| l.path(i)).collect())
+    }
+
+    /// What "Compress to ZIP" puts in the zip: the selection, in a folder, search results or
+    /// Recent, which all list real files. Never in a chooser, which only picks, or the Trash,
+    /// whose items have to be restored first.
+    fn compress_items(&self) -> Option<Vec<PathBuf>> {
+        if !self.can_compress() {
+            return None;
+        }
+        let l = self.listing.as_ref()?;
+        let items: Vec<PathBuf> = self.selected_ids().iter().map(|&i| l.path(i)).collect();
+        (!items.is_empty()).then_some(items)
+    }
+
+    /// Whether "Compress to ZIP" is offered, without collecting every selected path for the menu.
+    fn can_compress(&self) -> bool {
+        self.chooser.is_none() && !self.viewer && self.sel_count > 0 && !self.in_trash() && self.listing.as_ref().is_some_and(|l| !l.is_trash())
     }
 
     /// Unpacks each archive into a new folder beside it, which is selected when it's done.
@@ -9735,6 +9804,109 @@ mod tests {
         assert!(!r.work().join("photos").exists());
     }
 
+    fn menu_has_compress(r: &Rig) -> bool {
+        r.app.context_items().iter().any(|m| m.action == Action::Compress)
+    }
+
+    #[test]
+    fn compress_to_zip_makes_a_zip_beside_the_selection_and_selects_it() {
+        let mut r = Rig::new("compress");
+        fs::create_dir_all(r.work().join("photos")).unwrap();
+        fs::write(r.work().join("photos/a.jpg"), "a").unwrap();
+        fs::write(r.work().join("notes.txt"), "n").unwrap();
+        let w = r.work();
+        r.open(w);
+        r.select("photos");
+        let labels: Vec<_> = r.app.context_items().iter().map(|m| m.label).collect();
+        let at = labels.iter().position(|&l| l == "Compress to ZIP").expect("offered for a folder");
+        assert_eq!(labels[at - 1], "Preview", "right after Preview");
+        r.app.action(Action::Compress);
+        assert_eq!(r.app.jobs.len(), 1, "it runs as a job");
+        r.pump_until("compressed and selected", |a| a.jobs.is_empty() && !a.loading && a.pending_select.is_empty() && a.listing.as_ref().is_some_and(|l| l.len() == 3));
+        assert_eq!(r.selected_names(), ["photos.zip"]);
+        assert!(r.app.notices.is_empty(), "{:?}", r.app.notices);
+        // Several are named after the folder they're in.
+        r.app.select_all();
+        r.app.action(Action::Compress);
+        r.pump_until("the second zip", |a| a.jobs.is_empty() && !a.loading && a.pending_select.is_empty() && a.listing.as_ref().is_some_and(|l| l.len() == 4));
+        assert_eq!(r.selected_names(), ["work.zip"]);
+        // Undo sends it to the Trash.
+        r.ctrl(k::KEY_z);
+        r.idle();
+        assert!(!r.work().join("work.zip").exists());
+        assert!(r.root.join("data/Trash/files/work.zip").exists());
+    }
+
+    #[test]
+    fn a_notice_that_only_tells_stays_one_however_many_come() {
+        let mut r = Rig::new("notes");
+        for i in 0..12 {
+            r.app.note(format!("Stopped: job {i}"));
+        }
+        r.app.notice("a.txt: Permission denied".into());
+        assert!(r.app.notices.iter().take(12).all(|n| r.app.info_notices.contains(n)), "the oldest showing is still news");
+        assert!(!r.app.info_notices.iter().any(|n| n.contains("Permission")));
+        // Dismissed ones are let go of the next time.
+        r.app.notices.clear();
+        r.app.note("Made “a.zip” in work".into());
+        assert_eq!(r.app.info_notices, ["Made “a.zip” in work"]);
+    }
+
+    #[test]
+    fn compress_to_zip_comes_after_extract_for_an_archive() {
+        let mut r = Rig::new("compress-archive");
+        fs::create_dir_all(r.work().join("src")).unwrap();
+        fs::write(r.work().join("src/a.txt"), "a").unwrap();
+        pack(&r, "one.tar.gz", &["a.txt"]);
+        let w = r.work();
+        r.open(w);
+        r.select("one.tar.gz");
+        let labels: Vec<_> = r.app.context_items().iter().map(|m| m.label).collect();
+        let at = labels.iter().position(|&l| l == "Compress to ZIP").expect("offered for an archive too");
+        assert_eq!(labels[at - 1], "Extract");
+    }
+
+    #[test]
+    fn compress_to_zip_is_offered_for_search_results_and_recent_but_not_the_trash_or_a_chooser() {
+        let mut r = search_rig("compress-where");
+        r.search("notes");
+        r.app.select_all();
+        assert!(menu_has_compress(&r), "search results");
+        r.app.action(Action::Compress);
+        r.pump_until("the zip", |a| a.jobs.is_empty());
+        assert!(r.app.notices.is_empty(), "{:?}", r.app.notices);
+        assert!(r.work().join("work.zip").exists(), "where the results meet, the folder searched");
+
+        r.key(k::KEY_Escape, "");
+        r.pump_until("the folder again", |a| !a.loading);
+        r.app.chooser = Some(crate::chooser::Chooser::new(crate::chooser::Spec::default(), &[], None));
+        r.select("other.txt");
+        assert!(!menu_has_compress(&r), "a chooser");
+        assert!(!r.app.chooser_allows(Action::Compress));
+        r.app.chooser = None;
+
+        let mark = format!("<xbel><bookmark href=\"{}\" visited=\"2026-01-01T00:00:00Z\"/></xbel>", gannet_core::uri::to_file_uri(&r.work().join("other.txt")));
+        fs::create_dir_all(r.root.join("data")).unwrap();
+        fs::write(r.root.join("data/recently-used.xbel"), mark).unwrap();
+        let recent = r.app.recent_file.clone();
+        r.open(recent);
+        assert!(r.app.is_recent_view());
+        r.select("other.txt");
+        assert!(menu_has_compress(&r), "Recent lists real files");
+        r.app.action(Action::Compress);
+        r.pump_until("the zip from Recent", |a| a.jobs.is_empty());
+        assert_eq!(r.app.notices, ["Made “other.zip” in work"], "Recent isn't where it shows, so it says where it went");
+        assert_eq!(r.app.info_notices, ["Made “other.zip” in work"], "it only tells, so it isn't drawn as an error");
+        assert!(r.work().join("other.zip").exists(), "beside the file, where it really is");
+
+        trash_names(&mut r, &["old.txt"]);
+        open_trash(&mut r);
+        r.select("old.txt");
+        assert!(!menu_has_compress(&r), "the Trash");
+        r.app.action(Action::Compress);
+        assert!(r.app.jobs.is_empty(), "nothing compressed in the Trash");
+    }
+
     #[test]
     fn an_archive_in_the_trash_is_restored_before_extracting() {
         let mut r = Rig::new("extract-trash");
@@ -10846,7 +11018,7 @@ mod tests {
         // Skip.
         r.app.press_dialog_button(1);
         r.pump_until("stopped", |a| a.jobs.is_empty());
-        assert_eq!(a11y_snapshot(&mut r.app).news_since(&s), [("Stopped: Copying “a.txt” to dest".to_string(), true)]);
+        assert_eq!(a11y_snapshot(&mut r.app).news_since(&s), [("Stopped: Copying “a.txt” to dest".to_string(), false)], "asked for, so read out politely");
     }
 
     #[test]
