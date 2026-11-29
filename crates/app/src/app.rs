@@ -466,6 +466,7 @@ pub enum Action {
     SetBackground,
     /// Unpacks the archives selected, each into a folder beside it.
     Extract,
+    Compress,
     /// Opens the person's terminal in the folder selected, or the one on screen.
     OpenTerminal,
     /// For the pin whose menu it is.
@@ -999,6 +1000,12 @@ impl App {
     #[cfg(feature = "bench")]
     pub fn load_elapsed(&self) -> Duration {
         self.load_started.elapsed()
+    }
+
+    /// How many times a folder has been read, for the benchmarks.
+    #[cfg_attr(not(feature = "bench"), allow(dead_code))]
+    pub fn loads(&self) -> u64 {
+        self.load_gen
     }
 
     pub fn reload(&mut self) {
@@ -2043,6 +2050,11 @@ impl App {
             Action::Extract => {
                 if let Some(archives) = self.selected_archives() {
                     self.extract(archives);
+                }
+            }
+            Action::Compress => {
+                if let Some(items) = self.compress_items() {
+                    self.start_job(Request::Compress { items });
                 }
             }
             Action::OpenWith => {
@@ -3521,8 +3533,8 @@ impl App {
         Some(Rect::new(l.sidebar.right() - self.px(7.0) - self.side_bar_room() - w, self.place_top(i), w, self.px(30.0)))
     }
 
-    /// The list's menu, with "Open with…" after Open, "Extract" and "Set as background" after
-    /// Preview when they apply, and "Open in terminal" last.
+    /// The list's menu, with "Open with…" after Open, "Extract", "Compress to ZIP" and "Set as
+    /// background" after Preview when they apply, and "Open in terminal" last.
     fn context_items(&self) -> Vec<MenuItem> {
         let mut items = self.view_menu_items();
         if self.open_with_files().is_some() {
@@ -3532,6 +3544,10 @@ impl App {
         if self.selected_archives().is_some() {
             let at = items.iter().position(|m| m.action == Action::Preview).map_or(items.len(), |p| p + 1);
             items.insert(at, MenuItem { label: "Extract", keys: "", action: Action::Extract, enabled: true });
+        }
+        if self.compress_items().is_some() {
+            let at = items.iter().position(|m| m.action == Action::Extract).or_else(|| items.iter().position(|m| m.action == Action::Preview)).map_or(items.len(), |p| p + 1);
+            items.insert(at, MenuItem { label: "Compress to ZIP", keys: "", action: Action::Compress, enabled: true });
         }
         if self.background_picture().is_some() {
             let at = items.iter().position(|m| m.action == Action::Preview).map_or(items.len(), |p| p + 1);
@@ -3599,6 +3615,17 @@ impl App {
         let l = self.listing.as_ref()?;
         let ids = self.selected_ids();
         ids.iter().all(|&i| is_archive(l, i)).then(|| ids.iter().map(|&i| l.path(i)).collect())
+    }
+
+    /// What "Compress to ZIP" puts in the zip: the selection, in a folder or in search results.
+    /// Never in a chooser, which only picks, the Trash, whose items have to be restored first, or
+    /// Recent, whose items are in folders all over, with no one folder for the zip to go in.
+    fn compress_items(&self) -> Option<Vec<PathBuf>> {
+        if self.chooser.is_some() || self.viewer || self.sel_count == 0 || self.in_trash() || self.is_recent_view() {
+            return None;
+        }
+        let l = self.listing.as_ref().filter(|l| !l.is_trash())?;
+        Some(self.selected_ids().iter().map(|&i| l.path(i)).collect())
     }
 
     /// Unpacks each archive into a new folder beside it, which is selected when it's done.
@@ -9415,6 +9442,89 @@ mod tests {
         r.key(k::KEY_Return, "");
         assert!(r.app.jobs.is_empty(), "nothing extracted");
         assert!(!r.work().join("photos").exists());
+    }
+
+    fn menu_has_compress(r: &Rig) -> bool {
+        r.app.context_items().iter().any(|m| m.action == Action::Compress)
+    }
+
+    #[test]
+    fn compress_to_zip_makes_a_zip_beside_the_selection_and_selects_it() {
+        let mut r = Rig::new("compress");
+        fs::create_dir_all(r.work().join("photos")).unwrap();
+        fs::write(r.work().join("photos/a.jpg"), "a").unwrap();
+        fs::write(r.work().join("notes.txt"), "n").unwrap();
+        let w = r.work();
+        r.open(w);
+        r.select("photos");
+        let labels: Vec<_> = r.app.context_items().iter().map(|m| m.label).collect();
+        let at = labels.iter().position(|&l| l == "Compress to ZIP").expect("offered for a folder");
+        assert_eq!(labels[at - 1], "Preview", "right after Preview");
+        r.app.action(Action::Compress);
+        assert_eq!(r.app.jobs.len(), 1, "it runs as a job");
+        r.pump_until("compressed and selected", |a| a.jobs.is_empty() && !a.loading && a.pending_select.is_empty() && a.listing.as_ref().is_some_and(|l| l.len() == 3));
+        assert_eq!(r.selected_names(), ["photos.zip"]);
+        assert!(r.app.notices.is_empty(), "{:?}", r.app.notices);
+        // Several are named after the folder they're in.
+        r.app.select_all();
+        r.app.action(Action::Compress);
+        r.pump_until("the second zip", |a| a.jobs.is_empty() && !a.loading && a.pending_select.is_empty() && a.listing.as_ref().is_some_and(|l| l.len() == 4));
+        assert_eq!(r.selected_names(), ["work.zip"]);
+        // Undo sends it to the Trash.
+        r.ctrl(k::KEY_z);
+        r.idle();
+        assert!(!r.work().join("work.zip").exists());
+        assert!(r.root.join("data/Trash/files/work.zip").exists());
+    }
+
+    #[test]
+    fn compress_to_zip_comes_after_extract_for_an_archive() {
+        let mut r = Rig::new("compress-archive");
+        fs::create_dir_all(r.work().join("src")).unwrap();
+        fs::write(r.work().join("src/a.txt"), "a").unwrap();
+        pack(&r, "one.tar.gz", &["a.txt"]);
+        let w = r.work();
+        r.open(w);
+        r.select("one.tar.gz");
+        let labels: Vec<_> = r.app.context_items().iter().map(|m| m.label).collect();
+        let at = labels.iter().position(|&l| l == "Compress to ZIP").expect("offered for an archive too");
+        assert_eq!(labels[at - 1], "Extract");
+    }
+
+    #[test]
+    fn compress_to_zip_is_offered_for_search_results_but_not_the_trash_recent_or_a_chooser() {
+        let mut r = search_rig("compress-where");
+        r.search("notes");
+        r.app.select_all();
+        assert!(menu_has_compress(&r), "search results");
+        r.app.action(Action::Compress);
+        r.pump_until("the zip", |a| a.jobs.is_empty());
+        assert!(r.app.notices.is_empty(), "{:?}", r.app.notices);
+        assert!(r.work().join("work.zip").exists(), "where the results meet, the folder searched");
+
+        r.key(k::KEY_Escape, "");
+        r.pump_until("the folder again", |a| !a.loading);
+        r.app.chooser = Some(crate::chooser::Chooser::new(crate::chooser::Spec::default(), &[], None));
+        r.select("other.txt");
+        assert!(!menu_has_compress(&r), "a chooser");
+        assert!(!r.app.chooser_allows(Action::Compress));
+        r.app.chooser = None;
+
+        let mark = format!("<xbel><bookmark href=\"{}\" visited=\"2026-01-01T00:00:00Z\"/></xbel>", gannet_core::uri::to_file_uri(&r.work().join("other.txt")));
+        fs::create_dir_all(r.root.join("data")).unwrap();
+        fs::write(r.root.join("data/recently-used.xbel"), mark).unwrap();
+        let recent = r.app.recent_file.clone();
+        r.open(recent);
+        assert!(r.app.is_recent_view());
+        r.select("other.txt");
+        assert!(!menu_has_compress(&r), "Recent");
+
+        trash_names(&mut r, &["old.txt"]);
+        open_trash(&mut r);
+        r.select("old.txt");
+        assert!(!menu_has_compress(&r), "the Trash");
+        r.app.action(Action::Compress);
+        assert!(r.app.jobs.is_empty(), "nothing compressed in the Trash");
     }
 
     #[test]
