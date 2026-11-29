@@ -708,7 +708,7 @@ impl Run {
         let mode = if self.private_seen { 0o600 } else { 0o666 };
         let file = match fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp) {
             Ok(f) => f,
-            Err(e) => return self.fail(&about, &e),
+            Err(e) => return self.cant_make_zip_in(&place.folder, &e),
         };
         let (progress, sink, job, cancel) = (self.job.progress.clone(), self.sink.clone(), self.job.id, self.job.cancel.clone());
         let mut last = Instant::now();
@@ -767,12 +767,19 @@ impl Run {
         }
         if let Err(e) = placed {
             let _ = fs::remove_file(&tmp);
-            return self.fail(&about, &e);
+            return self.cant_make_zip_in(&place.folder, &e);
         }
         if let Some(stamp) = Stamp::of(&target) {
             self.steps.push(Step::Made(stamp));
         }
         self.created.push(target);
+    }
+
+    /// The zip couldn't be made in `folder`, or put in place there. Said without an item's name in
+    /// front, since it's about the folder, which can be one the user never opened, as `/`.
+    fn cant_make_zip_in(&mut self, folder: &Path, e: &io::Error) {
+        let name = folder.file_name().map_or_else(|| folder.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned());
+        self.report(Path::new(""), format!("Gannet couldn't make the ZIP in “{name}”: {}", describe(e)));
     }
 
     fn rename(&mut self, from: PathBuf, to_name: OsString) {
@@ -3690,6 +3697,22 @@ mod tests {
         assert_eq!(done.errors[0].1, "Gannet couldn't read “locked.txt”, so nothing was compressed");
         assert!(done.outcome.created.is_empty() && done.outcome.undo.is_none());
         assert_eq!(names_in(&s.path().join("work")), ["fine.txt", "locked.txt"]);
+    }
+
+    #[test]
+    fn compress_where_the_zip_cant_go_says_which_folder() {
+        let s = Scratch::new();
+        let (e, rx) = engine(&s);
+        let a = s.file("shut/a.txt", b"a");
+        let shut = s.path().join("shut");
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o555)).unwrap();
+        e.start(Request::Compress { items: vec![a] });
+        let done = finish(&rx, vec![]);
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(done.errors.len(), 1, "{:?}", done.errors);
+        assert_eq!(done.errors[0].0, PathBuf::new(), "about the folder, not an item");
+        assert!(done.errors[0].1.starts_with("Gannet couldn't make the ZIP in “shut”: "), "{:?}", done.errors);
+        assert_eq!(names_in(&shut), ["a.txt"]);
     }
 
     #[test]

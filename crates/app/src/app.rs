@@ -187,6 +187,8 @@ pub struct JobView {
     /// `App::change_epoch` when it started, so an undo that finishes after something new has
     /// begun doesn't offer a redo.
     change_epoch: u64,
+    /// Say where what it made went, when that won't show where it was started, as in Recent.
+    say_made: bool,
 }
 
 /// What a finished job means for undo and redo.
@@ -2055,6 +2057,11 @@ impl App {
             Action::Compress => {
                 if let Some(items) = self.compress_items() {
                     self.start_job(Request::Compress { items });
+                    // Recent isn't a folder the zip can show in, so it says where the zip went.
+                    let recent = self.is_recent_view();
+                    if let Some(j) = self.jobs.last_mut() {
+                        j.say_made = recent;
+                    }
                 }
             }
             Action::OpenWith => {
@@ -2376,7 +2383,7 @@ impl App {
             self.change_epoch += 1;
         }
         let job = self.engine.start(r);
-        self.jobs.push(JobView { job, started: Instant::now(), kind, selection_epoch: self.selection_epoch, change_epoch: self.change_epoch });
+        self.jobs.push(JobView { job, started: Instant::now(), kind, selection_epoch: self.selection_epoch, change_epoch: self.change_epoch, say_made: false });
     }
 
     /// Goes to the folder the row under the cursor is in, or the first one selected, with it
@@ -2518,8 +2525,13 @@ impl App {
                 }
             }
             ops::Event::Error { path, message, .. } => {
-                let name = path.file_name().map_or_else(|| path.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned());
-                self.notice(format!("{name}: {message}"));
+                // A message about no one item comes without a path.
+                if path.as_os_str().is_empty() {
+                    self.notice(message);
+                } else {
+                    let name = path.file_name().map_or_else(|| path.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned());
+                    self.notice(format!("{name}: {message}"));
+                }
             }
             ops::Event::Finished(o) => {
                 self.answer_drop(&o);
@@ -2533,6 +2545,14 @@ impl App {
                     && let Some(v) = &view
                 {
                     self.notice(format!("Stopped: {}", v.job.label));
+                }
+                if let (Some(v), [made]) = (&view, o.created.as_slice())
+                    && v.say_made
+                    && !o.cancelled
+                {
+                    let file = made.file_name().unwrap_or_default().to_string_lossy();
+                    let folder = made.parent().map_or_else(String::new, |d| d.file_name().map_or_else(|| d.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned()));
+                    self.notice(format!("Made “{file}” in {folder}"));
                 }
                 let kind = view.as_ref().map(|v| v.kind);
                 let changed_since = view.as_ref().is_some_and(|v| v.change_epoch != self.change_epoch);
@@ -9526,7 +9546,7 @@ mod tests {
         assert!(menu_has_compress(&r), "Recent lists real files");
         r.app.action(Action::Compress);
         r.pump_until("the zip from Recent", |a| a.jobs.is_empty());
-        assert!(r.app.notices.is_empty(), "{:?}", r.app.notices);
+        assert_eq!(r.app.notices, ["Made “other.zip” in work"], "Recent isn't where it shows, so it says where it went");
         assert!(r.work().join("other.zip").exists(), "beside the file, where it really is");
 
         trash_names(&mut r, &["old.txt"]);
