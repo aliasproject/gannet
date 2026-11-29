@@ -46,6 +46,9 @@ const JAILED_TOOL: &str = "/tool/bsdtar";
 const JAILED_OUT: &str = "/out";
 /// The descriptor that folder is on when bubblewrap binds it.
 const FD_OUT: libc::c_int = 3;
+/// Where the zip it makes is inside the jail, and the descriptor it's on when bubblewrap binds it.
+const JAILED_ZIP: &str = "/zip";
+const FD_ZIP: libc::c_int = 4;
 
 fn ending(name: &[u8]) -> Option<usize> {
     ENDINGS.iter().find(|e| name.len() > e.len() && name[name.len() - e.len()..].eq_ignore_ascii_case(e.as_bytes())).map(|e| e.len())
@@ -174,9 +177,9 @@ pub fn unpack(tool: &OsStr, archive: &File, into: &Path, mut on_entry: impl FnMu
     let input = archive.try_clone().map_err(Failed::Io)?;
     let mut reading = archive.try_clone().map_err(Failed::Io)?;
     reading.rewind().map_err(Failed::Io)?;
-    let out = open_folder(into)?;
+    let out = open_folder(into, false)?;
     let args = ["-x", "-v", "--no-same-owner", "--no-same-permissions", "--passphrase", "gannet", "-f", "-", "-C", JAILED_OUT];
-    let jailed = Jailed { tool, folder: (out, false), args: &args, stdin: Stdio::from(input), stdout: Stdio::null(), feed: None };
+    let jailed = Jailed { tool, folder: (out, false), file: None, args: &args, stdin: Stdio::from(input), feed: None };
     let problems = jailed.run(
         // An entry that failed is listed with its reason after a colon.
         |line| match line.strip_prefix("x ") {
@@ -205,24 +208,27 @@ pub fn unpack(tool: &OsStr, archive: &File, into: &Path, mut on_entry: impl FnMu
 /// `on_entry` hears each entry's path inside `from` as it starts. `keep_going` is asked about
 /// every 50ms, and stops it by answering false.
 ///
-/// The jail sees `from` read-only and nothing else of the user's. The names go in on stdin,
+/// The jail sees `from` read-only, `out` bound in as the one file it writes, and nothing else of
+/// the user's. The names go in on stdin,
 /// NUL-separated, each with `./` in front so none can read as an option or as bsdtar's
 /// `@archive`, which the zip's own names don't keep.
 pub fn pack(tool: &OsStr, from: &Path, names: &[PathBuf], out: &File, mut on_entry: impl FnMut(&Path), keep_going: impl FnMut() -> bool) -> Result<(), Failed> {
     if !Path::new(tool).is_file() {
         return Err(Failed::NoTool);
     }
-    let folder = open_folder(from)?;
+    let folder = open_folder(from, true)?;
     let mut feed = Vec::new();
     for name in names {
         feed.extend_from_slice(b"./");
         feed.extend_from_slice(name.as_os_str().as_bytes());
         feed.push(0);
     }
-    let output = out.try_clone().map_err(Failed::Io)?;
+    // The zip is bound in as a file of its own rather than handed over as stdout: written to
+    // stdout, bsdtar pads the end out to a whole 10 KiB block.
+    let zip = crate::jail::high(out).map_err(Failed::Io)?;
     // `S` leaves link targets as they are; only the names lose their `./`.
-    let args = ["-c", "-v", "--format", "zip", "-f", "-", "-C", JAILED_OUT, "-s", ",^\\./,,S", "--null", "-T", "-"];
-    let jailed = Jailed { tool, folder: (folder, true), args: &args, stdin: Stdio::piped(), stdout: Stdio::from(output), feed: Some(feed) };
+    let args = ["-c", "-v", "--format", "zip", "-f", JAILED_ZIP, "-C", JAILED_OUT, "-s", ",^\\./,,S", "--null", "-T", "-"];
+    let jailed = Jailed { tool, folder: (folder, true), file: Some(zip), args: &args, stdin: Stdio::piped(), feed: Some(feed) };
     let problems = jailed.run(
         |line| match line.strip_prefix("a ") {
             Some(name) => {
@@ -276,20 +282,25 @@ fn unescape(s: &str) -> Vec<u8> {
     out
 }
 
-/// An open folder rather than its path, so it can't be swapped for another on the way in.
-fn open_folder(path: &Path) -> Result<OwnedFd, Failed> {
-    let folder = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(path).map_err(Failed::Io)?;
+/// An open folder rather than its path, so it can't be swapped for another on the way in. The
+/// folder extract makes is never a link, so a link there is refused. The folder a zip is made
+/// from is the one on screen, which can be reached through a link, as `~/Documents` -> `/data/docs`.
+fn open_folder(path: &Path, follow: bool) -> Result<OwnedFd, Failed> {
+    let flags = if follow { libc::O_DIRECTORY } else { libc::O_DIRECTORY | libc::O_NOFOLLOW };
+    let folder = std::fs::OpenOptions::new().read(true).custom_flags(flags).open(path).map_err(Failed::Io)?;
     crate::jail::high(&folder).map_err(Failed::Io)
 }
 
-/// One run of bsdtar in the jail, with one folder of the user's bound in at `JAILED_OUT`.
+/// One run of bsdtar in the jail, with one folder of the user's bound in at `JAILED_OUT`, and
+/// maybe one file at `JAILED_ZIP`.
 struct Jailed<'a> {
     tool: &'a OsStr,
     /// The folder, open, and whether the jail may only read it.
     folder: (OwnedFd, bool),
+    /// A file, open, that the jail may write.
+    file: Option<OwnedFd>,
     args: &'a [&'a str],
     stdin: Stdio,
-    stdout: Stdio,
     /// What to write to its stdin, which must then be piped, from a thread of its own.
     feed: Option<Vec<u8>>,
 }
@@ -300,30 +311,42 @@ impl Jailed<'_> {
     /// Gives back None if it succeeded, or the problems it reported if not.
     fn run(self, mut line: impl FnMut(String) -> Option<String>, mut keep_going: impl FnMut() -> bool) -> Result<Option<Vec<String>>, Failed> {
         let (folder, read_only) = self.folder;
+        let file = self.file;
         let mut command = Command::new("bwrap");
         for (option, values) in crate::jail::RULES {
             command.arg(option).args(*values);
         }
+        command.args([if read_only { "--ro-bind-fd" } else { "--bind-fd" }, &FD_OUT.to_string(), JAILED_OUT]);
+        if file.is_some() {
+            command.args(["--bind-fd", &FD_ZIP.to_string(), JAILED_ZIP]);
+        }
+        let first_free = if file.is_some() { FD_ZIP + 1 } else { FD_OUT + 1 };
         command
-            .args([if read_only { "--ro-bind-fd" } else { "--bind-fd" }, &FD_OUT.to_string(), JAILED_OUT, "--ro-bind"])
+            .arg("--ro-bind")
             .arg(self.tool)
             // UTF-8, or names that aren't ASCII fail to convert; C.UTF-8 keeps its messages in English.
             .args([JAILED_TOOL, "--setenv", "LC_ALL", "C.UTF-8", "--", JAILED_TOOL])
             .args(self.args)
             .stdin(self.stdin)
-            .stdout(self.stdout)
+            .stdout(Stdio::null())
             .stderr(Stdio::piped());
         // If Gannet is killed, bsdtar goes with it rather than writing on into a hidden file or
         // folder. That follows the thread that started it, which is this one, waiting below until
         // it ends. The jail's --die-with-parent passes it on from bubblewrap to bsdtar.
         // SAFETY: only async-signal-safe calls, on integers and descriptors this process owns. The
-        // closure owns the copy of the folder, so it's open until the command is spawned and dropped.
+        // closure owns the copies of the folder and file, so they're open until the command is
+        // spawned and dropped. Both copies are at 64 or above, so neither dup2 closes the other.
         unsafe {
             command.pre_exec(move || {
                 if libc::dup2(folder.as_raw_fd(), FD_OUT) < 0 {
                     return Err(io::Error::last_os_error());
                 }
-                if libc::close_range((FD_OUT + 1) as libc::c_uint, libc::c_uint::MAX, libc::CLOSE_RANGE_CLOEXEC as libc::c_int) != 0 {
+                if let Some(f) = &file
+                    && libc::dup2(f.as_raw_fd(), FD_ZIP) < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::close_range(first_free as libc::c_uint, libc::c_uint::MAX, libc::CLOSE_RANGE_CLOEXEC as libc::c_int) != 0 {
                     return Err(io::Error::last_os_error());
                 }
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
@@ -335,34 +358,45 @@ impl Jailed<'_> {
             .map_err(|e| if e.kind() == io::ErrorKind::NotFound { Failed::NoJail } else { Failed::Io(e) })?;
         // Written from its own thread, so a long list can't fill the pipe while this one waits.
         // A write that fails because bsdtar has gone is fine: its exit says why.
+        let stop = |child: &mut std::process::Child| {
+            let _ = child.kill();
+            let _ = child.wait();
+        };
+        // A thread that can't start ends the run: without the names, bsdtar would make an empty
+        // zip and succeed.
         let writer = match (self.feed, child.stdin.take()) {
-            (Some(feed), Some(mut stdin)) => std::thread::Builder::new()
-                .name("gannet-pack-names".into())
-                .spawn(move || {
-                    use std::io::Write;
-                    let _ = stdin.write_all(&feed);
-                })
-                .ok(),
+            (Some(feed), Some(mut stdin)) => match std::thread::Builder::new().name("gannet-pack-names".into()).spawn(move || {
+                use std::io::Write;
+                let _ = stdin.write_all(&feed);
+            }) {
+                Ok(w) => Some(w),
+                Err(e) => {
+                    stop(&mut child);
+                    return Err(Failed::Io(e));
+                }
+            },
             _ => None,
         };
         // Read on its own thread, so a long list of names can never fill the pipe and stall it.
         let (tx, rx) = mpsc::channel();
         let stderr = child.stderr.take().expect("stderr is piped");
-        let reader = std::thread::Builder::new()
-            .name("gannet-bsdtar".into())
-            .spawn(move || {
-                for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
-                    if tx.send(String::from_utf8_lossy(&line).into_owned()).is_err() {
-                        break;
-                    }
+        let reader = match std::thread::Builder::new().name("gannet-bsdtar".into()).spawn(move || {
+            for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
+                if tx.send(String::from_utf8_lossy(&line).into_owned()).is_err() {
+                    break;
                 }
-            })
-            .map_err(Failed::Io)?;
-        let mut problems = Vec::new();
-        let stop = |child: &mut std::process::Child| {
-            let _ = child.kill();
-            let _ = child.wait();
+            }
+        }) {
+            Ok(r) => r,
+            Err(e) => {
+                stop(&mut child);
+                if let Some(w) = writer {
+                    let _ = w.join();
+                }
+                return Err(Failed::Io(e));
+            }
         };
+        let mut problems = Vec::new();
         let status = loop {
             while let Ok(l) = rx.try_recv() {
                 problems.extend(line(l));
@@ -697,13 +731,13 @@ mod tests {
         // A stand-in that writes the zip only if it gets the names on stdin, can read the folder
         // but not change it, and can't reach anything else of the user's.
         let script = format!(
-            "#!/bin/sh\nwhile [ \"$1\" != -C ]; do shift; done\n\
+            "#!/bin/sh\nwhile [ \"$1\" != -f ]; do shift; done\nzip=$2; shift 2\n\
              [ \"$(tr '\\0' '|')\" = './a.txt|' ] || {{ echo 'no names on stdin' >&2; exit 1; }}\n\
              [ \"$LC_ALL\" = C.UTF-8 ] || {{ echo \"LC_ALL is $LC_ALL\" >&2; exit 1; }}\n\
              [ \"$(cat \"$2/a.txt\")\" = one ] || {{ echo 'cannot read the folder' >&2; exit 1; }}\n\
              touch \"$2/new\" 2>/dev/null && {{ echo 'writes the folder' >&2; exit 1; }}\n\
              for p in '{home}' '{}' '{}' /etc/passwd /proc/self; do [ -e \"$p\" ] && {{ echo \"sees $p\" >&2; exit 1; }}; done\n\
-             echo 'a a.txt' >&2\necho zipped\n",
+             echo 'a a.txt' >&2\necho zipped > \"$zip\"\n",
             zip.display(),
             s.path().join("elsewhere.txt").display(),
         );

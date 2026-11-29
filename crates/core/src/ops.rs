@@ -268,6 +268,7 @@ impl Engine {
             extractor: self.extractor.clone(),
             errors: 0,
             noted_leftovers: 0,
+            private_seen: false,
             sticky_files: None,
             sticky_folders: None,
             last_merged: false,
@@ -476,6 +477,8 @@ struct Run {
     errors: usize,
     /// Items left in place on purpose, so a folder that won't empty isn't a surprise.
     noted_leftovers: usize,
+    /// Whether `scan` met anything other users can't read.
+    private_seen: bool,
     /// The answers given with "apply to all". Folders and files are kept apart, because
     /// Replace on a folder only merges, and that must never authorize overwriting files.
     sticky_files: Option<Answer>,
@@ -701,7 +704,9 @@ impl Run {
         }
         let about = if let [one] = full.as_slice() { one.clone() } else { place.folder.clone() };
         let tmp = temp_name(&place.folder.join("zip"));
-        let file = match fs::OpenOptions::new().write(true).create_new(true).mode(0o666).open(&tmp) {
+        // A zip holding anything other users can't read is only for its owner too.
+        let mode = if self.private_seen { 0o600 } else { 0o666 };
+        let file = match fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp) {
             Ok(f) => f,
             Err(e) => return self.fail(&about, &e),
         };
@@ -1112,6 +1117,7 @@ impl Run {
             }
             let Ok(m) = fs::symlink_metadata(&p) else { continue };
             progress.total_items.fetch_add(1, Ordering::Relaxed);
+            self.private_seen |= !m.is_symlink() && m.mode() & 0o004 == 0;
             if m.is_dir() {
                 if let Ok(rd) = fs::read_dir(&p) {
                     stack.extend(rd.flatten().map(|e| e.path()));
@@ -1892,10 +1898,15 @@ pub struct ZipPlace {
 /// deepest folder that holds them all, each with its path from there. An item inside another
 /// that's also given is left to that one, so nothing is in the zip twice.
 pub fn zip_place(items: &[PathBuf]) -> Option<ZipPlace> {
-    let mut kept: Vec<&PathBuf> = items.iter().filter(|p| p.parent().is_some_and(|d| !d.as_os_str().is_empty())).collect();
-    kept.sort();
-    kept.dedup();
-    let kept: Vec<&PathBuf> = kept.iter().filter(|p| !kept.iter().any(|q| q != *p && p.starts_with(q))).copied().collect();
+    let mut sorted: Vec<&PathBuf> = items.iter().filter(|p| p.parent().is_some_and(|d| !d.as_os_str().is_empty())).collect();
+    // Sorted by parts, everything inside an item comes right after it, so one pass drops it.
+    sorted.sort();
+    let mut kept: Vec<&PathBuf> = Vec::with_capacity(sorted.len());
+    for p in sorted {
+        if !kept.last().is_some_and(|last| p.starts_with(last)) {
+            kept.push(p);
+        }
+    }
     let mut folder = kept.first()?.parent()?.to_path_buf();
     for p in &kept[1..] {
         while !p.starts_with(&folder) {
@@ -3561,6 +3572,38 @@ mod tests {
     }
 
     #[test]
+    fn compress_works_through_a_folder_reached_by_a_link_and_pads_nothing() {
+        let s = Scratch::new();
+        let (e, rx) = engine(&s);
+        s.file("real/docs/a.txt", b"a");
+        symlink(s.path().join("real/docs"), s.path().join("Documents")).unwrap();
+        e.start(Request::Compress { items: vec![s.path().join("Documents/a.txt")] });
+        let done = finish(&rx, vec![]);
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        let zip = s.path().join("Documents/a.zip");
+        assert_eq!(zip_names(&zip), ["a.txt"]);
+        // Written to stdout, bsdtar would pad the zip out to 10 KiB.
+        assert!(fs::metadata(&zip).unwrap().len() < 1024, "{} bytes", fs::metadata(&zip).unwrap().len());
+    }
+
+    #[test]
+    fn a_zip_of_anything_private_is_private_too() {
+        let s = Scratch::new();
+        let (e, rx) = engine(&s);
+        let open = s.file("work/open.txt", b"o");
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o644)).unwrap();
+        let secret = s.file("work/inner/secret.txt", b"s");
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+        e.start(Request::Compress { items: vec![open] });
+        finish(&rx, vec![]);
+        let mode = |p: &str| fs::metadata(s.path().join(p)).unwrap().permissions().mode() & 0o777;
+        assert_ne!(mode("work/open.zip") & 0o044, 0, "readable as a new file is: {:o}", mode("work/open.zip"));
+        e.start(Request::Compress { items: vec![s.path().join("work/inner")] });
+        finish(&rx, vec![]);
+        assert_eq!(mode("work/inner.zip"), 0o600, "a private file inside");
+    }
+
+    #[test]
     fn compress_of_several_is_named_after_their_folder_and_numbered_when_taken() {
         let s = Scratch::new();
         let (e, rx) = engine(&s);
@@ -3657,8 +3700,8 @@ mod tests {
     fn cancelling_a_compress_removes_the_half_made_zip() {
         let s = Scratch::new();
         let (mut e, rx) = engine(&s);
-        // A stand-in that writes some of a zip to stdout, then takes its time.
-        let tool = s.file("slow-bsdtar", b"#!/bin/sh\necho PK-half\nexec sleep 30\n");
+        // A stand-in that writes some of the zip, then takes its time.
+        let tool = s.file("slow-bsdtar", b"#!/bin/sh\nwhile [ \"$1\" != -f ]; do shift; done\necho PK-half > \"$2\"\nexec sleep 30\n");
         fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
         e.extractor = tool.into_os_string();
         let a = s.file("work/a.txt", b"a");
@@ -3689,6 +3732,8 @@ mod tests {
         assert_eq!(place(&["d/a", "d/b", "d/a"]), Some(("d".into(), "d".into(), vec!["a".into(), "b".into()])));
         assert_eq!(place(&["d/x/1", "d/y/z/2"]), Some(("d".into(), "d".into(), vec!["x/1".into(), "y/z/2".into()])));
         assert_eq!(place(&["d/x", "d/x/inside"]), Some(("d".into(), "x".into(), vec!["x".into()])));
+        // `a b` sorts after `a/in`, so the item inside `a` is still the one dropped.
+        assert_eq!(place(&["d/a b", "d/a/in", "d/a"]), Some(("d".into(), "d".into(), vec!["a".into(), "a b".into()])));
         assert_eq!(place(&[]), None);
         assert_eq!(zip_place(&[PathBuf::from("/")]), None);
         assert_eq!(zip_place(&[PathBuf::from("/a"), PathBuf::from("/b")]).map(|p| p.stem), Some(b"Archive".to_vec()));

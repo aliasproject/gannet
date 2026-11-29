@@ -3625,7 +3625,8 @@ impl App {
             return None;
         }
         let l = self.listing.as_ref().filter(|l| !l.is_trash())?;
-        Some(self.selected_ids().iter().map(|&i| l.path(i)).collect())
+        let items: Vec<PathBuf> = self.selected_ids().iter().map(|&i| l.path(i)).collect();
+        (!items.is_empty()).then_some(items)
     }
 
     /// Unpacks each archive into a new folder beside it, which is selected when it's done.
