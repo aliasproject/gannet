@@ -53,6 +53,8 @@ pub enum Request {
     Restore { items: Vec<Trashed> },
     /// Unpacks each archive into a new folder beside it. See [`crate::archive`].
     Extract { archives: Vec<PathBuf> },
+    /// Makes one zip of the items. See [`zip_place`] for where it goes and its name.
+    Compress { items: Vec<PathBuf> },
     /// Reverses a finished operation. Its outcome's `undo` is how to redo it.
     Undo(Undo),
     /// The same as `Undo`, for something undo reversed, so it's labelled as a redo.
@@ -243,7 +245,7 @@ pub struct Engine {
     pub force_sync_error: bool,
     /// Test seam: copy with read and write, as on a kernel that refuses `sendfile`.
     pub force_no_sendfile: bool,
-    /// The program that unpacks archives. Test seam: one that isn't there.
+    /// The program that unpacks archives and makes zips. Test seam: one that isn't there.
     pub extractor: OsString,
 }
 
@@ -324,6 +326,7 @@ fn clean_request(r: Request) -> Request {
         Request::NewFolder { parent, name } => Request::NewFolder { parent: clean_path(parent), name },
         Request::Restore { items } => Request::Restore { items },
         Request::Extract { archives } => Request::Extract { archives: many(archives) },
+        Request::Compress { items } => Request::Compress { items: many(items) },
         Request::Undo(u) => Request::Undo(u),
         Request::Redo(u) => Request::Redo(u),
     }
@@ -350,6 +353,7 @@ fn label_for(r: &Request) -> String {
         Request::NewFolder { name, .. } => format!("Creating “{}”", name.to_string_lossy()),
         Request::Restore { items } => format!("Restoring {}", count(&items.iter().map(|t| t.original.clone()).collect::<Vec<_>>())),
         Request::Extract { archives } => format!("Extracting {}", count(archives)),
+        Request::Compress { items } => format!("Compressing {}", count(items)),
         Request::Undo(_) => "Undoing".to_string(),
         Request::Redo(_) => "Redoing".to_string(),
     }
@@ -548,6 +552,7 @@ impl Run {
             }
             Request::Restore { items } => self.restore_all(items),
             Request::Extract { archives } => self.extract_all(archives),
+            Request::Compress { items } => self.compress(items),
             Request::Undo(u) | Request::Redo(u) => self.reverse(u),
         }
     }
@@ -681,6 +686,80 @@ impl Run {
         }
         self.created.push(target.clone());
         self.touch_parent(&target);
+    }
+
+    /// Makes the zip in a hidden file beside where it goes, then renames that into place, so a
+    /// half-made zip never shows under the real name, and a failure leaves nothing. The folder
+    /// on screen sees the hidden file appear, close and move: a few changes whatever the size.
+    fn compress(&mut self, items: Vec<PathBuf>) {
+        let Some(place) = zip_place(&items) else { return };
+        self.touched.push(place.folder.clone());
+        let full: Vec<PathBuf> = place.names.iter().map(|n| place.folder.join(n)).collect();
+        self.scan(&full);
+        if self.job.is_cancelled() {
+            return;
+        }
+        let about = if let [one] = full.as_slice() { one.clone() } else { place.folder.clone() };
+        let tmp = temp_name(&place.folder.join("zip"));
+        let file = match fs::OpenOptions::new().write(true).create_new(true).mode(0o666).open(&tmp) {
+            Ok(f) => f,
+            Err(e) => return self.fail(&about, &e),
+        };
+        let (progress, sink, job, cancel) = (self.job.progress.clone(), self.sink.clone(), self.job.id, self.job.cancel.clone());
+        let mut last = Instant::now();
+        // An entry is counted once the next one starts, so progress says what's done.
+        let mut started = 0;
+        let folder = place.folder.clone();
+        let packed = crate::archive::pack(
+            &self.extractor,
+            &place.folder,
+            &place.names,
+            &file,
+            |name| {
+                progress.done_bytes.fetch_add(std::mem::take(&mut started), Ordering::Relaxed);
+                progress.done_items.fetch_add(1, Ordering::Relaxed);
+                started = fs::symlink_metadata(folder.join(name)).map_or(0, |m| if m.is_dir() { 0 } else { m.len() });
+                if let Ok(mut c) = progress.current.lock() {
+                    *c = name.file_name().unwrap_or(name.as_os_str()).to_string_lossy().into_owned();
+                }
+            },
+            || {
+                if last.elapsed() >= Duration::from_millis(50) {
+                    last = Instant::now();
+                    sink(Event::Progress(job));
+                }
+                !cancel.load(Ordering::Relaxed)
+            },
+        );
+        // Written out before it takes the name, so a crash can't leave an empty zip there.
+        let packed = packed.and_then(|()| file.sync_all().map_err(crate::archive::Failed::Io));
+        drop(file);
+        if let Err(why) = packed {
+            let _ = fs::remove_file(&tmp);
+            if !matches!(why, crate::archive::Failed::Cancelled) {
+                self.report(&about, why.compress_message());
+            }
+            return;
+        }
+        self.job.progress.done_bytes.fetch_add(started, Ordering::Relaxed);
+        // Something could take the name between choosing it and the rename, so it tries again.
+        let mut placed = Err(io::Error::from(io::ErrorKind::AlreadyExists));
+        let mut target = PathBuf::new();
+        for _ in 0..100 {
+            target = numbered_file_name(&place.folder, &place.stem, b".zip");
+            placed = rename_noreplace(&tmp, &target);
+            if !matches!(&placed, Err(e) if e.kind() == io::ErrorKind::AlreadyExists) {
+                break;
+            }
+        }
+        if let Err(e) = placed {
+            let _ = fs::remove_file(&tmp);
+            return self.fail(&about, &e);
+        }
+        if let Some(stamp) = Stamp::of(&target) {
+            self.steps.push(Step::Made(stamp));
+        }
+        self.created.push(target);
     }
 
     fn rename(&mut self, from: PathBuf, to_name: OsString) {
@@ -1788,6 +1867,64 @@ pub fn numbered_name(dir: &Path, name: &[u8]) -> PathBuf {
         let suffix = format!(" ({n})");
         let mut out = name[..char_boundary_at_most(name, 255 - suffix.len())].to_vec();
         out.extend_from_slice(suffix.as_bytes());
+        let candidate = dir.join(OsString::from_vec(out));
+        if fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+/// Where a zip of some items goes, and what it holds.
+#[derive(Debug, PartialEq)]
+pub struct ZipPlace {
+    /// The folder it's made in, which the items are inside.
+    pub folder: PathBuf,
+    /// Its name, before any number and the `.zip`.
+    pub stem: Vec<u8>,
+    /// Each item's path inside `folder`, which is also its path inside the zip.
+    pub names: Vec<PathBuf>,
+}
+
+/// Where a zip of `items` goes. One item's zip goes beside it, named after it, without its
+/// ending if it's a file: `report.pdf` makes `report.zip`. Several go in the folder they're in,
+/// named after that folder. Items in different folders, as search results can be, go in the
+/// deepest folder that holds them all, each with its path from there. An item inside another
+/// that's also given is left to that one, so nothing is in the zip twice.
+pub fn zip_place(items: &[PathBuf]) -> Option<ZipPlace> {
+    let mut kept: Vec<&PathBuf> = items.iter().filter(|p| p.parent().is_some_and(|d| !d.as_os_str().is_empty())).collect();
+    kept.sort();
+    kept.dedup();
+    let kept: Vec<&PathBuf> = kept.iter().filter(|p| !kept.iter().any(|q| q != *p && p.starts_with(q))).copied().collect();
+    let mut folder = kept.first()?.parent()?.to_path_buf();
+    for p in &kept[1..] {
+        while !p.starts_with(&folder) {
+            folder = folder.parent()?.to_path_buf();
+        }
+    }
+    let names = kept.iter().map(|p| p.strip_prefix(&folder).map(Path::to_path_buf)).collect::<Result<Vec<_>, _>>().ok()?;
+    let stem = match kept.as_slice() {
+        [one] => {
+            let name = one.file_name()?.as_bytes();
+            let is_dir = fs::symlink_metadata(one).is_ok_and(|m| m.is_dir());
+            match name.iter().rposition(|&c| c == b'.') {
+                Some(dot) if dot > 0 && !is_dir => name[..dot].to_vec(),
+                _ => name.to_vec(),
+            }
+        }
+        _ => folder.file_name().map_or_else(|| b"Archive".to_vec(), |n| n.as_bytes().to_vec()),
+    };
+    Some(ZipPlace { folder, stem, names })
+}
+
+/// `stem` and `ending` in `dir`, or `stem (2)`, `stem (3)` and so on before the ending if
+/// that's taken.
+pub fn numbered_file_name(dir: &Path, stem: &[u8], ending: &[u8]) -> PathBuf {
+    for n in 1u32.. {
+        let suffix = if n == 1 { String::new() } else { format!(" ({n})") };
+        let mut out = stem[..char_boundary_at_most(stem, 255usize.saturating_sub(suffix.len() + ending.len()))].to_vec();
+        out.extend_from_slice(suffix.as_bytes());
+        out.extend_from_slice(ending);
         let candidate = dir.join(OsString::from_vec(out));
         if fs::symlink_metadata(&candidate).is_err() {
             return candidate;
@@ -3360,6 +3497,201 @@ mod tests {
         let done = finish(&rx, vec![]);
         assert!(done.errors[0].1.contains("libarchive"), "{:?}", done.errors);
         assert_eq!(names_in(&s.path().join("work")), ["a.zip"]);
+    }
+
+    /// What a zip holds, by name, sorted.
+    fn zip_names(zip: &Path) -> Vec<String> {
+        let out = std::process::Command::new("bsdtar").env("LC_ALL", "C.UTF-8").arg("-tf").arg(zip).output().unwrap();
+        assert!(out.status.success(), "{zip:?} isn't a zip bsdtar reads");
+        let mut v: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect();
+        v.sort();
+        v
+    }
+
+    fn zip_file(zip: &Path, name: &str) -> Vec<u8> {
+        let out = std::process::Command::new("bsdtar").env("LC_ALL", "C.UTF-8").arg("-xOf").arg(zip).arg(name).output().unwrap();
+        assert!(out.status.success());
+        out.stdout
+    }
+
+    #[test]
+    fn compress_makes_a_zip_beside_one_item_and_undo_and_redo_work() {
+        let s = Scratch::new();
+        let (e, rx) = engine(&s);
+        let report = s.file("work/report.pdf", b"%PDF one");
+        e.start(Request::Compress { items: vec![report.clone()] });
+        let done = finish(&rx, vec![]);
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        let work = s.path().join("work");
+        let zip = work.join("report.zip");
+        assert_eq!(done.outcome.created, vec![zip.clone()]);
+        assert!(done.outcome.touched.contains(&work));
+        assert_eq!(zip_names(&zip), ["report.pdf"]);
+        assert_eq!(zip_file(&zip, "report.pdf"), b"%PDF one");
+        assert!(report.exists(), "the item stays");
+        no_partials(&work);
+
+        e.start(Request::Undo(done.outcome.undo.unwrap()));
+        let undone = finish(&rx, vec![]);
+        assert!(!zip.exists());
+        assert!(s.path().join("data/Trash/files/report.zip").exists(), "undo moves it to the Trash");
+        e.start(Request::Redo(undone.outcome.undo.unwrap()));
+        finish(&rx, vec![]);
+        assert_eq!(zip_names(&zip), ["report.pdf"]);
+    }
+
+    #[test]
+    fn compress_of_a_folder_keeps_its_name_and_everything_in_it() {
+        let s = Scratch::new();
+        let (e, rx) = engine(&s);
+        s.file("work/photos.v2/a.jpg", b"a");
+        s.file("work/photos.v2/sub/b.jpg", b"b");
+        symlink("a.jpg", s.path().join("work/photos.v2/link")).unwrap();
+        symlink("./a.jpg", s.path().join("work/photos.v2/dotlink")).unwrap();
+        e.start(Request::Compress { items: vec![s.path().join("work/photos.v2")] });
+        let done = finish(&rx, vec![]);
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        let zip = s.path().join("work/photos.v2.zip");
+        assert_eq!(zip_names(&zip), ["photos.v2/", "photos.v2/a.jpg", "photos.v2/dotlink", "photos.v2/link", "photos.v2/sub/", "photos.v2/sub/b.jpg"]);
+        // Links go in as links, with their targets as they were.
+        let out = s.dir("out");
+        assert!(std::process::Command::new("bsdtar").arg("-xf").arg(&zip).arg("-C").arg(&out).status().unwrap().success());
+        assert_eq!(fs::read_link(out.join("photos.v2/link")).unwrap(), Path::new("a.jpg"));
+        assert_eq!(fs::read_link(out.join("photos.v2/dotlink")).unwrap(), Path::new("./a.jpg"));
+    }
+
+    #[test]
+    fn compress_of_several_is_named_after_their_folder_and_numbered_when_taken() {
+        let s = Scratch::new();
+        let (e, rx) = engine(&s);
+        let a = s.file("Downloads/a.txt", b"a");
+        let b = s.file("Downloads/b.txt", b"b");
+        s.file("Downloads/c.txt", b"not chosen");
+        s.file("Downloads/Downloads.zip", b"already here");
+        for expected in ["Downloads (2).zip", "Downloads (3).zip"] {
+            e.start(Request::Compress { items: vec![a.clone(), b.clone()] });
+            let done = finish(&rx, vec![]);
+            assert!(done.errors.is_empty(), "{:?}", done.errors);
+            let zip = s.path().join("Downloads").join(expected);
+            assert_eq!(done.outcome.created, vec![zip.clone()]);
+            assert_eq!(zip_names(&zip), ["a.txt", "b.txt"]);
+        }
+        assert_eq!(fs::read(s.path().join("Downloads/Downloads.zip")).unwrap(), b"already here");
+    }
+
+    #[test]
+    fn compress_keeps_names_that_could_read_as_options_or_arent_ascii() {
+        let s = Scratch::new();
+        let (e, rx) = engine(&s);
+        let names = ["-C", "@list", "--help", "Ünïcödé ✓", "new\nline"];
+        let mut items: Vec<PathBuf> = names.iter().map(|n| s.file(&format!("work/{n}"), n.as_bytes())).collect();
+        // Zip names separate folders with `/`, and bsdtar writes a `\` as one too, as Windows
+        // would read it. bsdtar still prints it escaped, which progress has to undo.
+        items.push(s.file("work/back\\slash", b"b"));
+        let job = e.start(Request::Compress { items });
+        let done = finish(&rx, vec![]);
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        let zip = s.path().join("work/work.zip");
+        let out = s.dir("out");
+        assert!(std::process::Command::new("bsdtar").env("LC_ALL", "C.UTF-8").arg("-xf").arg(&zip).arg("-C").arg(&out).status().unwrap().success());
+        let mut want: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        want.push("back".into());
+        want.sort();
+        assert_eq!(names_in(&out), want);
+        for n in names {
+            assert_eq!(fs::read(out.join(n)).unwrap(), n.as_bytes(), "{n:?}");
+        }
+        assert_eq!(fs::read(out.join("back/slash")).unwrap(), b"b");
+        // Every entry was counted, and its bytes, those with escaped names too.
+        let p = &job.progress;
+        assert_eq!(p.done_items.load(Ordering::Relaxed), p.total_items.load(Ordering::Relaxed));
+        assert_eq!(p.done_bytes.load(Ordering::Relaxed), p.total_bytes.load(Ordering::Relaxed));
+        assert!(p.total_bytes.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn compress_of_items_from_different_folders_goes_where_they_meet() {
+        let s = Scratch::new();
+        let (e, rx) = engine(&s);
+        let x = s.file("proj/a/x.txt", b"x");
+        let y = s.file("proj/b/deep/y.txt", b"y");
+        let b = s.path().join("proj/b");
+        // y is inside b, so it goes in once, as part of b.
+        e.start(Request::Compress { items: vec![x, y, b] });
+        let done = finish(&rx, vec![]);
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        let zip = s.path().join("proj/proj.zip");
+        assert_eq!(done.outcome.created, vec![zip.clone()]);
+        assert_eq!(zip_names(&zip), ["a/x.txt", "b/", "b/deep/", "b/deep/y.txt"]);
+    }
+
+    #[test]
+    fn compress_of_something_it_cant_read_leaves_nothing() {
+        let s = Scratch::new();
+        let (e, rx) = engine(&s);
+        let fine = s.file("work/fine.txt", b"fine");
+        let locked = s.file("work/locked.txt", b"secret");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        e.start(Request::Compress { items: vec![fine, locked.clone()] });
+        let done = finish(&rx, vec![]);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(done.errors.len(), 1, "{:?}", done.errors);
+        assert_eq!(done.errors[0].1, "Gannet couldn't read “locked.txt”, so nothing was compressed");
+        assert!(done.outcome.created.is_empty() && done.outcome.undo.is_none());
+        assert_eq!(names_in(&s.path().join("work")), ["fine.txt", "locked.txt"]);
+    }
+
+    #[test]
+    fn compress_without_bsdtar_says_so() {
+        let s = Scratch::new();
+        let (mut e, rx) = engine(&s);
+        e.extractor = s.path().join("no-such-bsdtar").into_os_string();
+        let a = s.file("work/a.txt", b"a");
+        e.start(Request::Compress { items: vec![a] });
+        let done = finish(&rx, vec![]);
+        assert_eq!(done.errors[0].1, "Compressing needs bsdtar, from the libarchive package, which isn't installed");
+        assert_eq!(names_in(&s.path().join("work")), ["a.txt"]);
+    }
+
+    #[test]
+    fn cancelling_a_compress_removes_the_half_made_zip() {
+        let s = Scratch::new();
+        let (mut e, rx) = engine(&s);
+        // A stand-in that writes some of a zip to stdout, then takes its time.
+        let tool = s.file("slow-bsdtar", b"#!/bin/sh\necho PK-half\nexec sleep 30\n");
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        e.extractor = tool.into_os_string();
+        let a = s.file("work/a.txt", b"a");
+        let job = e.start(Request::Compress { items: vec![a] });
+        let work = s.path().join("work");
+        let started = Instant::now();
+        while !fs::read_dir(&work).unwrap().flatten().any(|d| d.file_name().to_string_lossy().starts_with(".gannet-partial") && d.metadata().is_ok_and(|m| m.len() > 0)) {
+            assert!(started.elapsed() < Duration::from_secs(10), "the stand-in never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        job.cancel();
+        let done = finish(&rx, vec![]);
+        assert!(done.outcome.cancelled);
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        assert_eq!(names_in(&work), ["a.txt"]);
+    }
+
+    #[test]
+    fn a_zip_is_named_after_what_it_holds() {
+        let s = Scratch::new();
+        let place = |items: &[&str]| zip_place(&items.iter().map(|i| s.path().join(i)).collect::<Vec<_>>()).map(|p| (p.folder.strip_prefix(s.path()).unwrap().to_path_buf(), String::from_utf8(p.stem).unwrap(), p.names));
+        s.dir("d/folder.name");
+        s.file("d/archive.tar.gz", b"");
+        assert_eq!(place(&["d/report.pdf"]), Some(("d".into(), "report".into(), vec!["report.pdf".into()])));
+        assert_eq!(place(&["d/folder.name"]), Some(("d".into(), "folder.name".into(), vec!["folder.name".into()])));
+        assert_eq!(place(&["d/archive.tar.gz"]), Some(("d".into(), "archive.tar".into(), vec!["archive.tar.gz".into()])));
+        assert_eq!(place(&["d/.bashrc"]), Some(("d".into(), ".bashrc".into(), vec![".bashrc".into()])));
+        assert_eq!(place(&["d/a", "d/b", "d/a"]), Some(("d".into(), "d".into(), vec!["a".into(), "b".into()])));
+        assert_eq!(place(&["d/x/1", "d/y/z/2"]), Some(("d".into(), "d".into(), vec!["x/1".into(), "y/z/2".into()])));
+        assert_eq!(place(&["d/x", "d/x/inside"]), Some(("d".into(), "x".into(), vec!["x".into()])));
+        assert_eq!(place(&[]), None);
+        assert_eq!(zip_place(&[PathBuf::from("/")]), None);
+        assert_eq!(zip_place(&[PathBuf::from("/a"), PathBuf::from("/b")]).map(|p| p.stem), Some(b"Archive".to_vec()));
     }
 
     #[test]
