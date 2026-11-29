@@ -291,12 +291,12 @@ opening an archive picks it, as any other file. To open one in another app, use 
 **Compress to ZIP**, next to Extract in the right-click menu, makes a zip of what's selected
 and selects it. One item's zip goes beside it and is named after it, without the ending if it's
 a file: `report.pdf` makes `report.zip`. Several items make one zip named after the folder
-they're in, such as `Downloads.zip`. In search results, the zip goes in the deepest folder that
-holds everything chosen, with each item's path from there. A name that's taken gets a number,
+they're in, such as `Downloads.zip`. In search results and Recent, the zip goes in the deepest
+folder that holds everything chosen, with each item's path from there. A name that's taken gets a number,
 as in `Downloads (2).zip`. It uses bsdtar's usual compression, runs as a job you can stop, and
 Undo moves the zip to the Trash. Something that can't be read leaves nothing behind and says
 what. The zip is made under a hidden name and renamed when it's done, so a half-made one never
-shows. It isn't offered in the Trash, Recent, or Open and Save dialogs. A `\` in a name becomes
+shows. It isn't offered in the Trash or in Open and Save dialogs. A `\` in a name becomes
 a folder break in the zip, as zip names use `/` and Windows reads `\` as one too.
 
 ## Pinned folders

@@ -3617,9 +3617,9 @@ impl App {
         ids.iter().all(|&i| is_archive(l, i)).then(|| ids.iter().map(|&i| l.path(i)).collect())
     }
 
-    /// What "Compress to ZIP" puts in the zip: the selection, in a folder or in search results.
-    /// Never in a chooser, which only picks, the Trash, whose items have to be restored first, or
-    /// Recent, whose items are in folders all over, with no one folder for the zip to go in.
+    /// What "Compress to ZIP" puts in the zip: the selection, in a folder, search results or
+    /// Recent, which all list real files. Never in a chooser, which only picks, or the Trash,
+    /// whose items have to be restored first.
     fn compress_items(&self) -> Option<Vec<PathBuf>> {
         if !self.can_compress() {
             return None;
@@ -3631,7 +3631,7 @@ impl App {
 
     /// Whether "Compress to ZIP" is offered, without collecting every selected path for the menu.
     fn can_compress(&self) -> bool {
-        self.chooser.is_none() && !self.viewer && self.sel_count > 0 && !self.in_trash() && !self.is_recent_view() && self.listing.as_ref().is_some_and(|l| !l.is_trash())
+        self.chooser.is_none() && !self.viewer && self.sel_count > 0 && !self.in_trash() && self.listing.as_ref().is_some_and(|l| !l.is_trash())
     }
 
     /// Unpacks each archive into a new folder beside it, which is selected when it's done.
@@ -9498,7 +9498,7 @@ mod tests {
     }
 
     #[test]
-    fn compress_to_zip_is_offered_for_search_results_but_not_the_trash_recent_or_a_chooser() {
+    fn compress_to_zip_is_offered_for_search_results_and_recent_but_not_the_trash_or_a_chooser() {
         let mut r = search_rig("compress-where");
         r.search("notes");
         r.app.select_all();
@@ -9523,7 +9523,11 @@ mod tests {
         r.open(recent);
         assert!(r.app.is_recent_view());
         r.select("other.txt");
-        assert!(!menu_has_compress(&r), "Recent");
+        assert!(menu_has_compress(&r), "Recent lists real files");
+        r.app.action(Action::Compress);
+        r.pump_until("the zip from Recent", |a| a.jobs.is_empty());
+        assert!(r.app.notices.is_empty(), "{:?}", r.app.notices);
+        assert!(r.work().join("other.zip").exists(), "beside the file, where it really is");
 
         trash_names(&mut r, &["old.txt"]);
         open_trash(&mut r);
