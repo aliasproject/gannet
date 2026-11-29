@@ -547,7 +547,8 @@ def measure_compress(h, results):
     key(env, "Menu")
     items = wait(lambda g: g.get("menu"), "the menu")["menu_items"]
     assert "Compress to ZIP" in items, items
-    key(env, *["Down"] * (items.index("Compress to ZIP") + 1), "Return")
+    # The Menu key opens it with the first item already chosen.
+    key(env, *["Down"] * items.index("Compress to ZIP"), "Return")
     t0 = time.monotonic()
     wait(lambda g: g.get("jobs"), "the job starts", timeout=10)
     during_pss, bsdtar = scroll_for(600, until=lambda: not s().get("jobs") and (folder / "src.zip").exists())
