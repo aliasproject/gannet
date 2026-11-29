@@ -3545,7 +3545,7 @@ impl App {
             let at = items.iter().position(|m| m.action == Action::Preview).map_or(items.len(), |p| p + 1);
             items.insert(at, MenuItem { label: "Extract", keys: "", action: Action::Extract, enabled: true });
         }
-        if self.compress_items().is_some() {
+        if self.can_compress() {
             let at = items.iter().position(|m| m.action == Action::Extract).or_else(|| items.iter().position(|m| m.action == Action::Preview)).map_or(items.len(), |p| p + 1);
             items.insert(at, MenuItem { label: "Compress to ZIP", keys: "", action: Action::Compress, enabled: true });
         }
@@ -3621,12 +3621,17 @@ impl App {
     /// Never in a chooser, which only picks, the Trash, whose items have to be restored first, or
     /// Recent, whose items are in folders all over, with no one folder for the zip to go in.
     fn compress_items(&self) -> Option<Vec<PathBuf>> {
-        if self.chooser.is_some() || self.viewer || self.sel_count == 0 || self.in_trash() || self.is_recent_view() {
+        if !self.can_compress() {
             return None;
         }
-        let l = self.listing.as_ref().filter(|l| !l.is_trash())?;
+        let l = self.listing.as_ref()?;
         let items: Vec<PathBuf> = self.selected_ids().iter().map(|&i| l.path(i)).collect();
         (!items.is_empty()).then_some(items)
+    }
+
+    /// Whether "Compress to ZIP" is offered, without collecting every selected path for the menu.
+    fn can_compress(&self) -> bool {
+        self.chooser.is_none() && !self.viewer && self.sel_count > 0 && !self.in_trash() && !self.is_recent_view() && self.listing.as_ref().is_some_and(|l| !l.is_trash())
     }
 
     /// Unpacks each archive into a new folder beside it, which is selected when it's done.

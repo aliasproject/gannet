@@ -543,8 +543,8 @@ exists only inside the jail. Gannet still checks every link it made afterwards, 
 
 **Compress to ZIP** runs `bsdtar` in the same jail, with no limits either. It can read the
 folder the items are in, bound read-only and handed in already open, and nothing else of the
-user's. The names come in on stdin, and it writes the zip to stdout, a hidden file Gannet
-opened beside where the zip goes.
+user's. The names come in on stdin, and it writes the zip to a hidden file Gannet opened
+beside where the zip goes, bound in already open as the one file it can write.
 
 ## Theme
 

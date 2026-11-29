@@ -14,8 +14,8 @@
 //! place is checked, and one that points anywhere but inside it is refused too. Any refusal makes the whole archive fail, and
 //! the caller removes what was unpacked.
 //!
-//! Making a zip, `bsdtar` sees the folder the items are in, read-only, and writes the zip to
-//! stdout, a hidden file Gannet opened for it.
+//! Making a zip, `bsdtar` sees the folder the items are in, read-only, and writes the zip to a
+//! hidden file Gannet opened for it, bound in at `/zip` as the one file it can write.
 
 use std::ffi::OsStr;
 use std::fs::File;

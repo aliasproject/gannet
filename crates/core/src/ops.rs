@@ -712,8 +712,8 @@ impl Run {
         };
         let (progress, sink, job, cancel) = (self.job.progress.clone(), self.sink.clone(), self.job.id, self.job.cancel.clone());
         let mut last = Instant::now();
-        // An entry is counted once the next one starts, so progress says what's done.
-        let mut started = 0;
+        // An entry, and its bytes, are counted once the next one starts, so progress says what's done.
+        let mut started: Option<u64> = None;
         let folder = place.folder.clone();
         let packed = crate::archive::pack(
             &self.extractor,
@@ -721,9 +721,11 @@ impl Run {
             &place.names,
             &file,
             |name| {
-                progress.done_bytes.fetch_add(std::mem::take(&mut started), Ordering::Relaxed);
-                progress.done_items.fetch_add(1, Ordering::Relaxed);
-                started = fs::symlink_metadata(folder.join(name)).map_or(0, |m| if m.is_dir() { 0 } else { m.len() });
+                if let Some(bytes) = started {
+                    progress.done_bytes.fetch_add(bytes, Ordering::Relaxed);
+                    progress.done_items.fetch_add(1, Ordering::Relaxed);
+                }
+                started = Some(fs::symlink_metadata(folder.join(name)).map_or(0, |m| if m.is_dir() { 0 } else { m.len() }));
                 if let Ok(mut c) = progress.current.lock() {
                     *c = name.file_name().unwrap_or(name.as_os_str()).to_string_lossy().into_owned();
                 }
@@ -736,8 +738,11 @@ impl Run {
                 !cancel.load(Ordering::Relaxed)
             },
         );
-        // Written out before it takes the name, so a crash can't leave an empty zip there.
-        let packed = packed.and_then(|()| file.sync_all().map_err(crate::archive::Failed::Io));
+        // Written out before it takes the name, so a crash can't leave an empty zip there. Stop can
+        // come while that's done, and then the zip doesn't take its name either.
+        let packed = packed
+            .and_then(|()| file.sync_all().map_err(crate::archive::Failed::Io))
+            .and_then(|()| if self.job.is_cancelled() { Err(crate::archive::Failed::Cancelled) } else { Ok(()) });
         drop(file);
         if let Err(why) = packed {
             let _ = fs::remove_file(&tmp);
@@ -746,7 +751,10 @@ impl Run {
             }
             return;
         }
-        self.job.progress.done_bytes.fetch_add(started, Ordering::Relaxed);
+        if let Some(bytes) = started {
+            self.job.progress.done_bytes.fetch_add(bytes, Ordering::Relaxed);
+            self.job.progress.done_items.fetch_add(1, Ordering::Relaxed);
+        }
         // Something could take the name between choosing it and the rename, so it tries again.
         let mut placed = Err(io::Error::from(io::ErrorKind::AlreadyExists));
         let mut target = PathBuf::new();
