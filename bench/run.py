@@ -46,6 +46,10 @@ BUDGETS = [
     ("thumbnails on screen, 3,000 photos, cached", 200, "ms"),
     ("paint scrolling 3,000 photos p99, 1280x800", 4, "ms"),
     ("longest UI stall, scrolling 3,000 photos", 16, "ms"),
+    ("paint p99 while compressing 2 GiB, 1280x800", 4, "ms"),
+    ("longest UI stall, compressing 2 GiB", 16, "ms"),
+    ("Gannet PSS growth while compressing", 2, "MiB"),
+    ("folder reads while compressing", 4, "reads"),
 ]
 
 
@@ -440,6 +444,152 @@ def measure_photos(h, results, runs):
     stop(p)
 
 
+def own_pss_mib(pid):
+    """The process's own PSS, without bubblewrap and bsdtar, which `pss_kib` would add in."""
+    for line in open(f"/proc/{pid}/smaps_rollup"):
+        if line.startswith("Pss:"):
+            return int(line.split()[1]) / 1024
+    return 0
+
+
+def bsdtar_peak_mib(pid):
+    """The most memory any bsdtar under `pid` has held so far (VmHWM), in MiB."""
+    peak = 0
+    for p in tree(pid):
+        try:
+            status = open(f"/proc/{p}/status").read()
+        except OSError:
+            continue
+        if "\nName:\tbsdtar\n" in "\n" + status:
+            for line in status.splitlines():
+                if line.startswith("VmHWM:"):
+                    peak = max(peak, int(line.split()[1]) / 1024)
+    return peak
+
+
+def measure_compress(h, results):
+    """Compress to ZIP on a folder of 2 GiB of big files and 20,000 small ones, while the list
+    beside it is scrolled: frame times and the longest stall, before and during, Gannet's own
+    memory, bsdtar's, and how often the folder on screen is read again."""
+    folder = DATA / "fixture-compress"
+    src = folder / "src"
+    marker = folder / ".gannet-bench-fixture"
+    if not marker.exists():
+        assert str(folder).startswith(str(ROOT)), folder
+        shutil.rmtree(folder, ignore_errors=True)
+        print("building the compress fixture (2 GiB + 20,000 files)…", flush=True)
+        src.mkdir(parents=True)
+        for i in range(4):
+            with open(src / f"big-{i}.bin", "wb") as f:
+                for _ in range(512):
+                    f.write(os.urandom(1 << 20))
+        words = b"the quick brown fox jumps over the lazy dog, line %d of a small text file\n"
+        for d in range(100):
+            sub = src / f"dir-{d:03}"
+            sub.mkdir()
+            for i in range(200):
+                (sub / f"note-{i:03}.txt").write_bytes(b"".join(words % n for n in range(200)))
+        for i in range(2000):
+            (folder / f"row-{i:04}.txt").touch()
+        marker.touch()
+    for z in folder.glob("*.zip"):
+        z.unlink()
+    for p in folder.glob(".gannet-partial-*"):
+        p.unlink()
+    total = sum(f.stat().st_size for f in src.rglob("*") if f.is_file())
+    # Warm, as the other measures are: this times Gannet, not the disk.
+    for f in src.rglob("*"):
+        if f.is_file():
+            with open(f, "rb") as fh:
+                while fh.read(1 << 24):
+                    pass
+    state = Path("/tmp/gnbench-client/compress-state.json")
+    log, env = log_env(h, "compress", {"GANNET_STATE": str(state)})
+
+    def s():
+        try:
+            return json.loads(state.read_text())
+        except (OSError, ValueError):
+            return {}
+
+    def wait(cond, what, timeout=30):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            got = s()
+            if got and cond(got):
+                return got
+            time.sleep(0.01)
+        raise AssertionError(f"waited for {what}: {s()}")
+
+    p = subprocess.Popen([str(BENCH), str(folder)], env=env, stderr=subprocess.DEVNULL)
+    h.wait_window(30)
+    wait_log(log, "rows")
+    time.sleep(0.5)
+
+    def scroll_for(seconds, until=None):
+        """Pages down and up through the rows, sampling memory, for `seconds` or until `until`."""
+        pss, bsdtar, end, down = [], 0, time.monotonic() + seconds, True
+        while time.monotonic() < end and not (until and until()):
+            key(env, *(["Next"] * 4 if down else ["Prior"] * 4))
+            down = not down
+            pss.append(own_pss_mib(p.pid))
+            bsdtar = max(bsdtar, bsdtar_peak_mib(p.pid))
+            time.sleep(0.05)
+        return pss, bsdtar
+
+    key(env, "Home")
+    wait(lambda g: g.get("selected") == ["src"], "src selected")
+    start = len(read_log(log))
+    before_pss, _ = scroll_for(4)
+    key(env, "Home")
+    wait(lambda g: g.get("selected") == ["src"] and g.get("scroll") == 0, "src selected again")
+    mid = len(read_log(log))
+    key(env, "Menu")
+    items = wait(lambda g: g.get("menu"), "the menu")["menu_items"]
+    assert "Compress to ZIP" in items, items
+    # The Menu key opens it with the first item already chosen.
+    key(env, *["Down"] * items.index("Compress to ZIP"), "Return")
+    t0 = time.monotonic()
+    wait(lambda g: g.get("jobs"), "the job starts", timeout=10)
+    during_pss, bsdtar = scroll_for(600, until=lambda: not s().get("jobs") and (folder / "src.zip").exists())
+    took = time.monotonic() - t0
+    time.sleep(0.5)
+    lines = read_log(log)
+    stop(p)
+    zip_size = (folder / "src.zip").stat().st_size
+    (folder / "src.zip").unlink()
+
+    def stats(chunk):
+        paints = [int(l.split()[1]) / 1000 for l in chunk if l.startswith("paint")]
+        busy = [int(l.split()[1]) / 1000 for l in chunk if l.startswith("busy")]
+        loads = [l for l in chunk if l.startswith("load ")]
+        return paints, busy, loads
+
+    paints0, busy0, _ = stats(lines[start:mid])
+    paints1, busy1, loads1 = stats(lines[mid:])
+    assert len(paints1) > 30, f"only {len(paints1)} paints while compressing"
+    results["paint p99 while compressing 2 GiB, 1280x800"] = p99(paints1)
+    results["longest UI stall, compressing 2 GiB"] = max(busy1, default=0)
+    results["Gannet PSS growth while compressing"] = max(during_pss) - median(before_pss)
+    results["folder reads while compressing"] = len(loads1)
+    results["_compress"] = dict(
+        seconds=took, mib=total / (1 << 20), mib_per_s=total / (1 << 20) / took, zip_mib=zip_size / (1 << 20),
+        paint_p99_before=p99(paints0), stall_before=max(busy0, default=0), paints=len(paints1),
+        pss_before=median(before_pss), pss_max=max(during_pss), bsdtar_peak=bsdtar,
+    )
+
+
+def print_compress(results):
+    c = results["_compress"]
+    print(
+        f"Compress: {c['mib']:.0f} MiB in {c['seconds']:.1f} s ({c['mib_per_s']:.0f} MiB/s), zip {c['zip_mib']:.0f} MiB. "
+        f"Paint p99 {c['paint_p99_before']:.2f} ms before, {results['paint p99 while compressing 2 GiB, 1280x800']:.2f} ms during ({c['paints']} paints). "
+        f"Longest stall {c['stall_before']:.2f} ms before, {results['longest UI stall, compressing 2 GiB']:.2f} ms during. "
+        f"Gannet PSS {c['pss_before']:.1f} MiB before, {c['pss_max']:.1f} MiB at most during. bsdtar peak RSS {c['bsdtar_peak']:.1f} MiB. "
+        f"Folder reads during: {results['folder reads while compressing']}."
+    )
+
+
 def measure_copy(results):
     src = DATA / "copy-1g.bin"
     if not src.exists() or src.stat().st_size != 1 << 30:
@@ -534,7 +684,20 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--runs", type=int, default=7)
     ap.add_argument("--no-nautilus", action="store_true")
+    ap.add_argument("--only", choices=["compress"], help="run just this measure and print it")
     a = ap.parse_args()
+    if a.only == "compress":
+        results = {}
+        h = Headless("/tmp/gnbench-h")
+        try:
+            measure_compress(h, results)
+        finally:
+            h.stop()
+        for metric, limit, unit in BUDGETS:
+            if metric in results:
+                print(f"{metric:44s} {results[metric]:10.2f} {limit:>8} {unit:6s} {'ok' if results[metric] <= limit else 'OVER BUDGET'}")
+        print_compress(results)
+        return
     fixture()
     results = {}
     h = Headless("/tmp/gnbench-h")
@@ -547,6 +710,7 @@ def main():
         measure_preview_documents(h, results, a.runs)
         measure_preview_pdf(h, results, a.runs)
         measure_photos(h, results, a.runs)
+        measure_compress(h, results)
     finally:
         h.stop()
     h = Headless("/tmp/gnbench-h", "3840x2160")
@@ -567,6 +731,7 @@ def main():
         print(f"{metric:40s} {v:10.2f} {limit:>8} {unit:6s} {'ok' if ok else 'OVER BUDGET'}")
     print(f"\nRSS holding 100k: {results['_rss']:.1f} MiB. Main-loop passes over 0.5 ms during the slow load: {results['_stall_count']}.")
     print(f"Copy: Gannet {results['_copy'][0]:.0f} ms, cp {results['_copy'][1]:.0f} ms.")
+    print_compress(results)
     h = Headless("/tmp/gnbench-h")
     try:
         same = gannet_same_way(h, a.runs)

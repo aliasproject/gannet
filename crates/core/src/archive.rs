@@ -1,6 +1,6 @@
 //! Archives: which files Gannet unpacks itself rather than handing to another app, what the
 //! folder they unpack into is called, and running `bsdtar` (from libarchive, which pacman
-//! itself needs) to unpack one.
+//! itself needs) to unpack one, or to make a zip.
 //!
 //! `bsdtar` runs in the jail Gannet uses for outside programs (see `jail`). It reads the
 //! archive on stdin and writes only to the one folder it unpacks into, which is bound in
@@ -13,12 +13,16 @@
 //! symlinks that point outside, so once it's done every symlink in the folder that will be put in
 //! place is checked, and one that points anywhere but inside it is refused too. Any refusal makes the whole archive fail, and
 //! the caller removes what was unpacked.
+//!
+//! Making a zip, `bsdtar` sees the folder the items are in, read-only, and writes the zip to a
+//! hidden file Gannet opened for it, bound in at `/zip` as the one file it can write.
 
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Seek};
 use std::path::{Component, Path, PathBuf};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
@@ -38,10 +42,13 @@ const ENDINGS: &[&str] = &[
 pub const BSDTAR: &str = "/usr/bin/bsdtar";
 /// Where the program is inside the jail, as it's bound there from wherever it is outside.
 const JAILED_TOOL: &str = "/tool/bsdtar";
-/// Where the folder it unpacks into is inside the jail.
+/// Where the folder it unpacks into, or makes a zip from, is inside the jail.
 const JAILED_OUT: &str = "/out";
-/// The descriptor the folder is on when bubblewrap binds it.
+/// The descriptor that folder is on when bubblewrap binds it.
 const FD_OUT: libc::c_int = 3;
+/// Where the zip it makes is inside the jail, and the descriptor it's on when bubblewrap binds it.
+const JAILED_ZIP: &str = "/zip";
+const FD_ZIP: libc::c_int = 4;
 
 fn ending(name: &[u8]) -> Option<usize> {
     ENDINGS.iter().find(|e| name.len() > e.len() && name[name.len() - e.len()..].eq_ignore_ascii_case(e.as_bytes())).map(|e| e.len())
@@ -76,6 +83,8 @@ pub enum Failed {
     NoSpace,
     /// Damaged, or not a kind `bsdtar` reads.
     Unreadable,
+    /// An item to compress, by its name, couldn't be read.
+    CantRead(String),
     Io(io::Error),
 }
 
@@ -91,8 +100,50 @@ impl Failed {
             Failed::Unsafe => "It holds items that would land outside its folder, so nothing was extracted".into(),
             Failed::NoSpace => "There isn't enough space on the disk, so nothing was extracted".into(),
             Failed::Unreadable => "It's damaged, or not a kind of archive Gannet can read, so nothing was extracted".into(),
+            Failed::CantRead(name) => format!("Gannet couldn't read “{name}”, so nothing was extracted"),
             Failed::Io(e) => crate::listing::describe(e),
         }
+    }
+
+    /// What to tell the user when making a zip failed.
+    pub fn compress_message(&self) -> String {
+        match self {
+            Failed::Cancelled => "Stopped".into(),
+            Failed::NoTool => "Compressing needs bsdtar, from the libarchive package, which isn't installed".into(),
+            Failed::NoJail => "Compressing needs bubblewrap, which isn't installed".into(),
+            Failed::JailFailed => "Gannet couldn't start bsdtar in its jail, so nothing was compressed".into(),
+            Failed::CantRead(name) => format!("Gannet couldn't read “{name}”, so nothing was compressed"),
+            Failed::NoSpace => "There isn't enough space on the disk, so nothing was compressed".into(),
+            Failed::Password | Failed::Unsafe | Failed::Unreadable => "bsdtar couldn't make the ZIP, so nothing was compressed".into(),
+            Failed::Io(e) => crate::listing::describe(e),
+        }
+    }
+
+    /// Sorts out what `bsdtar` said when making a zip failed.
+    fn from_pack_messages(lines: &[String]) -> Failed {
+        let said = |s: &str| lines.iter().any(|l| l.contains(s));
+        if lines.iter().any(|l| l.starts_with("bwrap: ")) {
+            return Failed::JailFailed;
+        }
+        if said("No space left") || said("Disk quota") {
+            return Failed::NoSpace;
+        }
+        // `Can't open `./a': …` for a file, `./d: Couldn't visit directory: …` or
+        // `./x: Cannot stat: …` for the rest. The name keeps the `./` it was given.
+        for l in lines {
+            let Some(l) = l.strip_prefix("bsdtar: ") else { continue };
+            let name = if let Some(rest) = l.strip_prefix("Can't open `") {
+                rest.rsplit_once("': ").map(|(n, _)| n)
+            } else {
+                [": Couldn't visit directory", ": Cannot stat", ": Couldn't open", ": Can't read"].iter().find_map(|m| l.find(m).map(|i| &l[..i]))
+            };
+            if let Some(name) = name {
+                let name = unescape(name.strip_prefix("./").unwrap_or(name));
+                let last = Path::new(OsStr::from_bytes(&name)).file_name().map_or_else(|| String::from_utf8_lossy(&name).into_owned(), |n| n.to_string_lossy().into_owned());
+                return Failed::CantRead(last);
+            }
+        }
+        Failed::Unreadable
     }
 
     /// Sorts out what `bsdtar` said on a failure, in the C.UTF-8 locale.
@@ -126,92 +177,21 @@ pub fn unpack(tool: &OsStr, archive: &File, into: &Path, mut on_entry: impl FnMu
     let input = archive.try_clone().map_err(Failed::Io)?;
     let mut reading = archive.try_clone().map_err(Failed::Io)?;
     reading.rewind().map_err(Failed::Io)?;
-    // An open folder rather than its path, so it can't be swapped for another on the way in.
-    let out = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(into).map_err(Failed::Io)?;
-    let out = crate::jail::high(&out).map_err(Failed::Io)?;
-    let mut command = Command::new("bwrap");
-    for (option, values) in crate::jail::RULES {
-        command.arg(option).args(*values);
-    }
-    command
-        .args(["--bind-fd", &FD_OUT.to_string(), JAILED_OUT, "--ro-bind"])
-        .arg(tool)
-        // UTF-8, or names that aren't ASCII fail to convert; C.UTF-8 keeps its messages in English.
-        .args([JAILED_TOOL, "--setenv", "LC_ALL", "C.UTF-8", "--", JAILED_TOOL])
-        // A password is never asked for: there's nowhere to type it, and this one fails at once.
-        .args(["-x", "-v", "--no-same-owner", "--no-same-permissions", "--passphrase", "gannet", "-f", "-", "-C", JAILED_OUT])
-        .stdin(input)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    // If Gannet is killed, bsdtar goes with it rather than unpacking on into a hidden folder. That
-    // follows the thread that started it, which is this one, waiting below until it ends. The
-    // jail's --die-with-parent passes it on from bubblewrap to bsdtar.
-    // SAFETY: only async-signal-safe calls, on integers and descriptors this process owns. The
-    // closure owns the copy of the folder, so it's open until the command is spawned and dropped.
-    unsafe {
-        command.pre_exec(move || {
-            if libc::dup2(out.as_raw_fd(), FD_OUT) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if libc::close_range((FD_OUT + 1) as libc::c_uint, libc::c_uint::MAX, libc::CLOSE_RANGE_CLOEXEC as libc::c_int) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-            Ok(())
-        });
-    }
-    let mut child = command
-        .spawn()
-        .map_err(|e| if e.kind() == io::ErrorKind::NotFound { Failed::NoJail } else { Failed::Io(e) })?;
-    // Read on its own thread, so a long list of names can never fill the pipe and stall it.
-    let (tx, rx) = mpsc::channel();
-    let stderr = child.stderr.take().expect("stderr is piped");
-    let reader = std::thread::Builder::new()
-        .name("gannet-unpack".into())
-        .spawn(move || {
-            for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
-                if tx.send(String::from_utf8_lossy(&line).into_owned()).is_err() {
-                    break;
-                }
-            }
-        })
-        .map_err(Failed::Io)?;
-    let mut problems = Vec::new();
-    let mut sort = |line: String, problems: &mut Vec<String>| match line.strip_prefix("x ") {
+    let out = open_folder(into, false)?;
+    let args = ["-x", "-v", "--no-same-owner", "--no-same-permissions", "--passphrase", "gannet", "-f", "-", "-C", JAILED_OUT];
+    let jailed = Jailed { tool, folder: (out, false), file: None, args: &args, stdin: Stdio::from(input), feed: None };
+    let problems = jailed.run(
         // An entry that failed is listed with its reason after a colon.
-        Some(name) if !name.contains(": ") => on_entry(name),
-        _ => problems.push(line),
-    };
-    let status = loop {
-        while let Ok(line) = rx.try_recv() {
-            sort(line, &mut problems);
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {}
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                return Err(Failed::Io(e));
+        |line| match line.strip_prefix("x ") {
+            Some(name) if !name.contains(": ") => {
+                on_entry(name);
+                None
             }
-        }
-        let at = reading.stream_position().unwrap_or(0);
-        if !keep_going(at) {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = reader.join();
-            return Err(Failed::Cancelled);
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    let _ = reader.join();
-    while let Ok(line) = rx.try_recv() {
-        sort(line, &mut problems);
-    }
-    if status.success() {
-        return Ok(());
-    }
+            _ => Some(line),
+        },
+        || keep_going(reading.stream_position().unwrap_or(0)),
+    )?;
+    let Some(problems) = problems else { return Ok(()) };
     Err(match Failed::from_messages(&problems) {
         // A zip's old ZipCrypto lock checks a password against one byte, so about one archive
         // in 256 takes the made-up passphrase above, then fails to decompress, which reads as
@@ -220,6 +200,248 @@ pub fn unpack(tool: &OsStr, archive: &File, into: &Path, mut on_entry: impl FnMu
         Failed::Unreadable if zip_is_locked(archive) => Failed::Password,
         failed => failed,
     })
+}
+
+/// Makes a zip of `names`, paths inside the folder `from`, written to `out`, with the program
+/// `tool` (`BSDTAR`, but for tests), in the jail. It streams: bsdtar reads each file a piece at
+/// a time and writes the zip as it goes, so neither it nor Gannet holds a file in memory.
+/// `on_entry` hears each entry's path inside `from` as it starts. `keep_going` is asked about
+/// every 50ms, and stops it by answering false.
+///
+/// The jail sees `from` read-only, `out` bound in as the one file it writes, and nothing else of
+/// the user's. The names go in on stdin,
+/// NUL-separated, each with `./` in front so none can read as an option or as bsdtar's
+/// `@archive`, which the zip's own names don't keep.
+pub fn pack(tool: &OsStr, from: &Path, names: &[PathBuf], out: &File, mut on_entry: impl FnMut(&Path), keep_going: impl FnMut() -> bool) -> Result<(), Failed> {
+    if !Path::new(tool).is_file() {
+        return Err(Failed::NoTool);
+    }
+    let folder = open_folder(from, true)?;
+    let mut feed = Vec::new();
+    for name in names {
+        feed.extend_from_slice(b"./");
+        feed.extend_from_slice(name.as_os_str().as_bytes());
+        feed.push(0);
+    }
+    // The zip is bound in as a file of its own rather than handed over as stdout: written to
+    // stdout, bsdtar pads the end out to a whole 10 KiB block.
+    let zip = crate::jail::high(out).map_err(Failed::Io)?;
+    // `S` leaves link targets as they are; only the names lose their `./`.
+    let args = ["-c", "-v", "--format", "zip", "-f", JAILED_ZIP, "-C", JAILED_OUT, "-s", ",^\\./,,S", "--null", "-T", "-"];
+    let jailed = Jailed { tool, folder: (folder, true), file: Some(zip), args: &args, stdin: Stdio::piped(), feed: Some(feed) };
+    let problems = jailed.run(
+        // bsdtar ends an entry's line only as the next one starts, so an entry heard is done. A
+        // failure partway through one is written straight after its name, on the same line.
+        |line| match line.strip_prefix("a ") {
+            Some(rest) => match rest.find("bsdtar: ") {
+                Some(at) => Some(rest[at..].to_string()),
+                None => {
+                    on_entry(Path::new(OsStr::from_bytes(&unescape(rest))));
+                    None
+                }
+            },
+            None => Some(line),
+        },
+        keep_going,
+    )?;
+    match problems {
+        None => Ok(()),
+        // A full disk reads only as a write error: bsdtar doesn't say why. The half-made zip is
+        // still there, so the disk it's on is as full as it got.
+        Some(problems) => Err(match Failed::from_pack_messages(&problems) {
+            Failed::Unreadable if problems.iter().any(|l| l.contains("Write error")) && nearly_full(out) => Failed::NoSpace,
+            failed => failed,
+        }),
+    }
+}
+
+/// Whether the disk `file` is on has less than a MiB left for the user.
+fn nearly_full(file: &File) -> bool {
+    rustix::fs::fstatvfs(file).is_ok_and(|s| s.f_bavail.saturating_mul(s.f_frsize) < 1 << 20)
+}
+
+/// A name as bsdtar printed it, with its escapes for unprintable bytes undone: `\n`-style
+/// letters, `\\`, and three octal digits for anything else.
+fn unescape(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'\\' || i + 1 == b.len() {
+            out.push(b[i]);
+            i += 1;
+            continue;
+        }
+        let letter = match b[i + 1] {
+            b'a' => Some(7),
+            b'b' => Some(8),
+            b'f' => Some(12),
+            b'n' => Some(b'\n'),
+            b'r' => Some(b'\r'),
+            b't' => Some(b'\t'),
+            b'v' => Some(11),
+            b'\\' => Some(b'\\'),
+            _ => None,
+        };
+        if let Some(c) = letter {
+            out.push(c);
+            i += 2;
+        } else if i + 3 < b.len() && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c)) {
+            out.push(((b[i + 1] - b'0') << 6) | ((b[i + 2] - b'0') << 3) | (b[i + 3] - b'0'));
+            i += 4;
+        } else {
+            out.push(b'\\');
+            i += 1;
+        }
+    }
+    out
+}
+
+/// An open folder rather than its path, so it can't be swapped for another on the way in. The
+/// folder extract makes is never a link, so a link there is refused. The folder a zip is made
+/// from is the one on screen, which can be reached through a link, as `~/Documents` -> `/data/docs`.
+fn open_folder(path: &Path, follow: bool) -> Result<OwnedFd, Failed> {
+    let flags = if follow { libc::O_DIRECTORY } else { libc::O_DIRECTORY | libc::O_NOFOLLOW };
+    let folder = std::fs::OpenOptions::new().read(true).custom_flags(flags).open(path).map_err(Failed::Io)?;
+    crate::jail::high(&folder).map_err(Failed::Io)
+}
+
+/// One run of bsdtar in the jail, with one folder of the user's bound in at `JAILED_OUT`, and
+/// maybe one file at `JAILED_ZIP`.
+struct Jailed<'a> {
+    tool: &'a OsStr,
+    /// The folder, open, and whether the jail may only read it.
+    folder: (OwnedFd, bool),
+    /// A file, open, that the jail may write.
+    file: Option<OwnedFd>,
+    args: &'a [&'a str],
+    stdin: Stdio,
+    /// What to write to its stdin, which must then be piped, from a thread of its own.
+    feed: Option<Vec<u8>>,
+}
+
+impl Jailed<'_> {
+    /// Runs it to the end. Each line it says on stderr goes to `line`, which hands back the ones
+    /// that are problems. `keep_going` is asked about every 50ms, and stops it by answering false.
+    /// Gives back None if it succeeded, or the problems it reported if not.
+    fn run(self, mut line: impl FnMut(String) -> Option<String>, mut keep_going: impl FnMut() -> bool) -> Result<Option<Vec<String>>, Failed> {
+        let (folder, read_only) = self.folder;
+        let file = self.file;
+        let mut command = Command::new("bwrap");
+        for (option, values) in crate::jail::RULES {
+            command.arg(option).args(*values);
+        }
+        command.args([if read_only { "--ro-bind-fd" } else { "--bind-fd" }, &FD_OUT.to_string(), JAILED_OUT]);
+        if file.is_some() {
+            command.args(["--bind-fd", &FD_ZIP.to_string(), JAILED_ZIP]);
+        }
+        let first_free = if file.is_some() { FD_ZIP + 1 } else { FD_OUT + 1 };
+        command
+            .arg("--ro-bind")
+            .arg(self.tool)
+            // UTF-8, or names that aren't ASCII fail to convert; C.UTF-8 keeps its messages in English.
+            .args([JAILED_TOOL, "--setenv", "LC_ALL", "C.UTF-8", "--", JAILED_TOOL])
+            .args(self.args)
+            .stdin(self.stdin)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        // If Gannet is killed, bsdtar goes with it rather than writing on into a hidden file or
+        // folder. That follows the thread that started it, which is this one, waiting below until
+        // it ends. The jail's --die-with-parent passes it on from bubblewrap to bsdtar.
+        // SAFETY: only async-signal-safe calls, on integers and descriptors this process owns. The
+        // closure owns the copies of the folder and file, so they're open until the command is
+        // spawned and dropped. Both copies are at 64 or above, so neither dup2 closes the other.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::dup2(folder.as_raw_fd(), FD_OUT) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if let Some(f) = &file
+                    && libc::dup2(f.as_raw_fd(), FD_ZIP) < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::close_range(first_free as libc::c_uint, libc::c_uint::MAX, libc::CLOSE_RANGE_CLOEXEC as libc::c_int) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                Ok(())
+            });
+        }
+        let mut child = command
+            .spawn()
+            .map_err(|e| if e.kind() == io::ErrorKind::NotFound { Failed::NoJail } else { Failed::Io(e) })?;
+        // Written from its own thread, so a long list can't fill the pipe while this one waits.
+        // A write that fails because bsdtar has gone is fine: its exit says why.
+        let stop = |child: &mut std::process::Child| {
+            let _ = child.kill();
+            let _ = child.wait();
+        };
+        // A thread that can't start ends the run: without the names, bsdtar would make an empty
+        // zip and succeed.
+        let writer = match (self.feed, child.stdin.take()) {
+            (Some(feed), Some(mut stdin)) => match std::thread::Builder::new().name("gannet-pack-names".into()).spawn(move || {
+                use std::io::Write;
+                let _ = stdin.write_all(&feed);
+            }) {
+                Ok(w) => Some(w),
+                Err(e) => {
+                    stop(&mut child);
+                    return Err(Failed::Io(e));
+                }
+            },
+            _ => None,
+        };
+        // Read on its own thread, so a long list of names can never fill the pipe and stall it.
+        let (tx, rx) = mpsc::channel();
+        let stderr = child.stderr.take().expect("stderr is piped");
+        let reader = match std::thread::Builder::new().name("gannet-bsdtar".into()).spawn(move || {
+            for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
+                if tx.send(String::from_utf8_lossy(&line).into_owned()).is_err() {
+                    break;
+                }
+            }
+        }) {
+            Ok(r) => r,
+            Err(e) => {
+                stop(&mut child);
+                if let Some(w) = writer {
+                    let _ = w.join();
+                }
+                return Err(Failed::Io(e));
+            }
+        };
+        let mut problems = Vec::new();
+        let status = loop {
+            while let Ok(l) = rx.try_recv() {
+                problems.extend(line(l));
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => {}
+                Err(e) => {
+                    stop(&mut child);
+                    break Err(Failed::Io(e));
+                }
+            }
+            if !keep_going() {
+                stop(&mut child);
+                break Err(Failed::Cancelled);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        // The reader sees the end only once every process holding the pipe is gone, bsdtar too,
+        // so after this nothing in the jail is still writing.
+        let _ = reader.join();
+        if let Some(w) = writer {
+            let _ = w.join();
+        }
+        let status = status?;
+        while let Ok(l) = rx.try_recv() {
+            problems.extend(line(l));
+        }
+        Ok((!status.success()).then_some(problems))
+    }
 }
 
 /// Whether `archive` is a zip that says any of its entries is encrypted: bit 0 of an entry's
@@ -510,6 +732,82 @@ mod tests {
         let got = unpack(tool.as_os_str(), &File::open(&archive).unwrap(), &out, |_| {}, |_| true);
         assert!(got.is_ok(), "the stand-in could reach more than it should: {got:?}");
         assert_eq!(std::fs::read_to_string(out.join("made")).unwrap(), "made\n");
+    }
+
+    #[test]
+    fn making_a_zip_bsdtar_reads_only_the_folder_and_writes_only_the_zip() {
+        assert!(std::env::var_os("GANNET_TEST_SANDBOX").is_some(), "run tests with scripts/test.sh");
+        let s = crate::testutil::Scratch::new();
+        let from = s.dir("from");
+        s.file("from/a.txt", b"one");
+        s.file("elsewhere.txt", b"not this");
+        let zip = s.path().join(".partial");
+        let home = std::env::var("HOME").unwrap();
+        // A stand-in that writes the zip only if it gets the names on stdin, can read the folder
+        // but not change it, and can't reach anything else of the user's.
+        let script = format!(
+            "#!/bin/sh\nwhile [ \"$1\" != -f ]; do shift; done\nzip=$2; shift 2\n\
+             [ \"$(tr '\\0' '|')\" = './a.txt|' ] || {{ echo 'no names on stdin' >&2; exit 1; }}\n\
+             [ \"$LC_ALL\" = C.UTF-8 ] || {{ echo \"LC_ALL is $LC_ALL\" >&2; exit 1; }}\n\
+             [ \"$(cat \"$2/a.txt\")\" = one ] || {{ echo 'cannot read the folder' >&2; exit 1; }}\n\
+             touch \"$2/new\" 2>/dev/null && {{ echo 'writes the folder' >&2; exit 1; }}\n\
+             for p in '{home}' '{}' '{}' /etc/passwd /proc/self; do [ -e \"$p\" ] && {{ echo \"sees $p\" >&2; exit 1; }}; done\n\
+             echo 'a a.txt' >&2\necho zipped > \"$zip\"\n",
+            zip.display(),
+            s.path().join("elsewhere.txt").display(),
+        );
+        let tool = s.file("bin/bsdtar", script.as_bytes());
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = File::create(&zip).unwrap();
+        let mut entries = Vec::new();
+        let got = pack(tool.as_os_str(), &from, &[PathBuf::from("a.txt")], &out, |n| entries.push(n.to_path_buf()), || true);
+        assert!(got.is_ok(), "the stand-in could reach more than it should: {got:?}");
+        assert_eq!(std::fs::read_to_string(&zip).unwrap(), "zipped\n");
+        assert_eq!(entries, [PathBuf::from("a.txt")]);
+        assert_eq!(names_in(&from), ["a.txt"]);
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn a_failure_partway_through_an_entry_is_heard_and_the_entry_isnt_counted() {
+        let s = crate::testutil::Scratch::new();
+        let from = s.dir("from");
+        // As bsdtar writes it: an entry's line ends only when the next starts, so an error
+        // partway through one follows its name on the same line.
+        let tool = s.file("bin/bsdtar", b"#!/bin/sh\ncat >/dev/null\nprintf 'a small\\na bigbsdtar: Can'\\''t open `./big'\\'': Permission denied\\n' >&2\nexit 1\n");
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = File::create(s.path().join(".partial")).unwrap();
+        let mut entries = Vec::new();
+        let got = pack(tool.as_os_str(), &from, &[PathBuf::from("small"), PathBuf::from("big")], &out, |n| entries.push(n.to_path_buf()), || true);
+        assert_eq!(entries, [PathBuf::from("small")]);
+        assert!(matches!(&got, Err(Failed::CantRead(n)) if n == "big"), "{got:?}");
+    }
+
+    #[test]
+    fn names_bsdtar_escaped_are_read_back() {
+        assert_eq!(unescape("plain"), b"plain");
+        assert_eq!(unescape("new\\nline\\ttab"), b"new\nline\ttab");
+        assert_eq!(unescape("back\\\\slash"), b"back\\slash");
+        assert_eq!(unescape("bell\\007x"), b"bell\x07x");
+        assert_eq!(unescape("trailing\\"), b"trailing\\");
+        assert_eq!(unescape("\\q"), b"\\q");
+    }
+
+    #[test]
+    fn what_bsdtar_says_making_a_zip_is_sorted_into_reasons() {
+        let one = |s: &str| Failed::from_pack_messages(&[s.to_string()]).compress_message();
+        assert_eq!(one("bsdtar: Can't open `./sub/locked.txt': Permission denied"), "Gannet couldn't read “locked.txt”, so nothing was compressed");
+        assert_eq!(one("bsdtar: ./shut: Couldn't visit directory: Permission denied"), "Gannet couldn't read “shut”, so nothing was compressed");
+        assert_eq!(one("bsdtar: ./gone: Cannot stat: No such file or directory"), "Gannet couldn't read “gone”, so nothing was compressed");
+        assert_eq!(one("bsdtar: Can't open `./a: b\\nc': Permission denied"), "Gannet couldn't read “a: b\nc”, so nothing was compressed");
+        assert_eq!(one("bsdtar: Write error: No space left on device"), "There isn't enough space on the disk, so nothing was compressed");
+        assert_eq!(one("bwrap: Creating new namespace failed: Operation not permitted"), "Gannet couldn't start bsdtar in its jail, so nothing was compressed");
+        assert_eq!(one("bsdtar: Something else"), "bsdtar couldn't make the ZIP, so nothing was compressed");
     }
 
     #[test]
