@@ -610,6 +610,9 @@ pub struct App {
     pub edit: Edit,
     pub menu: Option<Menu>,
     pub notices: Vec<String>,
+    /// Notices that only tell, rather than say something went wrong, by their text: drawn
+    /// without the red, and read out politely. The last few, so it stays small.
+    pub info_notices: Vec<String>,
     /// How many notices have been posted, so a screen reader can tell which are new.
     pub notices_posted: u64,
     /// The last few jobs to end, each with whether it did all it was asked: not stopped, and
@@ -779,6 +782,7 @@ impl App {
             edit: Edit::None,
             menu: None,
             notices: Vec::new(),
+            info_notices: Vec::new(),
             notices_posted: 0,
             jobs_ended: Vec::new(),
             engine,
@@ -1417,6 +1421,15 @@ impl App {
                 }
             }
         }
+    }
+
+    /// A notice that only tells the user something, such as where a zip went.
+    pub fn note(&mut self, text: String) {
+        if self.info_notices.len() >= 8 {
+            self.info_notices.remove(0);
+        }
+        self.info_notices.push(text.clone());
+        self.notice(text);
     }
 
     pub fn notice(&mut self, text: String) {
@@ -2544,7 +2557,8 @@ impl App {
                 if o.cancelled
                     && let Some(v) = &view
                 {
-                    self.notice(format!("Stopped: {}", v.job.label));
+                    // The user asked for it, so it only tells.
+                    self.note(format!("Stopped: {}", v.job.label));
                 }
                 if let (Some(v), [made]) = (&view, o.created.as_slice())
                     && v.say_made
@@ -2552,7 +2566,7 @@ impl App {
                 {
                     let file = made.file_name().unwrap_or_default().to_string_lossy();
                     let folder = made.parent().map_or_else(String::new, |d| d.file_name().map_or_else(|| d.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned()));
-                    self.notice(format!("Made “{file}” in {folder}"));
+                    self.note(format!("Made “{file}” in {folder}"));
                 }
                 let kind = view.as_ref().map(|v| v.kind);
                 let changed_since = view.as_ref().is_some_and(|v| v.change_epoch != self.change_epoch);
@@ -9547,6 +9561,7 @@ mod tests {
         r.app.action(Action::Compress);
         r.pump_until("the zip from Recent", |a| a.jobs.is_empty());
         assert_eq!(r.app.notices, ["Made “other.zip” in work"], "Recent isn't where it shows, so it says where it went");
+        assert_eq!(r.app.info_notices, ["Made “other.zip” in work"], "it only tells, so it isn't drawn as an error");
         assert!(r.work().join("other.zip").exists(), "beside the file, where it really is");
 
         trash_names(&mut r, &["old.txt"]);
@@ -10668,7 +10683,7 @@ mod tests {
         // Skip.
         r.app.press_dialog_button(1);
         r.pump_until("stopped", |a| a.jobs.is_empty());
-        assert_eq!(a11y_snapshot(&mut r.app).news_since(&s), [("Stopped: Copying “a.txt” to dest".to_string(), true)]);
+        assert_eq!(a11y_snapshot(&mut r.app).news_since(&s), [("Stopped: Copying “a.txt” to dest".to_string(), false)], "asked for, so read out politely");
     }
 
     #[test]

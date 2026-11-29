@@ -591,6 +591,21 @@ def compress_to_zip_makes_a_zip_in_the_jail_and_selects_it(h):
     a.key("z", mods=("ctrl",))
     a.wait(lambda s: zip_name not in s["names"], "undone")
     a.close()
+    # From Recent, which isn't a folder the zip shows in, a notice says where it went, drawn as
+    # news rather than as something gone wrong.
+    data = Path(App(h, fs, launch=False).env["XDG_DATA_HOME"])
+    data.mkdir(parents=True, exist_ok=True)
+    t = "2026-01-01T00:00:00Z"
+    (data / "recently-used.xbel").write_text(f'<?xml version="1.0"?><xbel version="1.0"><bookmark href="file://{fs}/notes.txt" added="{t}" modified="{t}" visited="{t}"/></xbel>')
+    a = App(h, data / "recently-used.xbel")
+    a.wait(lambda s: s["names"] == ["notes.txt"], "Recent")
+    a.click(ROW_X, row_y(0), 0x111)
+    a.wait(lambda s: s["menu"], "the menu")
+    menu_choose(a, "Compress to ZIP")
+    a.wait(lambda s: s["notices"] == [f"Made “notes.zip” in {fs.name}"] and not s["jobs"], "where it went")
+    assert (fs / "notes.zip").exists()
+    a.shot("compress-from-recent")
+    a.close()
 
 
 @check
