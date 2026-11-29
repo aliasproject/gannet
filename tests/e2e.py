@@ -1653,6 +1653,9 @@ def a_screen_reader_hears_pins_scrolled_places_and_search_results(h):
         t = sr.until("tree", lambda t: "Pin25" in t["places"], "the pins")
         assert all(n in t["places"] for n in pins), t["places"]
         assert "Pin00" in t["places_showing"] and "Pin25" not in t["places_showing"], t["places_showing"]
+        # They're counted all the same: a screen reader would count only those showing.
+        n = str(len(t["places"]))
+        assert t["places_size"] == n and t["places_set"] == [[str(i + 1), n] for i in range(len(t["places"]))], (t["places_size"], t["places_set"])
         sr.ask("events")
         assert sr.ask(f"focus_place {t['places'].index('Pin25')}") is True
         a.wait(lambda s: s["side_scroll"] > 0, "scrolled to the last pin")
@@ -2332,7 +2335,8 @@ def a_screen_reader_can_use_menus_and_dialogs(h):
         a.wait(lambda s: s["dialog"] == "" and s["jobs"] == 0 and s["names"] == ["b.md", "c.md"], "renamed")
 
         # The drive-unlock prompt: the passphrase, which is never read out, has the keyboard,
-        # and a wrong one is announced.
+        # and a wrong one is announced. It can be typed over AT-SPI, as dictation or a password
+        # filler would, but never cut out or pasted in that way.
         s = a.wait(lambda s: place_flags(s, "8.0 GB Volume") == {"locked", "eject"}, "the locked drive")
         click_place(a, s, "8.0 GB Volume")
         a.wait(lambda s: s["dialog"] == "unlock", "asked for the passphrase")
@@ -2342,18 +2346,31 @@ def a_screen_reader_can_use_menus_and_dialogs(h):
         assert dialog["description"] == "It's encrypted. Type its passphrase to open it.", dialog
         phrase = find(dialog, "password text")
         assert phrase["name"] == "Passphrase" and {"focused", "editable"} <= set(phrase["states"]), phrase
-        assert sr.ask("set_text Passphrase hunter2") is False, "a passphrase is only typed"
         sr.ask("events")
-        a.type("nope")
+        # Each waits for the last to show, as offsets are counted in the text as last shown.
+        def dots(text, caret, what):
+            sr.until("fields", lambda f: any(x["name"] == "Passphrase" and x["text"] == text and x["caret"] == caret for x in f), what)
+        assert sr.ask("set_text Passphrase nape") is True, "typed over AT-SPI"
+        dots("••••", 4, "set")
+        assert sr.ask("insert Passphrase 4 x") is True
+        dots("•••••", 5, "inserted")
+        assert sr.ask("delete Passphrase 1 2") is True
+        dots("••••", 1, "deleted")
+        assert sr.ask("caret Passphrase 4") is True
+        dots("••••", 4, "the caret moved")
+        assert sr.ask("caret Passphrase 1") is True
+        dots("••••", 1, "the caret back")
+        assert sr.ask("cut Passphrase 0 4") is False and sr.ask("paste Passphrase 0") is False, "never cut out or pasted in"
+        a.type("o")
         a.key("Return")
         a.wait(lambda s: s["dialog"] == "unlock-again", "told it's wrong", timeout=10)
         heard = sr.until("events", lambda e: "That passphrase isn't right. Try again." in announced(e), "the wrong passphrase announced")
-        assert not any("nope" in t for t in announced(heard)), heard
+        assert not any(w in t for t in announced(heard) for w in ("nope", "nape", "npex", "nopex")), heard
         # Announced only: as a description change too, it was read twice, and a screen reader
         # reading the changes in turn could end on an "Unlocking…" that was over.
         assert not any(x["type"] == "object:property-change:accessible-description" and x["source"] == ask for x in heard), heard
         a.shot("a11y-unlock-wrong")
-        a.type("hunter2")
+        assert sr.ask("set_text Passphrase hunter2") is True
         assert sr.ask(f'do ["{w}", "{ask}", "Unlock"]') is True
         a.wait(lambda s: s["dialog"] == "" and s["dir"] == str(media / "SECRETS"), "unlocked and opened", timeout=10)
         a.close()

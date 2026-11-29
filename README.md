@@ -553,7 +553,9 @@ folder, its size and when it changed, and in Recent, the Trash and search result
 is. The sidebar with its headings, the path bar, the column headings (which sort), the path,
 filter, search and rename fields, menus, questions such as "Delete for good?", the rename
 dialog, notices and the progress of copies are read too, and changes are announced as they
-happen. The drive-unlock prompt reads its passphrase as dots and never gives it out. The
+happen. The drive-unlock prompt reads its passphrase as dots and never gives it out. It can be typed
+into over AT-SPI, as dictation or a password filler would, but never copied, cut or pasted
+that way. The
 preview, the Open and Save dialogs and Open With are windows of their own and read the same
 way.
 
