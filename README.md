@@ -527,8 +527,8 @@ microphone.
 
 **Extracting** runs `bsdtar` in the same bubblewrap jail, without the seccomp filter or any
 limits on memory, CPU time or output. It reads the archive on stdin and can write only to
-the hidden folder it unpacks into, which is handed in already open, and to a temporary folder
-of its own. Gannet still checks every link it made afterwards, as a second guard.
+the hidden folder it unpacks into, which is handed in already open, and to scratch space that
+exists only inside the jail. Gannet still checks every link it made afterwards, as a second guard.
 
 ## Theme
 

@@ -4,8 +4,8 @@
 //!
 //! `bsdtar` runs in the jail Gannet uses for outside programs (see `jail`). It reads the
 //! archive on stdin and writes only to the one folder it unpacks into, which is bound in
-//! already open, and to a temporary folder of its own. It sees no other file of the user's,
-//! and no network.
+//! already open, and to scratch space that exists only inside the jail. It sees no other file
+//! of the user's, and no network.
 //!
 //! `bsdtar` refuses, by default, any entry whose path has a `..` in it, and any entry that
 //! would be written through a symlink, so nothing lands outside the folder it's given. It takes
