@@ -461,11 +461,21 @@ impl Ctx {
                 | (TEXT, "SetCaretOffset" | "AddSelection" | "SetSelection" | "RemoveSelection")
                 | (EDITABLE_TEXT, "SetTextContents" | "InsertText" | "CutText" | "DeleteText" | "PasteText")
         );
-        // A passphrase is typed with the keyboard only: its text here is dots, which mustn't
-        // become the passphrase.
-        let passphrase = matches!(&target, Target::Fixed(n) if n.role == Role::PasswordText);
-        if (behind || passphrase) && request {
+        if behind && request {
             return self.reply(&h, &(false,));
+        }
+        // A passphrase can be typed into, and its caret moved, but it's never copied or cut out:
+        // its text here is only dots, and the passphrase stays in the app. Pasting is refused too.
+        // While it's being tried it's unavailable, and takes no edits.
+        if let Target::Fixed(n) = &target
+            && n.role == Role::PasswordText
+        {
+            match (iface, member.as_str()) {
+                (EDITABLE_TEXT, "CopyText") => return self.reply(&h, &()),
+                (EDITABLE_TEXT, "CutText" | "PasteText") => return self.reply(&h, &(false,)),
+                _ if request && !n.enabled => return self.reply(&h, &(false,)),
+                _ => {}
+            }
         }
         match (iface, member.as_str()) {
             (PROPS, "Get") => {
@@ -873,6 +883,9 @@ impl Ctx {
                 // buttons aren't shown as unavailable meanwhile, but a press is refused.
                 let guarded = n.parent == a11y::DIALOG && snap.modal.and_then(|m| m.asked).is_some_and(|t| t.elapsed() < crate::app::DIALOG_GUARD);
                 let ok = (i == 0 || (i == 1 && n.more.is_some())) && n.enabled && !guarded;
+                // Answered before the press is handed over: a press can end the window (Open
+                // With's Open, a chooser's Open or Save), and the answer must go out before that.
+                self.reply(h, &(ok,));
                 if ok {
                     let act = if i == 1 {
                         // Named for the place, so it can't open the menu of another in its place.
@@ -894,7 +907,6 @@ impl Ctx {
                     };
                     self.hub.send(Msg::A11y(act));
                 }
-                self.reply(h, &(ok,))
             }
             _ => self.error(h, UNKNOWN_METHOD, m),
         }
@@ -918,18 +930,27 @@ impl Ctx {
 
     /// A column heading's sort order, as Orca reads it, the folder shown as the current part of
     /// the path, and the sidebar's headings' level.
-    fn attributes(&self, target: &Target<'_>, snap: &Snapshot) -> HashMap<&'static str, &'static str> {
-        let mut a = HashMap::from([("toolkit", "Gannet")]);
+    fn attributes(&self, target: &Target<'_>, snap: &Snapshot) -> HashMap<&'static str, String> {
+        let mut a = HashMap::from([("toolkit", "Gannet".to_string())]);
         match target {
             Target::Fixed(n) if n.role == Role::ColumnHeader => {
                 let (column, descending) = snap.rows.sort;
-                a.insert("sort", if column.heading() != n.id { "none" } else if descending { "descending" } else { "ascending" });
+                a.insert("sort", (if column.heading() != n.id { "none" } else if descending { "descending" } else { "ascending" }).into());
             }
             Target::Fixed(n) if n.role == Role::Link && n.selected => {
-                a.insert("current", "location");
+                a.insert("current", "location".into());
             }
             Target::Fixed(n) if n.role == Role::Heading => {
-                a.insert("level", "2");
+                a.insert("level", "2".into());
+            }
+            // How many places there are, and where each is among them, counting those scrolled
+            // out of the sidebar: a screen reader would otherwise count only those showing.
+            Target::Fixed(n) if n.id == a11y::SIDEBAR || Self::is_place(n) => {
+                let places: Vec<u64> = snap.get(a11y::SIDEBAR).map(|s| s.children.iter().copied().filter(|&c| snap.get(c).is_some_and(Self::is_place)).collect()).unwrap_or_default();
+                a.insert("setsize", places.len().to_string());
+                if let Some(i) = places.iter().position(|&c| c == n.id) {
+                    a.insert("posinset", (i + 1).to_string());
+                }
             }
             _ => {}
         }

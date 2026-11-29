@@ -20,6 +20,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import e2e  # noqa: E402
+from isolate import isolate  # noqa: E402
 from e2e import (ROOT, ROW_X, SCRATCH, App, Headless, ScreenReader, StandIn, bookmarks_file, click_place, fresh_fs, go_to,  # noqa: E402
                  holding, place_flags, png_bytes, row_y, sandboxed, stand_in_apps, tree)
 
@@ -130,6 +131,8 @@ class Tour:
 
 
 def main():
+    # Off the desktop's session and accessibility buses, or not at all.
+    isolate()
     out = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / ".bench/orca-tour.txt"
     assert e2e.BIN.exists(), "run: CARGO_TARGET_DIR=target/bench cargo build --release -p gannet --features bench"
     assert e2e.STANDIN.exists(), "run: CARGO_TARGET_DIR=target/bench cargo build --release -p gannet-core --example udisks-standin"
@@ -313,6 +316,19 @@ def main_window(h, sr, tour, disks):
         step("Down", lambda: a.key("Down"))
     step("Alt+9", lambda: (a.key("9", mods=("alt",)), time.sleep(0.4)))
     step("Alt+Home", lambda: (a.key("Home", mods=("alt",)), time.sleep(0.4)))
+
+    tour.section("A pin's and a drive's menus")
+    pin, drive = places.index("Pin00"), places.index("8.0 GB Volume")
+    step("F6 (into the sidebar)", lambda: (a.key("F6"), a.wait(lambda s: s["side_focus"] == 0, "in the sidebar")))
+    step("Down to Pin00", lambda: (a.key(*["Down"] * pin), a.wait(lambda s: s["side_focus"] == pin, "on the pin")))
+    step("Menu key", lambda: (a.key("Menu"), a.wait(lambda s: s["menu"], "the pin's menu")))
+    step("Down", lambda: a.key("Down"))
+    step("Escape", lambda: (a.key("Escape"), a.wait(lambda s: not s["menu"], "closed")))
+    step("Down to the drive", lambda: (a.key(*["Down"] * (drive - pin)), a.wait(lambda s: s["side_focus"] == drive, "on the drive")))
+    step("Shift+F10", lambda: (a.key("F10", mods=("shift",)), a.wait(lambda s: s["menu"], "the drive's menu")))
+    step("Down", lambda: a.key("Down"))
+    step("Escape", lambda: (a.key("Escape"), a.wait(lambda s: not s["menu"], "closed")))
+    step("Escape (back to the list)", lambda: (a.key("Escape"), a.wait(lambda s: s["side_focus"] == -1, "back to the list")))
 
     tour.section("A failure's notice")
     step("Ctrl+L, ro (can't be written to), Return", lambda: go(fs / "ro"))
