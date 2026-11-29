@@ -873,6 +873,9 @@ impl Ctx {
                 // buttons aren't shown as unavailable meanwhile, but a press is refused.
                 let guarded = n.parent == a11y::DIALOG && snap.modal.and_then(|m| m.asked).is_some_and(|t| t.elapsed() < crate::app::DIALOG_GUARD);
                 let ok = (i == 0 || (i == 1 && n.more.is_some())) && n.enabled && !guarded;
+                // Answered before the press is handed over: a press can end the window (Open
+                // With's Open, a chooser's Open or Save), and the answer must go out before that.
+                self.reply(h, &(ok,));
                 if ok {
                     let act = if i == 1 {
                         // Named for the place, so it can't open the menu of another in its place.
@@ -894,7 +897,6 @@ impl Ctx {
                     };
                     self.hub.send(Msg::A11y(act));
                 }
-                self.reply(h, &(ok,))
             }
             _ => self.error(h, UNKNOWN_METHOD, m),
         }
