@@ -289,7 +289,7 @@ would land outside its folder or links that point outside it leaves nothing behi
 opening an archive picks it, as any other file. To open one in another app, use Open with….
 
 **Compress to ZIP**, next to Extract in the right-click menu, makes a zip of what's selected
-and selects it. One item's zip goes beside it and is named after it, without the ending if it's
+and, in a folder, selects it. One item's zip goes beside it and is named after it, without the ending if it's
 a file: `report.pdf` makes `report.zip`. Several items make one zip named after the folder
 they're in, such as `Downloads.zip`. In search results and Recent, the zip goes in the deepest
 folder that holds everything chosen, with each item's path from there. A name that's taken gets a number,
