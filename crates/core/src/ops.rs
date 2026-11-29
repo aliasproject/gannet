@@ -695,14 +695,7 @@ impl Run {
     /// half-made zip never shows under the real name, and a failure leaves nothing. The folder
     /// on screen sees the hidden file appear, close and move: a few changes whatever the size.
     fn compress(&mut self, items: Vec<PathBuf>) {
-        // The jail sees only the one folder the items meet in, so a link on the way to one, as
-        // Recent's `~/Documents/a.txt` with `~/Documents` -> `/data/docs`, is followed here. An
-        // item that is a link itself stays one, and goes in the zip as a link.
-        let items: Vec<PathBuf> = items.into_iter().map(|p| match (p.parent().and_then(|d| d.canonicalize().ok()), p.file_name()) {
-            (Some(dir), Some(name)) => dir.join(name),
-            _ => p,
-        }).collect();
-        let Some(place) = zip_place(&items) else { return };
+        let Some(place) = zip_place(&items).map(|p| through_links(p, &items)) else { return };
         self.touched.push(place.folder.clone());
         let full: Vec<PathBuf> = place.names.iter().map(|n| place.folder.join(n)).collect();
         self.scan(&full);
@@ -1954,6 +1947,37 @@ pub fn zip_place(items: &[PathBuf]) -> Option<ZipPlace> {
         _ => folder.file_name().map_or_else(|| b"Archive".to_vec(), |n| n.as_bytes().to_vec()),
     };
     Some(ZipPlace { folder, stem, names })
+}
+
+/// The jail sees only the one folder the items meet in, as it really is, so a link on the way
+/// from there to an item is followed here, and each name becomes the item's real path inside
+/// it. The folder stays as it was reached, so the zip goes where the user is looking. When a
+/// link leads out of it, as Recent's `~/Documents/a.txt` with `~/Documents` -> `/data/docs`
+/// beside `~/b.txt`, the zip goes where the items really meet instead. An item that is a link
+/// itself stays one, and goes in the zip as a link.
+fn through_links(place: ZipPlace, items: &[PathBuf]) -> ZipPlace {
+    let inside = || -> Option<Vec<PathBuf>> {
+        let real = place.folder.canonicalize().ok()?;
+        place
+            .names
+            .iter()
+            .map(|n| match n.parent().filter(|d| !d.as_os_str().is_empty()) {
+                None => Some(n.clone()),
+                Some(d) => Some(place.folder.join(d).canonicalize().ok()?.strip_prefix(&real).ok()?.join(n.file_name()?)),
+            })
+            .collect()
+    };
+    if let Some(names) = inside() {
+        return ZipPlace { names, ..place };
+    }
+    let real: Vec<PathBuf> = items
+        .iter()
+        .map(|p| match (p.parent().and_then(|d| d.canonicalize().ok()), p.file_name()) {
+            (Some(dir), Some(name)) => dir.join(name),
+            _ => p.clone(),
+        })
+        .collect();
+    zip_place(&real).unwrap_or(place)
 }
 
 /// `stem` and `ending` in `dir`, or `stem (2)`, `stem (3)` and so on before the ending if
@@ -3616,6 +3640,21 @@ mod tests {
     }
 
     #[test]
+    fn a_link_inside_the_folder_is_followed_and_the_zip_stays_where_it_was_asked() {
+        let s = Scratch::new();
+        let (e, rx) = engine(&s);
+        s.file("proj/docs/a.txt", b"a");
+        let b = s.file("proj/b.txt", b"b");
+        // An absolute link, which the jail couldn't follow, as it sees the folder at another path.
+        symlink(s.path().join("proj/docs"), s.path().join("proj/Documents")).unwrap();
+        e.start(Request::Compress { items: vec![s.path().join("proj/Documents/a.txt"), b] });
+        let done = finish(&rx, vec![]);
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        assert_eq!(done.outcome.created, vec![s.path().join("proj/proj.zip")]);
+        assert_eq!(zip_names(&s.path().join("proj/proj.zip")), ["b.txt", "docs/a.txt"]);
+    }
+
+    #[test]
     fn compress_works_through_a_folder_reached_by_a_link_and_pads_nothing() {
         let s = Scratch::new();
         let (e, rx) = engine(&s);
@@ -3625,6 +3664,8 @@ mod tests {
         let done = finish(&rx, vec![]);
         assert!(done.errors.is_empty(), "{:?}", done.errors);
         let zip = s.path().join("Documents/a.zip");
+        assert_eq!(done.outcome.created, vec![zip.clone()], "where it was reached, so the window on it selects it");
+        assert!(done.outcome.touched.contains(&s.path().join("Documents")));
         assert_eq!(zip_names(&zip), ["a.txt"]);
         // Written to stdout, bsdtar would pad the zip out to 10 KiB.
         assert!(fs::metadata(&zip).unwrap().len() < 1024, "{} bytes", fs::metadata(&zip).unwrap().len());
