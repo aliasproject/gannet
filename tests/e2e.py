@@ -1188,8 +1188,8 @@ def the_trash_view_restores_and_empties_across_disks(h):
     a.key("Return")
     a.wait(lambda s: s["dialog"] == "", "enter takes the safe default")
     assert (trash / "files/b.txt").exists()
-    # The toolbar's Empty Trash button, at the far right, asks the same.
-    a.click(1220, 22)
+    # The Trash's strip, under the toolbar, has Empty Trash at its right. It asks the same.
+    a.click(1220, 66)
     a.wait(lambda s: s["dialog"] == "empty", "the button asks too")
     a.type("e")
     a.wait(lambda s: s["names"] == [] and s["jobs"] == 0, "emptied")

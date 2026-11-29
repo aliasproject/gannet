@@ -33,6 +33,9 @@ impl App {
         if clip.intersects(l.toolbar) {
             self.paint_toolbar(c);
         }
+        if clip.intersects(l.trash_bar) {
+            self.paint_trash_bar(c);
+        }
         if clip.intersects(l.notices) {
             self.paint_notices(c);
         }
@@ -132,6 +135,26 @@ impl App {
         c.set_clip(old);
     }
 
+    /// The Trash's strip: how much is in it on the left, and Empty Trash on the right, drawn
+    /// like a dialog's button. It asks before anything goes.
+    fn paint_trash_bar(&mut self, c: &mut Canvas) {
+        let l = self.layout();
+        let Some(r) = self.empty_trash_rect() else { return };
+        let co = self.colors;
+        let b = l.trash_bar;
+        c.fill(b, co.surface);
+        c.fill(Rect::new(b.x, b.bottom() - 1, b.w, 1), co.border);
+        let total = self.listing.as_ref().map_or(0, |l| l.len());
+        let line = format!("{} in the Trash", format::count(total, "item", "items"));
+        let by = self.baseline(b.y, b.h);
+        self.text.draw_fitted(c, &line, (b.x + self.px(14.0)) as f32, by, (r.x - b.x - self.px(28.0)) as f32, co.muted);
+        let on = self.can_empty_trash();
+        let bg = if on && self.hover == Hit::EmptyTrash { gannet_core::theme::blend(co.hover, co.foreground, 0.08) } else { co.hover };
+        c.rrect(r, self.px(5.0), bg);
+        let w = self.text.measure("Empty Trash");
+        self.text.draw_str(c, "Empty Trash", r.x as f32 + (r.w as f32 - w) / 2.0, self.baseline(r.y, r.h), if on { co.foreground } else { co.muted });
+    }
+
     fn paint_toolbar(&mut self, c: &mut Canvas) {
         let l = self.layout();
         let co = self.colors;
@@ -165,16 +188,6 @@ impl App {
                     self.icons.draw(c, Icon::Crumb, x + w + (gap - self.px(10.0)) / 2, (l.toolbar.h - self.px(10.0)) / 2, self.px(10.0), co.muted);
                 }
             }
-        }
-        if let Some(r) = self.empty_trash_rect() {
-            let on = self.can_empty_trash();
-            if on && self.hover == Hit::EmptyTrash {
-                c.rrect(r, self.px(5.0), co.hover);
-            }
-            c.frame(r, 1, co.control_border);
-            let w = self.text.measure("Empty Trash");
-            let by = self.baseline(r.y, r.h);
-            self.text.draw_str(c, "Empty Trash", r.x as f32 + (r.w as f32 - w) / 2.0, by, if on { co.danger } else { co.muted });
         }
         if let Some(r) = self.filter_rect() {
             let focused = matches!(self.edit, Edit::Filter(_));

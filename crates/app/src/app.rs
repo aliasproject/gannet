@@ -508,6 +508,8 @@ pub enum Edit {
 
 pub struct Layout {
     pub toolbar: Rect,
+    /// The Trash's own strip under the toolbar, with its count and Empty Trash. Empty elsewhere.
+    pub trash_bar: Rect,
     pub sidebar: Rect,
     pub header: Rect,
     pub list: Rect,
@@ -880,12 +882,16 @@ impl App {
         let side = self.px(190.0).min(w / 3);
         let header = self.px(28.0);
         let notice_h = self.px(30.0) * self.panel_rows() as i32;
+        let list_w = w - side;
+        let strip = if self.trash_bar_shows() { self.px(44.0) } else { 0 };
+        let trash_bar = Rect::new(side, bar, list_w, strip);
+        let bar = bar + strip;
         let top = bar + header;
         let bottom = h - status - notice_h;
-        let list_w = w - side;
         Layout {
-            toolbar: Rect::new(0, 0, w, bar),
-            sidebar: Rect::new(0, bar, side, h - bar - status),
+            toolbar: Rect::new(0, 0, w, trash_bar.y),
+            trash_bar,
+            sidebar: Rect::new(0, trash_bar.y, side, h - trash_bar.y - status),
             header: Rect::new(side, bar, list_w, header),
             list: Rect::new(side, top, list_w, (bottom - top).max(0)),
             notices: Rect::new(side, bottom, list_w, notice_h),
@@ -1611,6 +1617,7 @@ impl App {
                 self.a11y_edit(op);
             }
             Act::Press(BACK) if !self.viewer => self.go_back(),
+            Act::Press(crate::a11y::EMPTY_TRASH) if !self.viewer => self.action(Action::EmptyTrash),
             Act::Press(crate::a11y::PREVIEW_PREVIOUS) if self.viewer => self.preview_move(-1),
             Act::Press(crate::a11y::PREVIEW_NEXT) if self.viewer => self.preview_move(1),
             Act::Press(crate::a11y::PREVIEW_CLOSE) if self.viewer => self.close_preview(),
@@ -2233,15 +2240,21 @@ impl App {
         path.ancestors().filter(|a| a.file_name().is_some_and(|n| n == "files")).find(|a| trash::is_inside_trash(&home, uid, a) && !a.parent().is_some_and(|g| trash::is_inside_trash(&home, uid, g))).map(Path::to_path_buf)
     }
 
-    /// The toolbar's Empty Trash button, shown in the Trash view.
+    /// The Trash's strip shows only while there's something in it: an empty Trash has nothing
+    /// to empty, so it shows no button rather than a greyed one. A chooser can't empty it.
+    pub fn trash_bar_shows(&self) -> bool {
+        self.chooser.is_none() && self.listing.as_ref().is_some_and(|l| l.is_trash() && !l.is_empty())
+    }
+
+    /// Empty Trash, at the right of the Trash's strip.
     pub fn empty_trash_rect(&mut self) -> Option<Rect> {
-        if !self.listing.as_ref().is_some_and(|l| l.is_trash()) {
+        let b = self.layout().trash_bar;
+        if b.h == 0 {
             return None;
         }
-        let l = self.layout();
-        let end = self.filter_rect().map_or(l.toolbar.right() - self.px(8.0), |r| r.x - self.px(8.0));
-        let w = self.text.measure("Empty Trash") as i32 + self.px(24.0);
-        Some(Rect::new(end - w, self.px(7.0), w, l.toolbar.h - self.px(14.0)))
+        let w = self.text.measure("Empty Trash") as i32 + self.px(28.0);
+        let h = self.px(30.0);
+        Some(Rect::new(b.right() - self.px(12.0) - w, b.y + (b.h - h) / 2, w, h))
     }
 
     fn set_edit(&mut self, e: Edit) {
@@ -4375,6 +4388,11 @@ impl App {
             return h;
         }
         let l = self.layout();
+        if l.trash_bar.contains(x, y) {
+            // While other disks are still being read, the button waits, with nothing to press.
+            let on = self.can_empty_trash() && self.empty_trash_rect().is_some_and(|r| r.contains(x, y));
+            return if on { Hit::EmptyTrash } else { Hit::None };
+        }
         if l.toolbar.contains(x, y) {
             let b = self.px(36.0);
             let pad = self.px(6.0);
@@ -4385,10 +4403,6 @@ impl App {
             }
             if self.filter_rect().is_some_and(|r| r.contains(x, y)) {
                 return Hit::FilterBox;
-            }
-            if self.empty_trash_rect().is_some_and(|r| r.contains(x, y)) {
-                // An empty Trash leaves the button greyed out, with nothing to press.
-                return if self.can_empty_trash() { Hit::EmptyTrash } else { Hit::None };
             }
             if let Edit::Path(_) = self.edit {
                 return Hit::PathBar;
@@ -4474,7 +4488,6 @@ impl App {
     pub fn crumbs(&mut self) -> Vec<(i32, i32, PathBuf)> {
         let start = self.px(6.0) + self.px(36.0) * 3 + self.px(8.0);
         let end = self.filter_rect().map_or(self.w - self.px(8.0), |r| r.x - self.px(8.0));
-        let end = self.empty_trash_rect().map_or(end, |r| r.x - self.px(8.0));
         let parts = self.crumb_parts();
         let gap = self.px(14.0) as f32;
         let widths: Vec<f32> = parts.iter().map(|(s, _)| self.text.measure(s) + self.px(12.0) as f32).collect();
@@ -4624,6 +4637,7 @@ impl App {
         }
         let l = self.layout();
         self.invalidate(l.toolbar);
+        self.invalidate(l.trash_bar);
         self.invalidate(l.sidebar);
         self.invalidate(l.header);
         self.invalidate(l.notices);
@@ -4880,7 +4894,6 @@ impl App {
         let l = self.layout();
         let start = self.px(6.0) + self.px(36.0) * 3 + self.px(8.0);
         let end = self.filter_rect().map_or(self.w - self.px(8.0), |r| r.x - self.px(8.0));
-        let end = self.empty_trash_rect().map_or(end, |r| r.x - self.px(8.0));
         Rect::new(start, self.px(7.0), end - start, l.toolbar.h - self.px(14.0))
     }
 
@@ -9773,14 +9786,36 @@ mod tests {
         let mut r = Rig::new("trash-button");
         trash_names(&mut r, &["a.txt"]);
         assert!(r.app.empty_trash_rect().is_none());
+        assert_eq!(r.app.layout().trash_bar.h, 0, "no strip outside the Trash");
         open_trash(&mut r);
         let b = r.app.empty_trash_rect().unwrap();
+        let l = r.app.layout();
+        assert!(l.trash_bar.contains(b.x, b.y) && l.trash_bar.contains(b.right() - 1, b.bottom() - 1), "the button sits in the Trash's strip");
+        assert!(l.toolbar.bottom() <= l.trash_bar.y && l.trash_bar.bottom() <= l.header.y, "the strip sits between the toolbar and the list");
         assert_eq!(r.app.hit(b.x + b.w / 2, b.y + b.h / 2), Hit::EmptyTrash);
-        assert!(r.app.crumbs().iter().all(|(x, w, _)| x + w <= b.x), "the path stops before the button");
+        assert_eq!(r.app.hit(l.trash_bar.x + 4, l.trash_bar.y + 4), Hit::None, "the rest of the strip does nothing");
         r.app.input(Input::Move { x: (b.x + 4) as f64, y: (b.y + 4) as f64 });
         r.app.input(Input::Button { button: BTN_LEFT, pressed: true });
         r.app.input(Input::Button { button: BTN_LEFT, pressed: false });
         assert!(matches!(r.app.dialog, Some(Dialog::ConfirmDelete { empty: true, .. })));
+    }
+
+    #[test]
+    fn an_empty_trash_shows_no_strip_and_a_screen_reader_can_press_the_button() {
+        let mut r = Rig::new("trash-strip");
+        open_trash(&mut r);
+        assert!(r.app.empty_trash_rect().is_none(), "nothing to empty, so no button");
+        let empty = r.app.layout();
+        assert_eq!(empty.trash_bar.h, 0);
+        trash_names(&mut r, &["a.txt"]);
+        open_trash(&mut r);
+        let l = r.app.layout();
+        assert!(l.header.y > empty.header.y && l.list.h < empty.list.h, "the strip pushes the list down");
+        let s = a11y_snapshot(&mut r.app);
+        let n = s.get(crate::a11y::EMPTY_TRASH).expect("the button is in the tree");
+        assert_eq!(n.name, "Empty Trash");
+        r.app.on_msg(Msg::A11y(crate::a11y::Act::Press(crate::a11y::EMPTY_TRASH)));
+        assert!(matches!(r.app.dialog, Some(Dialog::ConfirmDelete { empty: true, .. })), "it asks first");
     }
 
     #[test]
@@ -9804,20 +9839,19 @@ mod tests {
     }
 
     #[test]
-    fn the_path_field_stops_before_the_empty_trash_button() {
+    fn the_path_field_keeps_the_whole_toolbar_in_the_trash() {
         let mut r = Rig::new("trash-path-box");
         trash_names(&mut r, &["a.txt"]);
         open_trash(&mut r);
-        let b = r.app.empty_trash_rect().unwrap();
-        assert!(r.app.path_box().right() <= b.x);
+        assert_eq!(r.app.path_box().right(), r.app.w - r.app.px(8.0), "Empty Trash is in the strip, not the toolbar");
     }
 
     #[test]
     fn an_empty_trash_has_no_button_to_press() {
         let mut r = Rig::new("trash-empty-button");
         open_trash(&mut r);
-        let b = r.app.empty_trash_rect().unwrap();
-        assert_eq!(r.app.hit(b.x + b.w / 2, b.y + b.h / 2), Hit::None);
+        assert!(r.app.empty_trash_rect().is_none());
+        assert!(!r.app.context_items().iter().any(|m| m.label == "Empty Trash" && m.enabled));
     }
 
     #[test]
