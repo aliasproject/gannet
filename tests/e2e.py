@@ -993,8 +993,8 @@ def rename_new_folder_and_bad_names(h):
     a.shot("new-folder-slash")
     assert not (fs / "a").exists()
     # A click elsewhere drops it, and the notice says so.
-    # Below the error, which covers the row under the field.
-    a.click(BESIDE_X, row_y(3))
+    # Below the files, which the field and its error each moved down a row.
+    a.click(BESIDE_X, row_y(5))
     s = a.wait(lambda s: s["edit"] == "none" and s["notices"], "dropped by a click away")
     assert s["notices"] == ["A name can't contain “/”, so no folder was made"], s
     a.key("Escape")
