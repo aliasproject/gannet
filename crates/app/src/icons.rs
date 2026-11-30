@@ -35,6 +35,8 @@ pub enum Icon {
     Recent,
     /// The `>` between the path bar's folders.
     Crumb,
+    /// An `!` in a circle, beside an error so it isn't told by its colour alone.
+    Alert,
 }
 
 // Each drawn pixel by pixel on a 16x16 grid: every pixel is fully on or off, so they're sharp
@@ -78,13 +80,15 @@ fn path_of(i: Icon) -> &'static str {
         Icon::Close => "M2 2h2v1h-2ZM8 2h2v1h-2ZM3 3h2v1h-2ZM7 3h2v1h-2ZM4 4h4v1h-4ZM5 5h2v1h-2ZM4 6h4v1h-4ZM3 7h2v1h-2ZM7 7h2v1h-2ZM2 8h2v1h-2ZM8 8h2v1h-2Z",
         // Lucide's chevron-right.
         Icon::Crumb => "M9 18l6-6-6-6",
+        // Lucide's circle-alert.
+        Icon::Alert => "M22 12a10 10 0 1 1-20 0a10 10 0 1 1 20 0ZM12 8L12 12M12 16L12.01 16",
     }
 }
 
-/// The chevrons, the drive and the lock are Lucide's (https://lucide.dev, ISC; see LICENSES/lucide.txt): outlines on a
+/// The chevrons, the drive, the lock and the alert are Lucide's (https://lucide.dev, ISC; see LICENSES/lucide.txt): outlines on a
 /// 24-unit grid, stroked 2 units wide with round ends, as Lucide draws them. The rest are solid.
 fn stroked(i: Icon) -> bool {
-    matches!(i, Icon::Back | Icon::Forward | Icon::Up | Icon::Crumb | Icon::ArrowUp | Icon::ArrowDown | Icon::Disk | Icon::Lock)
+    matches!(i, Icon::Back | Icon::Forward | Icon::Up | Icon::Crumb | Icon::ArrowUp | Icon::ArrowDown | Icon::Disk | Icon::Lock | Icon::Alert)
 }
 /// Lucide's grid and stroke, in its units.
 const LUCIDE_GRID: f32 = 24.0;
@@ -171,7 +175,7 @@ mod tests {
     #[test]
     fn every_icon_draws_something() {
         use Icon::*;
-        for i in [Folder, FolderLink, File, FileLink, Image, Video, Archive, Code, Document, Back, Forward, Up, Home, Trash, Disk, ArrowUp, ArrowDown, Close, Download, Recent, Crumb] {
+        for i in [Folder, FolderLink, File, FileLink, Image, Video, Archive, Code, Document, Back, Forward, Up, Home, Trash, Disk, ArrowUp, ArrowDown, Close, Download, Recent, Crumb, Alert] {
             let mut px = vec![0u32; 32 * 32];
             let mut c = Canvas::new(&mut px, 32, 32);
             Icons::default().draw(&mut c, i, 0, 0, 32, 0xffffff);

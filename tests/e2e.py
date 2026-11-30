@@ -964,33 +964,84 @@ def rename_new_folder_and_bad_names(h):
     a.key("Escape")
     a.wait(lambda s: s["edit"] == "none")
     assert (fs / "report.pdf").exists() and not (fs / "zzz.pdf").exists()
-    # A name that's taken reports and overwrites nothing.
+    # A name that's taken keeps the field open, with the name as typed and why under it, and
+    # overwrites nothing.
     a.key("F2")
     a.wait(lambda s: s["edit"].startswith("rename:"))
     a.key("a", mods=["ctrl"])
     a.type("taken.pdf")
     a.key("Return")
-    s = a.wait(lambda s: s["notices"], "taken name reported")
+    s = a.wait(lambda s: s["name_error"] == "“taken.pdf” is already in this folder", "taken name refused under the field")
+    assert s["edit"] == "rename:taken.pdf" and s["notices"] == [], s
+    a.shot("rename-taken")
     assert (fs / "taken.pdf").read_text() == "y" and (fs / "report.pdf").read_text() == "x", s
-    # Escape clears the selection, then dismisses the notice.
+    # Fixed, it goes as it's typed, and Enter renames.
+    a.type("2")
+    a.wait(lambda s: s["edit"] == "rename:taken.pdf2" and s["name_error"] is None, "the error gone once the name will do")
+    a.key("Escape")
+    a.wait(lambda s: s["edit"] == "none")
     a.key("Escape")
     a.wait(lambda s: s["selected"] == [])
-    a.key("Escape")
-    a.wait(lambda s: s["notices"] == [])
-    # A name with a slash is refused.
+    # A name with a slash is refused, under the field, which keeps it.
     a.key("n", mods=["ctrl", "shift"])
     a.wait(lambda s: s["edit"] == "newfolder:New Folder", "new folder field")
     a.shot("new-folder")
     a.type("a/b")
     a.key("Return")
-    a.wait(lambda s: any("/" in n for n in s["notices"]), "bad name refused")
+    s = a.wait(lambda s: s["name_error"] == "A name can't contain “/”", "bad name refused")
+    assert s["edit"] == "newfolder:a/b" and s["notices"] == [], s
+    a.shot("new-folder-slash")
     assert not (fs / "a").exists()
+    # A click elsewhere drops it, and the notice says so.
+    # Below the error, which covers the row under the field.
+    a.click(BESIDE_X, row_y(3))
+    s = a.wait(lambda s: s["edit"] == "none" and s["notices"], "dropped by a click away")
+    assert s["notices"] == ["A name can't contain “/”, so no folder was made"], s
+    a.key("Escape")
+    a.wait(lambda s: s["notices"] == [])
     a.key("n", mods=["ctrl", "shift"])
     a.wait(lambda s: s["edit"].startswith("newfolder:"))
     a.type("Made Here")
     a.key("Return")
     a.wait(lambda s: s["selected"] == ["Made Here"] and s["jobs"] == 0, "folder made and selected")
     assert (fs / "Made Here").is_dir()
+    a.close()
+
+
+@check
+def a_refused_name_fits_on_the_last_row_at_twice_the_scale(h):
+    fs = fresh_fs()
+    tree(fs, {f"file {i:02}.txt": "" for i in range(40)})
+    a = App(h, fs)
+    a.wait(lambda s: s["count"] == 40)
+    a.sway("output HEADLESS-1 scale 2")
+    time.sleep(0.3)
+    # The last row, at the foot of the list: the error goes above the field.
+    a.key("End")
+    a.wait(lambda s: s["cursor"] == 39 and s["cursor_shown"])
+    a.key("F2")
+    a.wait(lambda s: s["edit"] == "rename:file 39.txt")
+    a.key("a", mods=["ctrl"])
+    a.type("file 00.txt")
+    a.key("Return")
+    a.wait(lambda s: s["name_error"] == "“file 00.txt” is already in this folder")
+    time.sleep(0.3)
+    a.shot("rename-taken-last-row-2x")
+    a.key("Escape")
+    # The first row: under it.
+    a.key("Home")
+    a.wait(lambda s: s["cursor"] == 0 and s["scroll"] == 0)
+    a.key("F2")
+    a.key("a", mods=["ctrl"])
+    a.type("x/")
+    a.key("Return")
+    a.wait(lambda s: s["name_error"] == "A name can't contain “/”")
+    time.sleep(0.3)
+    a.shot("rename-slash-first-row-2x")
+    a.key("Escape")
+    a.sway("output HEADLESS-1 scale 1")
+    time.sleep(0.2)
+    assert a.alive()
     a.close()
 
 
@@ -1966,6 +2017,33 @@ def a_screen_reader_reads_and_edits_the_text_fields(h):
         assert one("Rename")["text"] == "pear.txt"
         a.key("Return")
         a.wait(lambda s: "pear.txt" in s["names"], "renamed")
+        sr.until("fields", lambda fs: fs == [], "the field gone")
+
+        # A name that can't be used keeps the field, and a screen reader hears why, which is
+        # the field's description too, and that it's not a name that will do.
+        a.key("F2")
+        a.wait(lambda s: s["edit"] == "rename:pear.txt", "renaming again")
+        f = sr.until("fields", lambda fs: [x["name"] for x in fs] == ["Rename pear.txt"], "the field")[0]
+        assert f["description"] == "" and not f["invalid"], f
+        sr.ask("events")
+        a.key("a", mods=["ctrl"])
+        a.type("apricot.txt")
+        a.key("Return")
+        a.wait(lambda s: s["name_error"] == "“apricot.txt” is already in this folder", "refused")
+        e = heard("object:announcement")
+        assert announced(e) == ["“apricot.txt” is already in this folder"], e
+        assert not any(x["type"] == "object:property-change:accessible-description" for x in e), "heard once, not twice"
+        f = one("Rename")
+        assert (f["text"], f["description"], f["invalid"], f["focused"]) == ("apricot.txt", "“apricot.txt” is already in this folder", True, True), f
+        # Typed into, a new reason is heard as the description changes.
+        sr.ask("events")
+        a.type("/")
+        a.wait(lambda s: s["name_error"] == "A name can't contain “/”", "a new reason")
+        e = heard("object:property-change:accessible-description")
+        assert [x["source"] for x in e if x["type"] == "object:property-change:accessible-description"] == ["Rename pear.txt"], e
+        assert announced(e) == [], "not announced as well"
+        assert one("Rename")["description"] == "A name can't contain “/”"
+        a.key("Escape")
         sr.until("fields", lambda fs: fs == [], "the field gone")
 
         # A new folder's name, set whole through AT-SPI, then made with Enter.

@@ -518,6 +518,8 @@ pub struct News {
     pub jobs: Vec<JobNews>,
     /// The last few jobs to end, each with whether it did all it was asked.
     pub ended: Vec<(u64, bool)>,
+    /// How many names the rename or new folder field has refused, and why the last was.
+    pub name_refused: (u64, String),
 }
 
 /// A job as the panel shows it.
@@ -556,6 +558,10 @@ impl Snapshot {
         // Notices are added at the end, so the new ones are the last.
         let fresh = is.posted.saturating_sub(was.posted).min(is.notices.len() as u64) as usize;
         out.extend(is.notices[is.notices.len() - fresh..].iter().map(|t| (t.clone(), !is.info.contains(t))));
+        // A name refused on Enter. The field keeps the keyboard, so nothing else would say so.
+        if is.name_refused.0 > was.name_refused.0 {
+            out.push((is.name_refused.1.clone(), true));
+        }
         out
     }
     /// Whether a part is behind the menu or dialog that's open, so it can't be used. What's in
@@ -929,7 +935,9 @@ impl Link {
         if let Some((f, name)) = named
             && let Some(r) = app.name_field_rect()
         {
-            add(NAME_FIELD, name, "", r, f);
+            // Why what's typed can't be used, as shown under the field.
+            let why = f.error.clone().unwrap_or_default();
+            add(NAME_FIELD, name, &why, r, f);
         }
         out
     }
@@ -1192,7 +1200,7 @@ fn panel(app: &App, l: &Layout) -> (Node, Vec<Node>, News) {
         parts.push(Node::new(DISMISS0 + i as u64, Role::PushButton, "Dismiss", close(first + i), NOTICES).described(text.clone()).showing(shown).doing(click("Dismiss the notice", "")));
     }
     let panel = Node::new(NOTICES, Role::Panel, "Notices", l.notices, FRAME).showing(l.notices.h > 0).with_children(parts.iter().map(|n| n.id).collect());
-    let news = News { posted: app.notices_posted, notices: app.notices.clone(), info: app.info_notices.clone(), jobs, ended: app.jobs_ended.clone() };
+    let news = News { posted: app.notices_posted, notices: app.notices.clone(), info: app.info_notices.clone(), jobs, ended: app.jobs_ended.clone(), name_refused: app.name_refused.clone() };
     (panel, parts, news)
 }
 

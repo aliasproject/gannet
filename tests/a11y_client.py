@@ -172,6 +172,7 @@ def describe(f):
         "editable": states.contains(Atspi.StateType.EDITABLE),
         "single_line": states.contains(Atspi.StateType.SINGLE_LINE),
         "focused": states.contains(Atspi.StateType.FOCUSED),
+        "invalid": states.contains(Atspi.StateType.INVALID_ENTRY),
         "rect": [ext.x, ext.y, ext.width, ext.height],
         "boxes": [[b.x, b.y, b.width, b.height] for b in boxes],
         "interfaces": f.get_interfaces(),
