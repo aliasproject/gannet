@@ -637,6 +637,9 @@ pub struct App {
     /// What undo reversed, newest last. Anything new clears it.
     pub redo: Vec<Undo>,
     pending_select: Vec<Vec<u8>>,
+    /// A new folder's name, and its job, from Enter until the folder is in the list. Its row
+    /// stays above the first file meanwhile, so the files don't move up and back.
+    pub(crate) landing: Option<(String, u64)>,
     /// Goes up whenever the user changes the selection, so a finishing job can tell.
     selection_epoch: u64,
     /// Counts the changes started, each of which clears redo.
@@ -801,6 +804,7 @@ impl App {
             undo: Vec::new(),
             redo: Vec::new(),
             pending_select: Vec::new(),
+            landing: None,
             selection_epoch: 0,
             change_epoch: 0,
             edit_gen: 0,
@@ -951,6 +955,7 @@ impl App {
         self.edit = Edit::None;
         self.edit_gen += 1;
         self.pending_select.clear();
+        self.landing = None;
         self.menu = None;
         self.load_error = None;
         self.clear_selection();
@@ -1130,6 +1135,7 @@ impl App {
             _ => Vec::new(),
         };
         self.rows_changing();
+        let was_empty = self.rows.is_empty();
         let (keep_cursor, keep_anchor) = (name_at(self.cursor, &self.rows), name_at(self.anchor, &self.rows));
         self.listing = Some(l.listing.clone());
         self.sorted = Arc::new(l.sorted);
@@ -1152,6 +1158,18 @@ impl App {
             let last = self.rows.len().saturating_sub(1);
             self.cursor = row_of(&keep_cursor, &self.rows).unwrap_or(self.cursor.min(last));
             self.anchor = row_of(&keep_anchor, &self.rows).unwrap_or(self.anchor.min(last));
+        }
+        // A folder that was empty gets the room above its first row for the new folder's name
+        // being typed, and the field stays at the top.
+        if matches!(self.edit, Edit::NewFolder(_)) && was_empty && !self.rows.is_empty() {
+            self.scroll = self.min_scroll_in(Pane::List);
+        }
+        // A new folder in the list takes its place, and its row above the first file goes.
+        // Or once its job is over and the folder's read again, if a filter hides it.
+        let landed = |(name, job): &(String, u64)| self.rows.iter().any(|&i| *l.listing.key(i) == *name.as_bytes()) || (l.settled && !self.jobs.iter().any(|j| j.job.id == *job));
+        if self.landing.as_ref().is_some_and(landed) {
+            self.landing = None;
+            self.clamp_scroll();
         }
         self.place_pending_cursor(true, l.settled);
         if !select.is_empty() {
@@ -1887,10 +1905,11 @@ impl App {
         }
     }
 
-    /// How tall what's in a pane is, scrolled or not.
+    /// How tall what's in a pane is, scrolled or not: for the list, with the room above its
+    /// first row for a new folder's name.
     fn pane_content(&self, pane: Pane) -> f64 {
         match pane {
-            Pane::List => self.content_height(),
+            Pane::List => self.content_height() + self.list_lead(),
             Pane::Sidebar => self.sidebar_height() as f64,
         }
     }
@@ -1902,8 +1921,16 @@ impl App {
         }
     }
 
+    /// How far up a pane scrolls: below zero for the list while it has room above its first row.
+    pub fn min_scroll_in(&self, pane: Pane) -> f64 {
+        match pane {
+            Pane::List => -self.list_lead(),
+            Pane::Sidebar => 0.0,
+        }
+    }
+
     pub fn max_scroll_in(&self, pane: Pane) -> f64 {
-        (self.pane_content(pane) - self.pane_rect(pane).h as f64).max(0.0)
+        (self.pane_content(pane) - self.pane_rect(pane).h as f64).max(0.0) + self.min_scroll_in(pane)
     }
 
     fn scroll_pane_to(&mut self, pane: Pane, y: f64) {
@@ -1914,7 +1941,13 @@ impl App {
     }
 
     pub fn clamp_scroll(&mut self) {
-        self.scroll = self.scroll.clamp(0.0, self.max_scroll());
+        self.scroll = self.scroll.clamp(self.min_scroll_in(Pane::List), self.max_scroll());
+    }
+
+    /// The room above the first row while a new folder's name is typed, so its field covers
+    /// no file. The list scrolls up into it: a scroll below zero shows it.
+    pub(crate) fn list_lead(&self) -> f64 {
+        if (matches!(self.edit, Edit::NewFolder(_)) || self.landing.is_some()) && !self.rows.is_empty() { self.layout().row_h as f64 } else { 0.0 }
     }
 
     pub fn scroll_to(&mut self, y: f64) {
@@ -2274,6 +2307,8 @@ impl App {
         }
         self.edit = e;
         self.invalidate(self.layout().toolbar);
+        // A new folder's room above the rows goes with its field.
+        self.scroll_to(self.scroll);
     }
 
     pub fn start_path_edit(&mut self) {
@@ -2520,15 +2555,17 @@ impl App {
         }
         self.edit_gen += 1;
         self.edit = Edit::Rename { initial: field.text.clone(), name, path: l.path(*id), field };
+        self.scroll_to(self.scroll);
         self.invalidate_all();
     }
 
     fn start_new_folder(&mut self) {
         let mut f = Field::new("New Folder");
         f.select_all();
-        self.scroll_to(0.0);
         self.edit_gen += 1;
         self.edit = Edit::NewFolder(f);
+        // Its row goes above the first, and the rows below move down to make room.
+        self.scroll_to(f64::NEG_INFINITY);
         self.invalidate_all();
     }
 
@@ -2582,6 +2619,11 @@ impl App {
                     self.jobs_ended.remove(0);
                 }
                 self.jobs_ended.push((o.job, !o.cancelled && o.errors == 0));
+                // A new folder that wasn't made has nothing to wait for.
+                // Nor one made somewhere this folder isn't read again from, as by another path.
+                if self.landing.as_ref().is_some_and(|l| l.1 == o.job) && (o.cancelled || o.errors > 0 || o.created.is_empty() || !o.touched.contains(&self.dir)) {
+                    self.landing = None;
+                }
                 let selection_untouched = view.as_ref().is_some_and(|v| v.selection_epoch == self.selection_epoch);
                 if o.cancelled
                     && let Some(v) = &view
@@ -4279,7 +4321,14 @@ impl App {
             self.invalidate_all();
             return;
         }
-        match std::mem::replace(&mut self.edit, Edit::None) {
+        if let Edit::NewFolder(f) = &self.edit {
+            // Its job's id, once it has one, is filled in below.
+            self.landing = Some((f.text.clone(), u64::MAX));
+        }
+        let edit = std::mem::replace(&mut self.edit, Edit::None);
+        // A new folder's room above the rows closes with its field.
+        self.scroll_to(self.scroll);
+        match edit {
             Edit::Path(f) => self.commit_path(&f.text),
             Edit::Filter(_) => {
                 self.invalidate(self.layout().toolbar);
@@ -4299,6 +4348,13 @@ impl App {
                 self.invalidate_all();
                 let parent = self.dir.clone();
                 self.start_job(Request::NewFolder { parent, name: field.text.into() });
+                match self.jobs.last().map(|j| j.job.id) {
+                    Some(id) => self.landing.as_mut().into_iter().for_each(|l| l.1 = id),
+                    None => {
+                        self.landing = None;
+                        self.scroll_to(self.scroll);
+                    }
+                }
             }
             Edit::None => {}
         }
@@ -4513,7 +4569,12 @@ impl App {
             if self.scrollbar_visible(Pane::List) && x >= l.list.right() - self.px(12.0) {
                 return Hit::Scrollbar(Pane::List);
             }
-            let row = ((y - l.list.y) as f64 + self.scroll) as i64 / l.row_h.max(1) as i64;
+            // Floored: the room above the first row, scrolled into while a new folder's name is
+            // typed, is no row, nor the list's empty space below its rows.
+            let row = (((y - l.list.y) as f64 + self.scroll) / l.row_h.max(1) as f64).floor() as i64;
+            if row < 0 {
+                return Hit::None;
+            }
             if (row as usize) < self.rows.len() {
                 return Hit::Row(row as usize);
             }
@@ -4523,7 +4584,7 @@ impl App {
     }
 
     pub fn scrollbar_visible(&self, pane: Pane) -> bool {
-        self.max_scroll_in(pane) > 0.0
+        self.max_scroll_in(pane) > self.min_scroll_in(pane)
     }
 
     /// The thumb's top and height, in the pane's coordinates.
@@ -4532,8 +4593,8 @@ impl App {
         let content = self.pane_content(pane).max(1.0);
         let h = ((view as f64 / content * view as f64) as i32).max(self.px(24.0)).min(view);
         let travel = (view - h) as f64;
-        let max = self.max_scroll_in(pane);
-        let y = if max > 0.0 { (self.pane_scroll(pane) / max * travel) as i32 } else { 0 };
+        let (min, max) = (self.min_scroll_in(pane), self.max_scroll_in(pane));
+        let y = if max > min { ((self.pane_scroll(pane) - min) / (max - min) * travel) as i32 } else { 0 };
         (y, h)
     }
 
@@ -4768,7 +4829,8 @@ impl App {
             let (_, h) = self.scrollbar_thumb(pane);
             let travel = (area.h - h).max(1) as f64;
             let top = (py - area.y - grab) as f64;
-            self.scroll_pane_to(pane, top / travel * self.max_scroll_in(pane));
+            let (min, max) = (self.min_scroll_in(pane), self.max_scroll_in(pane));
+            self.scroll_pane_to(pane, min + top / travel * (max - min));
             return;
         }
         let h = self.hit(px, py);
@@ -4804,6 +4866,9 @@ impl App {
         self.cancel_file_drag();
         let (x, y) = self.pointer;
         let hit = self.hit(x, y);
+        // Where the click is among the files, for telling which it's on. The pointer's own place,
+        // `y`, is still where menus open and drags start from.
+        let mut list_hit_y = y;
         if self.dialog.is_some() {
             if button == BTN_LEFT && !self.dialog_guarded() {
                 match hit {
@@ -4842,24 +4907,30 @@ impl App {
         // with what's typed and why it can't be used.
         // A row scrolled out of view has its field outside the list, and that isn't the field.
         // The list's scroll bar is drawn over the error, and works there.
-        if self.layout().list.contains(x, y) && !matches!(hit, Hit::Scrollbar(_)) && [self.name_field_rect(), self.name_error_rect()].into_iter().flatten().any(|r| r.contains(x, y)) {
+        if self.layout().list.contains(x, y) && !matches!(hit, Hit::Scrollbar(_)) && [self.name_field_rect(), self.name_error_cover()].into_iter().flatten().any(|r| r.contains(x, y)) {
             return;
         }
         // A click anywhere else ends an edit and keeps what was typed for a filter. Not one on
         // a scroll bar: scrolling to look, as the wheel does, keeps a name being typed.
         if !matches!(hit, Hit::PathBar | Hit::FilterBox | Hit::Scrollbar(_)) {
+            let before = self.scroll;
             self.leave_field();
+            // Leaving a new folder's field closes its room, and the files move up a row. The
+            // click stays with the file it was on, wherever that is now.
+            if matches!(hit, Hit::Row(_) | Hit::ListEmpty) {
+                list_hit_y -= (self.scroll - before).round() as i32;
+            }
         }
         if button == BTN_RIGHT {
             if self.menu.is_some() {
                 self.close_menu();
             }
-            if let Hit::Row(row) = self.hit(x, y) {
+            if let Hit::Row(row) = self.hit(x, list_hit_y) {
                 // The menu's about this row, selected or not, so the cursor comes here either way.
                 let keep_selection = self.is_selected(self.rows[row]);
                 self.move_cursor(row, Mods { ctrl: keep_selection, ..Mods::default() });
                 self.open_menu(x, y);
-            } else if matches!(self.hit(x, y), Hit::ListEmpty) {
+            } else if matches!(self.hit(x, list_hit_y), Hit::ListEmpty) {
                 self.clear_selection();
                 self.invalidate_list();
                 self.open_menu(x, y);
@@ -4938,7 +5009,7 @@ impl App {
                 self.chooser_clicked_list(Some(row));
                 // Read first: a press that opens the row changes what's listed.
                 let name = self.listing.as_ref().map_or_else(Vec::new, |l| l.key(self.rows[row]).into_owned());
-                let band = (!self.on_row_name(row, x)).then(|| (self.save_selection(), self.list_y(y)));
+                let band = (!self.on_row_name(row, x)).then(|| (self.save_selection(), self.list_y(list_hit_y)));
                 if let Some(narrow) = self.click_row(row) {
                     self.file_drag = Some(FileDrag::Pressed { at: (x, y), row, dir: self.dir.clone(), name, narrow, band });
                 }
@@ -4952,7 +5023,7 @@ impl App {
                     self.cursor_shown = false;
                     self.invalidate_list();
                 }
-                let start_y = self.list_y(y);
+                let start_y = self.list_y(list_hit_y);
                 self.file_drag = Some(FileDrag::Band(Band { at: (x, y), active: false, start_y, saved, range: None, rect: Rect::default(), scroll_at: None }));
             }
             Hit::None => {}
@@ -5125,7 +5196,7 @@ impl App {
         self.invalidate(b.rect);
         self.invalidate(rect);
         b.rect = rect;
-        let can_scroll = (py < l.list.y && self.scroll > 0.0) || (py >= l.list.bottom() && self.scroll < self.max_scroll());
+        let can_scroll = (py < l.list.y && self.scroll > self.min_scroll_in(Pane::List)) || (py >= l.list.bottom() && self.scroll < self.max_scroll());
         b.scroll_at = if can_scroll { b.scroll_at.or_else(|| Some(Instant::now() + BAND_SCROLL_EVERY)) } else { None };
         self.file_drag = Some(FileDrag::Band(b));
     }
@@ -6873,6 +6944,138 @@ mod tests {
             r.key(k::KEY_Escape, "");
             assert!(matches!(r.app.edit, Edit::None));
         }
+    }
+
+    #[test]
+    fn a_new_folders_name_gets_a_row_of_its_own_above_the_files() {
+        let mut r = name_rig("newfolder-room");
+        let l = r.app.layout();
+        let x = l.list.x + l.list.w / 2;
+        let first = |r: &mut Rig, row: i32| r.app.hit(x, l.list.y + row * l.row_h + l.row_h / 2);
+        for end in [k::KEY_Escape, k::KEY_Return] {
+            assert_eq!(first(&mut r, 0), Hit::Row(0));
+            r.app.action(Action::NewFolder);
+            // The field takes the top row, and the first file shows whole below it.
+            assert_eq!(r.app.name_field_rect().map(|f| f.y - 1), Some(l.list.y));
+            assert_eq!(first(&mut r, 0), Hit::None, "beside the field is no row, and no empty space");
+            assert_eq!(first(&mut r, 1), Hit::Row(0));
+            let a11y_row = crate::a11y::Rows { area: l.list, row_h: l.row_h, scroll: r.app.scroll, ..Default::default() };
+            assert_eq!(a11y_row.rect(0).y, l.list.y + l.row_h, "a screen reader finds the first file where it's drawn");
+            set_name(&mut r, if end == k::KEY_Return { "Made" } else { "Dropped" });
+            r.key(end, if end == k::KEY_Return { "\r" } else { "" });
+            if end == k::KEY_Return {
+                // Until the folder is in the list, its name holds the row, and the files stay put.
+                assert_eq!(r.app.landing.as_ref().map(|l| l.0.as_str()), Some("Made"));
+                assert_eq!(first(&mut r, 1), Hit::Row(0));
+            }
+            r.idle();
+            assert_eq!(r.app.landing, None);
+            // The room closes with the field.
+            assert!(matches!(r.app.edit, Edit::None));
+            assert_eq!(r.app.scroll, 0.0);
+            assert_eq!(first(&mut r, 0), Hit::Row(0));
+        }
+        assert!(r.work().join("Made").is_dir());
+    }
+
+    #[test]
+    fn a_new_folders_error_sits_over_the_first_file_and_moves_nothing() {
+        let mut r = name_rig("newfolder-error-room");
+        let l = r.app.layout();
+        let x = l.list.x + l.list.w / 2;
+        let at = |r: &mut Rig, row: i32| r.app.hit(x, l.list.y + row * l.row_h + l.row_h / 2);
+        r.app.action(Action::NewFolder);
+        set_name(&mut r, "a.txt");
+        r.key(k::KEY_Return, "\r");
+        // The field stays on top, and its error sits over the first file's row, as a rename's
+        // does over the row below it. The files don't move.
+        assert!(r.app.name_field().is_some_and(|f| f.error.is_some()));
+        assert_eq!(r.app.name_field_rect().map(|f| f.y - 1), Some(l.list.y));
+        assert_eq!(r.app.name_error_rect().map(|e| e.y), Some(l.list.y + l.row_h));
+        assert_eq!(at(&mut r, 2), Hit::Row(1));
+        // Nor once the name will do.
+        r.key(0, "2");
+        assert!(r.app.name_field().is_some_and(|f| f.error.is_none()));
+        assert_eq!(r.app.name_field_rect().map(|f| f.y - 1), Some(l.list.y));
+        assert_eq!(at(&mut r, 1), Hit::Row(0));
+        // And Escape takes the room away.
+        r.key(0, "/");
+        r.key(k::KEY_Return, "\r");
+        r.key(k::KEY_Escape, "");
+        assert_eq!((r.app.scroll, at(&mut r, 0)), (0.0, Hit::Row(0)));
+    }
+
+    #[test]
+    fn files_arriving_in_an_empty_folder_leave_the_new_folders_field_on_top() {
+        let mut r = Rig::new("newfolder-empty");
+        let w = r.work();
+        r.open(w.clone());
+        let l = r.app.layout();
+        r.app.action(Action::NewFolder);
+        assert_eq!(r.app.name_field_rect().map(|f| f.y - 1), Some(l.list.y));
+        // More than fit, so the list can scroll either side of the field.
+        for i in 0..60 {
+            fs::write(w.join(format!("arrived {i:02}")), "").unwrap();
+        }
+        r.app.reload();
+        r.pump_until("the files in the list", |a| !a.loading && a.rows.len() == 60);
+        assert!(matches!(r.app.edit, Edit::NewFolder(_)));
+        assert_eq!(r.app.name_field_rect().map(|f| f.y - 1), Some(l.list.y), "the field still shows, on top");
+        let x = l.list.x + l.list.w / 2;
+        assert_eq!(r.app.hit(x, l.list.y + l.row_h + l.row_h / 2), Hit::Row(0), "the first file below it");
+    }
+
+    #[test]
+    fn the_scroll_bar_counts_a_new_folders_row_and_drags_back_to_it() {
+        let mut r = Rig::new("newfolder-thumb");
+        for i in 0..60 {
+            fs::write(r.work().join(format!("f{i:02}")), "").unwrap();
+        }
+        let w = r.work();
+        r.open(w);
+        r.app.action(Action::NewFolder);
+        let list = r.app.layout().list;
+        let (top, h) = r.app.scrollbar_thumb(Pane::List);
+        assert_eq!(top, 0, "at the top, with the room showing");
+        // Dragging the thumb a little doesn't jump past the room, and back up returns to it.
+        let x = (list.right() - r.app.px(4.0)) as f64;
+        let y = (list.y + top + h / 2) as f64;
+        r.app.input(Input::Move { x, y });
+        r.app.input(Input::Button { button: BTN_LEFT, pressed: true });
+        r.app.input(Input::Move { x, y: y + 1.0 });
+        assert!(r.app.scroll < 0.0, "a pixel's drag keeps most of the room: {}", r.app.scroll);
+        r.app.input(Input::Move { x, y: y - 20.0 });
+        assert_eq!(r.app.scroll, r.app.min_scroll_in(Pane::List));
+        r.app.input(Input::Button { button: BTN_LEFT, pressed: false });
+    }
+
+    #[test]
+    fn a_right_click_that_drops_a_refused_new_folder_name_opens_the_menu_for_the_file_clicked() {
+        let mut r = name_rig("newfolder-right-click");
+        let l = r.app.layout();
+        r.app.action(Action::NewFolder);
+        set_name(&mut r, "a/b");
+        r.key(k::KEY_Return, "\r");
+        assert!(r.app.name_field().is_some_and(|f| f.error.is_some()));
+        // The first file's date, beside the error's box, on the row under the field.
+        let (x, y) = ((l.list.right() - r.app.px(40.0)) as f64, (l.list.y + l.row_h + l.row_h / 2) as f64);
+        r.app.input(Input::Move { x, y });
+        r.app.input(Input::Button { button: BTN_RIGHT, pressed: true });
+        assert!(matches!(r.app.edit, Edit::None), "the refused name is dropped");
+        assert!(r.app.menu.is_some());
+        assert_eq!(r.selected_names(), ["a.txt"], "the menu is for the file clicked, though it moved up a row");
+        // But it opens at the pointer, and a press there isn't a drag.
+        assert_eq!(r.app.menu.as_ref().map(|m| m.y), Some(y as i32));
+        r.key(k::KEY_Escape, "");
+        r.app.action(Action::NewFolder);
+        set_name(&mut r, "a/b");
+        r.key(k::KEY_Return, "\r");
+        r.app.input(Input::Move { x, y });
+        r.app.input(Input::Button { button: BTN_LEFT, pressed: true });
+        r.app.input(Input::Move { x, y: y + 1.0 });
+        assert!(matches!(r.app.file_drag, Some(FileDrag::Pressed { .. }) | None), "a pixel's jitter isn't a drag");
+        r.app.input(Input::Button { button: BTN_LEFT, pressed: false });
+        assert_eq!(r.selected_names(), ["a.txt"]);
     }
 
     #[test]

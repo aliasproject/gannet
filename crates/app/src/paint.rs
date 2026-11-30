@@ -258,7 +258,7 @@ impl App {
         let box_h = (l.row_h - self.px(2.0)).max(1);
         match &self.edit {
             Edit::NewFolder(_) if self.rows.is_empty() => Some(Rect::new(name_x - self.px(4.0), area.y + 1, self.px(300.0), l.row_h - self.px(2.0))),
-            Edit::NewFolder(_) => Some(Rect::new(name_x - self.px(4.0), area.y + 1, name_max(self) + self.px(8.0), l.row_h - self.px(2.0))),
+            Edit::NewFolder(_) => Some(Rect::new(name_x - self.px(4.0), self.new_folder_row_y() + 1, name_max(self) + self.px(8.0), l.row_h - self.px(2.0))),
             Edit::Rename { name, path, .. } => {
                 let li = self.listing.as_ref()?;
                 let row = self.rows.iter().position(|&id| li.name(id) == name.as_slice() && (li.search().is_none() || li.path(id) == *path))?;
@@ -271,9 +271,19 @@ impl App {
         }
     }
 
+    /// The top of a new folder's row: the room above the first row, which scrolls with it.
+    /// Worked out as the rows' places are, so it meets the first row at any scroll.
+    fn new_folder_row_y(&self) -> i32 {
+        let l = self.layout();
+        let row_h = l.row_h.max(1);
+        let first = (self.scroll / row_h as f64) as usize;
+        let offset = (self.scroll - first as f64 * row_h as f64) as i32;
+        l.list.y - first as i32 * row_h - offset - self.list_lead() as i32
+    }
+
     /// Where the rename or new folder field's error is drawn, while it has one: the row under
-    /// the field, or the one above it when the field is on the last row that shows. It hides
-    /// that row, so the error can't be read as the row's name.
+    /// the field, or the one above it when the field is on the last row that shows. Its box
+    /// covers that row's name, so the error can't be read as the row's name.
     pub(crate) fn name_error_rect(&self) -> Option<Rect> {
         self.name_field()?.error.as_ref()?;
         let l = self.layout();
@@ -285,16 +295,30 @@ impl App {
         Some(if below.bottom() > l.list.bottom() && above.y >= l.list.y { above } else { below })
     }
 
+    /// The error's box, lined up with the field: as wide as the field, or wider where the
+    /// field is narrow, as when the window is.
+    pub(crate) fn name_error_box(&self) -> Option<Rect> {
+        let (row, field) = (self.name_error_rect()?, self.name_field_rect()?);
+        let w = field.w.max(self.px(360.0)).min(row.right() - self.px(8.0) - field.x).max(field.w);
+        Some(Rect::new(field.x, row.y + 1, w, field.h))
+    }
+
+    /// What the error covers of the row it's on, which takes its clicks: only the box, so the
+    /// row's icon, size and date still show. A box wider than the name column, as in a narrow
+    /// window, covers the rest of the row too, so no size or date is cut through.
+    pub(crate) fn name_error_cover(&self) -> Option<Rect> {
+        let (row, field, r) = (self.name_error_rect()?, self.name_field_rect()?, self.name_error_box()?);
+        let right = if r.right() > field.right() { row.right() } else { r.right() + 1 };
+        Some(Rect::new(r.x - 1, row.y, right - (r.x - 1), row.h).intersect(row))
+    }
+
     /// The rename or new folder field's error: an alert icon and why the name can't be used, in
     /// the red text colour on the window's colour, in a box lined up with the field and outlined
     /// in red, as the field is.
     fn paint_name_error(&mut self, c: &mut Canvas) {
-        let (Some(row), Some(field), Some(why)) = (self.name_error_rect(), self.name_field_rect(), self.name_field().and_then(|f| f.error.clone())) else { return };
+        let (Some(cover), Some(r), Some(why)) = (self.name_error_cover(), self.name_error_box(), self.name_field().and_then(|f| f.error.clone())) else { return };
         let co = self.colors;
-        c.fill(row, co.base);
-        // As wide as the field, or wider where the field is narrow, as when the window is.
-        let w = field.w.max(self.px(360.0)).min(row.right() - self.px(8.0) - field.x).max(field.w);
-        let r = Rect::new(field.x, row.y + 1, w, field.h);
+        c.fill(cover, co.base);
         c.rrect(r, self.px(5.0), co.base);
         c.frame(r, 1, co.danger);
         let icon = self.px(16.0);
@@ -556,10 +580,18 @@ impl App {
             }
             if let Edit::NewFolder(f) = &self.edit {
                 let f = f.clone();
-                let r = Rect::new(area.x, area.y, area.w, row_h);
+                let y = self.new_folder_row_y();
+                let r = Rect::new(area.x, y, area.w, row_h);
                 c.fill(r, co.hover);
-                self.icons.draw(c, crate::icons::Icon::Folder, area.x + self.px(14.0), area.y + (row_h - icon) / 2, icon, co.accent_mark);
-                self.paint_field(c, Rect::new(name_x - self.px(4.0), area.y + 1, name_max as i32 + self.px(8.0), row_h - self.px(2.0)), &f, true);
+                self.icons.draw(c, crate::icons::Icon::Folder, area.x + self.px(14.0), y + (row_h - icon) / 2, icon, co.accent_mark);
+                self.paint_field(c, Rect::new(name_x - self.px(4.0), y + 1, name_max as i32 + self.px(8.0), row_h - self.px(2.0)), &f, true);
+            }
+            // Made, and on its way into the list: its name stays where it was typed.
+            if let (Some((name, _)), false) = (self.landing.clone(), matches!(self.edit, Edit::NewFolder(_))) {
+                let y = self.new_folder_row_y();
+                c.fill(Rect::new(area.x, y, area.w, row_h), co.hover);
+                self.icons.draw(c, crate::icons::Icon::Folder, area.x + self.px(14.0), y + (row_h - icon) / 2, icon, co.accent_mark);
+                self.text.draw_fitted(c, &name, name_x as f32, self.baseline(y, row_h), name_max, co.foreground);
             }
             self.paint_name_error(c);
             if thumb_room > 0 {

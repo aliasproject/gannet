@@ -799,6 +799,8 @@ impl Ctx {
                 let hit = match target {
                     Target::Fixed(n) if n.id == a11y::LIST => (r.contains(x, y) && snap.rows.row_h > 0)
                         .then(|| ((y - r.y) as f64 + snap.rows.scroll) / snap.rows.row_h as f64)
+                        // The room above the first row, for a new folder's name, is no row.
+                        .filter(|at| *at >= 0.0)
                         .and_then(|at| snap.rows.entry(at as usize))
                         .map(|e| self.row_ref(&snap.rows, e)),
                     Target::Row(e, at) => (0..snap.rows.columns.len()).find(|&c| snap.rows.cell_rect(*at, c).contains(x, y)).map(|c| self.cell_ref(&snap.rows, *e, c)),
