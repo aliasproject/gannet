@@ -258,7 +258,7 @@ impl App {
         let box_h = (l.row_h - self.px(2.0)).max(1);
         match &self.edit {
             Edit::NewFolder(_) if self.rows.is_empty() => Some(Rect::new(name_x - self.px(4.0), area.y + 1, self.px(300.0), l.row_h - self.px(2.0))),
-            Edit::NewFolder(_) => Some(Rect::new(name_x - self.px(4.0), area.y + 1, name_max(self) + self.px(8.0), l.row_h - self.px(2.0))),
+            Edit::NewFolder(_) => Some(Rect::new(name_x - self.px(4.0), self.new_folder_row_y() + 1, name_max(self) + self.px(8.0), l.row_h - self.px(2.0))),
             Edit::Rename { name, path, .. } => {
                 let li = self.listing.as_ref()?;
                 let row = self.rows.iter().position(|&id| li.name(id) == name.as_slice() && (li.search().is_none() || li.path(id) == *path))?;
@@ -274,6 +274,12 @@ impl App {
     /// Where the rename or new folder field's error is drawn, while it has one: the row under
     /// the field, or the one above it when the field is on the last row that shows. It hides
     /// that row, so the error can't be read as the row's name.
+    /// The top of a new folder's row: the room above the first row, which scrolls with it.
+    fn new_folder_row_y(&self) -> i32 {
+        let l = self.layout();
+        l.list.y + (-self.list_lead() - self.scroll).round() as i32
+    }
+
     pub(crate) fn name_error_rect(&self) -> Option<Rect> {
         self.name_field()?.error.as_ref()?;
         let l = self.layout();
@@ -556,10 +562,11 @@ impl App {
             }
             if let Edit::NewFolder(f) = &self.edit {
                 let f = f.clone();
-                let r = Rect::new(area.x, area.y, area.w, row_h);
+                let y = self.new_folder_row_y();
+                let r = Rect::new(area.x, y, area.w, row_h);
                 c.fill(r, co.hover);
-                self.icons.draw(c, crate::icons::Icon::Folder, area.x + self.px(14.0), area.y + (row_h - icon) / 2, icon, co.accent_mark);
-                self.paint_field(c, Rect::new(name_x - self.px(4.0), area.y + 1, name_max as i32 + self.px(8.0), row_h - self.px(2.0)), &f, true);
+                self.icons.draw(c, crate::icons::Icon::Folder, area.x + self.px(14.0), y + (row_h - icon) / 2, icon, co.accent_mark);
+                self.paint_field(c, Rect::new(name_x - self.px(4.0), y + 1, name_max as i32 + self.px(8.0), row_h - self.px(2.0)), &f, true);
             }
             self.paint_name_error(c);
             if thumb_room > 0 {

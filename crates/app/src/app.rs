@@ -1914,7 +1914,13 @@ impl App {
     }
 
     pub fn clamp_scroll(&mut self) {
-        self.scroll = self.scroll.clamp(0.0, self.max_scroll());
+        self.scroll = self.scroll.clamp(-self.list_lead(), self.max_scroll().max(0.0));
+    }
+
+    /// The room above the first row while a new folder's name is typed, so its field covers
+    /// no file. The list scrolls up into it: a scroll below zero shows it.
+    pub(crate) fn list_lead(&self) -> f64 {
+        if matches!(self.edit, Edit::NewFolder(_)) && !self.rows.is_empty() { self.layout().row_h as f64 } else { 0.0 }
     }
 
     pub fn scroll_to(&mut self, y: f64) {
@@ -2274,6 +2280,8 @@ impl App {
         }
         self.edit = e;
         self.invalidate(self.layout().toolbar);
+        // A new folder's room above the rows goes with its field.
+        self.scroll_to(self.scroll);
     }
 
     pub fn start_path_edit(&mut self) {
@@ -2520,15 +2528,17 @@ impl App {
         }
         self.edit_gen += 1;
         self.edit = Edit::Rename { initial: field.text.clone(), name, path: l.path(*id), field };
+        self.scroll_to(self.scroll);
         self.invalidate_all();
     }
 
     fn start_new_folder(&mut self) {
         let mut f = Field::new("New Folder");
         f.select_all();
-        self.scroll_to(0.0);
         self.edit_gen += 1;
         self.edit = Edit::NewFolder(f);
+        // Its row goes above the first, and the rows below move down to make room.
+        self.scroll_to(f64::NEG_INFINITY);
         self.invalidate_all();
     }
 
@@ -4279,7 +4289,10 @@ impl App {
             self.invalidate_all();
             return;
         }
-        match std::mem::replace(&mut self.edit, Edit::None) {
+        let edit = std::mem::replace(&mut self.edit, Edit::None);
+        // A new folder's room above the rows closes with its field.
+        self.scroll_to(self.scroll);
+        match edit {
             Edit::Path(f) => self.commit_path(&f.text),
             Edit::Filter(_) => {
                 self.invalidate(self.layout().toolbar);
@@ -4513,8 +4526,10 @@ impl App {
             if self.scrollbar_visible(Pane::List) && x >= l.list.right() - self.px(12.0) {
                 return Hit::Scrollbar(Pane::List);
             }
-            let row = ((y - l.list.y) as f64 + self.scroll) as i64 / l.row_h.max(1) as i64;
-            if (row as usize) < self.rows.len() {
+            // Floored: the room above the first row, scrolled into while a new folder's name is
+            // typed, is no row.
+            let row = (((y - l.list.y) as f64 + self.scroll) / l.row_h.max(1) as f64).floor() as i64;
+            if row >= 0 && (row as usize) < self.rows.len() {
                 return Hit::Row(row as usize);
             }
             return Hit::ListEmpty;
@@ -4532,8 +4547,10 @@ impl App {
         let content = self.pane_content(pane).max(1.0);
         let h = ((view as f64 / content * view as f64) as i32).max(self.px(24.0)).min(view);
         let travel = (view - h) as f64;
-        let max = self.max_scroll_in(pane);
-        let y = if max > 0.0 { (self.pane_scroll(pane) / max * travel) as i32 } else { 0 };
+        // The list's room for a new folder's name is part of what scrolls.
+        let lead = if pane == Pane::List { self.list_lead() } else { 0.0 };
+        let max = self.max_scroll_in(pane) + lead;
+        let y = if max > 0.0 { ((self.pane_scroll(pane) + lead) / max * travel) as i32 } else { 0 };
         (y, h)
     }
 
@@ -6873,6 +6890,32 @@ mod tests {
             r.key(k::KEY_Escape, "");
             assert!(matches!(r.app.edit, Edit::None));
         }
+    }
+
+    #[test]
+    fn a_new_folders_name_gets_a_row_of_its_own_above_the_files() {
+        let mut r = name_rig("newfolder-room");
+        let l = r.app.layout();
+        let x = l.list.x + l.list.w / 2;
+        let first = |r: &mut Rig, row: i32| r.app.hit(x, l.list.y + row * l.row_h + l.row_h / 2);
+        for end in [k::KEY_Escape, k::KEY_Return] {
+            assert_eq!(first(&mut r, 0), Hit::Row(0));
+            r.app.action(Action::NewFolder);
+            // The field takes the top row, and the first file shows whole below it.
+            assert_eq!(r.app.name_field_rect().map(|f| f.y - 1), Some(l.list.y));
+            assert_eq!(first(&mut r, 0), Hit::ListEmpty);
+            assert_eq!(first(&mut r, 1), Hit::Row(0));
+            let a11y_row = crate::a11y::Rows { area: l.list, row_h: l.row_h, scroll: r.app.scroll, ..Default::default() };
+            assert_eq!(a11y_row.rect(0).y, l.list.y + l.row_h, "a screen reader finds the first file where it's drawn");
+            set_name(&mut r, if end == k::KEY_Return { "Made" } else { "Dropped" });
+            r.key(end, if end == k::KEY_Return { "\r" } else { "" });
+            r.idle();
+            // The room closes with the field.
+            assert!(matches!(r.app.edit, Edit::None));
+            assert_eq!(r.app.scroll, 0.0);
+            assert_eq!(first(&mut r, 0), Hit::Row(0));
+        }
+        assert!(r.work().join("Made").is_dir());
     }
 
     #[test]
