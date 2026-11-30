@@ -297,10 +297,11 @@ impl App {
     fn paint_name_error(&mut self, c: &mut Canvas) {
         let (Some(row), Some(field), Some(why)) = (self.name_error_rect(), self.name_field_rect(), self.name_field().and_then(|f| f.error.clone())) else { return };
         let co = self.colors;
-        c.fill(row, co.base);
         // As wide as the field, or wider where the field is narrow, as when the window is.
         let w = field.w.max(self.px(360.0)).min(row.right() - self.px(8.0) - field.x).max(field.w);
         let r = Rect::new(field.x, row.y + 1, w, field.h);
+        // Only the box covers the row it's on, whose icon, size and date still show.
+        c.fill(Rect::new(r.x - 1, row.y, r.w + 2, row.h).intersect(row), co.base);
         c.rrect(r, self.px(5.0), co.base);
         c.frame(r, 1, co.danger);
         let icon = self.px(16.0);

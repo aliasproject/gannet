@@ -1932,7 +1932,26 @@ impl App {
     /// The room above the first row while a new folder's name is typed, so its field covers
     /// no file. The list scrolls up into it: a scroll below zero shows it.
     pub(crate) fn list_lead(&self) -> f64 {
-        if (matches!(self.edit, Edit::NewFolder(_)) || self.landing.is_some()) && !self.rows.is_empty() { self.layout().row_h as f64 } else { 0.0 }
+        if self.rows.is_empty() {
+            return 0.0;
+        }
+        let row_h = self.layout().row_h as f64;
+        match &self.edit {
+            // And a second row for why the name can't be used, so that covers no file either.
+            Edit::NewFolder(f) if f.error.is_some() => 2.0 * row_h,
+            Edit::NewFolder(_) => row_h,
+            _ if self.landing.is_some() => row_h,
+            _ => 0.0,
+        }
+    }
+
+    /// Keeps the new folder's row where it is as the room above the files grows or shrinks
+    /// from `before`, so the files below move instead.
+    fn follow_lead(&mut self, before: f64) {
+        let after = self.list_lead();
+        if after != before {
+            self.scroll_to(self.scroll - (after - before));
+        }
     }
 
     pub fn scroll_to(&mut self, y: f64) {
@@ -4222,9 +4241,11 @@ impl App {
         // soon as the name will do, and says what's wrong with it now.
         if self.name_field().is_some_and(|f| f.error.is_some()) {
             let now = self.name_problem();
+            let lead = self.list_lead();
             if let Some(f) = self.name_field_mut() {
                 f.error = now;
             }
+            self.follow_lead(lead);
         }
         if let Some(Dialog::RenameMany(d)) = self.dialog.as_mut() {
             d.update();
@@ -4298,9 +4319,11 @@ impl App {
     fn field_commit(&mut self) {
         // A name that can't be used keeps the field open, with what was typed and why under it.
         if let Some(why) = self.name_problem() {
+            let lead = self.list_lead();
             if let Some(f) = self.name_field_mut() {
                 f.error = Some(why.clone());
             }
+            self.follow_lead(lead);
             self.name_refused = (self.name_refused.0 + 1, why);
             self.invalidate_all();
             return;
@@ -6949,6 +6972,33 @@ mod tests {
             assert_eq!(first(&mut r, 0), Hit::Row(0));
         }
         assert!(r.work().join("Made").is_dir());
+    }
+
+    #[test]
+    fn a_new_folders_error_gets_a_row_of_its_own_too() {
+        let mut r = name_rig("newfolder-error-room");
+        let l = r.app.layout();
+        let x = l.list.x + l.list.w / 2;
+        let at = |r: &mut Rig, row: i32| r.app.hit(x, l.list.y + row * l.row_h + l.row_h / 2);
+        r.app.action(Action::NewFolder);
+        set_name(&mut r, "a.txt");
+        r.key(k::KEY_Return, "\r");
+        // The field stays on top, its error takes the next row, and the files move down below it.
+        assert!(r.app.name_field().is_some_and(|f| f.error.is_some()));
+        assert_eq!(r.app.name_field_rect().map(|f| f.y - 1), Some(l.list.y));
+        assert_eq!(r.app.name_error_rect().map(|e| e.y), Some(l.list.y + l.row_h));
+        assert_eq!(at(&mut r, 1), Hit::ListEmpty);
+        assert_eq!(at(&mut r, 2), Hit::Row(0));
+        // Once the name will do, the error's row goes and the files move back up one.
+        r.key(0, "2");
+        assert!(r.app.name_field().is_some_and(|f| f.error.is_none()));
+        assert_eq!(r.app.name_field_rect().map(|f| f.y - 1), Some(l.list.y));
+        assert_eq!(at(&mut r, 1), Hit::Row(0));
+        // And Escape takes both rows away.
+        r.key(0, "/");
+        r.key(k::KEY_Return, "\r");
+        r.key(k::KEY_Escape, "");
+        assert_eq!((r.app.scroll, at(&mut r, 0)), (0.0, Hit::Row(0)));
     }
 
     #[test]
