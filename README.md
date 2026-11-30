@@ -332,9 +332,10 @@ move or trash one, show it in its folder first.
 
 Trash in the sidebar lists everything you've trashed on every disk, with where each item
 came from and when it was deleted. Right-click to restore items or delete them for good, or
-use Empty Trash in the toolbar. Restoring never overwrites anything: if something new has
-taken an item's place, the item stays in the Trash and Gannet says why. Network shares'
-and automounted disks' Trash folders aren't shown. A disk that stops answering is left out
+use Empty Trash in the strip above the list, shown while the Trash has something in it.
+Restoring never overwrites anything: if something new has taken an item's place, the item
+stays in the Trash and Gannet says why. Network shares' and automounted disks' Trash folders
+aren't shown. A disk that stops answering is left out
 after a few seconds, and the status bar says so.
 
 When a paste or a drop meets a name that's taken, Replace moves the item already there to
@@ -563,6 +564,11 @@ Elsewhere, it uses the light or dark preference from your GTK settings or `gsett
 built-in palette, and asks `gsettings` again whenever its window regains focus. With no
 preference set, it's light.
 
+Text and controls stay readable in any theme: Gannet keeps the theme's colors where they meet
+WCAG 2.2 AA contrast (4.5:1 for text, 3:1 for field outlines and icons), and moves the colors
+it works out from them, such as quieter text, red text, field outlines and the accent where
+it marks focus or a check box, only as far towards the text color as they need to go to meet it.
+
 Text is in your monospace font at 13 px, the one `aliasos-font-set` picks on aliasOS, so
 Gannet matches the terminal and the bar. Pick another and Gannet uses it from its next start.
 The chevrons, drive and lock icons are [Lucide](https://lucide.dev)'s (ISC, see
@@ -580,10 +586,10 @@ filter, search and rename fields, menus, questions such as "Delete for good?", t
 dialog, notices and the progress of copies are read too, and changes are announced as they
 happen. A name the rename or new folder field can't use is announced on Enter, and is the
 field's description while it shows, which changes as the name is typed. The drive-unlock
-prompt reads its passphrase as dots and never gives it out. It can be typed into over
-AT-SPI, as dictation or a password filler would, but never copied, cut or pasted that way.
-The preview, the Open and Save dialogs and Open With are windows of their own and read the
-same way.
+prompt reads its passphrase as dots and never gives it out; a passphrase can be pasted into
+it with Ctrl+V. It can also be typed into over AT-SPI, as dictation or a password filler
+would, but never copied, cut or pasted that way. The preview, the Open and Save dialogs and
+Open With are windows of their own and read the same way.
 
 Typing echo and Orca's own key commands depend on the desktop passing keys to Orca, which not
 every Wayland compositor does. F6 moves the keyboard to the sidebar and back, and the
