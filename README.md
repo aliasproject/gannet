@@ -332,9 +332,10 @@ move or trash one, show it in its folder first.
 
 Trash in the sidebar lists everything you've trashed on every disk, with where each item
 came from and when it was deleted. Right-click to restore items or delete them for good, or
-use Empty Trash in the toolbar. Restoring never overwrites anything: if something new has
-taken an item's place, the item stays in the Trash and Gannet says why. Network shares'
-and automounted disks' Trash folders aren't shown. A disk that stops answering is left out
+use Empty Trash in the strip above the list, shown while the Trash has something in it.
+Restoring never overwrites anything: if something new has taken an item's place, the item
+stays in the Trash and Gannet says why. Network shares' and automounted disks' Trash folders
+aren't shown. A disk that stops answering is left out
 after a few seconds, and the status bar says so.
 
 When a paste or a drop meets a name that's taken, Replace moves the item already there to

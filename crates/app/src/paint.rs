@@ -454,8 +454,10 @@ impl App {
                 if !r.intersects(clip) {
                     continue;
                 }
-                let selected = self.is_selected(id);
-                if self.is_drop_target(Hit::Row(row)) {
+                // A drop target's tint replaces the selection, so its text takes the plain colours.
+                let target = self.is_drop_target(Hit::Row(row));
+                let selected = self.is_selected(id) && !target;
+                if target {
                     c.fill(r, co.drop_target);
                 } else if selected {
                     c.fill(r, co.selection);

@@ -1189,6 +1189,11 @@ impl App {
         self.stats_range = (0, 0);
         self.request_stats();
         self.invalidate_all();
+        // The Trash's strip can come or go with a new listing, moving what's under the pointer.
+        if self.pointer.0 >= 0 && self.menu.is_none() && self.dialog.is_none() {
+            let h = self.hit(self.pointer.0, self.pointer.1);
+            self.set_hover(h);
+        }
     }
 
     fn remember(&mut self, listing: Arc<Listing>, sort: SortSpec) {
@@ -4389,8 +4394,9 @@ impl App {
         }
         let l = self.layout();
         if l.trash_bar.contains(x, y) {
-            // While other disks are still being read, the button waits, with nothing to press.
-            let on = self.can_empty_trash() && self.empty_trash_rect().is_some_and(|r| r.contains(x, y));
+            // The button takes the strip's full height, so it's a 44 px target. While other disks
+            // are still being read, it waits, with nothing to press.
+            let on = self.can_empty_trash() && self.empty_trash_rect().is_some_and(|r| (r.x..r.right()).contains(&x));
             return if on { Hit::EmptyTrash } else { Hit::None };
         }
         if l.toolbar.contains(x, y) {
@@ -9836,6 +9842,31 @@ mod tests {
         let picked: Vec<PathBuf> = r.app.selected_ids().into_iter().map(|i| l.path(i)).collect();
         assert_eq!(picked, std::slice::from_ref(&want));
         assert_eq!(l.path(r.app.rows[r.app.cursor]), want);
+    }
+
+    #[test]
+    fn empty_trash_takes_the_strips_full_height_and_lets_go_of_the_hover_when_the_strip_goes() {
+        let mut r = Rig::new("trash-strip-hover");
+        trash_names(&mut r, &["a.txt"]);
+        open_trash(&mut r);
+        let (b, strip) = (r.app.empty_trash_rect().unwrap(), r.app.layout().trash_bar);
+        assert!(b.y > strip.y, "the drawn button is shorter than the strip");
+        assert_eq!(r.app.hit(b.x + 2, strip.y + 1), Hit::EmptyTrash, "a 44 px target, not just the drawn button");
+        assert_eq!(r.app.hit(b.x + 2, strip.bottom() - 1), Hit::EmptyTrash);
+        r.app.input(Input::Move { x: (b.x + 4) as f64, y: (b.y + 4) as f64 });
+        assert_eq!(r.app.hover, Hit::EmptyTrash);
+        // Emptied elsewhere: the strip goes, and the pointer now rests over the list.
+        let home_trash = r.app.home_trash();
+        for d in ["files", "info"] {
+            for e in fs::read_dir(home_trash.join(d)).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() { fs::remove_dir_all(p).unwrap() } else { fs::remove_file(p).unwrap() }
+            }
+        }
+        r.app.reload();
+        r.pump_until("the Trash reads empty", |a| !a.loading && a.listing.as_ref().is_some_and(|l| l.is_empty()));
+        assert!(r.app.empty_trash_rect().is_none());
+        assert_ne!(r.app.hover, Hit::EmptyTrash, "no hover left on a button that's gone");
     }
 
     #[test]
