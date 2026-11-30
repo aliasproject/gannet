@@ -303,9 +303,6 @@ impl App {
         Some(Rect::new(field.x, row.y + 1, w, field.h))
     }
 
-    /// The rename or new folder field's error: an alert icon and why the name can't be used, in
-    /// the red text colour on the window's colour, in a box lined up with the field and outlined
-    /// in red, as the field is.
     /// What the error covers of the row it's on, which takes its clicks: only the box, so the
     /// row's icon, size and date still show. A box wider than the name column, as in a narrow
     /// window, covers the rest of the row too, so no size or date is cut through.
@@ -315,6 +312,9 @@ impl App {
         Some(Rect::new(r.x - 1, row.y, right - (r.x - 1), row.h).intersect(row))
     }
 
+    /// The rename or new folder field's error: an alert icon and why the name can't be used, in
+    /// the red text colour on the window's colour, in a box lined up with the field and outlined
+    /// in red, as the field is.
     fn paint_name_error(&mut self, c: &mut Canvas) {
         let (Some(cover), Some(r), Some(why)) = (self.name_error_cover(), self.name_error_box(), self.name_field().and_then(|f| f.error.clone())) else { return };
         let co = self.colors;
