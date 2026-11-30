@@ -4569,9 +4569,12 @@ impl App {
                 return Hit::Scrollbar(Pane::List);
             }
             // Floored: the room above the first row, scrolled into while a new folder's name is
-            // typed, is no row.
+            // typed, is no row, nor the list's empty space below its rows.
             let row = (((y - l.list.y) as f64 + self.scroll) / l.row_h.max(1) as f64).floor() as i64;
-            if row >= 0 && (row as usize) < self.rows.len() {
+            if row < 0 {
+                return Hit::None;
+            }
+            if (row as usize) < self.rows.len() {
                 return Hit::Row(row as usize);
             }
             return Hit::ListEmpty;
@@ -4860,7 +4863,7 @@ impl App {
         self.eject_pressed = None;
         // The release of a drag can go missing if the compositor takes the pointer away.
         self.cancel_file_drag();
-        let (x, y) = self.pointer;
+        let (x, mut y) = self.pointer;
         let hit = self.hit(x, y);
         if self.dialog.is_some() {
             if button == BTN_LEFT && !self.dialog_guarded() {
@@ -4906,7 +4909,13 @@ impl App {
         // A click anywhere else ends an edit and keeps what was typed for a filter. Not one on
         // a scroll bar: scrolling to look, as the wheel does, keeps a name being typed.
         if !matches!(hit, Hit::PathBar | Hit::FilterBox | Hit::Scrollbar(_)) {
+            let before = self.scroll;
             self.leave_field();
+            // Leaving a new folder's field closes its room, and the files move up a row. The
+            // click stays with the file it was on, wherever that is now.
+            if matches!(hit, Hit::Row(_) | Hit::ListEmpty) {
+                y -= (self.scroll - before).round() as i32;
+            }
         }
         if button == BTN_RIGHT {
             if self.menu.is_some() {
@@ -6944,7 +6953,7 @@ mod tests {
             r.app.action(Action::NewFolder);
             // The field takes the top row, and the first file shows whole below it.
             assert_eq!(r.app.name_field_rect().map(|f| f.y - 1), Some(l.list.y));
-            assert_eq!(first(&mut r, 0), Hit::ListEmpty);
+            assert_eq!(first(&mut r, 0), Hit::None, "beside the field is no row, and no empty space");
             assert_eq!(first(&mut r, 1), Hit::Row(0));
             let a11y_row = crate::a11y::Rows { area: l.list, row_h: l.row_h, scroll: r.app.scroll, ..Default::default() };
             assert_eq!(a11y_row.rect(0).y, l.list.y + l.row_h, "a screen reader finds the first file where it's drawn");
@@ -7034,6 +7043,23 @@ mod tests {
         r.app.input(Input::Move { x, y: y - 20.0 });
         assert_eq!(r.app.scroll, r.app.min_scroll_in(Pane::List));
         r.app.input(Input::Button { button: BTN_LEFT, pressed: false });
+    }
+
+    #[test]
+    fn a_right_click_that_drops_a_refused_new_folder_name_opens_the_menu_for_the_file_clicked() {
+        let mut r = name_rig("newfolder-right-click");
+        let l = r.app.layout();
+        r.app.action(Action::NewFolder);
+        set_name(&mut r, "a/b");
+        r.key(k::KEY_Return, "\r");
+        assert!(r.app.name_field().is_some_and(|f| f.error.is_some()));
+        // The first file's date, beside the error's box, on the row under the field.
+        let (x, y) = ((l.list.right() - r.app.px(40.0)) as f64, (l.list.y + l.row_h + l.row_h / 2) as f64);
+        r.app.input(Input::Move { x, y });
+        r.app.input(Input::Button { button: BTN_RIGHT, pressed: true });
+        assert!(matches!(r.app.edit, Edit::None), "the refused name is dropped");
+        assert!(r.app.menu.is_some());
+        assert_eq!(r.selected_names(), ["a.txt"], "the menu is for the file clicked, though it moved up a row");
     }
 
     #[test]

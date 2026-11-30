@@ -295,9 +295,6 @@ impl App {
         Some(if below.bottom() > l.list.bottom() && above.y >= l.list.y { above } else { below })
     }
 
-    /// The rename or new folder field's error: an alert icon and why the name can't be used, in
-    /// the red text colour on the window's colour, in a box lined up with the field and outlined
-    /// in red, as the field is.
     /// The error's box, lined up with the field: as wide as the field, or wider where the
     /// field is narrow, as when the window is.
     pub(crate) fn name_error_box(&self) -> Option<Rect> {
@@ -306,6 +303,9 @@ impl App {
         Some(Rect::new(field.x, row.y + 1, w, field.h))
     }
 
+    /// The rename or new folder field's error: an alert icon and why the name can't be used, in
+    /// the red text colour on the window's colour, in a box lined up with the field and outlined
+    /// in red, as the field is.
     fn paint_name_error(&mut self, c: &mut Canvas) {
         let (Some(row), Some(field), Some(r), Some(why)) = (self.name_error_rect(), self.name_field_rect(), self.name_error_box(), self.name_field().and_then(|f| f.error.clone())) else { return };
         let co = self.colors;
