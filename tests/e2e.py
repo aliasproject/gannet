@@ -211,6 +211,10 @@ def check(f):
 SIDE, BAR, HEAD, ROW = 190, 44, 28, 26
 
 
+# The height of the strip the Trash shows above its list while it has something in it.
+TRASH_STRIP = 44
+
+
 def row_y(i):
     return BAR + HEAD + i * ROW + ROW // 2
 
@@ -1188,8 +1192,8 @@ def the_trash_view_restores_and_empties_across_disks(h):
     a.key("Return")
     a.wait(lambda s: s["dialog"] == "", "enter takes the safe default")
     assert (trash / "files/b.txt").exists()
-    # The toolbar's Empty Trash button, at the far right, asks the same.
-    a.click(1220, 22)
+    # The Trash's strip, under the toolbar, has Empty Trash at its right. It asks the same.
+    a.click(1220, 66)
     a.wait(lambda s: s["dialog"] == "empty", "the button asks too")
     a.type("e")
     a.wait(lambda s: s["names"] == [] and s["jobs"] == 0, "emptied")
@@ -4412,12 +4416,13 @@ def row_of(a, name):
     return a.state()["names"].index(name)
 
 
-def press_and_carry(a, h, name, x, y):
-    """Presses on a row and carries it to x, y, with the button still down."""
-    a.move(ROW_X, row_y(row_of(a, name)))
+def press_and_carry(a, h, name, x, y, below=0):
+    """Presses on a row and carries it to x, y, with the button still down. `below` is how far
+    the list sits under where it usually starts, as the Trash's strip moves it."""
+    a.move(ROW_X, row_y(row_of(a, name)) + below)
     h.pointer(f"button {BTN_LEFT} 1")
     time.sleep(0.03)
-    a.move(ROW_X + 20, row_y(row_of(a, name)) + 2)
+    a.move(ROW_X + 20, row_y(row_of(a, name)) + below + 2)
     a.move(x, y)
     a.wait(lambda s: s["drag"] not in ("", "pressed"), "dragging")
 
@@ -4736,7 +4741,8 @@ def dragging_out_of_the_trash_only_copies(h):
     time.sleep(0.5)  # So the press below isn't a double-click on that name.
     a.click(60, place_y(a.state(), "Trash"))
     a.wait(lambda s: s["dir"].endswith("Trash/files") and "out-of-trash.txt" in s["names"], "in the Trash")
-    press_and_carry(a, h, "out-of-trash.txt", 60, BAR + 8 + SIDEBAR_HEADING + 15)
+    # The Trash's strip, with its Empty Trash, sits between the toolbar and the list.
+    press_and_carry(a, h, "out-of-trash.txt", 60, BAR + 8 + SIDEBAR_HEADING + 15, below=TRASH_STRIP)
     held = holding(a, "shift")
     a.wait(lambda s: s["drag"].startswith("Copy “out-of-trash.txt” to"), "copies even with Shift")
     release(a, h)

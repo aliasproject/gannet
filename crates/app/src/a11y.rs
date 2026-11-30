@@ -32,6 +32,8 @@ pub const PATH_FIELD: u64 = 5;
 pub const FILTER: u64 = 6;
 /// The field a row is renamed in, or a new folder named in.
 pub const NAME_FIELD: u64 = 7;
+/// The Trash strip's Empty Trash button.
+pub const EMPTY_TRASH: u64 = 8;
 pub const PLACE0: u64 = 100;
 // The Open and Save dialog's bar. Its file types are by their place among the request's.
 pub const CHOOSER_ACCEPT: u64 = 20;
@@ -831,6 +833,8 @@ impl Link {
         frame_kids.extend(field(PATH_FIELD));
         frame_kids.push(PATH);
         frame_kids.extend(field(FILTER));
+        let empty_trash = app.empty_trash_rect().map(|r| Node::new(EMPTY_TRASH, Role::PushButton, "Empty Trash", r, FRAME).enabled(app.can_empty_trash()).doing(click("Ask to empty the Trash", "")));
+        frame_kids.extend(empty_trash.as_ref().map(|n| n.id));
         frame_kids.push(SIDEBAR);
         frame_kids.extend(headings.iter().map(|n| n.id));
         frame_kids.extend([LIST, NOTICES]);
@@ -845,6 +849,7 @@ impl Link {
             path,
             panel,
         ];
+        fixed.extend(empty_trash);
         fixed.extend(sidebar);
         fixed.extend(headings);
         fixed.extend(crumbs);
