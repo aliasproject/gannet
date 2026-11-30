@@ -306,14 +306,19 @@ impl App {
     /// The rename or new folder field's error: an alert icon and why the name can't be used, in
     /// the red text colour on the window's colour, in a box lined up with the field and outlined
     /// in red, as the field is.
-    fn paint_name_error(&mut self, c: &mut Canvas) {
-        let (Some(row), Some(field), Some(r), Some(why)) = (self.name_error_rect(), self.name_field_rect(), self.name_error_box(), self.name_field().and_then(|f| f.error.clone())) else { return };
-        let co = self.colors;
-        // Only the box covers the row it's on, whose icon, size and date still show. A box
-        // wider than the name column, as in a narrow window, covers the rest of the row too,
-        // so no size or date is cut through.
+    /// What the error covers of the row it's on, which takes its clicks: only the box, so the
+    /// row's icon, size and date still show. A box wider than the name column, as in a narrow
+    /// window, covers the rest of the row too, so no size or date is cut through.
+    pub(crate) fn name_error_cover(&self) -> Option<Rect> {
+        let (row, field, r) = (self.name_error_rect()?, self.name_field_rect()?, self.name_error_box()?);
         let right = if r.right() > field.right() { row.right() } else { r.right() + 1 };
-        c.fill(Rect::new(r.x - 1, row.y, right - (r.x - 1), row.h).intersect(row), co.base);
+        Some(Rect::new(r.x - 1, row.y, right - (r.x - 1), row.h).intersect(row))
+    }
+
+    fn paint_name_error(&mut self, c: &mut Canvas) {
+        let (Some(cover), Some(r), Some(why)) = (self.name_error_cover(), self.name_error_box(), self.name_field().and_then(|f| f.error.clone())) else { return };
+        let co = self.colors;
+        c.fill(cover, co.base);
         c.rrect(r, self.px(5.0), co.base);
         c.frame(r, 1, co.danger);
         let icon = self.px(16.0);

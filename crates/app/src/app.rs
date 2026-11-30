@@ -2620,7 +2620,8 @@ impl App {
                 }
                 self.jobs_ended.push((o.job, !o.cancelled && o.errors == 0));
                 // A new folder that wasn't made has nothing to wait for.
-                if self.landing.as_ref().is_some_and(|l| l.1 == o.job) && (o.cancelled || o.errors > 0 || o.created.is_empty()) {
+                // Nor one made somewhere this folder isn't read again from, as by another path.
+                if self.landing.as_ref().is_some_and(|l| l.1 == o.job) && (o.cancelled || o.errors > 0 || o.created.is_empty() || !o.touched.contains(&self.dir)) {
                     self.landing = None;
                 }
                 let selection_untouched = view.as_ref().is_some_and(|v| v.selection_epoch == self.selection_epoch);
@@ -4863,8 +4864,11 @@ impl App {
         self.eject_pressed = None;
         // The release of a drag can go missing if the compositor takes the pointer away.
         self.cancel_file_drag();
-        let (x, mut y) = self.pointer;
+        let (x, y) = self.pointer;
         let hit = self.hit(x, y);
+        // Where the click is among the files, for telling which it's on. The pointer's own place,
+        // `y`, is still where menus open and drags start from.
+        let mut list_hit_y = y;
         if self.dialog.is_some() {
             if button == BTN_LEFT && !self.dialog_guarded() {
                 match hit {
@@ -4903,7 +4907,7 @@ impl App {
         // with what's typed and why it can't be used.
         // A row scrolled out of view has its field outside the list, and that isn't the field.
         // The list's scroll bar is drawn over the error, and works there.
-        if self.layout().list.contains(x, y) && !matches!(hit, Hit::Scrollbar(_)) && [self.name_field_rect(), self.name_error_box()].into_iter().flatten().any(|r| r.contains(x, y)) {
+        if self.layout().list.contains(x, y) && !matches!(hit, Hit::Scrollbar(_)) && [self.name_field_rect(), self.name_error_cover()].into_iter().flatten().any(|r| r.contains(x, y)) {
             return;
         }
         // A click anywhere else ends an edit and keeps what was typed for a filter. Not one on
@@ -4914,19 +4918,19 @@ impl App {
             // Leaving a new folder's field closes its room, and the files move up a row. The
             // click stays with the file it was on, wherever that is now.
             if matches!(hit, Hit::Row(_) | Hit::ListEmpty) {
-                y -= (self.scroll - before).round() as i32;
+                list_hit_y -= (self.scroll - before).round() as i32;
             }
         }
         if button == BTN_RIGHT {
             if self.menu.is_some() {
                 self.close_menu();
             }
-            if let Hit::Row(row) = self.hit(x, y) {
+            if let Hit::Row(row) = self.hit(x, list_hit_y) {
                 // The menu's about this row, selected or not, so the cursor comes here either way.
                 let keep_selection = self.is_selected(self.rows[row]);
                 self.move_cursor(row, Mods { ctrl: keep_selection, ..Mods::default() });
                 self.open_menu(x, y);
-            } else if matches!(self.hit(x, y), Hit::ListEmpty) {
+            } else if matches!(self.hit(x, list_hit_y), Hit::ListEmpty) {
                 self.clear_selection();
                 self.invalidate_list();
                 self.open_menu(x, y);
@@ -5005,7 +5009,7 @@ impl App {
                 self.chooser_clicked_list(Some(row));
                 // Read first: a press that opens the row changes what's listed.
                 let name = self.listing.as_ref().map_or_else(Vec::new, |l| l.key(self.rows[row]).into_owned());
-                let band = (!self.on_row_name(row, x)).then(|| (self.save_selection(), self.list_y(y)));
+                let band = (!self.on_row_name(row, x)).then(|| (self.save_selection(), self.list_y(list_hit_y)));
                 if let Some(narrow) = self.click_row(row) {
                     self.file_drag = Some(FileDrag::Pressed { at: (x, y), row, dir: self.dir.clone(), name, narrow, band });
                 }
@@ -5019,7 +5023,7 @@ impl App {
                     self.cursor_shown = false;
                     self.invalidate_list();
                 }
-                let start_y = self.list_y(y);
+                let start_y = self.list_y(list_hit_y);
                 self.file_drag = Some(FileDrag::Band(Band { at: (x, y), active: false, start_y, saved, range: None, rect: Rect::default(), scroll_at: None }));
             }
             Hit::None => {}
@@ -7060,6 +7064,18 @@ mod tests {
         assert!(matches!(r.app.edit, Edit::None), "the refused name is dropped");
         assert!(r.app.menu.is_some());
         assert_eq!(r.selected_names(), ["a.txt"], "the menu is for the file clicked, though it moved up a row");
+        // But it opens at the pointer, and a press there isn't a drag.
+        assert_eq!(r.app.menu.as_ref().map(|m| m.y), Some(y as i32));
+        r.key(k::KEY_Escape, "");
+        r.app.action(Action::NewFolder);
+        set_name(&mut r, "a/b");
+        r.key(k::KEY_Return, "\r");
+        r.app.input(Input::Move { x, y });
+        r.app.input(Input::Button { button: BTN_LEFT, pressed: true });
+        r.app.input(Input::Move { x, y: y + 1.0 });
+        assert!(matches!(r.app.file_drag, Some(FileDrag::Pressed { .. }) | None), "a pixel's jitter isn't a drag");
+        r.app.input(Input::Button { button: BTN_LEFT, pressed: false });
+        assert_eq!(r.selected_names(), ["a.txt"]);
     }
 
     #[test]
