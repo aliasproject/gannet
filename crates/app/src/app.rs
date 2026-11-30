@@ -6993,20 +6993,23 @@ mod tests {
     }
 
     #[test]
-    fn a_file_arriving_in_an_empty_folder_leaves_the_new_folders_field_on_top() {
+    fn files_arriving_in_an_empty_folder_leave_the_new_folders_field_on_top() {
         let mut r = Rig::new("newfolder-empty");
         let w = r.work();
         r.open(w.clone());
         let l = r.app.layout();
         r.app.action(Action::NewFolder);
         assert_eq!(r.app.name_field_rect().map(|f| f.y - 1), Some(l.list.y));
-        fs::write(w.join("arrived.txt"), "").unwrap();
+        // More than fit, so the list can scroll either side of the field.
+        for i in 0..60 {
+            fs::write(w.join(format!("arrived {i:02}")), "").unwrap();
+        }
         r.app.reload();
-        r.pump_until("the file in the list", |a| !a.loading && a.rows.len() == 1);
+        r.pump_until("the files in the list", |a| !a.loading && a.rows.len() == 60);
         assert!(matches!(r.app.edit, Edit::NewFolder(_)));
         assert_eq!(r.app.name_field_rect().map(|f| f.y - 1), Some(l.list.y), "the field still shows, on top");
         let x = l.list.x + l.list.w / 2;
-        assert_eq!(r.app.hit(x, l.list.y + l.row_h + l.row_h / 2), Hit::Row(0), "the file below it");
+        assert_eq!(r.app.hit(x, l.list.y + l.row_h + l.row_h / 2), Hit::Row(0), "the first file below it");
     }
 
     #[test]

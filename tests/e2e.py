@@ -992,12 +992,17 @@ def rename_new_folder_and_bad_names(h):
     assert s["edit"] == "newfolder:a/b" and s["notices"] == [], s
     a.shot("new-folder-slash")
     assert not (fs / "a").exists()
-    # A click elsewhere drops it, and the notice says so.
-    # Below the files, and the error over the first of them.
-    a.click(BESIDE_X, row_y(5))
+    # The field has a row of its own, so the first file is on the next row, under the error's
+    # box only by its name: a click on its date, which still shows, lands on it. That drops
+    # the name, and the notice says so.
+    a.click(1150, row_y(1))
     s = a.wait(lambda s: s["edit"] == "none" and s["notices"], "dropped by a click away")
     assert s["notices"] == ["A name can't contain “/”, so no folder was made"], s
+    s = a.wait(lambda s: s["selected"] == ["report.pdf"] and s["scroll"] == 0, "the first file, clicked, and the room gone")
     a.key("Escape")
+    a.wait(lambda s: s["selected"] == [])
+    if a.state()["notices"]:
+        a.key("Escape")
     a.wait(lambda s: s["notices"] == [])
     a.key("n", mods=["ctrl", "shift"])
     a.wait(lambda s: s["edit"].startswith("newfolder:"))
