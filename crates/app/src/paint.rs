@@ -568,6 +568,13 @@ impl App {
                 self.icons.draw(c, crate::icons::Icon::Folder, area.x + self.px(14.0), y + (row_h - icon) / 2, icon, co.accent_mark);
                 self.paint_field(c, Rect::new(name_x - self.px(4.0), y + 1, name_max as i32 + self.px(8.0), row_h - self.px(2.0)), &f, true);
             }
+            // Made, and on its way into the list: its name stays where it was typed.
+            if let (Some((name, _)), false) = (self.landing.clone(), matches!(self.edit, Edit::NewFolder(_))) {
+                let y = self.new_folder_row_y();
+                c.fill(Rect::new(area.x, y, area.w, row_h), co.hover);
+                self.icons.draw(c, crate::icons::Icon::Folder, area.x + self.px(14.0), y + (row_h - icon) / 2, icon, co.accent_mark);
+                self.text.draw_fitted(c, &name, name_x as f32, self.baseline(y, row_h), name_max, co.foreground);
+            }
             self.paint_name_error(c);
             if thumb_room > 0 {
                 self.paint_scrollbar(c, Pane::List, area.right());

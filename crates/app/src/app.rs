@@ -637,6 +637,9 @@ pub struct App {
     /// What undo reversed, newest last. Anything new clears it.
     pub redo: Vec<Undo>,
     pending_select: Vec<Vec<u8>>,
+    /// A new folder's name, and its job, from Enter until the folder is in the list. Its row
+    /// stays above the first file meanwhile, so the files don't move up and back.
+    pub(crate) landing: Option<(String, u64)>,
     /// Goes up whenever the user changes the selection, so a finishing job can tell.
     selection_epoch: u64,
     /// Counts the changes started, each of which clears redo.
@@ -801,6 +804,7 @@ impl App {
             undo: Vec::new(),
             redo: Vec::new(),
             pending_select: Vec::new(),
+            landing: None,
             selection_epoch: 0,
             change_epoch: 0,
             edit_gen: 0,
@@ -951,6 +955,7 @@ impl App {
         self.edit = Edit::None;
         self.edit_gen += 1;
         self.pending_select.clear();
+        self.landing = None;
         self.menu = None;
         self.load_error = None;
         self.clear_selection();
@@ -1152,6 +1157,13 @@ impl App {
             let last = self.rows.len().saturating_sub(1);
             self.cursor = row_of(&keep_cursor, &self.rows).unwrap_or(self.cursor.min(last));
             self.anchor = row_of(&keep_anchor, &self.rows).unwrap_or(self.anchor.min(last));
+        }
+        // A new folder in the list takes its place, and its row above the first file goes.
+        // Or once its job is over and the folder's read again, if a filter hides it.
+        let landed = |(name, job): &(String, u64)| self.rows.iter().any(|&i| *l.listing.key(i) == *name.as_bytes()) || (l.settled && !self.jobs.iter().any(|j| j.job.id == *job));
+        if self.landing.as_ref().is_some_and(landed) {
+            self.landing = None;
+            self.clamp_scroll();
         }
         self.place_pending_cursor(true, l.settled);
         if !select.is_empty() {
@@ -1920,7 +1932,7 @@ impl App {
     /// The room above the first row while a new folder's name is typed, so its field covers
     /// no file. The list scrolls up into it: a scroll below zero shows it.
     pub(crate) fn list_lead(&self) -> f64 {
-        if matches!(self.edit, Edit::NewFolder(_)) && !self.rows.is_empty() { self.layout().row_h as f64 } else { 0.0 }
+        if (matches!(self.edit, Edit::NewFolder(_)) || self.landing.is_some()) && !self.rows.is_empty() { self.layout().row_h as f64 } else { 0.0 }
     }
 
     pub fn scroll_to(&mut self, y: f64) {
@@ -2592,6 +2604,10 @@ impl App {
                     self.jobs_ended.remove(0);
                 }
                 self.jobs_ended.push((o.job, !o.cancelled && o.errors == 0));
+                // A new folder that wasn't made has nothing to wait for.
+                if self.landing.as_ref().is_some_and(|l| l.1 == o.job) && (o.cancelled || o.errors > 0 || o.created.is_empty()) {
+                    self.landing = None;
+                }
                 let selection_untouched = view.as_ref().is_some_and(|v| v.selection_epoch == self.selection_epoch);
                 if o.cancelled
                     && let Some(v) = &view
@@ -4289,6 +4305,10 @@ impl App {
             self.invalidate_all();
             return;
         }
+        if let Edit::NewFolder(f) = &self.edit {
+            // Its job's id, once it has one, is filled in below.
+            self.landing = Some((f.text.clone(), u64::MAX));
+        }
         let edit = std::mem::replace(&mut self.edit, Edit::None);
         // A new folder's room above the rows closes with its field.
         self.scroll_to(self.scroll);
@@ -4312,6 +4332,13 @@ impl App {
                 self.invalidate_all();
                 let parent = self.dir.clone();
                 self.start_job(Request::NewFolder { parent, name: field.text.into() });
+                match self.jobs.last().map(|j| j.job.id) {
+                    Some(id) => self.landing.as_mut().into_iter().for_each(|l| l.1 = id),
+                    None => {
+                        self.landing = None;
+                        self.scroll_to(self.scroll);
+                    }
+                }
             }
             Edit::None => {}
         }
@@ -6909,7 +6936,13 @@ mod tests {
             assert_eq!(a11y_row.rect(0).y, l.list.y + l.row_h, "a screen reader finds the first file where it's drawn");
             set_name(&mut r, if end == k::KEY_Return { "Made" } else { "Dropped" });
             r.key(end, if end == k::KEY_Return { "\r" } else { "" });
+            if end == k::KEY_Return {
+                // Until the folder is in the list, its name holds the row, and the files stay put.
+                assert_eq!(r.app.landing.as_ref().map(|l| l.0.as_str()), Some("Made"));
+                assert_eq!(first(&mut r, 1), Hit::Row(0));
+            }
             r.idle();
+            assert_eq!(r.app.landing, None);
             // The room closes with the field.
             assert!(matches!(r.app.edit, Edit::None));
             assert_eq!(r.app.scroll, 0.0);
