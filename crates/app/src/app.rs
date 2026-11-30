@@ -1135,6 +1135,7 @@ impl App {
             _ => Vec::new(),
         };
         self.rows_changing();
+        let was_empty = self.rows.is_empty();
         let (keep_cursor, keep_anchor) = (name_at(self.cursor, &self.rows), name_at(self.anchor, &self.rows));
         self.listing = Some(l.listing.clone());
         self.sorted = Arc::new(l.sorted);
@@ -1157,6 +1158,11 @@ impl App {
             let last = self.rows.len().saturating_sub(1);
             self.cursor = row_of(&keep_cursor, &self.rows).unwrap_or(self.cursor.min(last));
             self.anchor = row_of(&keep_anchor, &self.rows).unwrap_or(self.anchor.min(last));
+        }
+        // A folder that was empty gets the room above its first row for the new folder's name
+        // being typed, and the field stays at the top.
+        if matches!(self.edit, Edit::NewFolder(_)) && was_empty && !self.rows.is_empty() {
+            self.scroll = self.min_scroll_in(Pane::List);
         }
         // A new folder in the list takes its place, and its row above the first file goes.
         // Or once its job is over and the folder's read again, if a filter hides it.
@@ -1899,10 +1905,11 @@ impl App {
         }
     }
 
-    /// How tall what's in a pane is, scrolled or not.
+    /// How tall what's in a pane is, scrolled or not: for the list, with the room above its
+    /// first row for a new folder's name.
     fn pane_content(&self, pane: Pane) -> f64 {
         match pane {
-            Pane::List => self.content_height(),
+            Pane::List => self.content_height() + self.list_lead(),
             Pane::Sidebar => self.sidebar_height() as f64,
         }
     }
@@ -1914,8 +1921,16 @@ impl App {
         }
     }
 
+    /// How far up a pane scrolls: below zero for the list while it has room above its first row.
+    pub fn min_scroll_in(&self, pane: Pane) -> f64 {
+        match pane {
+            Pane::List => -self.list_lead(),
+            Pane::Sidebar => 0.0,
+        }
+    }
+
     pub fn max_scroll_in(&self, pane: Pane) -> f64 {
-        (self.pane_content(pane) - self.pane_rect(pane).h as f64).max(0.0)
+        (self.pane_content(pane) - self.pane_rect(pane).h as f64).max(0.0) + self.min_scroll_in(pane)
     }
 
     fn scroll_pane_to(&mut self, pane: Pane, y: f64) {
@@ -1926,7 +1941,7 @@ impl App {
     }
 
     pub fn clamp_scroll(&mut self) {
-        self.scroll = self.scroll.clamp(-self.list_lead(), self.max_scroll().max(0.0));
+        self.scroll = self.scroll.clamp(self.min_scroll_in(Pane::List), self.max_scroll());
     }
 
     /// The room above the first row while a new folder's name is typed, so its field covers
@@ -4565,7 +4580,7 @@ impl App {
     }
 
     pub fn scrollbar_visible(&self, pane: Pane) -> bool {
-        self.max_scroll_in(pane) > 0.0
+        self.max_scroll_in(pane) > self.min_scroll_in(pane)
     }
 
     /// The thumb's top and height, in the pane's coordinates.
@@ -4574,10 +4589,8 @@ impl App {
         let content = self.pane_content(pane).max(1.0);
         let h = ((view as f64 / content * view as f64) as i32).max(self.px(24.0)).min(view);
         let travel = (view - h) as f64;
-        // The list's room for a new folder's name is part of what scrolls.
-        let lead = if pane == Pane::List { self.list_lead() } else { 0.0 };
-        let max = self.max_scroll_in(pane) + lead;
-        let y = if max > 0.0 { ((self.pane_scroll(pane) + lead) / max * travel) as i32 } else { 0 };
+        let (min, max) = (self.min_scroll_in(pane), self.max_scroll_in(pane));
+        let y = if max > min { ((self.pane_scroll(pane) - min) / (max - min) * travel) as i32 } else { 0 };
         (y, h)
     }
 
@@ -4812,7 +4825,8 @@ impl App {
             let (_, h) = self.scrollbar_thumb(pane);
             let travel = (area.h - h).max(1) as f64;
             let top = (py - area.y - grab) as f64;
-            self.scroll_pane_to(pane, top / travel * self.max_scroll_in(pane));
+            let (min, max) = (self.min_scroll_in(pane), self.max_scroll_in(pane));
+            self.scroll_pane_to(pane, min + top / travel * (max - min));
             return;
         }
         let h = self.hit(px, py);
@@ -4886,7 +4900,7 @@ impl App {
         // with what's typed and why it can't be used.
         // A row scrolled out of view has its field outside the list, and that isn't the field.
         // The list's scroll bar is drawn over the error, and works there.
-        if self.layout().list.contains(x, y) && !matches!(hit, Hit::Scrollbar(_)) && [self.name_field_rect(), self.name_error_rect()].into_iter().flatten().any(|r| r.contains(x, y)) {
+        if self.layout().list.contains(x, y) && !matches!(hit, Hit::Scrollbar(_)) && [self.name_field_rect(), self.name_error_box()].into_iter().flatten().any(|r| r.contains(x, y)) {
             return;
         }
         // A click anywhere else ends an edit and keeps what was typed for a filter. Not one on
@@ -5169,7 +5183,7 @@ impl App {
         self.invalidate(b.rect);
         self.invalidate(rect);
         b.rect = rect;
-        let can_scroll = (py < l.list.y && self.scroll > 0.0) || (py >= l.list.bottom() && self.scroll < self.max_scroll());
+        let can_scroll = (py < l.list.y && self.scroll > self.min_scroll_in(Pane::List)) || (py >= l.list.bottom() && self.scroll < self.max_scroll());
         b.scroll_at = if can_scroll { b.scroll_at.or_else(|| Some(Instant::now() + BAND_SCROLL_EVERY)) } else { None };
         self.file_drag = Some(FileDrag::Band(b));
     }
@@ -6976,6 +6990,47 @@ mod tests {
         r.key(k::KEY_Return, "\r");
         r.key(k::KEY_Escape, "");
         assert_eq!((r.app.scroll, at(&mut r, 0)), (0.0, Hit::Row(0)));
+    }
+
+    #[test]
+    fn a_file_arriving_in_an_empty_folder_leaves_the_new_folders_field_on_top() {
+        let mut r = Rig::new("newfolder-empty");
+        let w = r.work();
+        r.open(w.clone());
+        let l = r.app.layout();
+        r.app.action(Action::NewFolder);
+        assert_eq!(r.app.name_field_rect().map(|f| f.y - 1), Some(l.list.y));
+        fs::write(w.join("arrived.txt"), "").unwrap();
+        r.app.reload();
+        r.pump_until("the file in the list", |a| !a.loading && a.rows.len() == 1);
+        assert!(matches!(r.app.edit, Edit::NewFolder(_)));
+        assert_eq!(r.app.name_field_rect().map(|f| f.y - 1), Some(l.list.y), "the field still shows, on top");
+        let x = l.list.x + l.list.w / 2;
+        assert_eq!(r.app.hit(x, l.list.y + l.row_h + l.row_h / 2), Hit::Row(0), "the file below it");
+    }
+
+    #[test]
+    fn the_scroll_bar_counts_a_new_folders_row_and_drags_back_to_it() {
+        let mut r = Rig::new("newfolder-thumb");
+        for i in 0..60 {
+            fs::write(r.work().join(format!("f{i:02}")), "").unwrap();
+        }
+        let w = r.work();
+        r.open(w);
+        r.app.action(Action::NewFolder);
+        let list = r.app.layout().list;
+        let (top, h) = r.app.scrollbar_thumb(Pane::List);
+        assert_eq!(top, 0, "at the top, with the room showing");
+        // Dragging the thumb a little doesn't jump past the room, and back up returns to it.
+        let x = (list.right() - r.app.px(4.0)) as f64;
+        let y = (list.y + top + h / 2) as f64;
+        r.app.input(Input::Move { x, y });
+        r.app.input(Input::Button { button: BTN_LEFT, pressed: true });
+        r.app.input(Input::Move { x, y: y + 1.0 });
+        assert!(r.app.scroll < 0.0, "a pixel's drag keeps most of the room: {}", r.app.scroll);
+        r.app.input(Input::Move { x, y: y - 20.0 });
+        assert_eq!(r.app.scroll, r.app.min_scroll_in(Pane::List));
+        r.app.input(Input::Button { button: BTN_LEFT, pressed: false });
     }
 
     #[test]
