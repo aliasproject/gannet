@@ -153,21 +153,23 @@ fn share_error(e: zbus::Error) -> ShareError {
         // `Bus` gives up on a call that takes too long this way. GVfs is there, but the backend is
         // stuck waiting on the server.
         zbus::Error::InputOutput(io) if io.kind() == std::io::ErrorKind::TimedOut => ShareError::NoAnswer,
+        // The bus can give up on the reply first.
+        zbus::Error::FDO(e) if matches!(**e, zbus::fdo::Error::NoReply(_) | zbus::fdo::Error::Timeout(_) | zbus::fdo::Error::TimedOut(_)) => ShareError::NoAnswer,
         zbus::Error::InputOutput(_) | zbus::Error::Handshake(_) | zbus::Error::Address(_) => ShareError::NoService,
         _ => ShareError::Other(e.to_string()),
     }
 }
 
 /// Whether the GVfs daemon is running. Asking it anything would start it, and nothing needs it
-/// until a share is connected, which starts it anyway.
-pub fn running(bus: &Bus) -> bool {
-    let owned: zbus::Result<bool> = bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner", &(SERVICE,));
-    owned.unwrap_or(false)
+/// until a share is connected, which starts it anyway. The bus not answering isn't a no: the
+/// shares that would empty are likely still there.
+pub fn running(bus: &Bus) -> Result<bool, ShareError> {
+    bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner", &(SERVICE,)).map_err(share_error)
 }
 
-/// The network shares connected now. None while GVfs isn't running: see `running`.
+/// The network shares connected now: none while GVfs isn't running (see `running`).
 pub fn shares(bus: &Bus) -> Result<Vec<Share>, ShareError> {
-    if !running(bus) {
+    if !running(bus)? {
         return Ok(Vec::new());
     }
     let (infos,): (Vec<Info>,) = bus.call(SERVICE, TRACKER_PATH, TRACKER, "ListMounts2", &(true,)).map_err(share_error)?;
@@ -246,6 +248,7 @@ mod tests {
         let io = |k: std::io::ErrorKind| zbus::Error::InputOutput(std::sync::Arc::new(std::io::Error::from(k)));
         assert_eq!(share_error(io(std::io::ErrorKind::TimedOut)), ShareError::NoAnswer, "a backend stuck on a server that's gone");
         assert_eq!(share_error(io(std::io::ErrorKind::ConnectionReset)), ShareError::NoService);
+        assert_eq!(share_error(fdo(zbus::fdo::Error::NoReply("x".into()))), ShareError::NoAnswer, "the bus giving up first");
         assert_eq!(share_error(fdo(zbus::fdo::Error::AccessDenied("no".into()))), ShareError::Other("org.freedesktop.DBus.Error.AccessDenied: no".into()));
         assert_eq!(share_error(err("org.gtk.GDBus.UnmappedGError.Quark._g_2dio_2derror_2dquark.Code0")), ShareError::Other("words".into()));
     }
