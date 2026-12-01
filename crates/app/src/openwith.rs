@@ -370,6 +370,9 @@ struct Window {
     text: Text,
     colors: Colors,
     scale: f64,
+    /// Rows, buttons and fields are at least 44 pixels tall, as the settings file asked when
+    /// the window opened.
+    large_targets: bool,
     w: i32,
     h: i32,
     scroll: i32,
@@ -389,6 +392,11 @@ impl Window {
         (v * self.scale).round() as i32
     }
 
+    /// A target's size, as [`App::target`](crate::app::App::target) gives it.
+    fn target(&self, v: f64) -> i32 {
+        self.px(if self.large_targets { v.max(crate::app::TARGET) } else { v })
+    }
+
     fn baseline(&self, top: i32, h: i32) -> i32 {
         top + ((h as f32 + self.text.ascent - self.text.descent) / 2.0).round() as i32
     }
@@ -396,21 +404,22 @@ impl Window {
     fn row_h(&self, r: &Row) -> i32 {
         match r {
             Row::Heading(_) => self.px(28.0),
-            Row::App(_) => self.px(30.0),
+            Row::App(_) => self.target(30.0),
         }
     }
 
     fn layout(&mut self) -> Layout {
         let pad = self.px(16.0);
         let title = Rect::new(pad, self.px(12.0), self.w - 2 * pad, self.px(26.0));
-        let search = Rect::new(pad, title.bottom() + self.px(8.0), self.w - 2 * pad, self.px(32.0));
+        let search = Rect::new(pad, title.bottom() + self.px(8.0), self.w - 2 * pad, self.target(32.0));
         // "Always use it" has a line of its own above the buttons, as the type's name can be long.
         let offer = self.picker.can_always();
-        let bar_h = self.px(if offer { 96.0 } else { 60.0 });
+        let (h, always_h) = (self.target(32.0), self.target(28.0));
+        let grow = h - self.px(32.0) + if offer { always_h - self.px(28.0) } else { 0 };
+        let bar_h = self.px(if offer { 96.0 } else { 60.0 }) + grow;
         let bar = Rect::new(0, self.h - bar_h, self.w, bar_h);
         let list_top = search.bottom() + self.px(10.0);
         let list = Rect::new(0, list_top, self.w, (bar.y - list_top).max(0));
-        let h = self.px(32.0);
         let y = bar.bottom() - self.px(14.0) - h;
         let button_w = |s: &mut Self, label: &str| (s.text.measure(label) as i32 + s.px(36.0)).max(s.px(92.0));
         let w = button_w(self, "Open");
@@ -419,7 +428,7 @@ impl Window {
         let cancel = Rect::new(open.x - self.px(8.0) - w, y, w, h);
         // Only the box and its label take a click.
         let label_w = self.text.measure(&self.picker.always_label()) as i32 + self.px(22.0);
-        let always = offer.then(|| Rect::new(pad, bar.y + self.px(10.0), label_w.min(self.w - 2 * pad), self.px(28.0)));
+        let always = offer.then(|| Rect::new(pad, bar.y + self.px(10.0), label_w.min(self.w - 2 * pad), always_h));
         Layout { title, search, list, bar, always, cancel, open }
     }
 
@@ -452,7 +461,7 @@ impl Window {
     }
 
     fn page(&mut self) -> usize {
-        (self.layout().list.h / self.px(30.0).max(1)).max(1) as usize
+        (self.layout().list.h / self.target(30.0).max(1)).max(1) as usize
     }
 
     fn hit(&mut self, x: i32, y: i32) -> Hit {
@@ -521,7 +530,7 @@ impl Window {
                 self.dirty = true;
             }
             Input::Scroll { lines, pixels } => {
-                self.scroll += (lines * 3.0 * self.px(30.0) as f64 + pixels * self.scale) as i32;
+                self.scroll += (lines * 3.0 * self.target(30.0) as f64 + pixels * self.scale) as i32;
                 let list = self.layout().list;
                 let (_, total) = self.row_tops();
                 self.scroll = self.scroll.clamp(0, (total - list.h).max(0));
@@ -815,7 +824,9 @@ pub fn main() -> ! {
     let (db, apps) = loading.join().unwrap_or_default();
     let picker = Picker::new(spec, &apps, db.as_ref(), lang.as_deref());
     let (w, h) = wl.physical_size();
-    let mut win = Window { picker, apps, text, colors, scale: 1.0, w, h, scroll: 0, pointer: (0, 0), hover: Hit::None, last_click: None, dirty: true, finish: None, has_keyboard: false, a11y_ids: HashMap::new() };
+    // Read once: the window is only open for a moment.
+    let large_targets = gannet_core::settings::read(&d.config.join(gannet_core::settings::FILE)).large_targets;
+    let mut win = Window { picker, apps, text, colors, scale: 1.0, large_targets, w, h, scroll: 0, pointer: (0, 0), hover: Hit::None, last_click: None, dirty: true, finish: None, has_keyboard: false, a11y_ids: HashMap::new() };
     win.resized(w, h, wl.scale());
     win.reveal();
 
@@ -1250,13 +1261,35 @@ mod tests {
     }
 
     #[test]
+    fn with_larger_targets_the_apps_buttons_and_box_are_44_tall() {
+        for (large, row, button, always) in [(false, 30, 32, 28), (true, 44, 44, 44)] {
+            let (dir, apps) = installed();
+            let db = mime_db(&dir);
+            let spec = Spec { types: vec!["text/markdown".into()], offer_always: true, ..Spec::default() };
+            let picker = Picker::new(spec, &apps, Some(&db), None);
+            let mut w = Window { picker, apps, text: Text::new(crate::text::UI_PX, false), colors: theme::builtin(true), scale: 1.0, large_targets: large, w: 520, h: 560, scroll: 0, pointer: (0, 0), hover: Hit::None, last_click: None, dirty: false, finish: None, has_keyboard: true, a11y_ids: HashMap::new() };
+            let l = w.layout();
+            let tick = l.always.unwrap();
+            assert_eq!((l.open.h, l.cancel.h, l.search.h, tick.h), (button, button, button, always), "large: {large}");
+            assert!(l.bar.contains(tick.x, tick.y) && tick.bottom() < l.open.y && l.open.bottom() < l.bar.bottom(), "all in the bar, the box above the buttons");
+            assert_eq!((w.hit(l.open.x, l.open.y), w.hit(tick.x, tick.bottom() - 1)), (Hit::Open, Hit::Always));
+            // The first app, under its heading.
+            let (tops, _) = w.row_tops();
+            assert_eq!(tops[2] - tops[1], row);
+            let top = l.list.y + tops[1];
+            assert_eq!((w.hit(l.list.x + 20, top), w.hit(l.list.x + 20, top + row - 1)), (Hit::Row(1), Hit::Row(1)));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
     fn a_screen_reader_sees_the_apps_and_picks_one() {
         use crate::a11y::{self, Act, Focus, Role, TextEdit};
         let (dir, apps) = installed();
         let db = mime_db(&dir);
         let spec = Spec { types: vec!["text/markdown".into()], offer_always: true, ..Spec::default() };
         let picker = Picker::new(spec, &apps, Some(&db), None);
-        let mut w = Window { picker, apps, text: Text::new(crate::text::UI_PX, false), colors: theme::builtin(true), scale: 1.0, w: 520, h: 560, scroll: 0, pointer: (0, 0), hover: Hit::None, last_click: None, dirty: false, finish: None, has_keyboard: true, a11y_ids: HashMap::new() };
+        let mut w = Window { picker, apps, text: Text::new(crate::text::UI_PX, false), colors: theme::builtin(true), scale: 1.0, large_targets: false, w: 520, h: 560, scroll: 0, pointer: (0, 0), hover: Hit::None, last_click: None, dirty: false, finish: None, has_keyboard: true, a11y_ids: HashMap::new() };
         let snap = w.a11y_snapshot(a11y::Rows::default(), None);
         let list = snap.get(a11y::OPEN_WITH_APPS).unwrap();
         let items: Vec<(Role, &str, &str)> = list.children.iter().map(|&id| snap.get(id).unwrap()).map(|n| (n.role, n.name.as_str(), n.description.as_str())).collect();
