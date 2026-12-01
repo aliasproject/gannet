@@ -1,5 +1,5 @@
 //! The sidebar's places: home, recent files, the user's standard folders, Trash, folders the
-//! user pinned, and mounted disks.
+//! user pinned, mounted disks, and network shares connected through GVfs.
 
 use std::path::{Path, PathBuf};
 
@@ -20,6 +20,8 @@ pub enum PlaceKind {
     /// A folder the user pinned, kept in GTK's bookmarks (see `bookmarks`).
     Pinned,
     Disk,
+    /// A network share connected through GVfs (see `gvfs`).
+    Network,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -107,6 +109,11 @@ pub fn all_disk_places(volumes: &[Volume], mounts: &[Mount], unnamed: impl Fn(&V
     let known: Vec<PathBuf> = volumes.iter().filter_map(|v| v.mount.clone()).collect();
     out.extend(disk_places(mounts).into_iter().filter(|p| !known.contains(&p.path)));
     out
+}
+
+/// The sidebar's network shares, under their own heading after the disks.
+pub fn network_places(shares: &[crate::gvfs::Share]) -> Vec<Place> {
+    shares.iter().map(|s| Place { label: s.name.clone(), path: s.path.clone(), kind: PlaceKind::Network, volume: None }).collect()
 }
 
 /// Mounted disks worth showing: real devices and network shares, not system internals.

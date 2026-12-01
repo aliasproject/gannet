@@ -13,6 +13,7 @@ mod field;
 mod format;
 mod icons;
 mod media;
+mod network;
 mod openwith;
 mod paint;
 mod portal;
@@ -396,7 +397,12 @@ fn main() {
                     if manager {
                         app.session_bus = Some(address.clone());
                     }
-                    session::watch(hub.clone(), address, manager, a11y.shared.clone(), std::env::var("AT_SPI_BUS_ADDRESS").ok());
+                    // Any window with a sidebar shows the network shares, a chooser's too.
+                    if !app.viewer {
+                        app.network_bus = Some(address.clone());
+                        app.gvfs_root = runtime.as_ref().map(|r| r.join("gvfs"));
+                    }
+                    session::watch(hub.clone(), address, manager, !app.viewer, a11y.shared.clone(), std::env::var("AT_SPI_BUS_ADDRESS").ok());
                 }
             }
             let mut missing = app.text.take_missing();
@@ -922,7 +928,7 @@ mod bench {
     }
 
     /// Each place as `label`, then what's true of it: a drive's `mounted`, `locked`, `eject` and
-    /// `busy`.
+    /// `busy`, and a share's `network` and `busy`.
     fn places(a: &App) -> String {
         list(a.places.iter().map(|p| {
             let mut s = p.label.clone();
@@ -935,6 +941,12 @@ mod bench {
                         s.push('|');
                         s.push_str(word);
                     }
+                }
+            }
+            if p.kind == gannet_core::places::PlaceKind::Network {
+                s.push_str("|network");
+                if a.shares_busy.contains(&p.path) {
+                    s.push_str("|busy");
                 }
             }
             s

@@ -374,7 +374,7 @@ impl App {
         for (i, p) in places.iter().enumerate() {
             let y = tops[i];
             let r = Rect::new(l.sidebar.x + self.px(6.0), y, l.sidebar.w - self.px(13.0) - room, row);
-            let here = p.path == self.dir;
+            let here = self.is_here(p);
             if self.is_drop_target(Hit::Place(i)) {
                 c.rrect(r, self.px(5.0), co.drop_target);
             } else if here {
@@ -392,6 +392,7 @@ impl App {
                 PlaceKind::Recent => Icon::Recent,
                 PlaceKind::Trash => Icon::Trash,
                 PlaceKind::Disk => Icon::Disk,
+                PlaceKind::Network => Icon::Server,
                 PlaceKind::Documents => Icon::Document,
                 PlaceKind::Downloads => Icon::Download,
                 PlaceKind::Music => Icon::Audio,
@@ -403,8 +404,9 @@ impl App {
             let off = (trash_off && p.kind == PlaceKind::Trash) || (p.kind == PlaceKind::Pinned && carried.as_ref() == Some(&p.path));
             self.icons.draw(c, ic, r.x + self.px(8.0), y + (row - icon) / 2, icon, if here { co.on_selection } else if off { co.border } else { co.muted });
             let tx = (r.x + self.px(32.0)) as f32;
-            // A drive that's busy, or not mounted yet, is quieter than the rest.
-            let waiting = p.volume.as_ref().is_some_and(|v| v.mount.is_none() || self.drives_busy.contains(&v.block));
+            // A drive that's busy, or not mounted yet, is quieter than the rest, as is a share
+            // being disconnected.
+            let waiting = p.volume.as_ref().is_some_and(|v| v.mount.is_none() || self.drives_busy.contains(&v.block)) || (p.kind == PlaceKind::Network && self.shares_busy.contains(&p.path));
             let color = if here { co.on_selection } else if off { co.border } else if waiting { co.muted } else { co.foreground };
             let eject = ejects[i];
             let right = eject.map_or(r.right() - self.px(6.0), |e| e.x);

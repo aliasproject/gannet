@@ -78,6 +78,7 @@ At run time, Gannet uses these:
 | `xdg-terminal-exec` | Open in terminal, in whichever terminal is set up | Open in terminal isn't offered |
 | `libmpv` (part of `mpv` on many systems) and `bubblewrap` | Video and sound previews | Videos show a message saying what's needed |
 | `udisks2` | Mounting, unlocking and ejecting drives | Only drives that are already mounted show |
+| `gvfs` | Network shares (SFTP, FTP, WebDAV, NFS; SMB with `gvfs-smb`) | No Network section in the sidebar |
 | `shared-mime-info` | Saying what a file is, like "PDF document" | Previews name types like `application/pdf` |
 | `poppler` (`pdfinfo`, `pdftoppm`) and `bubblewrap` | PDF previews | PDFs say what they are, or show a thumbnailer's picture |
 | Thumbnailers, like `glycin` and `libgsf`, and `bubblewrap` | Previews of HEIC, JPEG XL, SVG, office files and more | Those files say what they are |
@@ -461,6 +462,22 @@ This goes through udisks2, which most Linux desktops run. Polkit decides what's 
 asks for a password if the system says to. Before acting on a drive, Gannet checks it's still
 the one you picked, as another stick put in can take the same place.
 
+## Network shares
+
+Shares you've connected to, such as an SFTP server or a NAS's SMB share, show in the sidebar
+under Network, after the drives. They're ordinary folders, so browsing, copying, previewing and
+searching work as they do anywhere else. Each has a disconnect button, which also takes the
+window home first if it's showing the share. Right-click a share for Open and Disconnect, or
+press F6, move to it and press the Menu key. If another program has files on the share open,
+it stays connected and Gannet says why.
+
+Files on a share get no thumbnails, as making one means fetching the whole file. A share's
+folder doesn't update by itself when files change on the server: open it again to see them.
+
+This goes through GVfs, which connects the shares and makes each a folder under
+`$XDG_RUNTIME_DIR/gvfs`. Gannet only asks GVfs while it's running, so it never starts GVfs
+itself, and when nothing is connected it costs nothing.
+
 ## Thumbnails
 
 Pictures and videos in the list show a small picture of themselves in place of their icon,
@@ -571,7 +588,7 @@ it marks focus or a check box, only as far towards the text color as they need t
 
 Text is in your monospace font at 13 px, the one `aliasos-font-set` picks on aliasOS, so
 Gannet matches the terminal and the bar. Pick another and Gannet uses it from its next start.
-The chevrons, drive and lock icons are [Lucide](https://lucide.dev)'s (ISC, see
+The chevrons, drive, server and lock icons are [Lucide](https://lucide.dev)'s (ISC, see
 `LICENSES/lucide.txt`); the rest are Gannet's own.
 
 ## Screen readers

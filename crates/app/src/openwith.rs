@@ -877,7 +877,7 @@ pub fn main() -> ! {
             if std::mem::take(&mut first_frame) {
                 let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
                 if let Some(address) = gannet_core::bus::session_address(std::env::var("DBUS_SESSION_BUS_ADDRESS").ok().as_deref(), runtime.as_deref()) {
-                    crate::session::watch(hub.clone(), address, false, a11y.shared.clone(), std::env::var("AT_SPI_BUS_ADDRESS").ok());
+                    crate::session::watch(hub.clone(), address, false, false, a11y.shared.clone(), std::env::var("AT_SPI_BUS_ADDRESS").ok());
                 }
             }
         }

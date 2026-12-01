@@ -11,6 +11,7 @@ pub mod clipboard;
 pub mod disks;
 pub mod folder_sorts;
 pub mod foldersize;
+pub mod gvfs;
 pub mod history;
 pub mod jail;
 pub mod listing;
