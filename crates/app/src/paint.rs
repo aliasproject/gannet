@@ -160,14 +160,15 @@ impl App {
         let co = self.colors;
         c.fill(l.toolbar, co.surface);
         c.fill(Rect::new(0, l.toolbar.bottom() - 1, l.toolbar.w, 1), co.border);
-        let (b, pad, icon) = (self.px(36.0), self.px(6.0), self.px(16.0));
+        let icon = self.px(16.0);
         let buttons = [(Hit::Back, Icon::Back, self.history.can_go_back()), (Hit::Forward, Icon::Forward, self.history.can_go_forward()), (Hit::Up, Icon::Up, self.up_target().is_some())];
         for (i, (hit, ic, on)) in buttons.into_iter().enumerate() {
-            let x = pad + i as i32 * b;
+            // The highlight shows all the button takes clicks across.
+            let b = self.nav_rect(i);
             if on && self.hover == hit {
-                c.rrect(Rect::new(x + 2, self.px(6.0), b - 4, l.toolbar.h - self.px(12.0)), self.px(5.0), co.hover);
+                c.rrect(Rect::new(b.x, b.y + self.px(6.0), b.w, b.h - self.px(12.0)), self.px(5.0), co.hover);
             }
-            self.icons.draw(c, ic, x + (b - icon) / 2, (l.toolbar.h - icon) / 2, icon, if on { co.foreground } else { co.border });
+            self.icons.draw(c, ic, b.x + (b.w - icon) / 2, b.y + (b.h - icon) / 2, icon, if on { co.foreground } else { co.border });
         }
         let y = self.baseline(0, l.toolbar.h);
         if let Edit::Path(f) = &self.edit {
@@ -356,7 +357,7 @@ impl App {
         let co = self.colors;
         // The scroll bar's room, when there is one, comes off the rows' right.
         let room = self.side_bar_room();
-        let row = self.px(30.0);
+        let row = self.place_h();
         let icon = self.px(16.0);
         // Worked out while the places are still here: they're moved out while they're drawn.
         let ejects: Vec<Option<Rect>> = (0..self.places.len()).map(|i| self.eject_rect(i)).collect();
@@ -413,7 +414,7 @@ impl App {
             let max = right as f32 - tx;
             let by = self.baseline(y, row);
             self.text.draw_fitted(c, &p.label, tx, by, max, color);
-            if let Some(e) = eject {
+            if let Some(e) = eject.map(|e| self.eject_face(e)) {
                 if self.hover == Hit::Eject(i) {
                     c.rrect(Rect::new(e.x + self.px(2.0), e.y + self.px(3.0), e.w - self.px(4.0), e.h - self.px(6.0)), self.px(4.0), if here { co.accent } else { co.border });
                 }
@@ -620,7 +621,7 @@ impl App {
     fn paint_notices(&mut self, c: &mut Canvas) {
         let l = self.layout();
         let co = self.colors;
-        let row = self.px(30.0);
+        let row = self.panel_row_h();
         let shown_jobs: Vec<_> = self.visible_jobs().take(4).map(|j| (j.job.label.clone(), j.job.progress.clone(), j.job.is_cancelled())).collect();
         let job_rows = shown_jobs.len();
         for (i, (label, p, stopping)) in shown_jobs.into_iter().enumerate() {
@@ -650,7 +651,8 @@ impl App {
             c.rrect(Rect::new(bar.x, bar.y, fill, bar.h), bar.h / 2, co.accent_mark);
             let s = self.px(12.0);
             let color = if self.hover == Hit::JobCancel(i) { co.foreground } else { co.muted };
-            self.icons.draw(c, Icon::Close, r.right() - self.px(22.0), y + (row - s) / 2, s, color);
+            let stop = self.panel_close_rect(i);
+            self.icons.draw(c, Icon::Close, stop.right() - self.px(22.0), stop.y + (stop.h - s) / 2, s, color);
         }
         let count = self.notices.len().min(4);
         let shown: Vec<String> = self.notices.iter().take(count).cloned().collect();
@@ -664,10 +666,12 @@ impl App {
             let by = self.baseline(y, row);
             let more = self.notices.len() - count;
             let line = if more > 0 && i + 1 == count { format!("{msg} (and {more} more)") } else { msg.clone() };
-            self.text.draw_fitted(c, &line, (r.x + self.px(14.0)) as f32, by, (r.w - self.px(52.0)) as f32, co.foreground);
+            // The text stops short of the close button, so none of it is under the button's clicks.
+            let close = self.panel_close_rect(job_rows + i);
+            self.text.draw_fitted(c, &line, (r.x + self.px(14.0)) as f32, by, (close.x - r.x - self.px(14.0)) as f32, co.foreground);
             let s = self.px(12.0);
             let color = if self.hover == Hit::NoticeClose(i) { co.foreground } else { co.muted };
-            self.icons.draw(c, Icon::Close, r.right() - self.px(22.0), y + (row - s) / 2, s, color);
+            self.icons.draw(c, Icon::Close, close.right() - self.px(22.0), close.y + (close.h - s) / 2, s, color);
         }
     }
 

@@ -43,6 +43,12 @@ pub const BTN_EXTRA: u32 = 0x114;
 /// first, in unscaled pixels.
 pub const SIDEBAR_HEADING: f64 = 24.0;
 pub const SIDEBAR_GAP: f64 = 10.0;
+/// The least a target measures each way, in unscaled pixels: WCAG 2.2's enhanced target size.
+/// Back, Forward and Up always have it, and every target does with larger targets on.
+pub const TARGET: f64 = 44.0;
+/// The width of the eject button drawn at a place's right. It takes clicks over [`TARGET`]
+/// wide, reaching left from there.
+const SMALL_BUTTON: f64 = 26.0;
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 const TYPE_AHEAD_RESET: Duration = Duration::from_millis(900);
 const HOLD_FOR_LOAD: Duration = Duration::from_millis(16);
@@ -913,7 +919,7 @@ impl App {
         let status = self.px(if self.chooser.is_some() { 54.0 } else { 26.0 });
         let side = self.px(190.0).min(w / 3);
         let header = self.px(28.0);
-        let notice_h = self.px(30.0) * self.panel_rows() as i32;
+        let notice_h = self.panel_row_h() * self.panel_rows() as i32;
         let list_w = w - side;
         let strip = if self.trash_bar_shows() { self.px(44.0) } else { 0 };
         let trash_bar = Rect::new(side, bar, list_w, strip);
@@ -942,6 +948,18 @@ impl App {
     /// Quick operations never show, so the layout doesn't flicker.
     pub fn visible_jobs(&self) -> impl Iterator<Item = &JobView> {
         self.jobs.iter().filter(|j| j.started.elapsed() >= JOB_SHOW_AFTER)
+    }
+
+    /// How tall a row of the panel above the status bar is: a job under way, or a notice.
+    pub fn panel_row_h(&self) -> i32 {
+        self.px(30.0)
+    }
+
+    /// The button at the right of the panel's row `k`, Stop on a job or Close on a notice:
+    /// [`TARGET`] wide and the row's height, with its icon drawn at the right.
+    pub fn panel_close_rect(&self, k: usize) -> Rect {
+        let (n, row, w) = (self.layout().notices, self.panel_row_h(), self.px(TARGET));
+        Rect::new(n.right() - w, n.y + k as i32 * row, w, row)
     }
 
     // ---- Loading ----
@@ -3523,7 +3541,7 @@ impl App {
             return None;
         }
         let (first, n) = self.pins_at();
-        let (row, edge) = (self.px(30.0), self.px(PIN_EDGE));
+        let (row, edge) = (self.place_h(), self.px(PIN_EDGE));
         let above = if first > 0 { self.place_top(first - 1) + row - edge } else { l.sidebar.y };
         let below = if first + n < self.places.len() { self.place_top(first + n) } else { l.sidebar.bottom() };
         if n == 0 {
@@ -3548,14 +3566,14 @@ impl App {
     /// is below it. It only moves among the pins, wherever the pointer goes.
     fn reorder_gap_at(&self, y: i32) -> usize {
         let (first, n) = self.pins_at();
-        let half = self.px(15.0);
+        let half = self.place_h() / 2;
         (0..n).filter(|&j| y >= self.place_top(first + j) + half).count()
     }
 
     /// The height of the bar that marks where pins would land, `gap` pins down.
     pub fn pin_bar_y(&self, gap: usize) -> i32 {
         let (first, n) = self.pins_at();
-        let row = self.px(30.0);
+        let row = self.place_h();
         match (n, gap) {
             (0, _) if first > 0 => self.place_top(first - 1) + row + self.px(SIDEBAR_GAP) / 2,
             (0, _) => self.layout().sidebar.y + self.px(8.0) - self.side_scroll as i32,
@@ -3669,14 +3687,14 @@ impl App {
     fn place_offset(&self, i: usize) -> i32 {
         let headings = self.sidebar_headings().iter().filter(|(h, _)| *h <= i).count() as i32;
         let above = headings * self.px(SIDEBAR_HEADING) + (headings - 1).max(0) * self.px(SIDEBAR_GAP);
-        self.px(8.0) + i as i32 * self.px(30.0) + above
+        self.px(8.0) + i as i32 * self.place_h() + above
     }
 
     /// How tall the sidebar's places are, with the same space below the last as above the first.
     fn sidebar_height(&self) -> i32 {
         match self.places.len() {
             0 => 0,
-            n => self.place_offset(n - 1) + self.px(30.0) + self.px(8.0),
+            n => self.place_offset(n - 1) + self.place_h() + self.px(8.0),
         }
     }
 
@@ -3724,7 +3742,7 @@ impl App {
         }
         let side = self.layout().sidebar;
         let heading = if self.sidebar_headings().iter().any(|&(h, _)| h == i) { self.px(SIDEBAR_HEADING) } else { 0 };
-        let (top, bottom) = (self.place_offset(i) - heading - self.px(8.0), self.place_offset(i) + self.px(30.0) + self.px(8.0));
+        let (top, bottom) = (self.place_offset(i) - heading - self.px(8.0), self.place_offset(i) + self.place_h() + self.px(8.0));
         if (top as f64) < self.side_scroll {
             self.side_scroll_to(top as f64);
         } else if bottom as f64 > self.side_scroll + side.h as f64 {
@@ -3779,7 +3797,7 @@ impl App {
 
     /// The place whose row is at `y`, if any: the heading isn't one.
     fn place_at(&self, y: i32) -> Option<usize> {
-        let row = self.px(30.0);
+        let row = self.place_h();
         (0..self.places.len()).find(|&i| (self.place_top(i)..self.place_top(i) + row).contains(&y))
     }
 
@@ -3791,8 +3809,20 @@ impl App {
             return None;
         }
         let l = self.layout();
-        let w = self.px(26.0);
-        Some(Rect::new(l.sidebar.right() - self.px(7.0) - self.side_bar_room() - w, self.place_top(i), w, self.px(30.0)))
+        let w = self.px(TARGET);
+        Some(Rect::new(l.sidebar.right() - self.px(7.0) - self.side_bar_room() - w, self.place_top(i), w, self.place_h()))
+    }
+
+    /// Where an eject button is drawn: at the right of the space that takes its clicks, which
+    /// reaches further left so it's easier to hit.
+    pub fn eject_face(&self, e: Rect) -> Rect {
+        let w = self.px(SMALL_BUTTON).min(e.w);
+        Rect::new(e.right() - w, e.y, w, e.h)
+    }
+
+    /// How tall a place's row in the sidebar is.
+    pub fn place_h(&self) -> i32 {
+        self.px(30.0)
     }
 
     /// The list's menu, with "Open with…" after Open, "Extract", "Compress to ZIP" and "Set as
@@ -4064,7 +4094,7 @@ impl App {
                     self.preview_scroll(lines, pixels);
                 } else if self.menu.is_none() && self.layout().sidebar.contains(self.pointer.0, self.pointer.1) && self.scrollbar_visible(Pane::Sidebar) {
                     // Over a sidebar that all fits, the wheel goes on scrolling the list.
-                    let row = self.px(30.0) as f64;
+                    let row = self.place_h() as f64;
                     self.side_scroll_to(self.side_scroll + lines * 3.0 * row + pixels * self.scale);
                 } else if self.menu.is_none() {
                     let row = self.layout().row_h as f64;
@@ -4311,7 +4341,7 @@ impl App {
         }
         self.reveal_place(i);
         let side = self.layout().sidebar;
-        let y = (self.place_top(i) + self.px(30.0)).min(side.bottom()).max(side.y);
+        let y = (self.place_top(i) + self.place_h()).min(side.bottom()).max(side.y);
         self.open_place_menu(i, side.x + self.px(40.0), y);
         if let Some(m) = self.menu.as_mut() {
             m.at = next_enabled(&m.items, usize::MAX, 1);
@@ -4681,10 +4711,8 @@ impl App {
             return if on { Hit::EmptyTrash } else { Hit::None };
         }
         if l.toolbar.contains(x, y) {
-            let b = self.px(36.0);
-            let pad = self.px(6.0);
             for (i, hit) in [Hit::Back, Hit::Forward, Hit::Up].into_iter().enumerate() {
-                if Rect::new(pad + i as i32 * b, 0, b, l.toolbar.h).contains(x, y) {
+                if self.nav_rect(i).contains(x, y) {
                     return hit;
                 }
             }
@@ -4727,8 +4755,8 @@ impl App {
             });
         }
         if l.notices.contains(x, y) {
-            let i = ((y - l.notices.y) / self.px(30.0).max(1)) as usize;
-            if x >= l.notices.right() - self.px(30.0) {
+            let i = ((y - l.notices.y) / self.panel_row_h().max(1)) as usize;
+            if self.panel_close_rect(i).contains(x, y) {
                 let jobs = self.visible_jobs().count().min(4);
                 return if i < jobs { Hit::JobCancel(i) } else { Hit::NoticeClose(i - jobs) };
             }
@@ -4767,6 +4795,18 @@ impl App {
         (y, h)
     }
 
+    /// Back's, Forward's or Up's button, by its place in the toolbar: a [`TARGET`] square,
+    /// pressed anywhere in it, however small its icon.
+    pub fn nav_rect(&self, i: usize) -> Rect {
+        let b = self.px(TARGET);
+        Rect::new(self.px(6.0) + i as i32 * b, 0, b, b)
+    }
+
+    /// Where the path starts, after Up.
+    pub fn crumbs_start(&self) -> i32 {
+        self.nav_rect(2).right() + self.px(8.0)
+    }
+
     pub fn filter_rect(&self) -> Option<Rect> {
         if !matches!(self.edit, Edit::Filter(_)) && self.filter.is_empty() {
             return None;
@@ -4778,7 +4818,7 @@ impl App {
 
     /// The path's clickable parts: (start x, width, folder), trimmed from the left to fit.
     pub fn crumbs(&mut self) -> Vec<(i32, i32, PathBuf)> {
-        let start = self.px(6.0) + self.px(36.0) * 3 + self.px(8.0);
+        let start = self.crumbs_start();
         let end = self.filter_rect().map_or(self.w - self.px(8.0), |r| r.x - self.px(8.0));
         let parts = self.crumb_parts();
         let gap = self.px(14.0) as f32;
@@ -5202,7 +5242,7 @@ impl App {
     /// The box the path or filter field draws in, for placing the caret from a click.
     pub fn path_box(&mut self) -> Rect {
         let l = self.layout();
-        let start = self.px(6.0) + self.px(36.0) * 3 + self.px(8.0);
+        let start = self.crumbs_start();
         let end = self.filter_rect().map_or(self.w - self.px(8.0), |r| r.x - self.px(8.0));
         Rect::new(start, self.px(7.0), end - start, l.toolbar.h - self.px(14.0))
     }
@@ -11969,5 +12009,64 @@ mod tests {
         assert!(matches!(r.app.edit, Edit::Filter(_)));
         r.app.on_msg(Msg::A11y(Act::EditText(CHOOSER_SAVE_NAME, edit_gen, TextEdit::Replace(0, 0, "x".into()))));
         assert_eq!(name(&r), "b.txt");
+    }
+
+    // ---- Targets ----
+
+    #[test]
+    fn back_forward_and_up_are_each_pressed_anywhere_in_a_44_square() {
+        let mut r = Rig::new("targets-nav");
+        let t = r.app.px(TARGET);
+        for (i, want) in [Hit::Back, Hit::Forward, Hit::Up].into_iter().enumerate() {
+            let b = r.app.nav_rect(i);
+            assert_eq!((b.w, b.h), (t, t), "{want:?}: {b:?}");
+            for (x, y) in [(b.x, b.y), (b.right() - 1, b.y), (b.x, b.bottom() - 1), (b.right() - 1, b.bottom() - 1)] {
+                assert_eq!(r.app.hit(x, y), want, "every corner of {want:?}'s square, at {x},{y}");
+            }
+        }
+        assert_eq!(r.app.nav_rect(0).right(), r.app.nav_rect(1).x, "side by side, none overlapping");
+        assert!(r.app.crumbs().first().is_some_and(|c| c.0 >= r.app.nav_rect(2).right()), "the path starts after Up");
+        // A screen reader finds Back where it's pressed.
+        let s = crate::a11y::Link::new().build(&mut r.app);
+        assert_eq!(s.fixed.iter().find(|n| n.id == crate::a11y::BACK).map(|n| n.rect), Some(r.app.nav_rect(0)));
+    }
+
+    #[test]
+    fn eject_takes_clicks_44_wide_across_its_row_and_no_further() {
+        let mut r = drive_rig("targets-eject");
+        let mount = r.root.join("media/PHOTOS");
+        fs::create_dir_all(&mount).unwrap();
+        r.app.on_msg(Msg::Volumes(vec![stick(&r, Some("PHOTOS"), Some(&mount), false), stick(&r, Some("CARD"), None, false)]));
+        let (e, row) = (r.app.eject_rect(1).unwrap(), r.app.place_h());
+        assert_eq!((e.w, e.h, e.y), (r.app.px(TARGET), row, r.app.place_top(1)), "44 wide, as tall as its row: {e:?}");
+        assert!(e.x >= r.app.layout().sidebar.x && e.right() <= r.app.layout().sidebar.right(), "inside the sidebar");
+        for (x, y) in [(e.x, e.y), (e.right() - 1, e.bottom() - 1)] {
+            assert_eq!(r.app.hit(x, y), Hit::Eject(1), "at {x},{y}");
+        }
+        assert_eq!(r.app.hit(e.x - 1, e.y + e.h / 2), Hit::Place(1), "the place itself left of it");
+        assert_eq!(r.app.hit(e.x, e.bottom()), Hit::Eject(2), "the next drive's eject right under it, not this one's");
+        assert_eq!(r.app.eject_rect(2).unwrap().y, e.bottom(), "and the two don't overlap");
+        let face = r.app.eject_face(e);
+        assert!(face.w < e.w && face.right() == e.right() && e.contains(face.x, face.y), "drawn at the right of it, as before: {face:?}");
+    }
+
+    #[test]
+    fn close_on_a_notice_takes_clicks_44_wide_across_its_row() {
+        let mut r = Rig::new("targets-notice");
+        r.app.notice("first".into());
+        r.app.notice("second".into());
+        let l = r.app.layout();
+        let row = r.app.panel_row_h();
+        for k in 0..2 {
+            let c = r.app.panel_close_rect(k);
+            assert_eq!(c, Rect::new(l.notices.right() - r.app.px(TARGET), l.notices.y + k as i32 * row, r.app.px(TARGET), row));
+            assert_eq!(r.app.hit(c.x, c.y), Hit::NoticeClose(k));
+            assert_eq!(r.app.hit(c.right() - 1, c.bottom() - 1), Hit::NoticeClose(k));
+            assert_eq!(r.app.hit(c.x - 1, c.y + c.h / 2), Hit::None, "the notice's text isn't a button");
+        }
+        // A screen reader's Dismiss buttons are where they're pressed.
+        let s = crate::a11y::Link::new().build(&mut r.app);
+        let dismiss: Vec<Rect> = s.fixed.iter().filter(|n| n.name == "Dismiss").map(|n| n.rect).collect();
+        assert_eq!(dismiss, [r.app.panel_close_rect(0), r.app.panel_close_rect(1)]);
     }
 }
