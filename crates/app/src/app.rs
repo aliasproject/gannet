@@ -3190,7 +3190,7 @@ impl App {
         if mounts.is_empty() {
             return;
         }
-        let here = self.drop_held(mounts);
+        let here = self.drop_held(mounts, true);
         // The preview window reads the folder of the file it shows, which can be on the drive
         // through a link from anywhere, and it can't be asked where that really is. It's quick to
         // open again.
@@ -3203,16 +3203,18 @@ impl App {
     }
 
     /// Drops the remembered folders held open under any of `mounts`, and says whether the
-    /// window's own folder is held there, so it has to go.
-    fn drop_held(&mut self, mounts: &[PathBuf]) -> bool {
+    /// window's own folder is held there, so it has to go. With `unread_counts`, a folder still
+    /// being read counts as held, as where it really is isn't known yet.
+    fn drop_held(&mut self, mounts: &[PathBuf], unread_counts: bool) -> bool {
         let on = |p: &Path| mounts.iter().any(|m| p.starts_with(m));
         // Each listing says which folders it holds, including those reached through a symlink
         // and the Trash view's Trash folders on other drives.
         let held_on = |l: &Listing| l.held_dirs().iter().any(|d| on(d));
         self.cache.retain(|c| !held_on(&c.listing));
-        // Until the window's folder is read, where it really is isn't known, so it goes home
-        // anyway: once read, it would hold the folder open.
-        on(&self.dir) || self.listing.as_ref().filter(|l| l.dir == self.dir).map_or(self.loading, |l| held_on(l))
+        // Until the window's folder is read, where it really is isn't known, so before taking a
+        // drive out it goes home anyway: once read, it would hold the folder open. A share that's
+        // already gone can't be held by a folder read from now on.
+        on(&self.dir) || self.listing.as_ref().filter(|l| l.dir == self.dir).map_or(self.loading && unread_counts, |l| held_on(l))
     }
 
     /// Closes the dialog, and shows the next question a job is waiting on, if there is one.
@@ -3416,7 +3418,7 @@ impl App {
             self.clamp_side_scroll();
             self.invalidate_all();
         }
-        if !gone.is_empty() && self.drop_held(&gone) && let Some(home) = self.standard_places.first().map(|p| p.path.clone()) {
+        if !gone.is_empty() && self.drop_held(&gone, false) && let Some(home) = self.standard_places.first().map(|p| p.path.clone()) {
             self.navigate(home, None);
         }
     }
@@ -4211,12 +4213,18 @@ impl App {
         self.side_cursor = self.places.get(i).map(|p| (i, Self::place_identity(p)));
     }
 
+    /// Whether a place is the folder showing. A network share is also where it opens, which is
+    /// often a folder in it, such as an SFTP account's home.
+    pub fn is_here(&self, p: &Place) -> bool {
+        p.path == self.dir || (p.kind == PlaceKind::Network && self.shares.iter().any(|s| s.path == p.path && s.start == self.dir))
+    }
+
     /// Gives the sidebar the keyboard, on the place showing or else the first.
     fn focus_sidebar(&mut self) {
         if self.places.is_empty() {
             return;
         }
-        let i = self.places.iter().position(|p| p.path == self.dir).unwrap_or(0);
+        let i = self.places.iter().position(|p| self.is_here(p)).unwrap_or(0);
         self.set_side_cursor(i);
         self.reveal_place(i);
         self.invalidate_all();
@@ -9604,6 +9612,42 @@ mod tests {
         assert_eq!(held(&r.app, &nas), 0, "GVfs's helper would hold them open as long as Gannet does");
         assert_eq!(held(&r.app, &box_), 1, "another share's are kept");
         assert_eq!(r.app.dir, r.root.join("home"));
+    }
+
+    #[test]
+    fn a_share_opened_at_its_home_is_the_place_showing() {
+        let mut r = drive_rig("shares-here");
+        let nas = r.root.join("gvfs/sftp:host=nas");
+        let home = nas.join("home/mike");
+        fs::create_dir_all(home.join("docs")).unwrap();
+        r.app.on_msg(Msg::Volumes(vec![]));
+        r.app.on_msg(Msg::Shares(vec![Share { start: home.clone(), ..share("nas", &nas) }]));
+        let i = r.app.places.iter().position(|p| p.kind == PlaceKind::Network).unwrap();
+        r.app.open_place(i);
+        r.pump_until("opened", |a| !a.loading);
+        assert_eq!(r.app.dir, home);
+        assert!(r.app.is_here(&r.app.places[i]), "the share's row shows it's where the window is");
+        r.key(k::KEY_F6, "");
+        assert_eq!(r.app.side_focus(), Some(i), "and F6 starts on it");
+        r.key(k::KEY_F6, "");
+        r.app.navigate(home.join("docs"), None);
+        r.pump_until("deeper", |a| !a.loading);
+        assert!(!r.app.is_here(&r.app.places[i]), "a folder further in isn't the share, as with drives");
+    }
+
+    #[test]
+    fn a_share_going_while_another_folder_loads_leaves_the_window_be() {
+        let mut r = drive_rig("shares-gone-loading");
+        let nas = r.root.join("gvfs/sftp:host=nas");
+        fs::create_dir_all(&nas).unwrap();
+        let other = r.root.join("other");
+        fs::create_dir_all(&other).unwrap();
+        r.app.on_msg(Msg::Volumes(vec![]));
+        r.app.on_msg(Msg::Shares(vec![share("nas", &nas)]));
+        r.app.navigate(other.clone(), None);
+        assert!(r.app.loading, "still reading the folder");
+        r.app.on_msg(Msg::Shares(vec![]));
+        assert_eq!(r.app.dir, other, "a folder off the share stays");
     }
 
     #[test]

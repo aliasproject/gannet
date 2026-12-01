@@ -374,7 +374,7 @@ impl App {
         for (i, p) in places.iter().enumerate() {
             let y = tops[i];
             let r = Rect::new(l.sidebar.x + self.px(6.0), y, l.sidebar.w - self.px(13.0) - room, row);
-            let here = p.path == self.dir;
+            let here = self.is_here(p);
             if self.is_drop_target(Hit::Place(i)) {
                 c.rrect(r, self.px(5.0), co.drop_target);
             } else if here {

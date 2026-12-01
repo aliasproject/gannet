@@ -821,7 +821,7 @@ impl Link {
                 // Placed as drawn, with the sidebar scrolled.
                 let rect = Rect::new(l.sidebar.x, app.place_top(i), l.sidebar.w, place_h);
                 let showing = rect.y + rect.h > l.sidebar.y && rect.y < l.sidebar.y + l.sidebar.h;
-                Node::new(PLACE0 + i as u64, Role::ListItem, p.label.clone(), rect, SIDEBAR).selected(p.path == app.dir).showing(showing).doing(Action::new("activate", "Open", "")).also(app.place_has_menu(i).then_some(SHOW_MENU))
+                Node::new(PLACE0 + i as u64, Role::ListItem, p.label.clone(), rect, SIDEBAR).selected(app.is_here(p)).showing(showing).doing(Action::new("activate", "Open", "")).also(app.place_has_menu(i).then_some(SHOW_MENU))
             })
             .collect();
         let b = app.px(36.0);
