@@ -2758,6 +2758,7 @@ impl App {
     }
 
     /// What a dialog asks, and the line under it, as it's drawn and as a screen reader says it.
+    /// A dialog with more to say has more lines under it, each after a newline.
     pub fn dialog_text(&self, d: &Dialog) -> (String, String) {
         let name = |p: &Path| p.file_name().map_or_else(|| p.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned());
         match d {
@@ -2772,9 +2773,11 @@ impl App {
                 };
                 (t, body.to_string())
             }
+            // The question is too long for one line, so it takes two, and what it has unpacked a
+            // third.
             Dialog::Expands { question, .. } => {
-                let body = format!("“{}” is {}, and has unpacked {} so far.", name(&question.archive), crate::format::size(question.size), crate::format::size(question.written));
-                ("This archive unpacks to far more than its size. Keep going or Stop?".to_string(), body)
+                let body = format!("Keep going or Stop?\n“{}” is {}, and has unpacked {} so far.", name(&question.archive), crate::format::size(question.size), crate::format::size(question.written));
+                ("This archive unpacks to far more than its size.".to_string(), body)
             }
             Dialog::ConfirmDelete { paths, empty: true, .. } => {
                 let t = match paths.len() {
@@ -7103,7 +7106,7 @@ mod tests {
         let answers = expands(&mut r);
         let d = r.app.dialog.as_ref().expect("asks");
         assert_eq!(App::dialog_buttons(d).iter().map(|b| b.label).collect::<Vec<_>>(), ["Keep going", "Stop"]);
-        assert_eq!(r.app.dialog_text(d), ("This archive unpacks to far more than its size. Keep going or Stop?".to_string(), "“bomb.zip” is 42.0 kB, and has unpacked 1.1 GB so far.".to_string()));
+        assert_eq!(r.app.dialog_text(d), ("This archive unpacks to far more than its size.".to_string(), "Keep going or Stop?\n“bomb.zip” is 42.0 kB, and has unpacked 1.1 GB so far.".to_string()));
         r.key(k::KEY_Return, "\r");
         assert!(r.app.dialog.is_some() && answers.try_recv().is_err(), "a keystroke right as it appears must not answer it");
         past_guard(&mut r);
@@ -7134,7 +7137,7 @@ mod tests {
         assert!(matches!(r.app.dialog, Some(Dialog::Expands { .. })), "then the archive's question");
         let s = snapshot(&mut r);
         let d = s.get(DIALOG).unwrap();
-        assert_eq!((d.role, d.name.as_str(), d.description.as_str()), (Role::Alert, "This archive unpacks to far more than its size. Keep going or Stop?", "“bomb.zip” is 42.0 kB, and has unpacked 1.1 GB so far."));
+        assert_eq!((d.role, d.name.as_str(), d.description.as_str()), (Role::Alert, "This archive unpacks to far more than its size.", "Keep going or Stop? “bomb.zip” is 42.0 kB, and has unpacked 1.1 GB so far."));
         assert!(s.modal.and_then(|m| m.asked).is_some(), "guarded as it appears, as a clash is");
         assert_eq!(s.get(DIALOG_BUTTON0).unwrap().name, "Keep going");
         assert_eq!(s.get(DIALOG_BUTTON0 + 1).unwrap().name, "Stop");

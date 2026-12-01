@@ -1063,7 +1063,8 @@ fn dialog(app: &mut App) -> Option<(Vec<Node>, Modal, u64)> {
     }
     let role = if matches!(d, Dialog::Unlock { .. } | Dialog::RenameMany(_)) { Role::Dialog } else { Role::Alert };
     let kids = parts.iter().filter(|n| n.parent == DIALOG).map(|n| n.id).collect();
-    parts.insert(0, Node::new(DIALOG, role, title, r, FRAME).described(message).with_children(kids));
+    // Lines drawn one under another are heard as one.
+    parts.insert(0, Node::new(DIALOG, role, title, r, FRAME).described(message.replace('\n', " ")).with_children(kids));
     let asked = matches!(d, Dialog::Conflict { .. } | Dialog::Expands { .. }).then(|| app.dialog_asked()).flatten();
     app.dialog = Some(d);
     Some((parts, Modal { id: DIALOG, default: Some(default), asked }, has))
