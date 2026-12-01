@@ -762,6 +762,14 @@ fn start_core(mpv: Mpv, audio: bool) -> Option<Handles> {
             return None;
         }
     }
+    // The CPU renderer's converter, zimg, lifts the darks of a video tagged with the sRGB transfer,
+    // so the picture is labelled BT.1886 before it's converted. The others tried (BT.709, BT.601,
+    // gamma 2.2, PQ and HLG) come out the same, bit for bit, either way. Turning zimg off would fix
+    // it too, but swscale works on one thread: about ten times as long a frame on x86_64 and two to
+    // three times on an M1, so a 4K picture drawn at full size couldn't keep up. A libmpv that
+    // doesn't know the filter only loses this fix, not every preview.
+    // SAFETY: as above.
+    unsafe { (handles.mpv.set_option)(core, c"vf".as_ptr(), c"format=gamma=bt.1886".as_ptr()) };
     // `load-scripts` only covers the user's own scripts. These are mpv's built-in ones, for a window
     // this player doesn't have, and each is an interpreter it has no use for. Their compiler asks
     // for executable memory, which the filter rightly kills. Not every version has all of them, so
@@ -912,8 +920,11 @@ pub fn bench_run(path: &str, commands: &[String]) -> ! {
     let mut lit = false;
     let status = watch(started.child, started.said, &cancel, |said| {
         if let Said::Frame { index, w, h } = said {
-            lit |= frames.frame(index, w, h).iter().any(|&p| p & 0xffffff != 0);
-            println!("frame {w}x{h} lit={lit}");
+            let pixels = frames.frame(index, w, h);
+            lit |= pixels.iter().any(|&p| p & 0xffffff != 0);
+            // `bgr0` read as a little-endian number is 0x00RRGGBB.
+            let middle = pixels[(h / 2 * w + w / 2) as usize] & 0xffffff;
+            println!("frame {w}x{h} lit={lit} middle={middle:06x}");
         } else {
             println!("{said:?}");
         }
