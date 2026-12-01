@@ -62,8 +62,10 @@ pub enum ShareError {
     Busy,
     /// It was already gone.
     Gone,
-    /// GVfs isn't running, or didn't answer.
+    /// GVfs isn't running.
     NoService,
+    /// GVfs is, but the share's backend didn't answer in time, as when its server is gone.
+    NoAnswer,
     Other(String),
 }
 
@@ -73,6 +75,7 @@ impl std::fmt::Display for ShareError {
             Self::Busy => write!(f, "files on it are in use"),
             Self::Gone => write!(f, "it's already disconnected"),
             Self::NoService => write!(f, "GVfs isn't running"),
+            Self::NoAnswer => write!(f, "the server didn't answer in time"),
             Self::Other(why) => write!(f, "{why}"),
         }
     }
@@ -98,9 +101,9 @@ fn spec_type(items: &HashMap<String, OwnedVariant>) -> Option<String> {
 fn start_in(path: &Path, prefix: Vec<u8>, default: Vec<u8>) -> PathBuf {
     let (prefix, default) = (trimmed(prefix), trimmed(default));
     let prefix = if prefix.is_empty() { b"/".to_vec() } else { prefix };
-    let Some(rest) = default.strip_prefix(prefix.as_slice()) else { return path.to_path_buf() };
-    let rest = PathBuf::from(OsString::from_vec(rest.to_vec()));
-    let rest = rest.strip_prefix("/").unwrap_or(&rest);
+    let (prefix, default) = (PathBuf::from(OsString::from_vec(prefix)), PathBuf::from(OsString::from_vec(default)));
+    // By whole names: a share of /photos doesn't hold /photos-old.
+    let Ok(rest) = default.strip_prefix(&prefix) else { return path.to_path_buf() };
     // Nothing that could climb out of the share.
     if rest.as_os_str().is_empty() || rest.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
         return path.to_path_buf();
@@ -147,6 +150,9 @@ fn share_error(e: zbus::Error) -> ShareError {
         // backend still running after its share went has dropped the share's object, and GDBus
         // answers for a missing object with UnknownMethod.
         zbus::Error::FDO(e) if matches!(**e, zbus::fdo::Error::ServiceUnknown(_) | zbus::fdo::Error::NameHasNoOwner(_) | zbus::fdo::Error::UnknownObject(_) | zbus::fdo::Error::UnknownMethod(_)) => ShareError::Gone,
+        // `Bus` gives up on a call that takes too long this way. GVfs is there, but the backend is
+        // stuck waiting on the server.
+        zbus::Error::InputOutput(io) if io.kind() == std::io::ErrorKind::TimedOut => ShareError::NoAnswer,
         zbus::Error::InputOutput(_) | zbus::Error::Handshake(_) | zbus::Error::Address(_) => ShareError::NoService,
         _ => ShareError::Other(e.to_string()),
     }
@@ -225,6 +231,7 @@ mod tests {
         assert_eq!(at(b"/\0", b"/\0").as_os_str(), root.as_os_str(), "without a slash on the end");
         assert_eq!(at(b"/photos\0", b"/photos/2026\0"), root.join("2026"), "under a mount's prefix");
         assert_eq!(at(b"/photos\0", b"/elsewhere\0"), root, "outside it");
+        assert_eq!(at(b"/photos\0", b"/photos-old/2020\0"), root, "a name that only starts the same");
         assert_eq!(at(b"/\0", b"/a/../../etc\0"), root, "nothing that climbs out");
     }
 
@@ -236,6 +243,9 @@ mod tests {
         let fdo = |e: zbus::fdo::Error| zbus::Error::FDO(Box::new(e));
         assert_eq!(share_error(fdo(zbus::fdo::Error::ServiceUnknown("x".into()))), ShareError::Gone);
         assert_eq!(share_error(fdo(zbus::fdo::Error::UnknownMethod("x".into()))), ShareError::Gone, "what a backend says once its share is gone");
+        let io = |k: std::io::ErrorKind| zbus::Error::InputOutput(std::sync::Arc::new(std::io::Error::from(k)));
+        assert_eq!(share_error(io(std::io::ErrorKind::TimedOut)), ShareError::NoAnswer, "a backend stuck on a server that's gone");
+        assert_eq!(share_error(io(std::io::ErrorKind::ConnectionReset)), ShareError::NoService);
         assert_eq!(share_error(fdo(zbus::fdo::Error::AccessDenied("no".into()))), ShareError::Other("org.freedesktop.DBus.Error.AccessDenied: no".into()));
         assert_eq!(share_error(err("org.gtk.GDBus.UnmappedGError.Quark._g_2dio_2derror_2dquark.Code0")), ShareError::Other("words".into()));
     }
