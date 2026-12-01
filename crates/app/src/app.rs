@@ -9642,7 +9642,8 @@ mod tests {
         r.key(k::KEY_F6, "");
         r.app.navigate(home.join("docs"), None);
         r.pump_until("deeper", |a| !a.loading);
-        assert!(!r.app.is_here(&r.app.places[i]), "a folder further in isn't the share, as with drives");        // What's dropped on its row goes where it opens, not to the server's root.
+        assert!(!r.app.is_here(&r.app.places[i]), "a folder further in isn't the share, as with drives");
+        // What's dropped on its row goes where it opens, not to the server's root.
         let (x, y) = (r.app.layout().sidebar.x + r.app.px(60.0), r.app.place_top(i) + r.app.px(15.0));
         assert_eq!(r.app.incoming_target_at(true, x, y).map(|t| t.dest), Some(home.clone()));
     }
