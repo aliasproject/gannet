@@ -4213,10 +4213,19 @@ impl App {
         self.side_cursor = self.places.get(i).map(|p| (i, Self::place_identity(p)));
     }
 
-    /// Whether a place is the folder showing. A network share is also where it opens, which is
-    /// often a folder in it, such as an SFTP account's home.
+    /// The folder a place opens, and what's dropped on it goes into: a network share's is where
+    /// it opens, often a folder in it, such as an SFTP account's home, where the root may not be
+    /// writable.
+    pub fn place_folder(&self, p: &Place) -> PathBuf {
+        match self.shares.iter().find(|s| p.kind == PlaceKind::Network && s.path == p.path) {
+            Some(s) => s.start.clone(),
+            None => p.path.clone(),
+        }
+    }
+
+    /// Whether a place is the folder showing. A network share is also where it opens.
     pub fn is_here(&self, p: &Place) -> bool {
-        p.path == self.dir || (p.kind == PlaceKind::Network && self.shares.iter().any(|s| s.path == p.path && s.start == self.dir))
+        p.path == self.dir || self.place_folder(p) == self.dir
     }
 
     /// Gives the sidebar the keyboard, on the place showing or else the first.
@@ -5474,15 +5483,16 @@ impl App {
                     return None;
                 }
                 let trash = place.kind == PlaceKind::Trash;
+                let folder = self.place_folder(place);
                 // Ctrl asks for a copy, and trashing the originals would be the opposite.
-                if place.path == self.dir || (trash && (self.copies_only() || self.mods_now.ctrl)) {
+                if folder == self.dir || (trash && (self.copies_only() || self.mods_now.ctrl)) {
                     return None;
                 }
-                let inside_itself = place.path.strip_prefix(&self.dir).ok().and_then(|rest| rest.components().next()).is_some_and(|first| d.paths.iter().any(|p| p.file_name() == Some(first.as_os_str())));
+                let inside_itself = folder.strip_prefix(&self.dir).ok().and_then(|rest| rest.components().next()).is_some_and(|first| d.paths.iter().any(|p| p.file_name() == Some(first.as_os_str())));
                 if inside_itself {
                     return None;
                 }
-                Some(DropTarget { hit, dest: place.path.clone(), trash, pin: None })
+                Some(DropTarget { hit, dest: folder, trash, pin: None })
             }
             _ => None,
         }
@@ -5828,7 +5838,7 @@ impl App {
                 if trash && !can_trash {
                     return None;
                 }
-                Some(DropTarget { hit, dest: place.path.clone(), trash, pin: None })
+                Some(DropTarget { hit, dest: self.place_folder(place), trash, pin: None })
             }
             _ => None,
         }
@@ -9632,7 +9642,9 @@ mod tests {
         r.key(k::KEY_F6, "");
         r.app.navigate(home.join("docs"), None);
         r.pump_until("deeper", |a| !a.loading);
-        assert!(!r.app.is_here(&r.app.places[i]), "a folder further in isn't the share, as with drives");
+        assert!(!r.app.is_here(&r.app.places[i]), "a folder further in isn't the share, as with drives");        // What's dropped on its row goes where it opens, not to the server's root.
+        let (x, y) = (r.app.layout().sidebar.x + r.app.px(60.0), r.app.place_top(i) + r.app.px(15.0));
+        assert_eq!(r.app.incoming_target_at(true, x, y).map(|t| t.dest), Some(home.clone()));
     }
 
     #[test]
