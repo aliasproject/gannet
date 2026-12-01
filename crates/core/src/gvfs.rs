@@ -15,7 +15,7 @@ use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 
-use zbus::{OwnedObjectPath, OwnedValue, Value};
+use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
 use crate::bus::Bus;
 
@@ -51,7 +51,7 @@ pub struct Share {
 /// One of the mount tracker's mounts, as it sends them: the backend's bus name and object,
 /// names and icons, whether people should see it, its FUSE folder, its mount spec, and the
 /// folder in it to open first.
-type Info = (String, OwnedObjectPath, String, String, String, String, String, String, bool, Vec<u8>, (Vec<u8>, HashMap<String, OwnedValue>), Vec<u8>);
+type Info = (String, OwnedObjectPath, String, String, String, String, String, String, bool, Vec<u8>, (Vec<u8>, HashMap<String, OwnedVariant>), Vec<u8>);
 
 /// Why a share couldn't be disconnected, in words the window can show.
 #[derive(Clone, Debug, PartialEq)]
@@ -85,9 +85,9 @@ fn trimmed(mut b: Vec<u8>) -> Vec<u8> {
 }
 
 /// The mount spec's type, which GVfs sends as a byte string.
-fn spec_type(items: &HashMap<String, OwnedValue>) -> Option<String> {
-    let Value::Array(a) = &**items.get("type")? else { return None };
-    let b: Vec<u8> = a.iter().map(|v| if let Value::U8(b) = v { Some(*b) } else { None }).collect::<Option<_>>()?;
+fn spec_type(items: &HashMap<String, OwnedVariant>) -> Option<String> {
+    let Variant::Array(a) = &**items.get("type")? else { return None };
+    let b: Vec<u8> = a.iter().map(|v| if let Variant::U8(b) = v { Some(*b) } else { None }).collect::<Option<_>>()?;
     String::from_utf8(trimmed(b)).ok()
 }
 
@@ -119,12 +119,12 @@ fn share_error(e: zbus::Error) -> ShareError {
                 Some("16") => return ShareError::Gone,
                 _ => {}
             }
-            if name.starts_with("org.freedesktop.DBus.Error.ServiceUnknown") || name.starts_with("org.freedesktop.DBus.Error.NameHasNoOwner") || name == "org.freedesktop.DBus.Error.UnknownObject" {
-                // The backend's gone, so the share is too.
-                return ShareError::Gone;
-            }
             ShareError::Other(message.clone().filter(|m| !m.is_empty()).unwrap_or_else(|| name.to_string()))
         }
+        // zbus turns the bus's own errors into these. The backend's gone, so the share is too. A
+        // backend still running after its share went has dropped the share's object, and GDBus
+        // answers for a missing object with UnknownMethod.
+        zbus::Error::FDO(e) if matches!(**e, zbus::fdo::Error::ServiceUnknown(_) | zbus::fdo::Error::NameHasNoOwner(_) | zbus::fdo::Error::UnknownObject(_) | zbus::fdo::Error::UnknownMethod(_)) => ShareError::Gone,
         zbus::Error::InputOutput(_) | zbus::Error::Handshake(_) | zbus::Error::Address(_) => ShareError::NoService,
         _ => ShareError::Other(e.to_string()),
     }
@@ -167,7 +167,7 @@ mod tests {
     use super::*;
 
     fn info(name: &str, kind: &str, visible: bool, fuse: &[u8]) -> Info {
-        let items = HashMap::from([("type".to_string(), OwnedValue::try_from(Value::from([kind.as_bytes(), b"\0"].concat())).unwrap())]);
+        let items = HashMap::from([("type".to_string(), OwnedVariant::try_from(Variant::from([kind.as_bytes(), b"\0"].concat())).unwrap())]);
         (":1.7".into(), OwnedObjectPath::try_from("/org/gtk/vfs/mount/1").unwrap(), name.into(), String::new(), String::new(), String::new(), String::new(), String::new(), visible, fuse.to_vec(), (b"/\0".to_vec(), items), Vec::new())
     }
 
@@ -190,10 +190,13 @@ mod tests {
 
     #[test]
     fn gio_errors_are_told_apart_by_code() {
-        let err = |name: &str| zbus::Error::MethodError(zbus::names::OwnedErrorName::try_from(name).unwrap(), Some("words".into()), zbus::message::Message::method_call("/", "x").unwrap().build(&()).unwrap());
+        let err = |name: &str| zbus::Error::MethodError(zbus::names::OwnedErrorName::try_from(name).unwrap(), Some("words".into()), zbus::message::Message::method_call("/", "x").build(&()).unwrap());
         assert_eq!(share_error(err("org.gtk.GDBus.UnmappedGError.Quark._g_2dio_2derror_2dquark.Code26")), ShareError::Busy);
         assert_eq!(share_error(err("org.gtk.GDBus.UnmappedGError.Quark._g_2dio_2derror_2dquark.Code16")), ShareError::Gone);
-        assert_eq!(share_error(err("org.freedesktop.DBus.Error.ServiceUnknown")), ShareError::Gone);
+        let fdo = |e: zbus::fdo::Error| zbus::Error::FDO(Box::new(e));
+        assert_eq!(share_error(fdo(zbus::fdo::Error::ServiceUnknown("x".into()))), ShareError::Gone);
+        assert_eq!(share_error(fdo(zbus::fdo::Error::UnknownMethod("x".into()))), ShareError::Gone, "what a backend says once its share is gone");
+        assert_eq!(share_error(fdo(zbus::fdo::Error::AccessDenied("no".into()))), ShareError::Other("org.freedesktop.DBus.Error.AccessDenied: no".into()));
         assert_eq!(share_error(err("org.gtk.GDBus.UnmappedGError.Quark._g_2dio_2derror_2dquark.Code0")), ShareError::Other("words".into()));
     }
 }

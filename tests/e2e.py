@@ -1418,6 +1418,76 @@ def drives_mount_unlock_and_eject_from_the_sidebar(h):
         disks.stop()
 
 
+class Tracker:
+    """The stand-in GVfs mount tracker, on a private session bus, with shares that are folders."""
+
+    def __init__(self):
+        self.bus = PrivateBus(name="gvfs")
+        self.proc = subprocess.Popen(["/usr/bin/python3", "-B", str(ROOT / "tests/gvfs_tracker.py"), self.bus.address], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(SCRATCH / "stderr.log", "a"), text=True)
+        assert self.proc.stdout.readline().strip() == "ok", "the stand-in tracker didn't start"
+
+    def say(self, *lines):
+        for line in lines:
+            self.proc.stdin.write(line + "\n")
+            self.proc.stdin.flush()
+            answer = self.proc.stdout.readline().strip()
+            assert answer == "ok", f"{line}: {answer}"
+
+    def stop(self):
+        self.proc.kill()
+        self.proc.wait()
+        self.bus.stop()
+
+
+@check
+def network_shares_browse_and_disconnect_from_the_sidebar(h):
+    fs = fresh_fs()
+    shares = SCRATCH / "shares"
+    shutil.rmtree(shares, ignore_errors=True)
+    tree(shares, {"nas/holiday.txt": "sun", "web/index.html": "<p>"})
+    gvfs = Tracker()
+    try:
+        a = App(h, fs, extra_env={"DBUS_SESSION_BUS_ADDRESS": gvfs.bus.address})
+        s = a.wait(lambda s: not s["loading"], "listed")
+        assert not any("|network" in p for p in s["places"]), "no shares, no Network section"
+        headings = len(s["headings"])
+        # A share connected while the window's open shows under its own heading.
+        gvfs.say(f"connect photos-on-nas smb-share {shares / 'nas'}")
+        s = a.wait(lambda s: place_flags(s, "photos-on-nas") == {"network"}, "the share")
+        assert len(s["headings"]) == headings + 1 and s["headings"][-1] == place_index(s, "photos-on-nas"), s["headings"]
+        gvfs.say(f"connect example.org sftp {shares / 'web'}")
+        s = a.wait(lambda s: place_flags(s, "example.org") == {"network"}, "the second share")
+        names = [p.split("|")[0] for p in s["places"]]
+        assert names[-2:] == ["example.org", "photos-on-nas"], f"sorted by name: {names}"
+        a.shot("network-sidebar")
+        # A click opens it, like any folder.
+        click_place(a, s, "photos-on-nas")
+        s = a.wait(lambda s: s["dir"] == str(shares / "nas") and s["names"] == ["holiday.txt"], "the share's files")
+        # Files in use keep it connected, and say so.
+        gvfs.say(f"busy {shares / 'nas'}")
+        click_place(a, s, "photos-on-nas", eject=True)
+        s = a.wait(lambda s: "Couldn't disconnect “photos-on-nas”: files on it are in use" in s["notices"], "says it's busy", timeout=10)
+        assert place_flags(s, "photos-on-nas") == {"network"}, "still there"
+        assert not s["dir"].startswith(str(shares)), "the window let go of it first"
+        gvfs.say(f"idle {shares / 'nas'}")
+        # Disconnected from its menu.
+        a.click(60, place_y(s, "photos-on-nas"), 0x111)
+        assert a.wait(lambda s: s["menu"], "the share's menu")["menu_items"] == ["Open", "Disconnect"]
+        menu_choose(a, "Disconnect")
+        s = a.wait(lambda s: place_flags(s, "photos-on-nas") is None, "disconnected", timeout=10)
+        # One that goes while it's shown, disconnected by something else, sends the window home.
+        click_place(a, s, "example.org")
+        a.wait(lambda s: s["dir"] == str(shares / "web"), "the other share")
+        gvfs.say(f"gone {shares / 'web'}")
+        s = a.wait(lambda s: not any("|network" in p for p in s["places"]) and not s["dir"].startswith(str(shares)), "gone, and the window with it")
+        assert len(s["headings"]) == headings, "the Network heading went with the last share"
+        assert not any("disconnect" in n for n in s["notices"][1:]), s["notices"]
+        assert a.alive()
+        a.close()
+    finally:
+        gvfs.stop()
+
+
 FM1 = ["org.freedesktop.FileManager1", "/org/freedesktop/FileManager1", "org.freedesktop.FileManager1"]
 
 
