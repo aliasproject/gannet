@@ -9619,7 +9619,7 @@ mod tests {
         r.pump_until("on the share", |a| !a.loading);
         r.app.on_msg(Msg::A11y(crate::a11y::Act::Eject(i, "nas".into())));
         assert_eq!(r.app.dir, r.root.join("home"), "the window leaves the share before it's disconnected");
-        assert_eq!(r.app.shares_busy, [nas.clone()], "and it's busy while that's tried");
+        assert_eq!(r.app.shares_busy, std::slice::from_ref(&nas), "and it's busy while that's tried");
         r.app.open_place_menu(i, 10, 10);
         assert!(r.app.menu.as_ref().is_some_and(|m| m.items.iter().any(|it| it.action == Action::Disconnect && !it.enabled)), "Disconnect waits for the last try");
         r.app.close_menu();
