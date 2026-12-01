@@ -3,7 +3,8 @@
 private bus. A share is a folder in the scratch tree, as GVfs's FUSE helper would show it.
 Lines on stdin change it, and each is answered "ok":
 
-  connect NAME KIND PATH   a share is connected
+  connect NAME KIND PATH [START]
+                           a share is connected, to open at START, a path in it
   busy PATH / idle PATH    disconnecting it fails with GIO's "busy", or works again
   gone PATH                it goes, as if disconnected elsewhere
 
@@ -40,15 +41,15 @@ NODE = Gio.DBusNodeInfo.new_for_xml(XML)
 BUSY = "org.gtk.GDBus.UnmappedGError.Quark._g_2dio_2derror_2dquark.Code26"
 
 bus = Gio.DBusConnection.new_for_address_sync(sys.argv[1], Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)
-# By object path: (name, kind, folder, registration id, busy)
+# By object path: (name, kind, folder, registration id, busy, where to open)
 shares = {}
 count = 0
 
 
 def info(path):
-    name, kind, folder, _, _ = shares[path]
+    name, kind, folder, _, _, start = shares[path]
     spec = (b"/\0", {"type": GLib.Variant("ay", kind.encode() + b"\0")})
-    return (bus.get_unique_name(), path, name, name, "", "", "", "", True, folder.encode() + b"\0", spec, b"/\0")
+    return (bus.get_unique_name(), path, name, name, "", "", "", "", True, folder.encode() + b"\0", spec, start.encode() + b"\0")
 
 
 def tracker_call(_conn, _sender, _path, _iface, _method, _params, invocation):
@@ -79,11 +80,11 @@ def command(line):
     global count
     word, *args = line.split(" ")
     if word == "connect":
-        name, kind, folder = args
+        name, kind, folder, start = (args + ["/"])[:4]
         count += 1
         path = f"/org/gtk/vfs/mount/{count}"
         reg = bus.register_object(path, NODE.interfaces[1], mount_call, None, None)
-        shares[path] = [name, kind, folder, reg, False]
+        shares[path] = [name, kind, folder, reg, False, start]
         bus.emit_signal(None, TRACKER_PATH, "org.gtk.vfs.MountTracker", "Mounted", GLib.Variant(f"({INFO})", (info(path),)))
     elif word in ("busy", "idle"):
         shares[by_folder(args[0])][4] = word == "busy"

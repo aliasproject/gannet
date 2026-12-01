@@ -1444,7 +1444,7 @@ def network_shares_browse_and_disconnect_from_the_sidebar(h):
     fs = fresh_fs()
     shares = SCRATCH / "shares"
     shutil.rmtree(shares, ignore_errors=True)
-    tree(shares, {"nas/holiday.txt": "sun", "web/index.html": "<p>"})
+    tree(shares, {"nas/holiday.txt": "sun", "web/home/mike/index.html": "<p>"})
     gvfs = Tracker()
     try:
         a = App(h, fs, extra_env={"DBUS_SESSION_BUS_ADDRESS": gvfs.bus.address})
@@ -1455,7 +1455,8 @@ def network_shares_browse_and_disconnect_from_the_sidebar(h):
         gvfs.say(f"connect photos-on-nas smb-share {shares / 'nas'}")
         s = a.wait(lambda s: place_flags(s, "photos-on-nas") == {"network"}, "the share")
         assert len(s["headings"]) == headings + 1 and s["headings"][-1] == place_index(s, "photos-on-nas"), s["headings"]
-        gvfs.say(f"connect example.org sftp {shares / 'web'}")
+        # An SFTP account's home is where GVfs says to open it.
+        gvfs.say(f"connect example.org sftp {shares / 'web'} /home/mike")
         s = a.wait(lambda s: place_flags(s, "example.org") == {"network"}, "the second share")
         names = [p.split("|")[0] for p in s["places"]]
         assert names[-2:] == ["example.org", "photos-on-nas"], f"sorted by name: {names}"
@@ -1477,7 +1478,7 @@ def network_shares_browse_and_disconnect_from_the_sidebar(h):
         s = a.wait(lambda s: place_flags(s, "photos-on-nas") is None, "disconnected", timeout=10)
         # One that goes while it's shown, disconnected by something else, sends the window home.
         click_place(a, s, "example.org")
-        a.wait(lambda s: s["dir"] == str(shares / "web"), "the other share")
+        a.wait(lambda s: s["dir"] == str(shares / "web/home/mike") and s["names"] == ["index.html"], "the other share, at its account's home")
         gvfs.say(f"gone {shares / 'web'}")
         s = a.wait(lambda s: not any("|network" in p for p in s["places"]) and not s["dir"].startswith(str(shares)), "gone, and the window with it")
         assert len(s["headings"]) == headings, "the Network heading went with the last share"

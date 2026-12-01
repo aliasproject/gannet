@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
@@ -41,6 +41,8 @@ pub struct Share {
     pub name: String,
     /// Its folder under `$XDG_RUNTIME_DIR/gvfs`.
     pub path: PathBuf,
+    /// The folder in it to open, like the account's home on an SFTP server, as GVfs says.
+    pub start: PathBuf,
     /// The kind of mount, like `sftp` or `smb-share`.
     pub kind: String,
     /// The backend serving it, on the session bus, and its object there, for disconnecting.
@@ -91,15 +93,35 @@ fn spec_type(items: &HashMap<String, OwnedVariant>) -> Option<String> {
     String::from_utf8(trimmed(b)).ok()
 }
 
+/// Where in a share's folder its default location is. GVfs gives it as a path on the server, under
+/// the mount's prefix, which is the share's folder.
+fn start_in(path: &Path, prefix: Vec<u8>, default: Vec<u8>) -> PathBuf {
+    let (prefix, default) = (trimmed(prefix), trimmed(default));
+    let prefix = if prefix.is_empty() { b"/".to_vec() } else { prefix };
+    let Some(rest) = default.strip_prefix(prefix.as_slice()) else { return path.to_path_buf() };
+    let rest = PathBuf::from(OsString::from_vec(rest.to_vec()));
+    let rest = rest.strip_prefix("/").unwrap_or(&rest);
+    // Nothing that could climb out of the share.
+    if rest.as_os_str().is_empty() || rest.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+        return path.to_path_buf();
+    }
+    path.join(rest)
+}
+
 /// The network shares among the mount tracker's mounts: ones people are meant to see, that
 /// have a folder to browse, of a network kind.
 fn shares_of(infos: Vec<Info>) -> Vec<Share> {
     let mut out: Vec<Share> = infos
         .into_iter()
-        .filter_map(|(backend, object, name, _stable, _content, _icon, _symbolic, _encoding, visible, fuse, (_prefix, items), _default)| {
+        .filter_map(|(backend, object, name, _stable, _content, _icon, _symbolic, _encoding, visible, fuse, (prefix, items), default)| {
             let kind = spec_type(&items)?;
             let fuse = trimmed(fuse);
-            (visible && !fuse.is_empty() && NETWORK.contains(&kind.as_str())).then(|| Share { name, path: PathBuf::from(OsString::from_vec(fuse)), kind, backend, object: object.to_string() })
+            if !visible || fuse.is_empty() || !NETWORK.contains(&kind.as_str()) {
+                return None;
+            }
+            let path = PathBuf::from(OsString::from_vec(fuse));
+            let start = start_in(&path, prefix, default);
+            Some(Share { name, path, start, kind, backend, object: object.to_string() })
         })
         .collect();
     // The tracker's order is when each was connected, which changes as they come and go.
@@ -167,8 +189,12 @@ mod tests {
     use super::*;
 
     fn info(name: &str, kind: &str, visible: bool, fuse: &[u8]) -> Info {
+        info_at(name, kind, visible, fuse, b"/\0", b"")
+    }
+
+    fn info_at(name: &str, kind: &str, visible: bool, fuse: &[u8], prefix: &[u8], default: &[u8]) -> Info {
         let items = HashMap::from([("type".to_string(), OwnedVariant::try_from(Variant::from([kind.as_bytes(), b"\0"].concat())).unwrap())]);
-        (":1.7".into(), OwnedObjectPath::try_from("/org/gtk/vfs/mount/1").unwrap(), name.into(), String::new(), String::new(), String::new(), String::new(), String::new(), visible, fuse.to_vec(), (b"/\0".to_vec(), items), Vec::new())
+        (":1.7".into(), OwnedObjectPath::try_from("/org/gtk/vfs/mount/1").unwrap(), name.into(), String::new(), String::new(), String::new(), String::new(), String::new(), visible, fuse.to_vec(), (prefix.to_vec(), items), default.to_vec())
     }
 
     #[test]
@@ -186,6 +212,20 @@ mod tests {
         assert_eq!(names, ["example.org", "photos on nas"], "sorted by name, whatever order they connected in");
         assert_eq!(s[1].path, PathBuf::from("/run/user/1/gvfs/smb-share:server=nas,share=photos"), "without the zero byte");
         assert_eq!((s[1].kind.as_str(), s[1].backend.as_str(), s[1].object.as_str()), ("smb-share", ":1.7", "/org/gtk/vfs/mount/1"));
+    }
+
+    #[test]
+    fn a_share_opens_at_its_default_location() {
+        let at = |prefix: &[u8], default: &[u8]| shares_of(vec![info_at("nas", "sftp", true, b"/run/user/1/gvfs/sftp:host=nas\0", prefix, default)])[0].start.clone();
+        let root = PathBuf::from("/run/user/1/gvfs/sftp:host=nas");
+        assert_eq!(at(b"/\0", b"/home/mike\0"), root.join("home/mike"), "an SFTP account's home, as GVfs gives it");
+        assert_eq!(at(b"/", b"/home/mike"), root.join("home/mike"), "without zero bytes too");
+        assert_eq!(at(b"/\0", b""), root, "none given");
+        assert_eq!(at(b"/\0", b"/\0"), root);
+        assert_eq!(at(b"/\0", b"/\0").as_os_str(), root.as_os_str(), "without a slash on the end");
+        assert_eq!(at(b"/photos\0", b"/photos/2026\0"), root.join("2026"), "under a mount's prefix");
+        assert_eq!(at(b"/photos\0", b"/elsewhere\0"), root, "outside it");
+        assert_eq!(at(b"/\0", b"/a/../../etc\0"), root, "nothing that climbs out");
     }
 
     #[test]

@@ -2130,7 +2130,7 @@ impl App {
             Action::OpenShare | Action::Disconnect => {
                 let Some(share) = self.share_menu.take() else { return };
                 if a == Action::OpenShare {
-                    self.navigate(share.path, None);
+                    self.navigate(share.start, None);
                 } else {
                     self.share_act(share);
                 }
@@ -3128,10 +3128,14 @@ impl App {
         let Some(p) = self.places.get(i) else { return };
         match p.volume.clone() {
             Some(v) => self.open_volume(v),
-            None => {
-                let path = p.path.clone();
-                self.navigate(path, None);
-            }
+            // A share opens at its default location, like the account's home on an SFTP server.
+            None => match self.share_at(i) {
+                Some(share) => self.navigate(share.start, None),
+                None => {
+                    let path = p.path.clone();
+                    self.navigate(path, None);
+                }
+            },
         }
     }
 
@@ -9543,7 +9547,7 @@ mod tests {
     }
 
     fn share(name: &str, path: &Path) -> Share {
-        Share { name: name.into(), path: path.to_path_buf(), kind: "sftp".into(), backend: ":1.0".into(), object: "/org/gtk/vfs/mount/1".into() }
+        Share { name: name.into(), path: path.to_path_buf(), start: path.to_path_buf(), kind: "sftp".into(), backend: ":1.0".into(), object: "/org/gtk/vfs/mount/1".into() }
     }
 
     #[test]
