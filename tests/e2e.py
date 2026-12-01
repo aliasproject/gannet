@@ -4134,6 +4134,35 @@ def a_pause_before_the_file_has_loaded_still_counts(h):
 
 
 @check
+def a_video_tagged_srgb_keeps_its_colours(h):
+    """libmpv's CPU renderer once drew a video tagged with the sRGB transfer lighter, through zimg."""
+    fs = fresh_fs()
+    env = {"PATH": "/usr/bin"}  # No sound socket.
+    for trc in ("iec61966-2-1", "bt709"):
+        clip = fs / f"{trc}.mp4"
+        # A flat dark blue-grey, where a lift shows most, in limited-range BT.709 like a camera's.
+        # The tags go on the frames too, or the encoder writes the frames' own, untagged transfer.
+        ffmpeg("-f", "lavfi", "-i", "color=c=0x0C161E:size=320x180:rate=30", "-t", "2",
+               "-vf", f"scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=color_trc={trc}:color_primaries=bt709",
+               "-c:v", "libx264", "-preset", "ultrafast", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", trc, "-color_range", "tv", clip)
+        tagged = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=color_transfer", "-of", "csv=p=0", str(clip)],
+                                check=True, capture_output=True, text=True).stdout.strip()
+        assert tagged == trc, f"the clip should be tagged {trc}, not {tagged}"
+        decoded = subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-i", str(clip), "-frames:v", "1", "-vf", "scale=in_color_matrix=bt709:in_range=tv,format=rgb24", "-f", "rawvideo", "-"],
+                                 check=True, capture_output=True).stdout
+        at = (90 * 320 + 160) * 3
+        want = tuple(decoded[at:at + 3])
+        p = subprocess.Popen([str(BIN), "--video-jail-run", str(clip)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, text=True)
+        time.sleep(1.2)
+        p.kill()
+        out = p.communicate()[0]
+        drawn = re.findall(r"middle=([0-9a-f]{6})", out)
+        assert drawn, f"no frames from {trc}: {out[-400:]}"
+        got = tuple(bytes.fromhex(drawn[-1]))
+        assert max(abs(g - w) for g, w in zip(got, want)) <= 2, f"{trc}: drawn #{bytes(got).hex()}, ffmpeg decodes #{bytes(want).hex()}"
+
+
+@check
 def a_video_still_being_written_keeps_playing(h):
     fs = fresh_fs()
     clip = fs / "recording.mp4"

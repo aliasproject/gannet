@@ -798,6 +798,12 @@ const PLAYER_OPTIONS: &[(&str, &str)] = &[
     // Frames made on the CPU, for the app to draw.
     ("hwdec", "no"),
     ("vo", "libmpv"),
+    // The CPU renderer's converter, zimg, lifts the darks of a video tagged with the sRGB transfer,
+    // so the picture is labelled BT.1886 before it's converted. The others tried (BT.709, BT.601,
+    // gamma 2.2, PQ and HLG) come out the same, bit for bit, either way. Turning zimg off would fix
+    // it too, but swscale works on one thread and takes ten times as long a frame, so a 4K picture
+    // drawn at full size couldn't keep up.
+    ("vf", "format=gamma=bt.1886"),
     // Still there after the last frame, so the footer's controls keep working.
     ("idle", "yes"),
     ("keep-open", "yes"),
@@ -912,8 +918,11 @@ pub fn bench_run(path: &str, commands: &[String]) -> ! {
     let mut lit = false;
     let status = watch(started.child, started.said, &cancel, |said| {
         if let Said::Frame { index, w, h } = said {
-            lit |= frames.frame(index, w, h).iter().any(|&p| p & 0xffffff != 0);
-            println!("frame {w}x{h} lit={lit}");
+            let pixels = frames.frame(index, w, h);
+            lit |= pixels.iter().any(|&p| p & 0xffffff != 0);
+            // `bgr0` read as a little-endian number is 0x00RRGGBB.
+            let middle = pixels[(h / 2 * w + w / 2) as usize] & 0xffffff;
+            println!("frame {w}x{h} lit={lit} middle={middle:06x}");
         } else {
             println!("{said:?}");
         }
