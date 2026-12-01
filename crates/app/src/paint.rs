@@ -717,7 +717,9 @@ impl App {
             let by = self.baseline(fr.y, fr.h);
             self.text.draw_fitted(c, &"•".repeat(n), fx, by, (fr.w - self.px(16.0)) as f32, co.foreground);
             let caret_x = (fx + dot * before as f32).min((fr.right() - self.px(8.0)) as f32) as i32;
-            c.fill(Rect::new(caret_x, fr.y + self.px(5.0), self.px(1.0).max(1), fr.h - self.px(10.0)), co.foreground);
+            // A line of text tall, in the middle, however tall larger targets make the field.
+            let caret_h = (fr.h - self.px(10.0)).min(self.text.line_height() as i32);
+            c.fill(Rect::new(caret_x, fr.y + (fr.h - caret_h) / 2, self.px(1.0).max(1), caret_h), co.foreground);
         }
         if let Dialog::Conflict { apply_to_all, .. } = &d {
             let cr = self.dialog_check_rect();
