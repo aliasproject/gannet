@@ -3190,14 +3190,7 @@ impl App {
         if mounts.is_empty() {
             return;
         }
-        let on = |p: &Path| mounts.iter().any(|m| p.starts_with(m));
-        // Each listing says which folders it holds, including those reached through a symlink
-        // and the Trash view's Trash folders on other drives.
-        let held_on = |l: &Listing| l.held_dirs().iter().any(|d| on(d));
-        self.cache.retain(|c| !held_on(&c.listing));
-        // Until the window's folder is read, where it really is isn't known, so it goes home
-        // anyway: once read, it would hold the folder open.
-        let here = on(&self.dir) || self.listing.as_ref().filter(|l| l.dir == self.dir).map_or(self.loading, |l| held_on(l));
+        let here = self.drop_held(mounts);
         // The preview window reads the folder of the file it shows, which can be on the drive
         // through a link from anywhere, and it can't be asked where that really is. It's quick to
         // open again.
@@ -3207,6 +3200,19 @@ impl App {
         if here && let Some(home) = self.standard_places.first().map(|p| p.path.clone()) {
             self.navigate(home, None);
         }
+    }
+
+    /// Drops the remembered folders held open under any of `mounts`, and says whether the
+    /// window's own folder is held there, so it has to go.
+    fn drop_held(&mut self, mounts: &[PathBuf]) -> bool {
+        let on = |p: &Path| mounts.iter().any(|m| p.starts_with(m));
+        // Each listing says which folders it holds, including those reached through a symlink
+        // and the Trash view's Trash folders on other drives.
+        let held_on = |l: &Listing| l.held_dirs().iter().any(|d| on(d));
+        self.cache.retain(|c| !held_on(&c.listing));
+        // Until the window's folder is read, where it really is isn't known, so it goes home
+        // anyway: once read, it would hold the folder open.
+        on(&self.dir) || self.listing.as_ref().filter(|l| l.dir == self.dir).map_or(self.loading, |l| held_on(l))
     }
 
     /// Closes the dialog, and shows the next question a job is waiting on, if there is one.
@@ -3397,9 +3403,10 @@ impl App {
     }
 
     /// The shares GVfs reports now. A folder on one that's gone can't be shown, so the window
-    /// goes home.
+    /// goes home, and lets go of the ones it remembers from there: GVfs's FUSE helper keeps
+    /// each open while Gannet does.
     fn set_shares(&mut self, shares: Vec<Share>) {
-        let gone = self.shares.iter().map(|s| s.path.clone()).find(|p| self.dir.starts_with(p) && !shares.iter().any(|s| s.path == *p));
+        let gone: Vec<PathBuf> = self.shares.iter().map(|s| s.path.clone()).filter(|p| !shares.iter().any(|s| s.path == *p)).collect();
         self.shares_busy.retain(|p| shares.iter().any(|s| s.path == *p));
         self.shares = shares;
         let mut places: Vec<Place> = self.places.iter().filter(|p| p.kind != PlaceKind::Network).cloned().collect();
@@ -3409,8 +3416,8 @@ impl App {
             self.clamp_side_scroll();
             self.invalidate_all();
         }
-        if let Some(gone) = gone {
-            self.leave_drive(&gone);
+        if !gone.is_empty() && self.drop_held(&gone) && let Some(home) = self.standard_places.first().map(|p| p.path.clone()) {
+            self.navigate(home, None);
         }
     }
 
@@ -9575,6 +9582,28 @@ mod tests {
         assert_eq!(r.app.dir, r.root.join("home"), "a share that's gone takes the window home");
         r.app.on_msg(Msg::Shares(vec![]));
         assert!(r.app.sidebar_headings().iter().all(|(_, h)| *h != "Network"), "no shares, no heading");
+    }
+
+    #[test]
+    fn a_share_gone_from_elsewhere_lets_go_of_its_folders_even_from_another() {
+        let mut r = drive_rig("shares-gone-held");
+        let nas = r.root.join("gvfs/sftp:host=nas");
+        fs::create_dir_all(nas.join("docs")).unwrap();
+        let box_ = r.root.join("gvfs/sftp:host=box");
+        fs::create_dir_all(&box_).unwrap();
+        r.app.on_msg(Msg::Volumes(vec![]));
+        r.app.on_msg(Msg::Shares(vec![share("box", &box_), share("nas", &nas)]));
+        for dir in [nas.clone(), nas.join("docs"), box_.clone(), r.root.join("home")] {
+            r.app.navigate(dir, None);
+            r.pump_until("read", |a| !a.loading);
+        }
+        let held = |a: &App, on: &Path| a.cache.iter().filter(|c| c.listing.dir.starts_with(on)).count();
+        assert_eq!(held(&r.app, &nas), 2, "the share's folders are remembered");
+        // Disconnected with gio, say, while the window is somewhere else.
+        r.app.on_msg(Msg::Shares(vec![share("box", &box_)]));
+        assert_eq!(held(&r.app, &nas), 0, "GVfs's helper would hold them open as long as Gannet does");
+        assert_eq!(held(&r.app, &box_), 1, "another share's are kept");
+        assert_eq!(r.app.dir, r.root.join("home"));
     }
 
     #[test]
