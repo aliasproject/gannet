@@ -758,7 +758,7 @@ impl App {
         let Some(c) = self.chooser.as_ref() else { return };
         let items: Vec<MenuItem> = c.labels.iter().enumerate().map(|(i, &label)| MenuItem { label, keys: "", action: Action::ChooseFilter(i), enabled: true }).collect();
         let at = c.filter.unwrap_or(usize::MAX);
-        let h = self.menu_row_h() * items.len() as i32 + self.px(8.0);
+        let h = self.menu_row_h(items.len()) * items.len() as i32 + self.px(8.0);
         // It opens upwards, over the list, from the right edge of the button.
         self.menu = Some(Menu { items, x: r.right() - self.px(250.0), y: r.y - h - self.px(4.0), at });
         self.invalidate_all();

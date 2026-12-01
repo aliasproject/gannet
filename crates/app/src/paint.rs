@@ -863,7 +863,7 @@ impl App {
         let r = self.menu_rect(&m);
         c.rrect(r, self.px(6.0), co.surface);
         c.frame(r, 1, co.border);
-        let row = self.menu_row_h();
+        let row = self.menu_row_h(m.items.len());
         let top = r.y + self.px(4.0);
         for (i, item) in m.items.iter().enumerate() {
             let y = top + i as i32 * row;

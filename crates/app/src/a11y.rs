@@ -983,7 +983,7 @@ pub struct PreviewText {
 fn menu(app: &App) -> Option<(Vec<Node>, Modal, u64)> {
     let m = app.menu.as_ref()?;
     let r = app.menu_rect(m);
-    let (row, top) = (app.menu_row_h(), r.y + app.px(4.0));
+    let (row, top) = (app.menu_row_h(m.items.len()), r.y + app.px(4.0));
     let items: Vec<Node> = m.items.iter().enumerate().map(|(i, item)| {
             let rect = Rect::new(r.x + app.px(4.0), top + i as i32 * row, r.w - app.px(8.0), row);
             // The shortcut is said after the name, as it's drawn after it.

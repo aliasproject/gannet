@@ -4072,13 +4072,15 @@ impl App {
         self.invalidate_all();
     }
 
-    /// How tall a menu's item is.
-    pub fn menu_row_h(&self) -> i32 {
-        self.target(28.0)
+    /// How tall each of a menu's `items` is. With larger targets, a long menu in a short window
+    /// takes less, down to the default, so all of it shows and every item can be pressed.
+    pub fn menu_row_h(&self, items: usize) -> i32 {
+        let fits = (self.h - self.px(8.0)) / items.max(1) as i32;
+        self.target(28.0).min(fits).max(self.px(28.0))
     }
 
     pub fn menu_rect(&self, m: &Menu) -> Rect {
-        let (w, row) = (self.px(250.0), self.menu_row_h());
+        let (w, row) = (self.px(250.0), self.menu_row_h(m.items.len()));
         let h = row * m.items.len() as i32 + self.px(8.0);
         Rect::new(m.x.min(self.w - w).max(0), m.y.min(self.h - h).max(0), w, h)
     }
@@ -4744,7 +4746,7 @@ impl App {
         if let Some(m) = &self.menu {
             let r = self.menu_rect(m);
             if r.contains(x, y) {
-                let i = (y - r.y - self.px(4.0)) / self.menu_row_h().max(1);
+                let i = (y - r.y - self.px(4.0)) / self.menu_row_h(m.items.len()).max(1);
                 if (i as usize) < m.items.len() && i >= 0 {
                     return Hit::MenuItem(i as usize);
                 }
@@ -12152,7 +12154,7 @@ mod tests {
         for (large, row, header, place, menu, panel, button, check) in [(false, 26, 28, 30, 28, 30, 30, 24), (true, 44, 44, 44, 44, 44, 44, 44)] {
             let mut r = target_rig(if large { "targets-kinds-large" } else { "targets-kinds" }, 3, large);
             let l = r.app.layout();
-            assert_eq!((l.row_h, l.header.h, r.app.place_h(), r.app.menu_row_h(), r.app.panel_row_h()), (row, header, place, menu, panel), "large: {large}");
+            assert_eq!((l.row_h, l.header.h, r.app.place_h(), r.app.menu_row_h(5), r.app.panel_row_h()), (row, header, place, menu, panel), "large: {large}");
             assert_eq!(l.list.y, l.header.bottom(), "the list starts under the headings");
             // A dialog's buttons and the line above them, and it's tall enough for both.
             r.app.dialog = Some(Dialog::ConfirmQuit { at: 1 });
@@ -12230,6 +12232,8 @@ mod tests {
     #[test]
     fn with_larger_targets_rows_headings_crumbs_and_menu_items_are_44_tall() {
         let mut r = target_rig("targets-large-list", 5, true);
+        // Tall enough for the whole menu at 44 an item.
+        r.app.resized(1280, 1000, 1.0);
         let l = r.app.layout();
         let x = l.list.x + r.app.px(60.0);
         for i in 0..3 {
@@ -12257,6 +12261,25 @@ mod tests {
         assert_eq!(s.rows.row_h, 44, "a screen reader finds the rows where they're drawn");
         let crumbs: Vec<Rect> = s.fixed.iter().filter(|n| n.role == crate::a11y::Role::Link && n.showing).map(|n| n.rect).collect();
         assert!(!crumbs.is_empty() && crumbs.iter().all(|c| c.h == 44 && c.w >= 44), "{crumbs:?}");
+    }
+
+    #[test]
+    fn with_larger_targets_a_long_menu_still_fits_a_short_window() {
+        let mut r = target_rig("targets-short-menu", 3, true);
+        r.app.resized(900, 700, 1.0);
+        let l = r.app.layout();
+        r.app.input(Input::Move { x: (l.list.x + 60) as f64, y: (l.list.y + 10) as f64 });
+        r.app.input(Input::Button { button: BTN_RIGHT, pressed: true });
+        r.app.input(Input::Button { button: BTN_RIGHT, pressed: false });
+        let m = r.app.menu.as_ref().expect("a menu");
+        let (mr, n) = (r.app.menu_rect(m), m.items.len());
+        let row = r.app.menu_row_h(n);
+        assert!(n * 44 > 700 && (28..44).contains(&row), "{n} items, each {row} tall");
+        assert!(mr.y >= 0 && mr.bottom() <= 700, "all of it in the window: {mr:?}");
+        let last = mr.y + r.app.px(4.0) + (n as i32 - 1) * row;
+        assert_eq!(r.app.hit(mr.x + 20, last + row - 1), Hit::MenuItem(n - 1), "the last item can be pressed");
+        r.app.resized(900, 2000, 1.0);
+        assert_eq!(r.app.menu_row_h(n), 44, "and with room, they're 44 again");
     }
 
     #[test]
