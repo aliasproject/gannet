@@ -4769,7 +4769,8 @@ impl App {
                     return hit;
                 }
             }
-            if self.filter_rect().is_some_and(|r| r.contains(x, y)) {
+            // The box takes clicks across the toolbar's height, as a crumb does, so it's 44 tall.
+            if self.filter_rect().is_some_and(|r| (r.x..r.right()).contains(&x)) {
                 return Hit::FilterBox;
             }
             if let Edit::Path(_) = self.edit {
@@ -12261,6 +12262,19 @@ mod tests {
         assert_eq!(s.rows.row_h, 44, "a screen reader finds the rows where they're drawn");
         let crumbs: Vec<Rect> = s.fixed.iter().filter(|n| n.role == crate::a11y::Role::Link && n.showing).map(|n| n.rect).collect();
         assert!(!crumbs.is_empty() && crumbs.iter().all(|c| c.h == 44 && c.w >= 44), "{crumbs:?}");
+    }
+
+    #[test]
+    fn the_filter_box_takes_clicks_across_the_toolbars_height() {
+        let mut r = target_rig("targets-filter", 3, false);
+        r.app.start_filter("");
+        let f = r.app.filter_rect().expect("the box");
+        assert!(f.h < 44);
+        let t = r.app.layout().toolbar;
+        for y in [t.y, f.y + f.h / 2, t.bottom() - 1] {
+            assert_eq!(r.app.hit(f.x + 5, y), Hit::FilterBox, "at {y}");
+        }
+        assert_ne!(r.app.hit(f.x - 1, t.y), Hit::FilterBox, "not left of it");
     }
 
     #[test]
