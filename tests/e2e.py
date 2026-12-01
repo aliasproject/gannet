@@ -4131,7 +4131,7 @@ def a_video_plays_in_the_popup_and_answers_its_controls(h):
     a.wait(lambda s: video_of(s)["paused"], "a click on the picture pauses")
     a.click(x + 23, foot)
     a.wait(lambda s: not video_of(s)["paused"], "the play button resumes")
-    a.click(x + 160, foot)
+    a.click(x + 180, foot)
     a.wait(lambda s: video_of(s)["position"] < 8, "a click near the start of the bar seeks there")
     a.click(x + w - 10, foot)
     a.wait(lambda s: video_of(s)["volume"] > 90, "the end of the volume bar")

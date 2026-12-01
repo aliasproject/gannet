@@ -1394,7 +1394,7 @@ impl App {
 
     /// The whole window: a line for the name, the picture, and a line for what it is.
     fn preview_geometry(&self) -> Frame {
-        let (title, foot) = (self.px(TITLE_H), self.px(FOOT_H));
+        let (title, foot) = (self.px(TITLE_H), self.foot_h());
         Frame { rect: Rect::new(0, 0, self.w, self.h), area: Rect::new(0, title, self.w, (self.h - title - foot).max(0)) }
     }
 
@@ -1403,10 +1403,16 @@ impl App {
         Some(self.preview_geometry())
     }
 
+    /// How tall the line under the picture is, which holds a video's controls.
+    fn foot_h(&self) -> i32 {
+        self.target(FOOT_H)
+    }
+
     fn video_controls(&self, frame: Frame) -> Controls {
-        let (y, h) = (frame.area.bottom(), self.px(FOOT_H));
+        let (y, h) = (frame.area.bottom(), self.foot_h());
         let pad = self.px(10.0);
-        let button = self.px(26.0);
+        // Play and mute are small icons, each pressed anywhere in a target's width.
+        let button = self.px(crate::app::TARGET);
         let play = Rect::new(frame.rect.x + pad, y, button, h);
         let time_x = play.right() + self.px(6.0);
         let volume_w = self.px(70.0);
@@ -1748,7 +1754,7 @@ impl App {
                 self.paint_pdf(c, area, &mut p);
             }
             let foot = foot_parts(&p, view.as_ref(), pdf_shown).join("  ·  ");
-            let foot_y = self.baseline(area.bottom(), self.px(FOOT_H));
+            let foot_y = self.baseline(area.bottom(), self.foot_h());
             // The window has no other place for something going wrong, like a file that
             // wouldn't open.
             if let Some(notice) = self.notices.last().cloned() {
@@ -2020,7 +2026,7 @@ impl App {
         // A whole multiple of the icons' grid, so the file's icon is as sharp as the small ones.
         let unit = self.px(16.0).max(1);
         let side = (side / unit).max(1) * unit;
-        let (gap, line, button) = (self.px(18.0), self.px(24.0), self.px(32.0));
+        let (gap, line, button) = (self.px(18.0), self.px(24.0), self.target(32.0));
         let top = area.y + (area.h - (side + gap + line * 2 + gap + button)).max(0) / 2;
         let picture = Rect::new(area.x + (area.w - side) / 2, top, side, side);
         let first = Rect::new(area.x, picture.bottom() + gap, area.w, line);
@@ -2218,6 +2224,36 @@ mod tests {
             assert!(out.iter().all(|&b| b == 200), "{dw}x{dh}");
         }
         assert!(box_scale(&src, 7, 5, 3, 2, &AtomicBool::new(true)).is_none());
+    }
+
+    /// A window with nothing in it, for where things go.
+    fn bare_app(w: i32, h: i32) -> App {
+        use rustix::event::{EventfdFlags, eventfd};
+        assert!(std::env::var_os("GANNET_TEST_SANDBOX").is_some(), "run tests with scripts/test.sh");
+        let root = std::env::temp_dir().join(format!("gannet-test-preview-{}", std::process::id()));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let hub = crate::app::Hub { tx, wake: Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).unwrap()) };
+        let mut trash = gannet_core::trash::TrashConfig::new(&root.join("data"), 1000);
+        trash.mount_of = Arc::new(|_| None);
+        let engine = gannet_core::ops::Engine::new(trash, Arc::new(|_| {}));
+        App::new(hub, engine, root.join("data/Trash/files"), gannet_core::theme::builtin(false), gannet_core::theme::Source::Default, crate::text::Text::new(14.0, true), Vec::new(), root, w, h, 1.0)
+    }
+
+    #[test]
+    fn play_and_mute_are_pressed_44_wide_and_44_tall_with_larger_targets() {
+        let mut app = bare_app(960, 720);
+        for (large, foot) in [(false, 32), (true, 44)] {
+            app.set_large_targets(large);
+            let frame = app.preview_geometry();
+            assert_eq!(frame.rect.bottom() - frame.area.bottom(), foot, "the line under the picture");
+            let c = app.video_controls(frame);
+            for b in [c.play, c.mute] {
+                assert_eq!((b.w, b.h), (44, foot), "large: {large}: {b:?}");
+                assert!(frame.rect.contains(b.x, b.y) && b.bottom() == frame.rect.bottom());
+            }
+            assert!(c.play.right() < c.time_x && c.seek.x > c.time_x && c.seek.right() < c.mute.x && c.mute.right() < c.volume.x, "none overlapping: {:?} {:?} {:?} {:?}", c.play, c.seek, c.mute, c.volume);
+            assert_eq!(app.info_layout(frame.area).open.h, foot.max(32), "the Open button");
+        }
     }
 
     const AREA: Rect = Rect::new(10, 20, 1000, 500);
