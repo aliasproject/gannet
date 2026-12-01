@@ -418,7 +418,7 @@ fn main() {
         // After painting, so what a screen reader is told is placed as it's drawn.
         a11y.update(&mut app);
         #[cfg(feature = "bench")]
-        bench.idle(&app);
+        bench.idle(&mut app);
         #[cfg(feature = "bench")]
         bench.busy(busy_start.elapsed());
         // A full socket isn't an error: wait until it can take more. Anything else means
@@ -795,7 +795,7 @@ mod bench {
         }
 
         /// Writes the visible state when it changes, for checks to wait on.
-        pub fn idle(&mut self, app: &App) {
+        pub fn idle(&mut self, app: &mut App) {
             // How many rows have a thumbnail, and how many are still being looked for or made. A
             // row just off screen can get one without a paint, so this isn't stamped there.
             if self.log.is_some() {
@@ -806,7 +806,8 @@ mod bench {
                 }
             }
             let Some(path) = self.state_path.clone() else { return };
-            let state = dump(app);
+            let targets = targets(app);
+            let state = dump(app, &targets);
             if state != self.last_state {
                 let tmp = format!("{path}.tmp");
                 if std::fs::write(&tmp, &state).is_ok() {
@@ -836,7 +837,37 @@ mod bench {
         format!("[{}]", v.map(|s| esc(&s)).collect::<Vec<_>>().join(","))
     }
 
-    pub fn dump(a: &App) -> String {
+    /// Where the targets are, each as `[x, y, w, h]`, for checking their sizes: Back, Forward
+    /// and Up, the crumbs showing, the list's row height, the column headings, each place, each
+    /// eject button, the panel's buttons and the menu's items.
+    fn targets(a: &mut App) -> String {
+        let rect = |r: crate::canvas::Rect| format!("[{},{},{},{}]", r.x, r.y, r.w, r.h);
+        let rects = |v: Vec<crate::canvas::Rect>| format!("[{}]", v.into_iter().map(rect).collect::<Vec<_>>().join(","));
+        let l = a.layout();
+        let toolbar = l.toolbar;
+        let crumbs = a.crumbs().into_iter().map(|(x, w, _)| crate::canvas::Rect::new(x, toolbar.y, w, toolbar.h)).collect();
+        let places = (0..a.places.len()).map(|i| crate::canvas::Rect::new(l.sidebar.x, a.place_top(i), l.sidebar.w, a.place_h())).collect();
+        let ejects = (0..a.places.len()).filter_map(|i| a.eject_rect(i)).collect();
+        let closes = (0..a.panel_rows()).map(|k| a.panel_close_rect(k)).collect();
+        let menu = a.menu.as_ref().map(|m| {
+            let (r, row) = (a.menu_rect(m), a.menu_row_h(m.items.len()));
+            (0..m.items.len()).map(|i| crate::canvas::Rect::new(r.x, r.y + a.px(4.0) + i as i32 * row, r.w, row)).collect()
+        });
+        format!(
+            "{{\"large\":{},\"nav\":{},\"crumbs\":{},\"row_h\":{},\"header\":{},\"places\":{},\"ejects\":{},\"closes\":{},\"menu\":{}}}",
+            a.large_targets,
+            rects((0..3).map(|i| a.nav_rect(i)).collect()),
+            rects(crumbs),
+            l.row_h,
+            rect(l.header),
+            rects(places),
+            rects(ejects),
+            rects(closes),
+            menu.map_or_else(|| "null".to_string(), rects),
+        )
+    }
+
+    pub fn dump(a: &App, targets: &str) -> String {
         let name = |i: u32| a.listing.as_ref().map_or_else(String::new, |l| String::from_utf8_lossy(l.name(i)).into_owned());
         let edit = match &a.edit {
             Edit::None => "none".to_string(),
@@ -846,7 +877,7 @@ mod bench {
             Edit::NewFolder(f) => format!("newfolder:{}", f.text),
         };
         format!(
-            "{{\"dir\":{},\"loading\":{},\"count\":{},\"names\":{},\"cursor\":{},\"cursor_shown\":{},\"selected\":{},\"filter\":{},\"edit\":{},\"name_error\":{},\"hidden\":{},\"sort\":{},\"desc\":{},\"scroll\":{},\"notices\":{},\"menu\":{},\"menu_items\":{},\"error\":{},\"base\":{},\"can_back\":{},\"can_forward\":{},\"jobs\":{},\"visible_jobs\":{},\"dialog\":{},\"undo\":{},\"redo\":{},\"panel\":{},\"preview\":{},\"previewing\":{},\"drag\":{},\"places\":{},\"headings\":{},\"side_scroll\":{},\"side_max\":{},\"chooser\":{},\"searching\":{},\"found\":{},\"locations\":{},\"status\":{},\"thumbs\":{},\"side_focus\":{}}}\n",
+            "{{\"dir\":{},\"loading\":{},\"count\":{},\"names\":{},\"cursor\":{},\"cursor_shown\":{},\"selected\":{},\"filter\":{},\"edit\":{},\"name_error\":{},\"hidden\":{},\"sort\":{},\"desc\":{},\"scroll\":{},\"notices\":{},\"menu\":{},\"menu_items\":{},\"error\":{},\"base\":{},\"can_back\":{},\"can_forward\":{},\"jobs\":{},\"visible_jobs\":{},\"dialog\":{},\"undo\":{},\"redo\":{},\"panel\":{},\"preview\":{},\"previewing\":{},\"drag\":{},\"places\":{},\"headings\":{},\"side_scroll\":{},\"side_max\":{},\"chooser\":{},\"searching\":{},\"found\":{},\"locations\":{},\"status\":{},\"thumbs\":{},\"side_focus\":{},\"targets\":{}}}\n",
             esc(&a.dir.to_string_lossy()),
             a.loading,
             a.rows.len(),
@@ -900,6 +931,7 @@ mod bench {
             esc(&a.status_text()),
             thumbs(a),
             a.side_focus().map_or(-1, |i| i as i64),
+            targets,
         )
     }
 
