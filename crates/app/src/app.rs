@@ -15,7 +15,7 @@ use gannet_core::listing::{Kind, LoadEvent, LoadHandle, LoadRequest, Listing, Lo
 use gannet_core::folder_sorts::FolderSorts;
 use gannet_core::mounts::Mount;
 use gannet_core::trash;
-use gannet_core::ops::{self, Answer, Choice, Conflict, Engine, Job, Request, Undo};
+use gannet_core::ops::{self, Answer, Choice, Conflict, Engine, Expands, Job, Request, Undo};
 use gannet_core::watch::Watch;
 use gannet_core::disks::{DiskError, Volume};
 use gannet_core::gvfs::{Share, ShareError};
@@ -214,6 +214,9 @@ enum JobKind {
 /// A question that has to be answered before anything else happens.
 pub enum Dialog {
     Conflict { conflict: Conflict, apply_to_all: bool, at: usize },
+    /// An archive is unpacking to far more than its size, as a zip bomb does, and is paused
+    /// until this is answered.
+    Expands { question: Expands, at: usize },
     /// `empty` is for emptying the Trash, which words the question differently.
     ConfirmDelete { paths: Vec<PathBuf>, at: usize, empty: bool },
     ConfirmQuit { at: usize },
@@ -224,6 +227,12 @@ pub enum Dialog {
     Unlock { volume: Volume, field: Field, at: usize, error: Option<String>, waiting: bool },
     /// Renaming the items selected, each old name beside its new one.
     RenameMany(Box<RenameMany>),
+}
+
+/// A question a job is waiting on, kept while another dialog is open.
+pub enum Asked {
+    Conflict(Conflict),
+    Expands(Expands),
 }
 
 /// Where the rename dialog's parts are. See [`App::rename_layout`].
@@ -651,7 +660,7 @@ pub struct App {
     recent_file: PathBuf,
     pub jobs: Vec<JobView>,
     pub dialog: Option<Dialog>,
-    pending_conflicts: Vec<Conflict>,
+    pending_questions: Vec<Asked>,
     pub undo: Vec<Undo>,
     /// What undo reversed, newest last. Anything new clears it.
     pub redo: Vec<Undo>,
@@ -824,7 +833,7 @@ impl App {
             trash_dir,
             jobs: Vec::new(),
             dialog: None,
-            pending_conflicts: Vec::new(),
+            pending_questions: Vec::new(),
             undo: Vec::new(),
             redo: Vec::new(),
             pending_select: Vec::new(),
@@ -1801,7 +1810,7 @@ impl App {
                     (Dialog::RenameMany(rm), RENAME_FIND) => rm.focus = Focus::Find,
                     (Dialog::RenameMany(rm), RENAME_REPLACE) => rm.focus = Focus::Replace,
                     (Dialog::RenameMany(rm), id) if button(id).is_some_and(|i| i < n) => rm.focus = Focus::Button(button(id).unwrap_or(0)),
-                    (Dialog::Conflict { at, .. } | Dialog::ConfirmDelete { at, .. } | Dialog::ConfirmQuit { at } | Dialog::Unlock { at, .. } | Dialog::ConfirmReplace { at, .. }, id) if button(id).is_some_and(|i| i < n) => *at = button(id).unwrap_or(0),
+                    (Dialog::Conflict { at, .. } | Dialog::Expands { at, .. } | Dialog::ConfirmDelete { at, .. } | Dialog::ConfirmQuit { at } | Dialog::Unlock { at, .. } | Dialog::ConfirmReplace { at, .. }, id) if button(id).is_some_and(|i| i < n) => *at = button(id).unwrap_or(0),
                     _ => return,
                 }
             }
@@ -2639,14 +2648,8 @@ impl App {
     fn on_op(&mut self, e: ops::Event) {
         match e {
             ops::Event::Progress(_) => self.invalidate(self.layout().notices),
-            ops::Event::Conflict(c) => {
-                if self.dialog.is_none() {
-                    self.show_conflict(c);
-                    self.invalidate_all();
-                } else {
-                    self.pending_conflicts.push(c);
-                }
-            }
+            ops::Event::Conflict(c) => self.ask_or_queue(Asked::Conflict(c)),
+            ops::Event::Expands(q) => self.ask_or_queue(Asked::Expands(q)),
             ops::Event::Error { path, message, .. } => {
                 // A message about no one item comes without a path.
                 if path.as_os_str().is_empty() {
@@ -2743,6 +2746,7 @@ impl App {
                 v.push(b("Cancel", "Esc", false));
                 v
             }
+            Dialog::Expands { .. } => vec![b("Keep going", "K", false), b("Stop", "Esc", false)],
             Dialog::ConfirmDelete { empty: true, .. } => vec![b("Empty Trash", "E", true), b("Cancel", "Esc", false)],
             Dialog::ConfirmDelete { .. } => vec![b("Delete", "D", true), b("Cancel", "Esc", false)],
             Dialog::ConfirmQuit { .. } => vec![b("Stop them and close", "S", true), b("Keep working", "Esc", false)],
@@ -2767,6 +2771,10 @@ impl App {
                     "One's a file and the other's a folder, so it can't be replaced."
                 };
                 (t, body.to_string())
+            }
+            Dialog::Expands { question, .. } => {
+                let body = format!("“{}” is {}, and has unpacked {} so far.", name(&question.archive), crate::format::size(question.size), crate::format::size(question.written));
+                ("This archive unpacks to far more than its size. Keep going or Stop?".to_string(), body)
             }
             Dialog::ConfirmDelete { paths, empty: true, .. } => {
                 let t = match paths.len() {
@@ -2806,7 +2814,7 @@ impl App {
     /// has the keyboard.
     pub fn dialog_default(d: &Dialog) -> usize {
         match d {
-            Dialog::Conflict { at, .. } | Dialog::ConfirmDelete { at, .. } | Dialog::ConfirmQuit { at } | Dialog::Unlock { at, .. } | Dialog::ConfirmReplace { at, .. } => *at,
+            Dialog::Conflict { at, .. } | Dialog::Expands { at, .. } | Dialog::ConfirmDelete { at, .. } | Dialog::ConfirmQuit { at } | Dialog::Unlock { at, .. } | Dialog::ConfirmReplace { at, .. } => *at,
             Dialog::RenameMany(d) => if let Focus::Button(i) = d.focus { i } else { 0 },
         }
     }
@@ -2817,6 +2825,37 @@ impl App {
         let at = usize::from(conflict.can_replace);
         self.dialog = Some(Dialog::Conflict { conflict, apply_to_all: false, at });
         self.dialog_guard = Some(Instant::now());
+    }
+
+    /// A job's question: asked now, or once the dialog that's open is closed.
+    fn ask_or_queue(&mut self, q: Asked) {
+        if self.dialog.is_none() {
+            self.show_asked(q);
+            self.invalidate_all();
+        } else {
+            self.pending_questions.push(q);
+        }
+    }
+
+    /// Asks a job's question. An archive unpacking to far more than its size appears on its
+    /// own too, so it's guarded the same way, and Enter means Stop: an archive like that is
+    /// most likely a zip bomb.
+    fn show_asked(&mut self, q: Asked) {
+        match q {
+            Asked::Conflict(c) => self.show_conflict(c),
+            Asked::Expands(question) => {
+                self.dialog = Some(Dialog::Expands { question, at: 1 });
+                self.dialog_guard = Some(Instant::now());
+            }
+        }
+    }
+
+    /// Asks the next question a job is waiting on, if there is one.
+    fn show_next_asked(&mut self) {
+        if !self.pending_questions.is_empty() {
+            let q = self.pending_questions.remove(0);
+            self.show_asked(q);
+        }
     }
 
     pub(crate) fn dialog_guarded(&self) -> bool {
@@ -2844,6 +2883,9 @@ impl App {
                     _ => Choice::Cancel,
                 };
                 let _ = conflict.reply.send(Answer { choice, apply_to_all });
+            }
+            Dialog::Expands { question, .. } => {
+                let _ = question.reply.send(label == "Keep going");
             }
             Dialog::ConfirmDelete { paths, .. } => {
                 if label == "Delete" || label == "Empty Trash" {
@@ -2900,10 +2942,7 @@ impl App {
             }
         }
         // Any other job's question is next.
-        if !self.pending_conflicts.is_empty() {
-            let c = self.pending_conflicts.remove(0);
-            self.show_conflict(c);
-        }
+        self.show_next_asked();
         self.invalidate_all();
     }
 
@@ -3004,7 +3043,7 @@ impl App {
             }
         }
         let at = match d {
-            Dialog::Conflict { at, .. } | Dialog::ConfirmDelete { at, .. } | Dialog::ConfirmQuit { at } | Dialog::Unlock { at, .. } | Dialog::ConfirmReplace { at, .. } => at,
+            Dialog::Conflict { at, .. } | Dialog::Expands { at, .. } | Dialog::ConfirmDelete { at, .. } | Dialog::ConfirmQuit { at } | Dialog::Unlock { at, .. } | Dialog::ConfirmReplace { at, .. } => at,
             // Has its own keys, above.
             Dialog::RenameMany(_) => return,
         };
@@ -3224,10 +3263,7 @@ impl App {
             self.edit_gen += 1;
         }
         self.dialog = None;
-        if !self.pending_conflicts.is_empty() {
-            let c = self.pending_conflicts.remove(0);
-            self.show_conflict(c);
-        }
+        self.show_next_asked();
         self.invalidate_all();
     }
 
@@ -7054,6 +7090,60 @@ mod tests {
         assert_eq!(fs::read_to_string(dst).unwrap(), "new", "choosing Replace on purpose works");
     }
 
+    /// An archive's question about unpacking far more than its size, as the job sends it.
+    fn expands(r: &mut Rig) -> std::sync::mpsc::Receiver<bool> {
+        let (reply, answers) = std::sync::mpsc::sync_channel(1);
+        r.app.on_msg(Msg::Op(ops::Event::Expands(Expands { job: 1, archive: "/w/bomb.zip".into(), size: 42_000, written: 1_100_000_000, reply })));
+        answers
+    }
+
+    #[test]
+    fn an_archive_unpacking_far_more_than_its_size_asks_and_enter_stops() {
+        let mut r = Rig::new("expands-enter");
+        let answers = expands(&mut r);
+        let d = r.app.dialog.as_ref().expect("asks");
+        assert_eq!(App::dialog_buttons(d).iter().map(|b| b.label).collect::<Vec<_>>(), ["Keep going", "Stop"]);
+        assert_eq!(r.app.dialog_text(d), ("This archive unpacks to far more than its size. Keep going or Stop?".to_string(), "“bomb.zip” is 42.0 kB, and has unpacked 1.1 GB so far.".to_string()));
+        r.key(k::KEY_Return, "\r");
+        assert!(r.app.dialog.is_some() && answers.try_recv().is_err(), "a keystroke right as it appears must not answer it");
+        past_guard(&mut r);
+        r.key(k::KEY_Return, "\r");
+        assert_eq!(answers.try_recv(), Ok(false), "Enter stops");
+        assert!(r.app.dialog.is_none());
+        let answers = expands(&mut r);
+        past_guard(&mut r);
+        r.key(k::KEY_k, "k");
+        assert_eq!(answers.try_recv(), Ok(true), "K keeps going");
+        let answers = expands(&mut r);
+        past_guard(&mut r);
+        r.key(k::KEY_Escape, "");
+        assert_eq!(answers.try_recv(), Ok(false), "Escape stops");
+    }
+
+    #[test]
+    fn an_archives_question_waits_behind_another_and_a_screen_reader_hears_it() {
+        use crate::a11y::{Act, DIALOG, DIALOG_BUTTON0, Role};
+        let mut r = Rig::new("expands-queued");
+        let (reply, clash_answers) = std::sync::mpsc::sync_channel(1);
+        r.app.show_conflict(gannet_core::ops::Conflict { job: 2, source: "/a/b.txt".into(), target: "/w/b.txt".into(), both_folders: false, can_replace: true, reply });
+        let answers = expands(&mut r);
+        assert!(matches!(r.app.dialog, Some(Dialog::Conflict { .. })), "the clash stays until it's answered");
+        past_guard(&mut r);
+        r.key(k::KEY_s, "s");
+        assert!(matches!(clash_answers.try_recv(), Ok(Answer { choice: Choice::Skip, .. })));
+        assert!(matches!(r.app.dialog, Some(Dialog::Expands { .. })), "then the archive's question");
+        let s = snapshot(&mut r);
+        let d = s.get(DIALOG).unwrap();
+        assert_eq!((d.role, d.name.as_str(), d.description.as_str()), (Role::Alert, "This archive unpacks to far more than its size. Keep going or Stop?", "“bomb.zip” is 42.0 kB, and has unpacked 1.1 GB so far."));
+        assert!(s.modal.and_then(|m| m.asked).is_some(), "guarded as it appears, as a clash is");
+        assert_eq!(s.get(DIALOG_BUTTON0).unwrap().name, "Keep going");
+        assert_eq!(s.get(DIALOG_BUTTON0 + 1).unwrap().name, "Stop");
+        past_guard(&mut r);
+        r.app.on_msg(Msg::A11y(Act::Choose(DIALOG_BUTTON0, "Keep going".into())));
+        assert_eq!(answers.try_recv(), Ok(true));
+        assert!(r.app.dialog.is_none());
+    }
+
     #[test]
     fn entering_an_untouched_rename_leaves_a_bad_name_alone() {
         use std::os::unix::ffi::OsStrExt;
@@ -9812,7 +9902,7 @@ mod tests {
         r.app.on_msg(Msg::Volumes(vec![secret.clone()]));
         r.app.open_place(1);
         let (reply, _answers) = std::sync::mpsc::sync_channel(1);
-        r.app.pending_conflicts.push(gannet_core::ops::Conflict { job: 1, source: "/a".into(), target: "/b".into(), both_folders: false, can_replace: true, reply });
+        r.app.pending_questions.push(Asked::Conflict(gannet_core::ops::Conflict { job: 1, source: "/a".into(), target: "/b".into(), both_folders: false, can_replace: true, reply }));
         r.app.system_bus = Some("unix:path=/nonexistent".into());
         r.app.on_msg(Msg::DiskDone { volume: secret, doing: Doing::Unlock(String::new()), result: Err(DiskError::NoService) });
         assert!(matches!(r.app.dialog, Some(Dialog::Conflict { .. })), "the copy's question is next, or the copy would wait for ever");
@@ -11847,7 +11937,7 @@ mod tests {
         let s = snapshot(&mut r);
         assert!(s.get(DIALOG_BUTTON0 + 1).unwrap().enabled && s.get(DIALOG_CHECK).unwrap().enabled);
         // The next clash about the same name is still a new question.
-        r.app.pending_conflicts.push(clash(reply));
+        r.app.pending_questions.push(Asked::Conflict(clash(reply)));
         r.app.on_msg(Msg::A11y(Act::Choose(DIALOG_BUTTON0 + 1, "Skip".into())));
         assert!(matches!(answers.try_recv(), Ok(Answer { choice: Choice::Skip, .. })));
         let s = snapshot(&mut r);
