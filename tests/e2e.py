@@ -5,7 +5,7 @@ hidden and read-only everything else, so a bug here can't reach real files.
 
   python3 -B tests/e2e.py [filter]
 """
-import hashlib, json, os, re, shutil, signal, stat, struct, subprocess, sys, time, zlib
+import hashlib, json, os, re, shutil, signal, stat, struct, subprocess, sys, threading, time, zlib
 from pathlib import Path
 from urllib.parse import quote
 
@@ -4153,11 +4153,21 @@ def a_video_tagged_srgb_keeps_its_colours(h):
         at = (90 * 320 + 160) * 3
         want = tuple(decoded[at:at + 3])
         p = subprocess.Popen([str(BIN), "--video-jail-run", str(clip)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, text=True)
-        time.sleep(1.2)
-        p.kill()
-        out = p.communicate()[0]
-        drawn = re.findall(r"middle=([0-9a-f]{6})", out)
-        assert drawn, f"no frames from {trc}: {out[-400:]}"
+        # A few frames, however long a busy machine takes to start the player.
+        drawn, seen = [], []
+        killer = threading.Timer(15, p.kill)
+        killer.start()
+        try:
+            for line in p.stdout:
+                seen.append(line)
+                drawn += re.findall(r"middle=([0-9a-f]{6})", line)
+                if len(drawn) >= 5:
+                    break
+        finally:
+            killer.cancel()
+            p.kill()
+            p.communicate()
+        assert drawn, f"no frames from {trc}: {''.join(seen)[-400:]}"
         got = tuple(bytes.fromhex(drawn[-1]))
         assert max(abs(g - w) for g, w in zip(got, want)) <= 2, f"{trc}: drawn #{bytes(got).hex()}, ffmpeg decodes #{bytes(want).hex()}"
 
