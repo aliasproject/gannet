@@ -70,6 +70,7 @@ pub const HEADING_PLACES: u64 = 85;
 pub const HEADING_PINNED: u64 = 86;
 pub const HEADING_DEVICES: u64 = 87;
 pub const NOTICES: u64 = 88;
+pub const HEADING_NETWORK: u64 = 89;
 pub const CRUMB0: u64 = 1 << 12;
 pub const EJECT0: u64 = 1 << 13;
 pub const NOTICE0: u64 = 1 << 14;
@@ -1115,7 +1116,8 @@ fn heading(app: &App, l: &Layout, c: &Col) -> Node {
 }
 
 /// The sidebar's children, its headings among its places, and the parts in it: the places,
-/// the headings, and the eject buttons of drives that can be taken out, each inside its drive.
+/// the headings, and the eject buttons of drives that can be taken out and the disconnect buttons
+/// of network shares, each inside its place.
 fn sidebar(app: &App, l: &Layout, mut places: Vec<Node>) -> (Vec<u64>, Vec<Node>) {
     let heads = app.sidebar_headings();
     let heading_h = app.px(crate::app::SIDEBAR_HEADING);
@@ -1127,6 +1129,7 @@ fn sidebar(app: &App, l: &Layout, mut places: Vec<Node>) -> (Vec<u64>, Vec<Node>
             let id = match label {
                 "Pinned" => HEADING_PINNED,
                 "Devices" => HEADING_DEVICES,
+                "Network" => HEADING_NETWORK,
                 _ => HEADING_PLACES,
             };
             let r = Rect::new(l.sidebar.x, app.place_top(i) - heading_h, l.sidebar.w, heading_h);
@@ -1135,10 +1138,16 @@ fn sidebar(app: &App, l: &Layout, mut places: Vec<Node>) -> (Vec<u64>, Vec<Node>
         }
         side.push(n.id);
         let Some(r) = app.eject_rect(i) else { continue };
-        let Some(v) = app.places.get(i).and_then(|p| p.volume.as_ref()) else { continue };
         let id = EJECT0 + i as u64;
+        let button = if let Some(v) = app.places.get(i).and_then(|p| p.volume.as_ref()) {
+            Node::new(id, Role::PushButton, format!("Eject {}", n.name), r, n.id).enabled(!app.drives_busy.contains(&v.block)).doing(click("Eject the drive", ""))
+        } else if let Some(share) = app.share_at(i) {
+            Node::new(id, Role::PushButton, format!("Disconnect {}", n.name), r, n.id).enabled(!app.shares_busy.contains(&share.path)).doing(click("Disconnect the share", ""))
+        } else {
+            continue;
+        };
         n.children = vec![id];
-        extra.push(Node::new(id, Role::PushButton, format!("Eject {}", n.name), r, n.id).showing(n.showing).enabled(!app.drives_busy.contains(&v.block)).doing(click("Eject the drive", "")));
+        extra.push(button.showing(n.showing));
     }
     places.extend(extra);
     (side, places)

@@ -1,12 +1,14 @@
 //! Watches the session bus for what the window offers depending on other programs: whether
-//! the desktop portal can set the background, and whether a screen reader is running. One
-//! thread and one connection do both, and otherwise wait.
+//! the desktop portal can set the background, whether a screen reader is running, and which
+//! network shares GVfs has connected. One thread and one connection do all three, and otherwise
+//! wait.
 
 use std::sync::Arc;
 use std::sync::mpsc::{Sender, channel};
 use std::time::Duration;
 
 use gannet_core::bus::{Bus, zbus};
+use gannet_core::gvfs;
 use gannet_core::wallpaper::{self, PORTAL};
 
 use crate::a11y::Shared;
@@ -28,6 +30,8 @@ enum Seen {
     Launcher,
     /// Server number such-and-such stopped on its own: its bus went away, or it couldn't start.
     Stopped(u64),
+    /// GVfs connected or disconnected a share, or started or stopped.
+    Shares,
     /// The session bus went away.
     Gone,
 }
@@ -42,25 +46,37 @@ impl Drop for Gone {
 }
 
 /// Starts watching the session bus at `address`. With `offers_background`, sends
-/// `Msg::CanSetBackground` whenever that changes; only a file manager window offers it. Serves
+/// `Msg::CanSetBackground` whenever that changes; only a file manager window offers it. With
+/// `follows_shares`, sends `Msg::Shares` with GVfs's network shares, and again whenever they
+/// change; only a window with a sidebar shows them. Serves
 /// the window to screen readers while one is running, through `a11y`. `a11y_address` is `AT_SPI_BUS_ADDRESS`, which, when set, says where the
 /// accessibility bus is instead of asking. Without a session bus it gives up quietly.
-pub fn watch(hub: Hub, address: String, offers_background: bool, a11y: Arc<Shared>, a11y_address: Option<String>) {
+pub fn watch(hub: Hub, address: String, offers_background: bool, follows_shares: bool, a11y: Arc<Shared>, a11y_address: Option<String>) {
     let _ = std::thread::Builder::new().name("gannet-session".into()).spawn(move || {
         let Ok(bus) = Bus::connect_with_limit(&address, CONNECT_LIMIT) else { return };
         let (tx, rx) = channel();
         let owner = |name: &'static str| zbus::MatchRule::builder().msg_type(zbus::message::Type::Signal).sender("org.freedesktop.DBus").member("NameOwnerChanged").arg(0, name).build();
         let enabled = zbus::MatchRule::builder().msg_type(zbus::message::Type::Signal).sender(A11Y_BUS).interface(PROPS).member("PropertiesChanged").path(A11Y_PATH).build();
         let (Ok(portal), Ok(launcher), Ok(enabled)) = (owner(PORTAL), owner(A11Y_BUS), enabled) else { return };
+        let mut rules = vec![portal, launcher, enabled];
+        if follows_shares {
+            // GVfs says when a share comes or goes, and the bus says when GVfs starts or stops.
+            let tracker = zbus::MatchRule::builder().msg_type(zbus::message::Type::Signal).sender(gvfs::SERVICE).interface(gvfs::TRACKER).path(gvfs::TRACKER_PATH).build();
+            let (Ok(daemon), Ok(tracker)) = (owner(gvfs::SERVICE), tracker) else { return };
+            rules.extend([daemon, tracker]);
+        }
         let (gone, servers) = (Gone(tx.clone()), tx);
-        let Ok(_following) = bus.follow_all(vec![portal, launcher, enabled], None, move |m| {
+        let Ok(_following) = bus.follow_all(rules, None, move |m| {
             let Ok(m) = m else { return true };
             let seen = if m.header().member().is_some_and(|n| n == "NameOwnerChanged") {
                 match m.body().deserialize::<(String, String, String)>() {
                     Ok((name, _, new)) if name == PORTAL => Seen::Portal(!new.is_empty()),
+                    Ok((name, _, _)) if name == gvfs::SERVICE => Seen::Shares,
                     Ok(_) => Seen::Launcher,
                     Err(_) => return true,
                 }
+            } else if m.header().interface().is_some_and(|i| i == gvfs::TRACKER) {
+                Seen::Shares
             } else {
                 Seen::A11y
             };
@@ -76,8 +92,19 @@ pub fn watch(hub: Hub, address: String, offers_background: bool, a11y: Arc<Share
         let mut serving: Option<(String, u64)> = None;
         let mut check_a11y = true;
         let mut check_portal = true;
+        let mut check_shares = follows_shares;
+        let mut sent_shares: Option<Vec<gvfs::Share>> = None;
         let mut restart = false;
         loop {
+            if check_shares {
+                // GVfs isn't started to ask: it starts itself when something's connected.
+                if let Ok(shares) = gvfs::shares(&bus)
+                    && sent_shares.as_ref() != Some(&shares)
+                {
+                    sent_shares = Some(shares.clone());
+                    hub.send(Msg::Shares(shares));
+                }
+            }
             if check_portal && offers_background {
                 let can = portal_there && wallpaper::offered(&bus);
                 if sent != Some(can) {
@@ -99,11 +126,12 @@ pub fn watch(hub: Hub, address: String, offers_background: bool, a11y: Arc<Share
                     });
                 }
             }
-            (check_portal, check_a11y, restart) = (false, false, false);
+            (check_portal, check_a11y, check_shares, restart) = (false, false, false, false);
             match rx.recv() {
                 Ok(Seen::Portal(there)) => (portal_there, check_portal) = (there, true),
                 Ok(Seen::A11y) => check_a11y = true,
                 Ok(Seen::Launcher) => (check_a11y, restart) = (true, true),
+                Ok(Seen::Shares) => check_shares = true,
                 // Not started again straight away, which could go round and round while the
                 // bus is unusable: the next change says when to try.
                 Ok(Seen::Stopped(epoch)) => {

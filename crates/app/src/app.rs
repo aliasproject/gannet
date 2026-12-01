@@ -18,6 +18,7 @@ use gannet_core::trash;
 use gannet_core::ops::{self, Answer, Choice, Conflict, Engine, Job, Request, Undo};
 use gannet_core::watch::Watch;
 use gannet_core::disks::{DiskError, Volume};
+use gannet_core::gvfs::{Share, ShareError};
 use gannet_core::bookmarks::{self, Spot};
 use gannet_core::places::{Place, PlaceKind};
 use crate::drives::Doing;
@@ -83,6 +84,10 @@ pub enum Msg {
     NoUdisks,
     /// A mount, unlock, unmount or eject has finished: where it's mounted, for the first two.
     DiskDone { volume: Volume, doing: Doing, result: Result<Option<PathBuf>, DiskError> },
+    /// The network shares GVfs has connected now.
+    Shares(Vec<Share>),
+    /// A share has been disconnected, or couldn't be.
+    ShareDone { share: Share, result: Result<(), ShareError> },
     DesktopDark(bool),
     /// Whether the desktop portal can set the background now.
     CanSetBackground(bool),
@@ -478,6 +483,9 @@ pub enum Action {
     OpenDrive,
     Unmount,
     Eject,
+    /// For the network share whose menu it is.
+    OpenShare,
+    Disconnect,
     /// In a chooser, shows the files of the filter at this place in its list.
     ChooseFilter(usize),
 }
@@ -593,6 +601,17 @@ pub struct App {
     pub volumes: Vec<Volume>,
     /// The drive a sidebar menu is open for.
     drive_menu: Option<Volume>,
+    /// The network shares GVfs reported last.
+    pub shares: Vec<Share>,
+    /// The share a sidebar menu is open for.
+    share_menu: Option<Share>,
+    /// The shares being disconnected, by their folder.
+    pub shares_busy: Vec<PathBuf>,
+    /// Where the session bus is, for GVfs. `None` until shares are being followed.
+    pub network_bus: Option<String>,
+    /// Where GVfs puts its shares' folders, `$XDG_RUNTIME_DIR/gvfs`. Files there are fetched over
+    /// the network, so they get no thumbnails.
+    pub gvfs_root: Option<PathBuf>,
     /// GTK's bookmarks file, where pins are kept. `None` in a window with no sidebar to pin to.
     pub bookmarks: Option<PathBuf>,
     /// The pinned folders, in order. They follow the standard places in the sidebar.
@@ -773,7 +792,7 @@ impl App {
             side_scroll_at: None,
             history: History::default(),
             cache: Vec::new(),
-            standard_places: places.iter().filter(|p| p.kind != PlaceKind::Disk).cloned().collect(),
+            standard_places: places.iter().filter(|p| !matches!(p.kind, PlaceKind::Disk | PlaceKind::Network)).cloned().collect(),
             places,
             system_bus: None,
             session_bus: None,
@@ -781,6 +800,11 @@ impl App {
             terminal: None,
             volumes: Vec::new(),
             drive_menu: None,
+            shares: Vec::new(),
+            share_menu: None,
+            shares_busy: Vec::new(),
+            network_bus: None,
+            gvfs_root: None,
             bookmarks: None,
             pins: Vec::new(),
             pin_menu: None,
@@ -1418,6 +1442,8 @@ impl App {
             Msg::NoUdisks => self.set_volumes(Vec::new(), false),
             Msg::A11y(act) => self.a11y_act(act),
             Msg::DiskDone { volume, doing, result } => self.drive_done(volume, doing, result),
+            Msg::Shares(shares) => self.set_shares(shares),
+            Msg::ShareDone { share, result } => self.share_done(share, result),
             Msg::DocFont(role, path, index) => {
                 if self.doc_fonts.as_mut().is_some_and(|f| f.set_role(role, &path, index)) {
                     self.invalidate_all();
@@ -1504,6 +1530,11 @@ impl App {
         }
     }
 
+    /// Whether a file is on a share GVfs connected, so reading it means fetching it.
+    pub fn over_network(&self, path: &Path) -> bool {
+        self.gvfs_root.as_ref().is_some_and(|g| path.starts_with(g))
+    }
+
     /// The rows on screen that could have a thumbnail are asked for, and any others waiting for
     /// one are dropped. Not in the Trash, whose files have to be restored first.
     pub fn request_thumbnails(&mut self) {
@@ -1517,12 +1548,17 @@ impl App {
             for &id in self.rows.iter().skip(first).take(self.row_capacity()) {
                 let kind = l.kind(id);
                 let Some(media) = crate::thumbs::media(kind, l.name(id)) else { continue };
+                // Making one would fetch the whole file over the network.
+                let path = l.path(id);
+                if self.over_network(&path) {
+                    continue;
+                }
                 // A link's own time isn't its file's.
                 let mtime = match l.stat(id) {
                     Stat::Known { mtime, .. } if kind == Kind::File => Some(mtime),
                     _ => None,
                 };
-                visible.push((l.path(id), media, mtime));
+                visible.push((path, media, mtime));
             }
         }
         if let Some(t) = self.thumbs.as_mut() {
@@ -1680,8 +1716,8 @@ impl App {
             }
             // The drive is checked by name, as the sidebar may have changed since.
             Act::Eject(i, name) => {
-                if let Some(v) = self.places.get(i).filter(|p| p.label == name && self.eject_rect(i).is_some()).and_then(|p| p.volume.clone()) {
-                    self.drive_act(v, Doing::Eject);
+                if self.places.get(i).is_some_and(|p| p.label == name) {
+                    self.eject_place(i);
                 }
             }
             Act::OpenPlace(i) => {
@@ -2089,6 +2125,14 @@ impl App {
                     self.change_pins(|text| bookmarks::without(text, &path));
                 } else {
                     self.navigate(path, None);
+                }
+            }
+            Action::OpenShare | Action::Disconnect => {
+                let Some(share) = self.share_menu.take() else { return };
+                if a == Action::OpenShare {
+                    self.navigate(share.path, None);
+                } else {
+                    self.share_act(share);
                 }
             }
             Action::OpenDrive | Action::Unmount | Action::Eject => {
@@ -3133,6 +3177,12 @@ impl App {
     /// drive.
     fn let_go_of_drive(&mut self, v: &Volume, whole_drive: bool) {
         let mounts: Vec<PathBuf> = if whole_drive { self.volumes.iter().filter(|o| o.drive == v.drive).filter_map(|o| o.mount.clone()).chain(v.mount.clone()).collect() } else { v.mount.iter().cloned().collect() };
+        self.let_go_of(&mounts);
+    }
+
+    /// Lets go of every folder the window holds open under any of `mounts`, as
+    /// `let_go_of_drive` says.
+    fn let_go_of(&mut self, mounts: &[PathBuf]) {
         if mounts.is_empty() {
             return;
         }
@@ -3202,6 +3252,7 @@ impl App {
         let mut places = self.standard_places.clone();
         places.extend(self.pins.iter().cloned());
         places.extend(gannet_core::places::all_disk_places(&volumes, &mounts, Self::drive_name));
+        places.extend(gannet_core::places::network_places(&self.shares));
         // While udisks2 is away, what it last said is kept, so a drive pulled out meanwhile is
         // noticed when it's back.
         if leave {
@@ -3283,6 +3334,92 @@ impl App {
         self.invalidate_all();
     }
 
+    // ---- Network shares ----
+
+    /// The share at a place in the sidebar, if it's one.
+    pub fn share_at(&self, i: usize) -> Option<Share> {
+        let p = self.places.get(i).filter(|p| p.kind == PlaceKind::Network)?;
+        self.shares.iter().find(|s| s.path == p.path).cloned()
+    }
+
+    /// What says which place an eject or disconnect button was pressed on, so the release only
+    /// acts on the same one: a drive's block, or a share's folder.
+    fn eject_key(&self, i: usize) -> Option<String> {
+        self.eject_rect(i)?;
+        let p = self.places.get(i)?;
+        match &p.volume {
+            Some(v) => Some(v.block.clone()),
+            None => self.share_at(i).map(|s| format!("share:{}", s.path.display())),
+        }
+    }
+
+    /// What a place's eject button does: ejects a drive, or disconnects a share.
+    fn eject_place(&mut self, i: usize) {
+        if self.eject_rect(i).is_none() {
+            return;
+        }
+        if let Some(v) = self.places.get(i).and_then(|p| p.volume.clone()) {
+            self.drive_act(v, Doing::Eject);
+        } else if let Some(share) = self.share_at(i) {
+            self.share_act(share);
+        }
+    }
+
+    fn open_share_menu(&mut self, share: Share, x: i32, y: i32) {
+        let busy = self.shares_busy.contains(&share.path);
+        let items = vec![
+            MenuItem { label: "Open", keys: "", action: Action::OpenShare, enabled: true },
+            MenuItem { label: "Disconnect", keys: "", action: Action::Disconnect, enabled: !busy },
+        ];
+        self.share_menu = Some(share);
+        self.menu = Some(Menu { items, x, y, at: usize::MAX });
+        self.invalidate_all();
+    }
+
+    /// Disconnects a share, unless that's already under way, letting go of every folder the
+    /// window holds open on it first.
+    fn share_act(&mut self, share: Share) {
+        let Some(address) = self.network_bus.clone() else {
+            self.notice(format!("Couldn't disconnect “{}”: there's no session bus", share.name));
+            return;
+        };
+        if self.shares_busy.contains(&share.path) {
+            return;
+        }
+        self.shares_busy.push(share.path.clone());
+        self.let_go_of(std::slice::from_ref(&share.path));
+        crate::network::disconnect(self.hub.clone(), address, share);
+        self.invalidate_all();
+    }
+
+    /// The shares GVfs reports now. A folder on one that's gone can't be shown, so the window
+    /// goes home.
+    fn set_shares(&mut self, shares: Vec<Share>) {
+        let gone = self.shares.iter().map(|s| s.path.clone()).find(|p| self.dir.starts_with(p) && !shares.iter().any(|s| s.path == *p));
+        self.shares_busy.retain(|p| shares.iter().any(|s| s.path == *p));
+        self.shares = shares;
+        let mut places: Vec<Place> = self.places.iter().filter(|p| p.kind != PlaceKind::Network).cloned().collect();
+        places.extend(gannet_core::places::network_places(&self.shares));
+        if places != self.places {
+            self.places = places;
+            self.clamp_side_scroll();
+            self.invalidate_all();
+        }
+        if let Some(gone) = gone {
+            self.leave_drive(&gone);
+        }
+    }
+
+    fn share_done(&mut self, share: Share, result: Result<(), ShareError>) {
+        self.shares_busy.retain(|p| *p != share.path);
+        match result {
+            // Already gone is what was wanted.
+            Ok(()) | Err(ShareError::Gone) => self.leave_drive(&share.path),
+            Err(e) => self.notice(format!("Couldn't disconnect “{}”: {e}", share.name)),
+        }
+        self.invalidate_all();
+    }
+
     // ---- Pins ----
 
     /// Pins are kept in GTK's bookmarks file at `file`, which is read now and whenever
@@ -3304,7 +3441,7 @@ impl App {
         self.pins = pins;
         let mut places = self.standard_places.clone();
         places.extend(self.pins.iter().cloned());
-        places.extend(self.places.iter().filter(|p| p.kind == PlaceKind::Disk).cloned());
+        places.extend(self.places.iter().filter(|p| matches!(p.kind, PlaceKind::Disk | PlaceKind::Network)).cloned());
         self.places = places;
         self.clamp_side_scroll();
         // A pin being carried that's gone has nothing left to move.
@@ -3330,7 +3467,7 @@ impl App {
     /// Where the pins are in the sidebar: the first one's place, and how many there are. With
     /// none, where the first would go.
     pub fn pins_at(&self) -> (usize, usize) {
-        let first = self.places.iter().position(|p| matches!(p.kind, PlaceKind::Pinned | PlaceKind::Disk)).unwrap_or(self.places.len());
+        let first = self.places.iter().position(|p| matches!(p.kind, PlaceKind::Pinned | PlaceKind::Disk | PlaceKind::Network)).unwrap_or(self.places.len());
         (first, self.pins.len())
     }
 
@@ -3496,13 +3633,14 @@ impl App {
     }
 
     /// The sidebar's sections, as the place each starts at and its heading: Places from the
-    /// top, Pinned from the first pin, and Devices from the first drive or mount, if there are any.
+    /// top, Pinned from the first pin, Devices from the first drive or mount, and Network from the
+    /// first share, if there are any.
     pub fn sidebar_headings(&self) -> Vec<(usize, &'static str)> {
         if self.places.is_empty() {
             return Vec::new();
         }
         let mut out = vec![(0, "Places")];
-        for (kind, heading) in [(PlaceKind::Pinned, "Pinned"), (PlaceKind::Disk, "Devices")] {
+        for (kind, heading) in [(PlaceKind::Pinned, "Pinned"), (PlaceKind::Disk, "Devices"), (PlaceKind::Network, "Network")] {
             out.extend(self.places.iter().position(|p| p.kind == kind).filter(|&i| i > 0).map(|i| (i, heading)));
         }
         out
@@ -3632,10 +3770,11 @@ impl App {
         (0..self.places.len()).find(|&i| (self.place_top(i)..self.place_top(i) + row).contains(&y))
     }
 
-    /// A drive's eject button, at the right of its row, for one that can be taken out.
+    /// A drive's eject button, at the right of its row, for one that can be taken out, and a
+    /// network share's disconnect button, which looks the same.
     pub fn eject_rect(&self, i: usize) -> Option<Rect> {
         let p = self.places.get(i)?;
-        if !p.volume.as_ref().is_some_and(|v| v.removable) {
+        if !p.volume.as_ref().is_some_and(|v| v.removable) && p.kind != PlaceKind::Network {
             return None;
         }
         let l = self.layout();
@@ -4119,9 +4258,9 @@ impl App {
         }
     }
 
-    /// Whether a place has a menu: a pin, or a drive udisks2 knows.
+    /// Whether a place has a menu: a pin, a drive udisks2 knows, or a network share.
     pub fn place_has_menu(&self, i: usize) -> bool {
-        self.places.get(i).is_some_and(|p| p.volume.is_some() || p.kind == PlaceKind::Pinned)
+        self.places.get(i).is_some_and(|p| p.volume.is_some() || matches!(p.kind, PlaceKind::Pinned | PlaceKind::Network))
     }
 
     /// Opens a place's menu at a point, if it has one.
@@ -4129,6 +4268,8 @@ impl App {
         let Some(p) = self.places.get(i) else { return };
         if let Some(v) = p.volume.clone() {
             self.open_drive_menu(v, x, y);
+        } else if let Some(share) = self.share_at(i) {
+            self.open_share_menu(share, x, y);
         } else if p.kind == PlaceKind::Pinned {
             self.open_pin_menu(p.path.clone(), x, y);
         }
@@ -4851,11 +4992,11 @@ impl App {
                 self.preview_release();
                 self.pin_released();
                 self.finish_file_drag();
-                if let Some(block) = self.eject_pressed.take()
+                if let Some(key) = self.eject_pressed.take()
                     && let Hit::Eject(i) = self.hit(self.pointer.0, self.pointer.1)
-                    && let Some(v) = self.places.get(i).and_then(|p| p.volume.clone()).filter(|v| v.block == block)
+                    && self.eject_key(i).as_ref() == Some(&key)
                 {
-                    self.drive_act(v, Doing::Eject);
+                    self.eject_place(i);
                 }
             }
             return;
@@ -4977,7 +5118,7 @@ impl App {
             // A pin opens on the release, as the press can turn into carrying it elsewhere.
             Hit::Place(i) if self.places.get(i).is_some_and(|p| p.kind == PlaceKind::Pinned) => self.press_pin(i, x, y),
             Hit::Place(i) => self.open_place(i),
-            Hit::Eject(i) => self.eject_pressed = self.places.get(i).and_then(|p| p.volume.as_ref()).map(|v| v.block.clone()),
+            Hit::Eject(i) => self.eject_pressed = self.eject_key(i),
             Hit::Header(key) => self.action(Action::SortBy(key)),
             Hit::Scrollbar(pane) => {
                 let area = self.pane_rect(pane);
@@ -9399,6 +9540,73 @@ mod tests {
         fs::create_dir_all(&home).unwrap();
         r.app.standard_places = vec![Place { label: "Home".into(), path: home, kind: PlaceKind::Home, volume: None }];
         r
+    }
+
+    fn share(name: &str, path: &Path) -> Share {
+        Share { name: name.into(), path: path.to_path_buf(), kind: "sftp".into(), backend: ":1.0".into(), object: "/org/gtk/vfs/mount/1".into() }
+    }
+
+    #[test]
+    fn shares_show_under_network_after_the_drives_and_one_gone_sends_the_window_home() {
+        let mut r = drive_rig("shares-sidebar");
+        let photos_at = r.root.join("media/PHOTOS");
+        fs::create_dir_all(&photos_at).unwrap();
+        let nas = r.root.join("gvfs/smb-share:server=nas,share=photos");
+        fs::create_dir_all(nas.join("2024")).unwrap();
+        let box_ = r.root.join("gvfs/sftp:host=box");
+        fs::create_dir_all(&box_).unwrap();
+        r.app.on_msg(Msg::Volumes(vec![stick(&r, Some("PHOTOS"), Some(&photos_at), false)]));
+        r.app.on_msg(Msg::Shares(vec![share("box", &box_), share("photos on nas", &nas)]));
+        let at = |r: &Rig, label: &str| r.app.places.iter().position(|p| p.label == label).unwrap();
+        let (photos, first) = (at(&r, "PHOTOS"), at(&r, "box"));
+        assert!(photos < first && first + 1 == at(&r, "photos on nas"), "the shares come last, in the order sent");
+        assert_eq!(r.app.sidebar_headings().last(), Some(&(first, "Network")), "under a heading of their own");
+        assert!(r.app.eject_rect(first).is_some() && r.app.place_has_menu(first), "each has a disconnect button and a menu");
+        // Drives coming and going, and pins changing, leave the shares be.
+        r.app.on_msg(Msg::Volumes(vec![]));
+        assert_eq!(r.app.places.iter().filter(|p| p.kind == PlaceKind::Network).count(), 2);
+        r.app.navigate(nas.join("2024"), None);
+        r.pump_until("on the share", |a| !a.loading);
+        r.app.on_msg(Msg::Shares(vec![share("box", &box_)]));
+        assert_eq!(r.app.dir, r.root.join("home"), "a share that's gone takes the window home");
+        r.app.on_msg(Msg::Shares(vec![]));
+        assert!(r.app.sidebar_headings().iter().all(|(_, h)| *h != "Network"), "no shares, no heading");
+    }
+
+    #[test]
+    fn disconnecting_lets_go_of_the_share_first_and_says_why_it_couldnt() {
+        let mut r = drive_rig("shares-disconnect");
+        let nas = r.root.join("gvfs/sftp:host=nas");
+        fs::create_dir_all(nas.join("docs")).unwrap();
+        r.app.network_bus = Some(format!("unix:path={}", r.root.join("no-bus").display()));
+        r.app.on_msg(Msg::Volumes(vec![]));
+        r.app.on_msg(Msg::Shares(vec![share("nas", &nas)]));
+        let i = r.app.places.iter().position(|p| p.kind == PlaceKind::Network).unwrap();
+        r.app.navigate(nas.join("docs"), None);
+        r.pump_until("on the share", |a| !a.loading);
+        r.app.on_msg(Msg::A11y(crate::a11y::Act::Eject(i, "nas".into())));
+        assert_eq!(r.app.dir, r.root.join("home"), "the window leaves the share before it's disconnected");
+        assert_eq!(r.app.shares_busy, [nas.clone()], "and it's busy while that's tried");
+        r.app.open_place_menu(i, 10, 10);
+        assert!(r.app.menu.as_ref().is_some_and(|m| m.items.iter().any(|it| it.action == Action::Disconnect && !it.enabled)), "Disconnect waits for the last try");
+        r.app.close_menu();
+        r.pump_until("the try ends", |a| a.shares_busy.is_empty());
+        assert!(r.app.notices.iter().any(|n| n == "Couldn't disconnect “nas”: GVfs isn't running"), "{:?}", r.app.notices);
+        // Already gone is what was asked for, so it says nothing.
+        let before = r.app.notices.len();
+        r.app.on_msg(Msg::ShareDone { share: share("nas", &nas), result: Err(ShareError::Gone) });
+        assert_eq!(r.app.notices.len(), before);
+    }
+
+    #[test]
+    fn files_on_a_share_get_no_thumbnails() {
+        let mut r = drive_rig("shares-thumbs");
+        r.app.gvfs_root = Some(r.root.join("gvfs"));
+        let nas = r.root.join("gvfs/sftp:host=nas");
+        fs::create_dir_all(&nas).unwrap();
+        fs::write(nas.join("a.png"), b"x").unwrap();
+        assert!(r.app.over_network(&nas.join("a.png")));
+        assert!(!r.app.over_network(&r.root.join("home/a.png")));
     }
 
     #[test]
