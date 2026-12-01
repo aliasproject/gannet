@@ -252,7 +252,7 @@ fn main() {
     if viewing.is_none() {
         app.thumbs = Some(thumbs::Thumbs::new(hub.clone(), d.cache.clone(), app.kinds.clone()));
         app.set_bookmarks(d.config.join(gannet_core::bookmarks::FILE));
-        bookmarks_watch = gannet_core::bookmarks::BookmarksWatch::new(d.config.clone()).ok();
+        bookmarks_watch = gannet_core::watch::ConfigWatch::new(d.config.clone(), gannet_core::bookmarks::FOLDER).ok();
     }
     let mut theme_due: Option<Instant> = None;
     #[cfg(feature = "bench")]
@@ -487,7 +487,7 @@ fn main() {
         if dir_ready && dir_watch.as_ref().is_some_and(|w| w.drain()) {
             app.folder_changed();
         }
-        if bookmarks_ready && bookmarks_watch.as_mut().is_some_and(gannet_core::bookmarks::BookmarksWatch::changed) {
+        if bookmarks_ready && bookmarks_watch.as_mut().is_some_and(gannet_core::watch::ConfigWatch::changed) {
             app.bookmarks_changed();
         }
         if theme_ready && theme_watch.as_mut().is_some_and(ThemeWatch::changed) {
