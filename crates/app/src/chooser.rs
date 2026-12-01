@@ -381,7 +381,7 @@ impl App {
         let bar = l.status;
         let Some(c) = self.chooser.as_ref() else { return Bar { accept: Rect::default(), cancel: Rect::default(), filter: None, name: None, info: Rect::default() } };
         let (accept_label, save, labels) = (c.spec.accept_label(), c.spec.mode == Mode::Save, c.labels.clone());
-        let h = self.px(32.0);
+        let h = self.target(32.0);
         let y = bar.y + (bar.h - h) / 2;
         let button_w = |app: &mut App, s: &str| (app.text.measure(s) as i32 + app.px(36.0)).max(app.px(92.0));
         let w = button_w(self, &accept_label);
@@ -758,7 +758,7 @@ impl App {
         let Some(c) = self.chooser.as_ref() else { return };
         let items: Vec<MenuItem> = c.labels.iter().enumerate().map(|(i, &label)| MenuItem { label, keys: "", action: Action::ChooseFilter(i), enabled: true }).collect();
         let at = c.filter.unwrap_or(usize::MAX);
-        let h = self.px(28.0) * items.len() as i32 + self.px(8.0);
+        let h = self.menu_row_h() * items.len() as i32 + self.px(8.0);
         // It opens upwards, over the list, from the right edge of the button.
         self.menu = Some(Menu { items, x: r.right() - self.px(250.0), y: r.y - h - self.px(4.0), at });
         self.invalidate_all();

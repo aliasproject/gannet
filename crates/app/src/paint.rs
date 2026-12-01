@@ -166,7 +166,8 @@ impl App {
             // The highlight shows all the button takes clicks across.
             let b = self.nav_rect(i);
             if on && self.hover == hit {
-                c.rrect(Rect::new(b.x, b.y + self.px(6.0), b.w, b.h - self.px(12.0)), self.px(5.0), co.hover);
+                let inset = if self.large_targets { self.px(2.0) } else { self.px(6.0) };
+                c.rrect(Rect::new(b.x, b.y + inset, b.w, b.h - 2 * inset), self.px(5.0), co.hover);
             }
             self.icons.draw(c, ic, b.x + (b.w - icon) / 2, b.y + (b.h - icon) / 2, icon, if on { co.foreground } else { co.border });
         }
@@ -179,12 +180,16 @@ impl App {
             let crumbs = self.crumbs();
             let last = crumbs.len().saturating_sub(1);
             let gap = self.px(14.0);
+            // With larger targets, the highlight shows all of the crumb's height that takes clicks.
+            let inset = if self.large_targets { self.px(2.0) } else { self.px(8.0) };
             for (i, (x, w, path)) in crumbs.into_iter().enumerate() {
                 if self.hover == Hit::Crumb(i) {
-                    c.rrect(Rect::new(x, self.px(8.0), w, l.toolbar.h - self.px(16.0)), self.px(5.0), co.hover);
+                    c.rrect(Rect::new(x, inset, w, l.toolbar.h - 2 * inset), self.px(5.0), co.hover);
                 }
                 let label = self.crumb_label(&path);
-                self.text.draw_str(c, &label, (x + self.px(6.0)) as f32, y, if i == last { co.foreground } else { co.muted });
+                // In the middle, for a crumb made wider than its name.
+                let tx = x as f32 + (w as f32 - self.text.measure(&label)) / 2.0;
+                self.text.draw_str(c, &label, tx.max((x + self.px(6.0)) as f32), y, if i == last { co.foreground } else { co.muted });
                 if i != last {
                     self.icons.draw(c, Icon::Crumb, x + w + (gap - self.px(10.0)) / 2, (l.toolbar.h - self.px(10.0)) / 2, self.px(10.0), co.muted);
                 }
@@ -858,7 +863,7 @@ impl App {
         let r = self.menu_rect(&m);
         c.rrect(r, self.px(6.0), co.surface);
         c.frame(r, 1, co.border);
-        let row = self.px(28.0);
+        let row = self.menu_row_h();
         let top = r.y + self.px(4.0);
         for (i, item) in m.items.iter().enumerate() {
             let y = top + i as i32 * row;

@@ -247,6 +247,10 @@ fn main() {
     app.terminal = gannet_core::terminal::Terminal::find(std::env::var_os("PATH").as_deref(), std::env::var_os("XDG_RUNTIME_DIR").as_deref().map(Path::new));
     app.kinds = Arc::new(preview::Kinds::new(d.mime.clone(), language()).with_thumbnailers(d.thumbnailers.clone()));
     let mut theme_watch = ThemeWatch::new(theme_paths.clone()).ok();
+    // Gannet's own settings, in every window, read again whenever the file changes.
+    let settings_file = d.config.join(gannet_core::settings::FILE);
+    app.set_large_targets(gannet_core::settings::read(&settings_file).large_targets);
+    let mut settings_watch = gannet_core::watch::ConfigWatch::new(d.config.clone(), gannet_core::settings::FOLDER).ok();
     // Pins, shared with GTK through its bookmarks file. The preview window has no sidebar.
     let mut bookmarks_watch = None;
     if viewing.is_none() {
@@ -454,6 +458,10 @@ fn main() {
             fds.push(PollFd::from_borrowed_fd(w.watch.as_fd(), PollFlags::IN));
             fds.len() - 1
         });
+        let settings_at = settings_watch.as_ref().map(|w| {
+            fds.push(PollFd::from_borrowed_fd(w.watch.as_fd(), PollFlags::IN));
+            fds.len() - 1
+        });
         let _ = poll(&mut fds, timeout.as_ref());
         let ready = |i: usize| fds[i].revents().intersects(PollFlags::IN | PollFlags::ERR | PollFlags::HUP);
         let (wl_ready, wake_ready) = (ready(0), ready(1));
@@ -462,6 +470,7 @@ fn main() {
         let dir_ready = dir_at.is_some_and(ready);
         let theme_ready = theme_at.is_some_and(ready);
         let bookmarks_ready = bookmarks_at.is_some_and(ready);
+        let settings_ready = settings_at.is_some_and(ready);
         drop(fds);
         let read_error = if wl_ready { guard.read().err().filter(read_is_fatal) } else { None };
         if read_error.is_some() || wl_hup {
@@ -489,6 +498,9 @@ fn main() {
         }
         if bookmarks_ready && bookmarks_watch.as_mut().is_some_and(gannet_core::watch::ConfigWatch::changed) {
             app.bookmarks_changed();
+        }
+        if settings_ready && settings_watch.as_mut().is_some_and(gannet_core::watch::ConfigWatch::changed) {
+            app.set_large_targets(gannet_core::settings::read(&settings_file).large_targets);
         }
         if theme_ready && theme_watch.as_mut().is_some_and(ThemeWatch::changed) {
             // A swap deletes then moves; a short wait lets it finish.

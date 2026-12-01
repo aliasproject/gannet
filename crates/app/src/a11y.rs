@@ -983,7 +983,7 @@ pub struct PreviewText {
 fn menu(app: &App) -> Option<(Vec<Node>, Modal, u64)> {
     let m = app.menu.as_ref()?;
     let r = app.menu_rect(m);
-    let (row, top) = (app.px(28.0), r.y + app.px(4.0));
+    let (row, top) = (app.menu_row_h(), r.y + app.px(4.0));
     let items: Vec<Node> = m.items.iter().enumerate().map(|(i, item)| {
             let rect = Rect::new(r.x + app.px(4.0), top + i as i32 * row, r.w - app.px(8.0), row);
             // The shortcut is said after the name, as it's drawn after it.
@@ -1157,9 +1157,9 @@ fn sidebar(app: &App, l: &Layout, mut places: Vec<Node>) -> (Vec<u64>, Vec<Node>
 fn path_bar(app: &mut App, l: &Layout) -> (Node, Vec<Node>) {
     let typing = matches!(app.edit, Edit::Path(_));
     let laid = if typing { Vec::new() } else { app.crumbs() };
-    let h = (l.toolbar.h - app.px(16.0)).max(0);
     let crumbs: Vec<Node> = app.crumb_parts().into_iter().enumerate().map(|(i, (_, path))| {
-            let at = laid.iter().find(|(_, _, p)| *p == path).map(|&(x, w, _)| Rect::new(x, app.px(8.0), w, h));
+            // As tall as the toolbar, which is how much of it takes the crumb's clicks.
+            let at = laid.iter().find(|(_, _, p)| *p == path).map(|&(x, w, _)| Rect::new(x, l.toolbar.y, w, l.toolbar.h));
             Node::new(CRUMB0 + i as u64, Role::Link, app.crumb_label(&path), at.unwrap_or_default(), PATH).selected(path == app.dir).showing(at.is_some() && !typing).doing(Action::new("jump", "Go to this folder", ""))
         })
         .collect();
