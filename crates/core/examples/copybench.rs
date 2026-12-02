@@ -28,6 +28,7 @@ fn main() {
             }
             Event::Error { message, .. } => panic!("{message}"),
             Event::Conflict(c) => panic!("target exists: {:?}", c.target),
+            Event::Expands(q) => panic!("asked about {:?}", q.archive),
             Event::Progress(_) => {}
         }
     }

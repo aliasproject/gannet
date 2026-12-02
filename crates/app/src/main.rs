@@ -263,6 +263,10 @@ fn main() {
     {
         app.slow_read = std::env::var("GANNET_SLOW_READ_MS").ok().and_then(|v| v.parse().ok()).map(std::time::Duration::from_millis);
         app.slow_preview = std::env::var("GANNET_SLOW_PREVIEW_MS").ok().and_then(|v| v.parse().ok()).map(std::time::Duration::from_millis);
+        // So the end-to-end checks can ask about an archive of a few MiB.
+        if let Some(bytes) = std::env::var("GANNET_EXTRACT_ASK_AFTER").ok().and_then(|v| v.parse().ok()) {
+            app.engine.extract_limits.ask_after = bytes;
+        }
     }
     // Saving a file again starts on it.
     let saving_over = choosing.as_ref().and_then(|s| s.file.as_ref()).filter(|f| f.parent() == Some(start_dir.as_path()) && f.exists()).and_then(|f| f.file_name()).map(|n| n.as_encoded_bytes().to_vec());
@@ -904,6 +908,7 @@ mod bench {
             esc(match &a.dialog {
                 None => "",
                 Some(crate::app::Dialog::Conflict { .. }) => "conflict",
+                Some(crate::app::Dialog::Expands { .. }) => "expands",
                 Some(crate::app::Dialog::ConfirmDelete { empty: true, .. }) => "empty",
                 Some(crate::app::Dialog::ConfirmDelete { .. }) => "delete",
                 Some(crate::app::Dialog::ConfirmQuit { .. }) => "quit",

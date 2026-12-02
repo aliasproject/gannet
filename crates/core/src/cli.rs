@@ -355,6 +355,9 @@ fn run_job(env: &Env, request: Request, report: &mut Report) -> Option<Outcome> 
             Event::Conflict(c) => {
                 let _ = c.reply.send(Answer { choice: Choice::Skip, apply_to_all: true });
             }
+            Event::Expands(q) => {
+                let _ = q.reply.send(false);
+            }
             // The window's advice about Shift+Delete means nothing here.
             Event::Error { path, message, .. } => report.fail(Some(&path), message.trim_end_matches(" Shift+Delete deletes for good.")),
             Event::Finished(o) => return Some(o),

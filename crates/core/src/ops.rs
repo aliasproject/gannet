@@ -209,6 +209,17 @@ pub struct Conflict {
     pub reply: mpsc::SyncSender<Answer>,
 }
 
+/// An archive being extracted has unpacked far more than its size, as a zip bomb does. bsdtar
+/// is paused until `reply` hears whether to keep going. Stopping is the same as Cancel.
+pub struct Expands {
+    pub job: u64,
+    pub archive: PathBuf,
+    /// The archive's size, and how much it has unpacked so far.
+    pub size: u64,
+    pub written: u64,
+    pub reply: mpsc::SyncSender<bool>,
+}
+
 pub struct Outcome {
     pub job: u64,
     pub cancelled: bool,
@@ -228,6 +239,7 @@ pub enum Event {
     /// Totals moved. Throttled to about 20 per second per job.
     Progress(u64),
     Conflict(Conflict),
+    Expands(Expands),
     Error { job: u64, path: PathBuf, message: String },
     Finished(Outcome),
 }
@@ -247,11 +259,13 @@ pub struct Engine {
     pub force_no_sendfile: bool,
     /// The program that unpacks archives and makes zips. Test seam: one that isn't there.
     pub extractor: OsString,
+    /// What unpacking lets bsdtar do. Test seam: limits a small archive reaches.
+    pub extract_limits: crate::archive::Limits,
 }
 
 impl Engine {
     pub fn new(trash: TrashConfig, sink: Sink) -> Self {
-        Self { trash, sink, next_id: Arc::new(AtomicU64::new(1)), force_exdev: false, force_sync_error: false, force_no_sendfile: false, extractor: crate::archive::BSDTAR.into() }
+        Self { trash, sink, next_id: Arc::new(AtomicU64::new(1)), force_exdev: false, force_sync_error: false, force_no_sendfile: false, extractor: crate::archive::BSDTAR.into(), extract_limits: crate::archive::Limits::default() }
     }
 
     pub fn start(&self, request: Request) -> Job {
@@ -266,6 +280,8 @@ impl Engine {
             force_sync_error: self.force_sync_error,
             force_no_sendfile: self.force_no_sendfile,
             extractor: self.extractor.clone(),
+            extract_limits: self.extract_limits,
+            asked_expands: false,
             errors: 0,
             noted_leftovers: 0,
             private_seen: false,
@@ -474,6 +490,10 @@ struct Run {
     force_sync_error: bool,
     force_no_sendfile: bool,
     extractor: OsString,
+    extract_limits: crate::archive::Limits,
+    /// Whether this job has asked about an archive unpacking far more than its size. It asks
+    /// once: Keep going covers the rest of the job's archives too.
+    asked_expands: bool,
     errors: usize,
     /// Items left in place on purpose, so a folder that won't empty isn't a surprise.
     noted_leftovers: usize,
@@ -619,10 +639,12 @@ impl Run {
         }
         let (progress, sink, job, cancel) = (self.job.progress.clone(), self.sink.clone(), self.job.id, self.job.cancel.clone());
         let mut last = Instant::now();
+        let mut asked = self.asked_expands;
         let unpacked = crate::archive::unpack(
             &self.extractor,
             &file,
             &tmp,
+            &self.extract_limits,
             |name| {
                 if let Ok(mut c) = progress.current.lock() {
                     *c = name.trim_end_matches('/').rsplit('/').next().unwrap_or(name).to_string();
@@ -638,7 +660,28 @@ impl Run {
                 }
                 !cancel.load(Ordering::Relaxed)
             },
+            |written| {
+                if asked {
+                    return true;
+                }
+                asked = true;
+                let (tx, rx) = mpsc::sync_channel(1);
+                sink(Event::Expands(Expands { job, archive: archive.to_path_buf(), size, written, reply: tx }));
+                loop {
+                    match rx.recv_timeout(Duration::from_millis(100)) {
+                        Ok(true) => return true,
+                        // Stop is Cancel, for the rest of the job too.
+                        Ok(false) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) if !cancel.load(Ordering::Relaxed) => {}
+                        // Cancelled, or the UI went away.
+                        Err(_) => break,
+                    }
+                }
+                cancel.store(true, Ordering::Relaxed);
+                false
+            },
         );
+        self.asked_expands = asked;
         if let Err(why) = unpacked {
             remove_partial(&tmp);
             if !matches!(why, crate::archive::Failed::Cancelled) {
@@ -2071,6 +2114,7 @@ mod tests {
                     assert!(!answers.is_empty(), "unexpected conflict on {:?}", c.target);
                     c.reply.send(answers.remove(0)).unwrap();
                 }
+                Event::Expands(q) => panic!("unexpected question about {:?}", q.archive),
                 Event::Finished(outcome) => {
                     assert!(answers.is_empty(), "conflicts expected but never asked");
                     return Done { outcome, errors };
@@ -3276,24 +3320,7 @@ mod tests {
     fn crafted_tar_with_modes(path: &Path, entries: &[(&str, &[u8], Option<&str>, u32)]) {
         let mut out = Vec::new();
         for &(name, data, link, mode) in entries {
-            let mut h = [0u8; 512];
-            h[..name.len()].copy_from_slice(name.as_bytes());
-            h[100..107].copy_from_slice(format!("{mode:07o}").as_bytes());
-            h[108..115].copy_from_slice(b"0001750");
-            h[116..123].copy_from_slice(b"0001750");
-            let size = if link.is_some() { 0 } else { data.len() };
-            h[124..135].copy_from_slice(format!("{size:011o}").as_bytes());
-            h[136..147].copy_from_slice(b"00000000000");
-            h[156] = if link.is_some() { b'2' } else if name.ends_with('/') { b'5' } else { b'0' };
-            if let Some(l) = link {
-                h[157..157 + l.len()].copy_from_slice(l.as_bytes());
-            }
-            h[257..263].copy_from_slice(b"ustar\0");
-            h[263..265].copy_from_slice(b"00");
-            h[148..156].copy_from_slice(b"        ");
-            let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
-            h[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
-            out.extend_from_slice(&h);
+            out.extend_from_slice(&tar_header(name, data.len() as u64, link, mode));
             if link.is_none() {
                 out.extend_from_slice(data);
                 out.resize(out.len().div_ceil(512) * 512, 0);
@@ -3301,6 +3328,28 @@ mod tests {
         }
         out.resize(out.len() + 1024, 0);
         fs::write(path, out).unwrap();
+    }
+
+    /// The header for one tar entry of `size` bytes, or a symlink to `link`.
+    fn tar_header(name: &str, size: u64, link: Option<&str>, mode: u32) -> [u8; 512] {
+        let mut h = [0u8; 512];
+        h[..name.len()].copy_from_slice(name.as_bytes());
+        h[100..107].copy_from_slice(format!("{mode:07o}").as_bytes());
+        h[108..115].copy_from_slice(b"0001750");
+        h[116..123].copy_from_slice(b"0001750");
+        let size = if link.is_some() { 0 } else { size };
+        h[124..135].copy_from_slice(format!("{size:011o}").as_bytes());
+        h[136..147].copy_from_slice(b"00000000000");
+        h[156] = if link.is_some() { b'2' } else if name.ends_with('/') { b'5' } else { b'0' };
+        if let Some(l) = link {
+            h[157..157 + l.len()].copy_from_slice(l.as_bytes());
+        }
+        h[257..263].copy_from_slice(b"ustar\0");
+        h[263..265].copy_from_slice(b"00");
+        h[148..156].copy_from_slice(b"        ");
+        let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
+        h[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+        h
     }
 
     fn names_in(dir: &Path) -> Vec<String> {
@@ -3567,6 +3616,242 @@ mod tests {
         let done = finish(&rx, vec![]);
         assert!(done.errors[0].1.contains("libarchive"), "{:?}", done.errors);
         assert_eq!(names_in(&s.path().join("work")), ["a.zip"]);
+    }
+
+    /// An engine whose extracts ask once more than a MiB is unpacked at over 100 times the
+    /// archive's size, rather than a GiB.
+    fn engine_asking_early(s: &Scratch) -> (Engine, Receiver<Event>) {
+        let (mut e, rx) = engine(s);
+        e.extract_limits.ask_after = 1 << 20;
+        (e, rx)
+    }
+
+    /// A stand-in bsdtar that reads the archive, then writes `pieces` of 64 KiB to `big` with the
+    /// shell's own printf, so the writes are its own, waiting `pause` seconds after each.
+    fn writing_tool(s: &Scratch, pieces: u32, pause: &str) -> OsString {
+        let script = format!("#!/bin/sh\nwhile [ \"$1\" != -C ]; do shift; done\ncat >/dev/null\ni=0\nwhile [ $i -lt {pieces} ]; do printf '%065536d' 0 >> \"$2/big\"; i=$((i+1)); sleep {pause}; done\n");
+        let tool = s.file("bin/bsdtar", script.as_bytes());
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        tool.into_os_string()
+    }
+
+    /// The size of the file `big` the stand-in is writing, wherever it is under `dir`.
+    fn big_written(dir: &Path) -> u64 {
+        fs::read_dir(dir).unwrap().flatten().map(|d| d.path()).map(|p| if p.is_dir() { big_written(&p) } else if p.ends_with("big") { fs::metadata(&p).map_or(0, |m| m.len()) } else { 0 }).sum()
+    }
+
+    /// A tar.zst of one file of `bytes` zeros, made without ever holding it: a zip bomb.
+    fn bomb(path: &Path, bytes: u64) {
+        let mut zstd = std::process::Command::new("zstd").args(["-q", "-1", "-c"]).stdin(std::process::Stdio::piped()).stdout(fs::File::create(path).unwrap()).spawn().unwrap();
+        let mut input = zstd.stdin.take().unwrap();
+        input.write_all(&tar_header("zeros", bytes, None, 0o644)).unwrap();
+        let zeros = vec![0; 1 << 20];
+        let mut left = bytes.div_ceil(512) * 512 + 1024;
+        while left > 0 {
+            let n = left.min(zeros.len() as u64);
+            input.write_all(&zeros[..n as usize]).unwrap();
+            left -= n;
+        }
+        drop(input);
+        assert!(zstd.wait().unwrap().success());
+    }
+
+    /// Waits for the job, answering the question about unpacking far more with `keep_going`, and
+    /// calling `asked` first. Fails on a clash. Gives back the job's end, and how often it asked.
+    fn finish_asked(rx: &Receiver<Event>, mut asked: impl FnMut(&Expands), keep_going: bool) -> (Done, usize) {
+        let (mut errors, mut times) = (Vec::new(), 0);
+        loop {
+            match rx.recv_timeout(Duration::from_secs(20)).expect("job should finish") {
+                Event::Progress(_) => {}
+                Event::Error { path, message, .. } => errors.push((path, message)),
+                Event::Conflict(c) => panic!("unexpected conflict on {:?}", c.target),
+                Event::Expands(q) => {
+                    times += 1;
+                    asked(&q);
+                    let _ = q.reply.send(keep_going);
+                }
+                Event::Finished(outcome) => return (Done { outcome, errors }, times),
+            }
+        }
+    }
+
+    #[test]
+    fn a_bomb_pauses_to_ask_once_and_keep_going_finishes() {
+        let s = Scratch::new();
+        let (mut e, rx) = engine_asking_early(&s);
+        e.extractor = writing_tool(&s, 64, "0.01");
+        let work = s.dir("work");
+        let zip = s.file("work/bomb.zip", b"PK");
+        e.start(Request::Extract { archives: vec![zip.clone()] });
+        let (done, asked) = finish_asked(
+            &rx,
+            |q| {
+                assert_eq!((q.archive.as_path(), q.size), (zip.as_path(), 2));
+                assert!(q.written > 1 << 20, "{}", q.written);
+                // Paused while it asks: nothing more is written.
+                let before = big_written(&work);
+                std::thread::sleep(Duration::from_millis(300));
+                assert_eq!(big_written(&work), before, "bsdtar kept writing while it asked");
+            },
+            true,
+        );
+        assert_eq!(asked, 1, "asks once");
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        assert!(!done.outcome.cancelled);
+        assert_eq!(fs::metadata(work.join("bomb/big")).unwrap().len(), 64 << 16, "kept going to the end");
+    }
+
+    #[test]
+    fn keep_going_covers_the_jobs_other_archives() {
+        let s = Scratch::new();
+        let (mut e, rx) = engine_asking_early(&s);
+        e.extractor = writing_tool(&s, 64, "0.01");
+        let work = s.dir("work");
+        let (one, two) = (s.file("work/one.zip", b"PK"), s.file("work/two.zip", b"PK"));
+        e.start(Request::Extract { archives: vec![one, two] });
+        let (done, asked) = finish_asked(&rx, |_| {}, true);
+        assert_eq!(asked, 1, "asks once for the whole job");
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        for name in ["one", "two"] {
+            assert_eq!(fs::metadata(work.join(name).join("big")).unwrap().len(), 64 << 16, "{name} unpacked in full");
+        }
+    }
+
+    #[test]
+    fn stopping_a_bomb_leaves_nothing_as_cancel_does() {
+        let s = Scratch::new();
+        let (e, rx) = engine_asking_early(&s);
+        let work = s.dir("work");
+        let tar = work.join("bomb.tar.zst");
+        bomb(&tar, 2 << 30);
+        assert!(fs::metadata(&tar).unwrap().len() < 1 << 20);
+        e.start(Request::Extract { archives: vec![tar] });
+        let (done, asked) = finish_asked(&rx, |_| {}, false);
+        assert_eq!(asked, 1);
+        assert!(done.outcome.cancelled, "Stop is Cancel");
+        assert!(done.errors.is_empty(), "nothing to report: {:?}", done.errors);
+        assert_eq!(names_in(&work), ["bomb.tar.zst"]);
+    }
+
+    #[test]
+    fn cancel_while_it_asks_leaves_nothing() {
+        let s = Scratch::new();
+        let (e, rx) = engine_asking_early(&s);
+        let work = s.dir("work");
+        let tar = work.join("bomb.tar.zst");
+        bomb(&tar, 2 << 30);
+        let job = e.start(Request::Extract { archives: vec![tar] });
+        let mut errors = Vec::new();
+        let outcome = loop {
+            match rx.recv_timeout(Duration::from_secs(20)).expect("job should finish") {
+                // Never answered: the job's Cancel ends it, with bsdtar still paused.
+                Event::Expands(q) => {
+                    job.cancel();
+                    std::mem::forget(q.reply);
+                }
+                Event::Error { path, message, .. } => errors.push((path, message)),
+                Event::Finished(o) => break o,
+                _ => {}
+            }
+        };
+        assert!(outcome.cancelled);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(names_in(&work), ["bomb.tar.zst"]);
+    }
+
+    #[test]
+    fn unpacking_less_than_the_limits_never_asks() {
+        let s = Scratch::new();
+        // 4 MiB from a 1 MiB archive is only 4 times its size.
+        let (mut e, rx) = engine_asking_early(&s);
+        e.extractor = writing_tool(&s, 64, "0.002");
+        let big = s.file("work/big.zip", &vec![b'x'; 1 << 20]);
+        e.start(Request::Extract { archives: vec![big] });
+        let done = finish(&rx, vec![]);
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        // From 2 bytes, but less than it waits for.
+        let (mut e, rx) = engine(&s);
+        e.extract_limits.ask_after = 16 << 20;
+        e.extractor = writing_tool(&s, 64, "0.002");
+        let small = s.file("work/small.zip", b"PK");
+        e.start(Request::Extract { archives: vec![small] });
+        let done = finish(&rx, vec![]);
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        assert_eq!(fs::metadata(s.path().join("work/small/big")).unwrap().len(), 64 << 16);
+    }
+
+    /// What's free on the disk `dir` is on.
+    fn free_space(dir: &Path) -> u64 {
+        let s = rustix::fs::statvfs(dir).unwrap();
+        s.f_bavail * s.f_frsize
+    }
+
+    #[test]
+    fn extract_stops_before_the_disk_is_nearly_full_and_leaves_nothing() {
+        let s = Scratch::new();
+        let work = s.dir("work");
+        let zip = s.file("work/a.zip", b"PK");
+        // Already less free than it keeps: it doesn't start.
+        let (mut e, rx) = engine(&s);
+        e.extract_limits.keep_free = u64::MAX / 4;
+        e.extractor = writing_tool(&s, 16, "0");
+        e.start(Request::Extract { archives: vec![zip.clone()] });
+        let done = finish(&rx, vec![]);
+        assert_eq!(done.errors.len(), 1, "{:?}", done.errors);
+        assert!(done.errors[0].1.starts_with("Extracting keeps ") && done.errors[0].1.ends_with(" free on this disk, and there's less than that, so nothing was extracted"), "{:?}", done.errors);
+        assert_eq!(names_in(&work), ["a.zip"]);
+        // Room to start, but not for all it writes. Zeros on a disk that compresses, as btrfs
+        // can, take little room, and btrfs counts them only later, so it's the 1 GiB bsdtar
+        // writes that counts.
+        let (mut e, rx) = engine(&s);
+        e.extract_limits.keep_free = free_space(&work) - (32 << 20);
+        e.extract_limits.keep_free_percent = 0;
+        e.extractor = writing_tool(&s, 16384, "0");
+        e.start(Request::Extract { archives: vec![zip] });
+        let done = finish(&rx, vec![]);
+        assert_eq!(done.errors.len(), 1, "{:?}", done.errors);
+        assert!(done.errors[0].1.starts_with("Stopped: unpacking would leave less than ") && done.errors[0].1.ends_with(" free on this disk, so nothing was extracted"), "{:?}", done.errors);
+        assert!(!done.outcome.cancelled);
+        assert_eq!(names_in(&work), ["a.zip"]);
+    }
+
+    #[test]
+    fn extract_beyond_its_memory_says_so_and_leaves_nothing() {
+        let s = Scratch::new();
+        let work = s.dir("work");
+        // 200 bytes, made with a 512 MiB dictionary, which xz needs to unpack it.
+        let tar = s.file("work/dict.tar.xz", include_bytes!("../tests/data/needs-512-mib.tar.xz"));
+        let (mut e, rx) = engine(&s);
+        e.extract_limits.memory = 128 << 20;
+        e.start(Request::Extract { archives: vec![tar.clone()] });
+        let done = finish(&rx, vec![]);
+        assert_eq!(done.errors.iter().map(|(_, m)| m.as_str()).collect::<Vec<_>>(), ["Unpacking it needs more than 134 MB of memory, so nothing was extracted"]);
+        assert_eq!(names_in(&work), ["dict.tar.xz"]);
+        // Within the 2 GiB it has by default.
+        let (e, rx) = engine(&s);
+        e.start(Request::Extract { archives: vec![tar] });
+        let done = finish(&rx, vec![]);
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        assert_eq!(fs::read(work.join("dict/h.txt")).unwrap(), b"hello\n");
+    }
+
+    #[test]
+    fn every_kind_extracts_within_the_limits() {
+        let s = Scratch::new();
+        let (e, rx) = engine(&s);
+        s.file("src/a.txt", b"one");
+        let work = s.dir("work");
+        let kinds = ["zip", "tar.gz", "tar.xz", "tar.zst", "7z", "tar.bz2"];
+        let archives: Vec<PathBuf> = kinds.iter().map(|k| work.join(format!("k-{}.{k}", k.replace('.', "-")))).collect();
+        for a in &archives {
+            pack(&s.path().join("src"), a, &["a.txt"]);
+        }
+        e.start(Request::Extract { archives: archives.clone() });
+        let done = finish(&rx, vec![]);
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        for k in kinds {
+            assert_eq!(fs::read(work.join(format!("k-{}/a.txt", k.replace('.', "-")))).unwrap(), b"one", "{k}");
+        }
     }
 
     /// What a zip holds, by name, sorted.
