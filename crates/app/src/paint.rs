@@ -419,10 +419,13 @@ impl App {
             let max = right as f32 - tx;
             let by = self.baseline(y, row);
             self.text.draw_fitted(c, &p.label, tx, by, max, color);
-            if let Some(e) = eject.map(|e| self.eject_face(e)) {
+            if let Some(area) = eject {
+                // The highlight covers all of the space that takes the button's clicks, so what
+                // lights up is what a click there does. The icon stays where it was.
                 if self.hover == Hit::Eject(i) {
-                    c.rrect(Rect::new(e.x + self.px(2.0), e.y + self.px(3.0), e.w - self.px(4.0), e.h - self.px(6.0)), self.px(4.0), if here { co.accent } else { co.border });
+                    c.rrect(Rect::new(area.x + self.px(2.0), area.y + self.px(3.0), area.w - self.px(4.0), area.h - self.px(6.0)), self.px(4.0), if here { co.accent } else { co.border });
                 }
+                let e = self.eject_face(area);
                 let s = self.px(16.0);
                 let ink = match (here, self.hover == Hit::Eject(i)) {
                     (true, true) => co.on_accent,
