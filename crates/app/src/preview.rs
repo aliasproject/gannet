@@ -1046,31 +1046,19 @@ impl App {
     fn paint_video_controls(&mut self, c: &mut Canvas, frame: Frame, state: PlayState, text_y: i32) {
         let co = self.colors;
         let controls = self.video_controls(frame);
-        let middle = controls.play.y + controls.play.h / 2;
-        let size = self.px(6.0);
-        let cx = controls.play.x + controls.play.w / 2;
-        if state.paused {
-            // A triangle, a row at a time.
-            for dy in -size..=size {
-                let reach = (size - dy.abs()) * 2;
-                c.fill(Rect::new(cx - size + 1, middle + dy, reach.max(1), 1), co.foreground);
-            }
-        } else {
-            let bar = self.px(3.0).max(2);
-            c.fill(Rect::new(cx - bar - 1, middle - size, bar, size * 2), co.foreground);
-            c.fill(Rect::new(cx + 1, middle - size, bar, size * 2), co.foreground);
-        }
+        // Icons drawn on their grid, smooth at any scale, centred in their click areas.
+        let s = self.px(16.0);
+        let centred = |r: Rect| (r.x + (r.w - s) / 2, r.y + (r.h - s) / 2);
+        let (px, py) = centred(controls.play);
+        self.icons.draw(c, if state.paused { Icon::Play } else { Icon::Pause }, px, py, s, co.foreground);
         let time = format!("{} / {}", clock(state.position), clock(state.duration));
         self.text.draw_fitted(c, &time, controls.time_x as f32, text_y, (controls.seek.x - controls.time_x - self.px(4.0)).max(0) as f32, co.muted);
         let along = if state.duration > 0.0 { state.position / state.duration } else { 0.0 };
         self.paint_track(c, controls.seek, along);
-        // A speaker: a box, and a cone that widens. Muted, it turns the danger color.
-        let ink = if state.muted { co.danger } else { co.foreground };
-        let mx = controls.mute.x + controls.mute.w / 2 - size;
-        c.fill(Rect::new(mx, middle - size / 2, size / 2 + 1, size), ink);
-        for i in 0..size {
-            c.fill(Rect::new(mx + size / 2 + 1 + i, middle - size / 2 - i * 3 / 4, 1, size + i * 3 / 2), ink);
-        }
+        // Muted, the waves become a cross, and it turns the danger colour.
+        let (mx, my) = centred(controls.mute);
+        let (icon, ink) = if state.muted { (Icon::Muted, co.danger) } else { (Icon::Speaker, co.foreground) };
+        self.icons.draw(c, icon, mx, my, s, ink);
         let volume = if state.muted { 0.0 } else { state.volume / 100.0 };
         self.paint_track(c, controls.volume, volume);
     }

@@ -3641,6 +3641,11 @@ def sound_plays_with_its_controls(h):
             at = video_of(s)["position"]
             time.sleep(0.5)
             assert abs(video_of(a.state())["position"] - at) < 0.05, "it stays paused"
+            a.key("m")
+            a.wait(lambda s: video_of(s).get("muted"), "muted")
+            a.shot("preview-sound-paused-muted")
+            a.key("m")
+            a.wait(lambda s: not video_of(s).get("muted"), "sound back")
         a.key("Down")
     assert a.alive()
     a.close()
