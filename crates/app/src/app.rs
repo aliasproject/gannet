@@ -3859,11 +3859,11 @@ impl App {
         Some(Rect::new(l.sidebar.right() - self.px(7.0) - self.side_bar_room() - w, self.place_top(i), w, self.place_h()))
     }
 
-    /// Where an eject button is drawn: at the right of the space that takes its clicks, which
-    /// reaches further left so it's easier to hit.
+    /// Where an eject button's icon is drawn: in the middle of the space that takes its clicks,
+    /// so the hover highlight over that space sits evenly around it.
     pub fn eject_face(&self, e: Rect) -> Rect {
         let w = self.px(SMALL_BUTTON).min(e.w);
-        Rect::new(e.right() - w, e.y, w, e.h)
+        Rect::new(e.x + (e.w - w) / 2, e.y, w, e.h)
     }
 
     /// How tall a place's row in the sidebar is.
@@ -12103,7 +12103,8 @@ mod tests {
         assert_eq!(r.app.hit(e.x, e.bottom()), Hit::Eject(2), "the next drive's eject right under it, not this one's");
         assert_eq!(r.app.eject_rect(2).unwrap().y, e.bottom(), "and the two don't overlap");
         let face = r.app.eject_face(e);
-        assert!(face.w < e.w && face.right() == e.right() && e.contains(face.x, face.y), "drawn at the right of it, as before: {face:?}");
+        assert!(face.w < e.w && e.contains(face.x, face.y) && e.contains(face.right() - 1, face.y), "drawn inside it: {face:?}");
+        assert!(((face.x - e.x) - (e.right() - face.right())).abs() <= 1, "in its middle: {face:?} in {e:?}");
     }
 
     #[test]
