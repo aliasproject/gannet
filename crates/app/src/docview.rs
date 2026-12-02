@@ -229,7 +229,8 @@ pub enum Mark {
     Code(i32, i32),
     /// Part of a table row, which runs between `left` and `right`. The header row is washed, and
     /// rules go above the table and below each row.
-    Table { left: i32, right: i32, wash: bool, above: bool, below: bool },
+    /// `cols` is how many columns the table has, so a row copies with its empty cells.
+    Table { left: i32, right: i32, wash: bool, above: bool, below: bool, cols: u16 },
 }
 
 #[derive(Debug, PartialEq)]
@@ -291,6 +292,16 @@ impl Layout {
     /// The offset nearest a point, in the layout's own pixels: above the text is its start,
     /// below it its end, and beside a line that line's start or end.
     pub fn offset_at(&self, x: f32, y: i32, fonts: &mut Fonts) -> usize {
+        self.hit(x, y, fonts, true)
+    }
+
+    /// The offset before the character under a point, for a word or line to be found from: the
+    /// right half of a word's last letter is still in the word.
+    pub fn char_at(&self, x: f32, y: i32, fonts: &mut Fonts) -> usize {
+        self.hit(x, y, fonts, false)
+    }
+
+    fn hit(&self, x: f32, y: i32, fonts: &mut Fonts, nearest: bool) -> usize {
         let Some(first) = self.lines.first() else { return 0 };
         if y < first.y {
             return 0;
@@ -303,7 +314,8 @@ impl Layout {
             }
             let stops = stops(p, fonts);
             if x <= p.x + stops.last().map_or(0.0, |s| s.1) {
-                let k = stops.windows(2).position(|w| x < p.x + (w[0].1 + w[1].1) / 2.0).unwrap_or(stops.len() - 1);
+                let edge = |w: &[(usize, f32)]| if nearest { (w[0].1 + w[1].1) / 2.0 } else { w[1].1 };
+                let k = stops.windows(2).position(|w| x < p.x + edge(w)).unwrap_or(stops.len() - 1);
                 return at + stops[k].0;
             }
             at += p.text.len();
@@ -351,8 +363,10 @@ impl Layout {
             return (0, 0);
         }
         let i = self.line_of(at);
-        let first = (0..i).rev().take_while(|&k| self.lines[k].end == End::Wrap).last().unwrap_or(i);
-        let last = (i..self.lines.len()).find(|&k| self.lines[k].end != End::Wrap).unwrap_or(self.lines.len() - 1);
+        // A rule has no text and takes no break: it's a line of its own, not part of the next.
+        let joined = |k: usize| self.lines[k].end == End::Wrap && self.lines[k].mark != Mark::Rule && self.lines.get(k + 1).is_some_and(|n| n.mark != Mark::Rule);
+        let first = (0..i).rev().take_while(|&k| joined(k)).last().unwrap_or(i);
+        let last = (i..self.lines.len()).find(|&k| !joined(k)).unwrap_or(self.lines.len() - 1);
         let l = &self.lines[last];
         (self.lines[first].at, l.at + l.len())
     }
@@ -375,22 +389,28 @@ impl Layout {
             // A table row is all its lines up to its break, each cell's lines in turn, with tabs
             // between the cells.
             let last = if matches!(line.mark, Mark::Table { .. }) { (i..self.lines.len()).find(|&k| self.lines[k].end != End::Wrap).unwrap_or(self.lines.len() - 1) } else { i };
-            let mut cells: Vec<String> = Vec::new();
+            let cols = match line.mark {
+                Mark::Table { cols, .. } => cols as usize,
+                _ => 1,
+            };
+            let mut cells = vec![String::new(); cols.max(1)];
             let mut at = line.at;
             for l in &self.lines[i..=last] {
                 at = l.at;
                 for p in &l.pieces {
-                    let col = p.col as usize;
-                    if cells.len() <= col {
-                        cells.resize(col + 1, String::new());
+                    if let Some(cell) = cells.get_mut(p.col as usize) {
+                        cell.push_str(part(p, at, from, to));
                     }
-                    cells[col].push_str(part(p, at, from, to));
                     at += p.text.len();
                 }
             }
-            let picked = cells.iter().any(|c| !c.is_empty());
-            if picked {
-                out.push_str(&cells.join("\t"));
+            // A whole row copies every cell, empty ones too; part of one, the cells it touched.
+            let whole = from <= line.at && at <= to;
+            let touched = cells.iter().position(|c| !c.is_empty()).zip(cells.iter().rposition(|c| !c.is_empty()));
+            match (whole, touched) {
+                (true, _) => out.push_str(&cells.join("\t")),
+                (false, Some((a, b))) => out.push_str(&cells[a..=b].join("\t")),
+                (false, None) => {}
             }
             let end = self.lines[last].end;
             if end.units() > 0 && from <= at && at < to {
@@ -760,7 +780,7 @@ fn table(cells: &[Block], left: i32, right: i32, mut y: i32, fonts: &mut Fonts, 
             }
             line.y = y;
             line.quote = quote;
-            line.mark = Mark::Table { left, right: table_right, wash: r == 0, above: r == 0 && k == 0, below: k == last };
+            line.mark = Mark::Table { left, right: table_right, wash: r == 0, above: r == 0 && k == 0, below: k == last, cols: count as u16 };
             // A row copies as one line, its cells apart by tabs, and the table as a paragraph.
             line.end = match (k == last, r + 1 == rows.len()) {
                 (false, _) => End::Wrap,
@@ -839,7 +859,7 @@ pub fn paint(c: &mut Canvas, area: Rect, scroll: i32, layout: &Layout, fonts: &m
         match line.mark {
             Mark::Rule => c.fill(Rect::new(area.x + pad, y + line.h / 2, area.w - pad * 2, fonts.px(1.0).max(1)), ink.rule),
             Mark::Code(l, r) => c.fill(Rect::new(area.x + l, y, r - l, line.h), ink.code),
-            Mark::Table { left, right, wash, above, below } => {
+            Mark::Table { left, right, wash, above, below, .. } => {
                 let (x, w, thin) = (area.x + left, right - left, fonts.px(1.0).max(1));
                 if wash {
                     c.fill(Rect::new(x, y, w, line.h), ink.code);
@@ -1091,6 +1111,52 @@ mod tests {
         let (a, b) = layout.word_at(second.at);
         let first_word = second.pieces[0].text.split(' ').next().unwrap();
         assert_eq!(layout.text(a, b), first_word);
+    }
+
+    #[test]
+    fn part_of_a_table_row_copies_only_the_cells_it_touches() {
+        let Some(mut fonts) = fonts() else { return };
+        let layout = lay_out(&doc::markdown("| Name | Note | Last |\n|---|---|---|\n| a | b | |\n", false), 1200, &mut fonts);
+        let all = layout.text(0, layout.total);
+        assert_eq!(all, "Name\tNote\tLast\na\tb\t\n", "a whole row keeps its empty last cell");
+        let word = |needle: &str| {
+            let at = layout.lines.iter().flat_map(|l| {
+                let mut at = l.at;
+                l.pieces.iter().map(move |p| {
+                    let start = at;
+                    at += p.text.len();
+                    (start, p.text.clone())
+                })
+            }).find(|(_, t)| t.starts_with(needle)).unwrap().0;
+            let (a, b) = layout.word_at(at + 1);
+            layout.text(a, b)
+        };
+        assert_eq!(word("Note"), "Note", "no tabs for the cells beside it");
+        assert_eq!(word("Last"), "Last");
+    }
+
+    #[test]
+    fn a_double_click_on_the_right_half_of_a_words_last_letter_takes_the_word() {
+        let Some(mut fonts) = fonts() else { return };
+        let layout = lay_out(&doc::plain("DB_PASS=hunter2\n".into(), false), 800, &mut fonts);
+        let line = &layout.lines[0];
+        let advance = fonts.get(Face::Mono).measure("0");
+        let x = line.pieces[0].x + advance * 6.8;
+        assert_eq!(layout.offset_at(x, line.y + 2, &mut fonts), 7, "nearest, the place after the S");
+        let (a, b) = layout.word_at(layout.char_at(x, line.y + 2, &mut fonts));
+        assert_eq!(layout.text(a, b), "DB_PASS", "under the pointer, the S");
+    }
+
+    #[test]
+    fn a_rule_is_a_line_of_its_own_to_a_triple_click() {
+        let Some(mut fonts) = fonts() else { return };
+        let layout = lay_out(&doc::markdown("Above.\n\n---\n\nBelow.\n", false), 800, &mut fonts);
+        let rule = layout.lines.iter().position(|l| l.mark == Mark::Rule).unwrap();
+        let below = &layout.lines[rule + 1];
+        let (a, b) = layout.line_range(below.at + 1);
+        assert_eq!(layout.text(a, b), "Below.");
+        let (a, b) = layout.line_range(layout.lines[rule].at);
+        assert_eq!(layout.text(a, b), "", "the rule has no text");
     }
 
     #[test]

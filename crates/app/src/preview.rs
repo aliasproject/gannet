@@ -1699,13 +1699,15 @@ impl App {
         }
     }
 
-    /// The offset in the document under a point in the window, if a document is showing.
-    fn doc_offset(&mut self, x: i32, y: i32) -> Option<usize> {
+    /// The offset in the document under a point in the window, if a document is showing: the
+    /// nearest place between characters, or for a word or line, the character under it.
+    fn doc_offset(&mut self, x: i32, y: i32, unit: Unit) -> Option<usize> {
         let area = self.preview_geometry().area;
         let p = self.preview.as_ref()?;
         let layout = p.doc_layout.as_ref()?;
         let fonts = self.doc_fonts.as_mut()?;
-        Some(layout.offset_at((x - area.x) as f32, y - area.y + p.scroll as i32, fonts))
+        let (x, y) = ((x - area.x) as f32, y - area.y + p.scroll as i32);
+        Some(if unit == Unit::Char { layout.offset_at(x, y, fonts) } else { layout.char_at(x, y, fonts) })
     }
 
     /// What a unit around an offset covers.
@@ -1725,7 +1727,9 @@ impl App {
         if !self.preview_geometry().area.contains(x, y) {
             return false;
         }
-        let Some(at) = self.doc_offset(x, y) else { return false };
+        if self.doc_offset(x, y, Unit::Char).is_none() {
+            return false;
+        }
         let shift = self.mods_now.shift;
         let now = Instant::now();
         let Some(p) = self.preview.as_mut() else { return false };
@@ -1740,6 +1744,7 @@ impl App {
         };
         p.text_clicks = Some((now, (x, y), count));
         let unit = [Unit::Char, Unit::Word, Unit::Line][count as usize - 1];
+        let Some(at) = self.doc_offset(x, y, unit) else { return false };
         let anchor = self.doc_unit(unit, at);
         if let Some(p) = self.preview.as_mut() {
             p.text_sel = Some(TextSel { anchor, unit, range: anchor, held: true });
@@ -1757,14 +1762,17 @@ impl App {
         } else if y >= area.bottom() {
             self.doc_scroll_by((y - area.bottom() + 1) as f64);
         }
-        let Some(at) = self.doc_offset(x, y) else { return };
         let Some(sel) = self.preview.as_ref().and_then(|p| p.text_sel) else { return };
+        let Some(at) = self.doc_offset(x, y, sel.unit) else { return };
         let (from, to) = self.doc_unit(sel.unit, at);
         let range = if from < sel.anchor.0 { (from, sel.anchor.1) } else { (sel.anchor.0, to.max(sel.anchor.1)) };
-        if let Some(s) = self.preview.as_mut().and_then(|p| p.text_sel.as_mut()) {
+        // The pointer moves far more often than the selection changes.
+        if let Some(s) = self.preview.as_mut().and_then(|p| p.text_sel.as_mut())
+            && s.range != range
+        {
             s.range = range;
+            self.invalidate(self.preview_rect());
         }
-        self.invalidate(self.preview_rect());
     }
 
     /// Ctrl+A selects all of a document's text, and Ctrl+C copies what's selected. Returns
