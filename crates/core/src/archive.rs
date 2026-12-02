@@ -63,7 +63,8 @@ pub struct Limits {
     pub keep_free: u64,
     pub keep_free_percent: u64,
     /// Once it has written more than `ask_after`, and that's more than `ask_ratio` times as much
-    /// as it has read, it asks whether to keep going. It asks once for each archive.
+    /// as it has read, it asks whether to keep going. A job asks once: its caller answers for the
+    /// archives after.
     pub ask_after: u64,
     pub ask_ratio: u64,
     /// The address space bsdtar may have, in the jail. bsdtar streams, and decompresses on one
@@ -184,10 +185,10 @@ impl Failed {
     /// Sorts out what `bsdtar` said on a failure, in the C.UTF-8 locale. `memory` is what it
     /// was allowed.
     fn from_messages(lines: &[String], memory: u64) -> Failed {
-        let said = |s: &str| lines.iter().any(|l| l.contains(s));
         // An entry that failed is listed as "x name: why", and only the why is bsdtar's: a file
-        // called "Out of memory.txt" that failed for another reason isn't short of memory.
-        let why = |s: &str| lines.iter().any(|l| match l.strip_prefix("x ") {
+        // called "Out of memory.txt" or "Encrypted notes" that failed for another reason isn't
+        // short of memory or locked.
+        let said = |s: &str| lines.iter().any(|l| match l.strip_prefix("x ") {
             Some(entry) => entry.split_once(": ").is_some_and(|(_, why)| why.contains(s)),
             None => l.contains(s),
         });
@@ -200,7 +201,7 @@ impl Failed {
             Failed::Unsafe
         } else if said("No space left") || said("Disk quota") {
             Failed::NoSpace
-        } else if OUT_OF_MEMORY.iter().any(|m| why(m)) {
+        } else if OUT_OF_MEMORY.iter().any(|m| said(m)) {
             Failed::Memory(memory)
         } else {
             Failed::Unreadable
@@ -1021,6 +1022,8 @@ mod tests {
         assert!(matches!(one("x r.bin: Lzma library error: Cannot allocate memory: Cannot allocate memory"), Failed::Memory(_)));
         assert!(matches!(one("bsdtar: Can't allocate data for gzip decompression"), Failed::Memory(_)));
         assert!(matches!(one("x Out of memory.txt: Damaged tar archive"), Failed::Unreadable), "an entry's name isn't why it failed");
+        assert!(matches!(one("x Encrypted notes.txt: Damaged tar archive"), Failed::Unreadable));
+        assert!(matches!(one("x No space left.txt: Damaged tar archive"), Failed::Unreadable));
         assert!(matches!(one("bsdtar: error while loading shared libraries: libicudata.so.78: failed to map segment from shared object"), Failed::Memory(_)));
         assert_eq!(Failed::Memory(2 << 30).message(), "Unpacking it needs more than 2.1 GB of memory, so nothing was extracted");
         assert_eq!(Failed::Full { keep: 1 << 30, started: true }.message(), "Stopped: unpacking would leave less than 1.1 GB free on this disk, so nothing was extracted");
