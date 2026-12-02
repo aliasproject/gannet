@@ -593,9 +593,9 @@ The chevrons, drive, server and lock icons are [Lucide](https://lucide.dev)'s (I
 
 ## Larger targets
 
-Back, Forward and Up, and the eject, stop and close buttons, take clicks over at least 44 px,
-however small their icons. For everything else at least 44 px each way, for a pointer that's
-hard to aim or a touch screen, put this in `$XDG_CONFIG_HOME/gannet/config.toml` (usually
+Back, Forward and Up take clicks over 44 × 44 px, and the eject, stop and close buttons over
+44 px across their row, however small their icons. For everything else at least 44 px each
+way, for a pointer that's hard to aim or a touch screen, put this in `$XDG_CONFIG_HOME/gannet/config.toml` (usually
 `~/.config/gannet/config.toml`):
 
 ```toml

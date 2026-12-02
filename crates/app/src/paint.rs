@@ -641,7 +641,7 @@ impl App {
             let (items, done_items) = (p.total_items.load(Ordering::Relaxed), p.done_items.load(Ordering::Relaxed));
             let scanning = p.scanning.load(Ordering::Relaxed);
             let fraction = if total > 0 { done as f32 / total as f32 } else if items > 0 { done_items as f32 / items as f32 } else { 0.0 };
-            let bar = Rect::new(r.right() - self.px(240.0), y + (row - self.px(6.0)) / 2, self.px(200.0), self.px(6.0));
+            let bar = self.job_bar_rect(i);
             let text_max = (bar.x - self.px(12.0) - r.x - self.px(14.0)) as f32;
             let detail = if stopping {
                 format!("{label}: stopping…")

@@ -249,8 +249,9 @@ fn main() {
     let mut theme_watch = ThemeWatch::new(theme_paths.clone()).ok();
     // Gannet's own settings, in every window, read again whenever the file changes.
     let settings_file = d.config.join(gannet_core::settings::FILE);
-    app.set_large_targets(gannet_core::settings::read(&settings_file).large_targets);
+    // Watched before it's read, so a change in between isn't missed.
     let mut settings_watch = gannet_core::watch::ConfigWatch::new(d.config.clone(), gannet_core::settings::FOLDER).ok();
+    app.set_large_targets(gannet_core::settings::read(&settings_file).large_targets);
     // Pins, shared with GTK through its bookmarks file. The preview window has no sidebar.
     let mut bookmarks_watch = None;
     if viewing.is_none() {

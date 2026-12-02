@@ -1005,6 +1005,14 @@ impl App {
         Rect::new(n.right() - w, n.y + k as i32 * row, w, row)
     }
 
+    /// A copy's progress bar, in row `k` of the panel: it ends short of the Stop button, so no
+    /// click on the bar stops the copy.
+    pub fn job_bar_rect(&self, k: usize) -> Rect {
+        let (stop, h) = (self.panel_close_rect(k), self.px(6.0));
+        let w = self.px(200.0);
+        Rect::new(stop.x - self.px(4.0) - w, stop.y + (stop.h - h) / 2, w, h)
+    }
+
     // ---- Loading ----
 
     fn row_capacity(&self) -> usize {
@@ -3123,9 +3131,16 @@ impl App {
         self.invalidate_all();
     }
 
+    /// A dialog with a line above its buttons: a conflict's "Do the same for the rest", or the
+    /// passphrase field.
     pub fn dialog_rect(&self) -> Rect {
-        // Taller by what larger targets add to the buttons and the line above them.
-        let grow = self.dialog_button_h() - self.px(30.0) + self.target(24.0) - self.px(24.0);
+        self.dialog_rect_sized(true)
+    }
+
+    /// The same size at the default density. Larger targets make it taller by what they add to
+    /// the buttons, and to the line above them when it has one.
+    fn dialog_rect_sized(&self, line: bool) -> Rect {
+        let grow = self.dialog_button_h() - self.px(30.0) + if line { self.target(24.0) - self.px(24.0) } else { 0 };
         let (w, h) = (self.px(520.0).min(self.w), (self.px(170.0) + grow).min(self.h));
         Rect::new((self.w - w) / 2, (self.h - h) / 2, w, h)
     }
@@ -3134,7 +3149,8 @@ impl App {
     pub fn dialog_rect_for(&self, d: &Dialog) -> Rect {
         match d {
             Dialog::RenameMany(rm) => self.rename_rect(rm.names.len()),
-            _ => self.dialog_rect(),
+            Dialog::Conflict { .. } | Dialog::Unlock { .. } => self.dialog_rect(),
+            _ => self.dialog_rect_sized(false),
         }
     }
 
@@ -12245,6 +12261,17 @@ mod tests {
     }
 
     #[test]
+    fn a_copys_progress_bar_ends_short_of_its_stop_button() {
+        for large in [false, true] {
+            let r = target_rig(if large { "targets-bar-large" } else { "targets-bar" }, 3, large);
+            for k in 0..2 {
+                let (bar, stop) = (r.app.job_bar_rect(k), r.app.panel_close_rect(k));
+                assert!(bar.right() <= stop.x && bar.y >= stop.y && bar.bottom() <= stop.bottom(), "large: {large}: {bar:?} {stop:?}");
+            }
+        }
+    }
+
+    #[test]
     fn each_kind_of_target_keeps_its_size_or_takes_44() {
         for (large, row, header, place, menu, panel, button, check) in [(false, 26, 28, 30, 28, 30, 30, 24), (true, 44, 44, 44, 44, 44, 44, 44)] {
             let mut r = target_rig(if large { "targets-kinds-large" } else { "targets-kinds" }, 3, large);
@@ -12254,12 +12281,16 @@ mod tests {
             // A dialog's buttons and the line above them, and it's tall enough for both.
             r.app.dialog = Some(Dialog::ConfirmQuit { at: 1 });
             let d = r.app.dialog.take().unwrap();
-            let (rects, check_r, dialog) = (r.app.dialog_button_rects(&d), r.app.dialog_check_rect(), r.app.dialog_rect());
-            assert!(rects.iter().all(|b| b.h == button && b.w >= r.app.target(0.0) && dialog.contains(b.x, b.y) && b.bottom() < dialog.bottom()), "large: {large}: {rects:?}");
+            let (rects, plain) = (r.app.dialog_button_rects(&d), r.app.dialog_rect_for(&d));
+            assert!(rects.iter().all(|b| b.h == button && b.w >= r.app.target(0.0) && plain.contains(b.x, b.y) && b.bottom() < plain.bottom()), "large: {large}: {rects:?}");
+            // One with a line above its buttons, a conflict's or the passphrase's.
+            let (check_r, dialog) = (r.app.dialog_check_rect(), r.app.dialog_rect());
+            let buttons_y = dialog.bottom() - r.app.px(12.0) - button;
             assert_eq!(check_r.h, check);
-            assert!(check_r.y >= dialog.y + r.app.px(12.0 + 26.0 * 2.0) && check_r.bottom() < rects[0].y, "the line is between the text and the buttons: {check_r:?} {rects:?}");
+            assert!(check_r.y >= dialog.y + r.app.px(12.0 + 26.0 * 2.0) && check_r.bottom() < buttons_y, "the line is between the text and the buttons: {check_r:?} {buttons_y}");
             let base_h = r.app.px(170.0);
             assert_eq!(dialog.h, base_h + (button - 30) + (check - 24), "only as much taller as its targets grew");
+            assert_eq!(plain.h, base_h + (button - 30), "and one with no line above its buttons doesn't grow for one");
             // The rename dialog's fields and buttons.
             let rl = r.app.rename_layout(5);
             assert_eq!((rl.find.h, rl.replace.h), (button, button));
