@@ -934,6 +934,30 @@ enum Scrub {
     Volume,
 }
 
+/// What a press in a document selects by, from how many clicks it took.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Unit {
+    Char,
+    Word,
+    Line,
+}
+
+/// Text selected in a document, as offsets into its layout (see `docview::Layout::text`).
+#[derive(Clone, Copy, Debug)]
+pub struct TextSel {
+    /// What the press first selected: a point, a word or a line. Dragging keeps it and grows from
+    /// it by the same unit.
+    anchor: (usize, usize),
+    unit: Unit,
+    pub range: (usize, usize),
+    /// The button is still down.
+    held: bool,
+}
+
+/// Clicks this close together, in time and place, count as one double or triple click.
+const CLICK_TIME: Duration = Duration::from_millis(400);
+const CLICK_NEAR: i32 = 4;
+
 /// Where the video controls go, in the footer.
 struct Controls {
     play: Rect,
@@ -987,6 +1011,9 @@ pub struct Preview {
     loading_at: Option<Instant>,
     drag: Option<(i32, i32, f64, f64)>,
     scrub: Option<Scrub>,
+    /// Text selected in a document, and the last press there: when, where and how many.
+    pub text_sel: Option<TextSel>,
+    text_clicks: Option<(Instant, (i32, i32), u8)>,
 }
 
 impl Drop for Preview {
@@ -1132,6 +1159,8 @@ impl App {
             loading_at: Some(now + LOADING_AFTER),
             drag: None,
             scrub: None,
+            text_sel: None,
+            text_clicks: None,
         });
         if !settle {
             self.preview_start_job();
@@ -1301,6 +1330,8 @@ impl App {
             }
             Found::Doc { doc, info } => {
                 p.content = Content::Doc { doc, info };
+                // The file was read again: what was selected may not be there now.
+                p.text_sel = None;
                 p.loading_at = None;
                 p.job = None;
                 if self.doc_fonts.is_none() {
@@ -1481,6 +1512,9 @@ impl App {
         if m.alt {
             return;
         }
+        if m.ctrl && !m.shift && self.preview_text_key(sym) {
+            return;
+        }
         if self.preview_video_key(sym, m) || self.preview_doc_key(sym, m) {
             return;
         }
@@ -1643,6 +1677,9 @@ impl App {
         if self.info_open_rect().is_some_and(|r| r.contains(x, y)) {
             return self.preview_open_file();
         }
+        if self.doc_press(x, y) {
+            return;
+        }
         let Some(view) = self.preview_view() else { return };
         if view.dest.w > view.area.w || view.dest.h > view.area.h {
             let at = view.pan;
@@ -1656,7 +1693,117 @@ impl App {
         if let Some(p) = self.preview.as_mut() {
             p.drag = None;
             p.scrub = None;
+            if let Some(sel) = p.text_sel.as_mut() {
+                sel.held = false;
+            }
         }
+    }
+
+    /// The offset in the document under a point in the window, if a document is showing.
+    fn doc_offset(&mut self, x: i32, y: i32) -> Option<usize> {
+        let area = self.preview_geometry().area;
+        let p = self.preview.as_ref()?;
+        let layout = p.doc_layout.as_ref()?;
+        let fonts = self.doc_fonts.as_mut()?;
+        Some(layout.offset_at((x - area.x) as f32, y - area.y + p.scroll as i32, fonts))
+    }
+
+    /// What a unit around an offset covers.
+    fn doc_unit(&self, unit: Unit, at: usize) -> (usize, usize) {
+        let Some(layout) = self.preview.as_ref().and_then(|p| p.doc_layout.as_ref()) else { return (at, at) };
+        match unit {
+            Unit::Char => (at, at),
+            Unit::Word => layout.word_at(at),
+            Unit::Line => layout.line_range(at),
+        }
+    }
+
+    /// A press on a document's text starts selecting: by character, by word on a double click,
+    /// by line on a triple. Shift+click grows what's selected to the press. Returns whether the
+    /// press was on a document.
+    fn doc_press(&mut self, x: i32, y: i32) -> bool {
+        if !self.preview_geometry().area.contains(x, y) {
+            return false;
+        }
+        let Some(at) = self.doc_offset(x, y) else { return false };
+        let shift = self.mods_now.shift;
+        let now = Instant::now();
+        let Some(p) = self.preview.as_mut() else { return false };
+        if shift && let Some(sel) = p.text_sel {
+            p.text_sel = Some(TextSel { held: true, ..sel });
+            self.doc_select_to(x, y);
+            return true;
+        }
+        let count = match p.text_clicks {
+            Some((t, (px, py), n)) if now.duration_since(t) < CLICK_TIME && (px - x).abs() <= CLICK_NEAR && (py - y).abs() <= CLICK_NEAR => n % 3 + 1,
+            _ => 1,
+        };
+        p.text_clicks = Some((now, (x, y), count));
+        let unit = [Unit::Char, Unit::Word, Unit::Line][count as usize - 1];
+        let anchor = self.doc_unit(unit, at);
+        if let Some(p) = self.preview.as_mut() {
+            p.text_sel = Some(TextSel { anchor, unit, range: anchor, held: true });
+        }
+        self.invalidate(self.preview_rect());
+        true
+    }
+
+    /// Dragging grows the selection from where the press was to the pointer, a word or line at a
+    /// time if that's how it started. Past the top or bottom, the document scrolls along.
+    fn doc_select_to(&mut self, x: i32, y: i32) {
+        let area = self.preview_geometry().area;
+        if y < area.y {
+            self.doc_scroll_by((y - area.y) as f64);
+        } else if y >= area.bottom() {
+            self.doc_scroll_by((y - area.bottom() + 1) as f64);
+        }
+        let Some(at) = self.doc_offset(x, y) else { return };
+        let Some(sel) = self.preview.as_ref().and_then(|p| p.text_sel) else { return };
+        let (from, to) = self.doc_unit(sel.unit, at);
+        let range = if from < sel.anchor.0 { (from, sel.anchor.1) } else { (sel.anchor.0, to.max(sel.anchor.1)) };
+        if let Some(s) = self.preview.as_mut().and_then(|p| p.text_sel.as_mut()) {
+            s.range = range;
+        }
+        self.invalidate(self.preview_rect());
+    }
+
+    /// Ctrl+A selects all of a document's text, and Ctrl+C copies what's selected. Returns
+    /// whether the key was one of those, with a document showing.
+    fn preview_text_key(&mut self, sym: u32) -> bool {
+        let Some(p) = self.preview.as_mut() else { return false };
+        let Some(layout) = p.doc_layout.as_ref().filter(|_| matches!(p.content, Content::Doc { .. })) else { return false };
+        match sym {
+            k::KEY_a | k::KEY_A => {
+                let all = (0, layout.total);
+                p.text_sel = Some(TextSel { anchor: all, unit: Unit::Char, range: all, held: false });
+                self.invalidate(self.preview_rect());
+            }
+            k::KEY_c | k::KEY_C | k::KEY_Insert => {
+                let text = p.text_sel.map(|s| layout.text(s.range.0, s.range.1)).unwrap_or_default();
+                if !text.is_empty() {
+                    self.copy_text(text);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Where a document is drawn, for tests to aim at.
+    #[cfg(test)]
+    pub fn doc_area(&self) -> Rect {
+        self.preview_geometry().area
+    }
+
+    /// The same, for the bench build's state.
+    #[cfg(feature = "bench")]
+    pub fn doc_text_area(&self) -> Rect {
+        self.preview_geometry().area
+    }
+
+    /// Whether a point is over a document's text, where the pointer shows it can be selected.
+    pub fn over_doc_text(&self, x: i32, y: i32) -> bool {
+        self.preview.as_ref().is_some_and(|p| matches!(p.content, Content::Doc { .. }) && p.doc_layout.is_some()) && self.preview_geometry().area.contains(x, y)
     }
 
     fn video_click(&mut self, x: i32, y: i32) {
@@ -1690,6 +1837,10 @@ impl App {
         let Some(p) = self.preview.as_mut() else { return false };
         if let Some(what) = p.scrub {
             self.video_scrub(what, x);
+            return true;
+        }
+        if p.text_sel.is_some_and(|s| s.held) {
+            self.doc_select_to(x, y);
             return true;
         }
         let Some((sx, sy, px, py)) = p.drag else { return false };
@@ -1781,8 +1932,9 @@ impl App {
         let Some(layout) = &p.doc_layout else { return };
         p.scroll = p.scroll.clamp(0.0, (layout.height - area.h).max(0) as f64);
         let co = self.colors;
-        let ink = docview::Ink { text: co.foreground, muted: co.muted, link: co.link, code: co.surface, rule: co.border };
-        App::with_clip(c, area, |c| docview::paint(c, area, p.scroll as i32, layout, fonts, ink));
+        let ink = docview::Ink { text: co.foreground, muted: co.muted, link: co.link, code: co.surface, rule: co.border, selection: co.selection, on_selection: co.on_selection };
+        let selected = p.text_sel.map(|s| s.range);
+        App::with_clip(c, area, |c| docview::paint(c, area, p.scroll as i32, layout, fonts, ink, selected));
     }
 
     /// Scrolls a document by this much, if one's showing.
