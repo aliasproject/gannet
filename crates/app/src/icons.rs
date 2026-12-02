@@ -61,11 +61,12 @@ fn path_of(i: Icon) -> &'static str {
         // Each head's right edge is its stem's right side, so no corner of the stem shows past the
         // head, and the stems stay on whole pixels.
         Icon::Audio => "M6 4.25 14 1.75v1.75L7 5.7V12.5H6V4.25ZM13 3h1v8.5h-1ZM2.5 12.5a2.25 2.25 0 0 1 4.5 0a2.25 2.25 0 0 1-4.5 0ZM9.5 11.5a2.25 2.25 0 0 1 4.5 0a2.25 2.25 0 0 1-4.5 0Z",
-        // Straight edges on whole pixels, so they're crisp; only the slants are smoothed.
+        // Straight edges on whole pixels, so they're crisp at 1x and 2x; only the slants are smoothed.
         Icon::Play => "M4 2v12l10-6Z",
         Icon::Pause => "M4 2h3v12H4ZM9 2h3v12H9Z",
+        // Lucide's volume-2.
         Icon::Speaker => "M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298ZM16 9a5 5 0 0 1 0 6M19.364 18.364a9 9 0 0 0 0-12.728",
-        // Muted crosses the waves out, so it isn't told by its colour alone.
+        // Lucide's volume-x: muted crosses the waves out, so it isn't told by its colour alone.
         Icon::Muted => "M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298ZM22 9 16 15M16 9 22 15",
         Icon::Archive => "M1 2h14v1h-14ZM1 3h14v1h-14ZM1 4h14v1h-14ZM2 6h12v1h-12ZM2 7h12v1h-12ZM2 8h4v1h-4ZM10 8h4v1h-4ZM2 9h12v1h-12ZM2 10h12v1h-12ZM2 11h12v1h-12ZM2 12h12v1h-12ZM2 13h12v1h-12Z",
         Icon::Code => "M3 1h6v1h-6ZM10 1h1v1h-1ZM3 2h6v1h-6ZM10 2h2v1h-2ZM3 3h6v1h-6ZM10 3h3v1h-3ZM3 4h6v1h-6ZM3 5h10v1h-10ZM3 6h10v1h-10ZM3 7h10v1h-10ZM3 8h3v1h-3ZM7 8h2v1h-2ZM10 8h3v1h-3ZM3 9h2v1h-2ZM6 9h4v1h-4ZM11 9h2v1h-2ZM3 10h1v1h-1ZM5 10h6v1h-6ZM12 10h1v1h-1ZM3 11h2v1h-2ZM6 11h4v1h-4ZM11 11h2v1h-2ZM3 12h3v1h-3ZM7 12h2v1h-2ZM10 12h3v1h-3ZM3 13h10v1h-10ZM3 14h10v1h-10Z",
@@ -102,7 +103,7 @@ fn path_of(i: Icon) -> &'static str {
     }
 }
 
-/// The chevrons, the drive, the server, the lock and the alert are Lucide's (https://lucide.dev, ISC; see LICENSES/lucide.txt): outlines on a
+/// The chevrons, the drive, the server, the lock, the alert and the speakers are Lucide's (https://lucide.dev, ISC; see LICENSES/lucide.txt): outlines on a
 /// 24-unit grid, stroked 2 units wide with round ends, as Lucide draws them. The rest are solid.
 fn stroked(i: Icon) -> bool {
     matches!(i, Icon::Back | Icon::Forward | Icon::Up | Icon::Crumb | Icon::ArrowUp | Icon::ArrowDown | Icon::Disk | Icon::Server | Icon::Lock | Icon::Alert | Icon::Speaker | Icon::Muted)
@@ -192,7 +193,7 @@ mod tests {
     #[test]
     fn every_icon_draws_something() {
         use Icon::*;
-        for i in [Folder, FolderLink, File, FileLink, Image, Video, Archive, Code, Document, Back, Forward, Up, Home, Trash, Disk, ArrowUp, ArrowDown, Close, Download, Recent, Crumb, Alert] {
+        for i in [Folder, FolderLink, File, FileLink, Image, Video, Archive, Code, Document, Back, Forward, Up, Home, Trash, Disk, ArrowUp, ArrowDown, Close, Download, Recent, Crumb, Alert, Audio, Play, Pause, Speaker, Muted] {
             let mut px = vec![0u32; 32 * 32];
             let mut c = Canvas::new(&mut px, 32, 32);
             Icons::default().draw(&mut c, i, 0, 0, 32, 0xffffff);
@@ -205,7 +206,7 @@ mod tests {
     #[test]
     fn icons_are_whole_pixels() {
         use Icon::*;
-        for i in [Folder, FolderLink, File, FileLink, Image, Archive, Code, Document, Home, Eject, Download, Close] {
+        for i in [Folder, FolderLink, File, FileLink, Image, Archive, Code, Document, Home, Eject, Download, Close, Pause] {
             for times in [1, 2] {
                 let size = grid_of(i) as i32 * times;
                 let mut px = vec![0u32; (size * size) as usize];
