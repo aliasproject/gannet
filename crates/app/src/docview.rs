@@ -405,7 +405,8 @@ impl Layout {
                 }
             }
             // A whole row copies every cell, empty ones too; part of one, the cells it touched.
-            let whole = from <= line.at && at <= to;
+            // A row of empty cells right where the selection ends wasn't reached by it.
+            let whole = from <= line.at && at <= to && line.at < to;
             let touched = cells.iter().position(|c| !c.is_empty()).zip(cells.iter().rposition(|c| !c.is_empty()));
             match (whole, touched) {
                 (true, _) => out.push_str(&cells.join("\t")),
@@ -1132,6 +1133,12 @@ mod tests {
             layout.text(a, b)
         };
         assert_eq!(word("Note"), "Note", "no tabs for the cells beside it");
+        // Up to the start of a row of empty cells: that row isn't in it.
+        let empty = lay_out(&doc::markdown("| A | B |\n|---|---|\n| a | b |\n| | |\n", false), 1200, &mut fonts);
+        let last = empty.lines.last().unwrap();
+        assert!(last.pieces.is_empty(), "the empty row");
+        assert_eq!(empty.text(0, last.at), "A\tB\na\tb\n");
+        assert_eq!(empty.text(0, empty.total), "A\tB\na\tb\n\t\n", "and all of it does have it");
         assert_eq!(word("Last"), "Last");
     }
 
