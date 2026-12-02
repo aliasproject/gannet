@@ -2,20 +2,8 @@
 
 use gannet_core::time::{Local, local};
 
-/// Decimal units, as GNOME and most of the desktop show them.
-pub fn size(bytes: u64) -> String {
-    const UNITS: [&str; 6] = ["kB", "MB", "GB", "TB", "PB", "EB"];
-    if bytes < 1000 {
-        return format!("{bytes} B");
-    }
-    let mut v = bytes as f64 / 1000.0;
-    let mut u = 0;
-    while v >= 999.95 && u + 1 < UNITS.len() {
-        v /= 1000.0;
-        u += 1;
-    }
-    if v < 100.0 { format!("{v:.1} {}", UNITS[u]) } else { format!("{v:.0} {}", UNITS[u]) }
-}
+/// Sizes in decimal units. Core has it, as its messages say sizes too.
+pub use gannet_core::listing::size;
 
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
@@ -48,17 +36,6 @@ pub fn count(n: usize, one: &str, many: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn sizes_read_well() {
-        assert_eq!(size(0), "0 B");
-        assert_eq!(size(999), "999 B");
-        assert_eq!(size(1000), "1.0 kB");
-        assert_eq!(size(1_500_000), "1.5 MB");
-        assert_eq!(size(250_000_000), "250 MB");
-        assert_eq!(size(999_999), "1.0 MB");
-        assert_eq!(size(u64::MAX), "18.4 EB");
-    }
 
     fn t(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> Local {
         Local { year, month, day, hour, minute, second: 0 }

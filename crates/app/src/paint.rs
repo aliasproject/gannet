@@ -692,10 +692,11 @@ impl App {
         let max = (r.w - self.px(32.0)) as f32;
         let row = self.px(26.0);
         let top = r.y + self.px(12.0);
-        let (y1, y2) = (self.baseline(top, row), self.baseline(top + row, row));
-        self.text.draw_fitted(c, &title, x, y1, max, co.foreground);
+        self.text.draw_fitted(c, &title, x, self.baseline(top, row), max, co.foreground);
         let line2_color = if matches!(&d, Dialog::Unlock { error: Some(_), waiting: false, .. }) { co.danger } else { co.muted };
-        self.text.draw_fitted(c, &line2, x, y2, max, line2_color);
+        for (i, line) in line2.split('\n').enumerate() {
+            self.text.draw_fitted(c, line, x, self.baseline(top + row * (i as i32 + 1), row), max, line2_color);
+        }
         if let Dialog::Unlock { field, .. } = &d {
             // The passphrase shows as a dot for each character, never as itself.
             let fr = self.dialog_check_rect();

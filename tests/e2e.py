@@ -567,6 +567,57 @@ def opening_an_archive_extracts_it_in_gannet(h):
     a.close()
 
 
+def zip_bomb(path, size):
+    """A tar.zst of one file of `size` zeros: a few kB that unpack to far more."""
+    import tarfile
+    info = tarfile.TarInfo("zeros")
+    info.size = size
+    with open(path, "wb") as out:
+        z = subprocess.Popen(["zstd", "-q", "-1", "-c"], stdin=subprocess.PIPE, stdout=out)
+        z.stdin.write(info.tobuf(tarfile.USTAR_FORMAT))
+        chunk = bytes(1 << 20)
+        left = -(-size // 512) * 512 + 1024
+        while left:
+            n = min(left, len(chunk))
+            z.stdin.write(chunk[:n])
+            left -= n
+        z.stdin.close()
+        assert z.wait() == 0
+
+
+@check
+def an_archive_unpacking_far_more_than_its_size_asks_first(h):
+    fs = fresh_fs()
+    zip_bomb(fs / "bomb.tar.zst", 2 << 30)
+    zip_bomb(fs / "smaller.tar.zst", 512 << 20)
+    # It asks after 1 MiB rather than 1 GiB, so the check doesn't fill the disk.
+    a = App(h, fs, extra_env={"GANNET_EXTRACT_ASK_AFTER": str(1 << 20)})
+    a.wait(lambda s: s["names"] == ["bomb.tar.zst", "smaller.tar.zst"], "listed")
+    a.type("bomb")
+    a.wait(lambda s: s["selected"] == ["bomb.tar.zst"])
+    a.key("Return")
+    a.wait(lambda s: s["dialog"] == "expands", "the question")
+    a.shot("extract-expands")
+    time.sleep(0.45)  # A new question ignores input for a moment.
+    # Enter means Stop, and Stop is Cancel: nothing is left, and it only says it stopped.
+    a.key("Return")
+    s = a.wait(lambda s: not s["dialog"] and not s["jobs"], "stopped")
+    assert s["notices"] == ["Stopped: Extracting “bomb.tar.zst”"], s["notices"]
+    assert sorted(os.listdir(fs)) == ["bomb.tar.zst", "smaller.tar.zst"], os.listdir(fs)
+    # Keep going unpacks it all.
+    a.key("Down")
+    a.wait(lambda s: s["selected"] == ["smaller.tar.zst"])
+    a.key("Return")
+    a.wait(lambda s: s["dialog"] == "expands", "asked again, for this one")
+    time.sleep(0.45)
+    a.type("k")
+    s = a.wait(lambda s: "smaller" in s["names"] and not s["jobs"], "kept going", timeout=30)
+    assert s["notices"] == ["Stopped: Extracting “bomb.tar.zst”"], s["notices"]
+    assert (fs / "smaller/zeros").stat().st_size == 512 << 20
+    a.close()
+    (fs / "smaller/zeros").unlink()
+
+
 @check
 def compress_to_zip_makes_a_zip_in_the_jail_and_selects_it(h):
     fs = fresh_fs()
