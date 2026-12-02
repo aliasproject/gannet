@@ -58,10 +58,12 @@ const FD_ZIP: libc::c_int = 4;
 /// What unpacking lets bsdtar do. Tests lower them, to make a bomb of a few MiB.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
-    /// The free space it keeps on the disk it unpacks to: this, or `keep_free_percent` of the
-    /// disk, whichever is more.
+    /// The free space it keeps on the disk it unpacks to: `keep_free_percent` of the disk, but no
+    /// more than `keep_free_most` and no less than `keep_free`. The cap is for big disks, where 5%
+    /// would turn every extract away with hundreds of GB still free.
     pub keep_free: u64,
     pub keep_free_percent: u64,
+    pub keep_free_most: u64,
     /// Once it has written more than `ask_after`, and that's more than `ask_ratio` times as much
     /// as it has read, it asks whether to keep going. A job asks once: its caller answers for the
     /// archives after.
@@ -72,9 +74,16 @@ pub struct Limits {
     pub memory: u64,
 }
 
+impl Limits {
+    /// The free space to keep on a disk of `size` bytes.
+    fn keep_for(&self, size: u64) -> u64 {
+        (size / 100).saturating_mul(self.keep_free_percent).min(self.keep_free_most).max(self.keep_free)
+    }
+}
+
 impl Default for Limits {
     fn default() -> Self {
-        Limits { keep_free: 1 << 30, keep_free_percent: 5, ask_after: 1 << 30, ask_ratio: 100, memory: 2 << 30 }
+        Limits { keep_free: 1 << 30, keep_free_percent: 5, keep_free_most: 10 << 30, ask_after: 1 << 30, ask_ratio: 100, memory: 2 << 30 }
     }
 }
 
@@ -259,7 +268,7 @@ pub fn unpack(
     // it is, as GVfs's folders for network shares say 0, isn't held to a reserve: nothing could
     // be extracted onto it otherwise.
     let disk = rustix::fs::fstatvfs(&out).ok().filter(|d| d.f_blocks > 0);
-    let keep = disk.as_ref().map_or(0, |d| limits.keep_free.max(d.f_blocks.saturating_mul(d.f_frsize) / 100 * limits.keep_free_percent));
+    let keep = disk.as_ref().map_or(0, |d| limits.keep_for(d.f_blocks.saturating_mul(d.f_frsize)));
     let free_at_start = disk.as_ref().map_or(u64::MAX, |d| d.f_bavail.saturating_mul(d.f_frsize));
     let sized = disk.is_some();
     if free_at_start < keep {
@@ -1006,6 +1015,16 @@ mod tests {
         let archive = File::open(s.file("a.zip", b"PK")).unwrap();
         let got = unpack(s.path().join("no-such-bsdtar").as_os_str(), &archive, &s.dir("out"), &Limits::default(), |_| {}, |_| true, |_| true);
         assert!(matches!(got, Err(Failed::NoTool)), "{got:?}");
+    }
+
+    #[test]
+    fn the_space_kept_free_is_5_percent_between_1_and_10_gib() {
+        let l = Limits::default();
+        let gib = 1u64 << 30;
+        assert_eq!(l.keep_for(8 * gib), gib, "a small disk keeps 1 GiB");
+        assert_eq!(l.keep_for(100 * gib), 5 * gib, "in between, 5%");
+        assert_eq!(l.keep_for(3_200_000_000_000), 10 * gib, "a 3.2 TB disk keeps 10 GiB, not 160 GB");
+        assert_eq!(l.keep_for(u64::MAX), 10 * gib);
     }
 
     #[test]
