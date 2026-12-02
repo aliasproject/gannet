@@ -1774,8 +1774,8 @@ impl App {
         let Some(layout) = p.doc_layout.as_ref().filter(|_| matches!(p.content, Content::Doc { .. })) else { return false };
         match sym {
             k::KEY_a | k::KEY_A => {
-                let all = (0, layout.total);
-                p.text_sel = Some(TextSel { anchor: all, unit: Unit::Char, range: all, held: false });
+                // Anchored at the start, so a Shift+click after it can take less.
+                p.text_sel = Some(TextSel { anchor: (0, 0), unit: Unit::Char, range: (0, layout.total), held: false });
                 self.invalidate(self.preview_rect());
             }
             k::KEY_c | k::KEY_C | k::KEY_Insert => {

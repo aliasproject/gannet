@@ -184,8 +184,11 @@ pub struct Piece {
     pub style: u8,
     /// Plain text keeps its tabs, drawn to the next stop.
     pub text: String,
-    /// It starts a table cell after the row's first, so copying puts a tab before it.
-    pub cell: bool,
+    /// Which column of a table it's in, so a row copies cell by cell, however its cells wrap.
+    pub col: u16,
+    /// A plain text file's or code block's own text, laid out by columns: its tabs reach to the
+    /// next stop. Elsewhere a tab is just a character.
+    pub tabbed: bool,
 }
 
 /// What copying puts after a line.
@@ -310,12 +313,18 @@ impl Layout {
 
     /// The word around an offset, or the one character there when it isn't in a word.
     pub fn word_at(&self, at: usize) -> (usize, usize) {
-        let Some(line) = self.lines.get(self.line_of(at)) else { return (at, at) };
+        // Where a line wraps, its end and the next line's start are the same offset, and a click
+        // there was on the next line's first character.
+        let mut i = self.line_of(at);
+        if self.lines.get(i).is_some_and(|l| l.end == End::Wrap) && self.lines.get(i + 1).is_some_and(|n| n.at == at) {
+            i += 1;
+        }
+        let Some(line) = self.lines.get(i) else { return (at, at) };
         let mut start = line.at;
         for p in &line.pieces {
             let end = start + p.text.len();
             if at < end || (at == end && std::ptr::eq(p, line.pieces.last().unwrap_or(p))) {
-                let i = (at - start).min(p.text.len());
+                let i = floor_char(&p.text, at - start);
                 let word = |c: char| c.is_alphanumeric() || c == '_';
                 let after = p.text[i..].chars().next();
                 if !after.is_some_and(word) {
@@ -355,42 +364,66 @@ impl Layout {
         if from == to {
             return out;
         }
-        for line in &self.lines[self.line_of(from)..] {
-            if line.at > to {
-                break;
-            }
+        // The part of a piece that's selected. A selection kept from another width can land
+        // inside a character in a table, whose cells wrap differently, so it's cut at whole ones.
+        fn part(p: &Piece, at: usize, from: usize, to: usize) -> &str {
+            let (a, b) = (from.max(at), to.min(at + p.text.len()));
+            if a < b { &p.text[floor_char(&p.text, a - at)..floor_char(&p.text, b - at)] } else { "" }
+        }
+        let mut i = self.line_of(from);
+        while let Some(line) = self.lines.get(i).filter(|l| l.at <= to) {
+            // A table row is all its lines up to its break, each cell's lines in turn, with tabs
+            // between the cells.
+            let last = if matches!(line.mark, Mark::Table { .. }) { (i..self.lines.len()).find(|&k| self.lines[k].end != End::Wrap).unwrap_or(self.lines.len() - 1) } else { i };
+            let mut cells: Vec<String> = Vec::new();
             let mut at = line.at;
-            for p in &line.pieces {
-                let end = at + p.text.len();
-                if p.cell && from < at && at < to {
-                    out.push('\t');
+            for l in &self.lines[i..=last] {
+                at = l.at;
+                for p in &l.pieces {
+                    let col = p.col as usize;
+                    if cells.len() <= col {
+                        cells.resize(col + 1, String::new());
+                    }
+                    cells[col].push_str(part(p, at, from, to));
+                    at += p.text.len();
                 }
-                let (a, b) = (from.max(at), to.min(end));
-                if a < b {
-                    out.push_str(&p.text[a - at..b - at]);
-                }
-                at = end;
             }
-            if line.end.units() > 0 && from <= at && at < to {
-                out.push_str(line.end.text());
+            let picked = cells.iter().any(|c| !c.is_empty());
+            if picked {
+                out.push_str(&cells.join("\t"));
             }
+            let end = self.lines[last].end;
+            if end.units() > 0 && from <= at && at < to {
+                out.push_str(end.text());
+            }
+            i = last + 1;
         }
         out
     }
 }
 
+/// The last character boundary at or before `i`.
+fn floor_char(s: &str, i: usize) -> usize {
+    let mut i = i.min(s.len());
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
 /// Where each character of a piece starts, from the piece's left, as (byte, x), ending with
-/// where it ends. A tab reaches to the next stop.
+/// where it ends. A file's own text goes by columns, as it's laid out, with a tab reaching to the
+/// next stop; everything else by each character's width.
 fn stops(p: &Piece, fonts: &mut Fonts) -> Vec<(usize, f32)> {
     let t = fonts.get(p.face);
-    let advance = if p.text.contains('\t') { t.measure("0").max(1.0) } else { 0.0 };
+    let advance = if p.tabbed { t.measure("0").max(1.0) } else { 0.0 };
     let (mut x, mut used) = (0.0, 0);
     let mut buf = [0u8; 4];
     let mut out = Vec::with_capacity(p.text.len() + 1);
     for (i, c) in p.text.char_indices() {
         out.push((i, x));
-        if c == '\t' {
-            let n = tab_columns(used);
+        if p.tabbed {
+            let n = if c == '\t' { tab_columns(used) } else { columns(c) };
             x += n as f32 * advance;
             used += n;
         } else {
@@ -482,7 +515,7 @@ pub fn lay_out(doc: &Doc, width: i32, fonts: &mut Fonts) -> Layout {
                     for (k, piece) in pieces.into_iter().enumerate() {
                         let mark = if code { Mark::Code(left, right) } else { Mark::None };
                         let end = if k + 1 < n { End::Wrap } else { End::Break };
-                        out.lines.push(Line { y, h, baseline: ascent, quote: block.quote, mark, marker: None, pieces: vec![Piece { x: (left + inset) as f32, face: Face::Mono, style: doc::CODE, text: piece, cell: false }], at: 0, end });
+                        out.lines.push(Line { y, h, baseline: ascent, quote: block.quote, mark, marker: None, pieces: vec![Piece { x: (left + inset) as f32, face: Face::Mono, style: doc::CODE, text: piece, col: 0, tabbed: true }], at: 0, end });
                         y += h;
                     }
                 }
@@ -610,7 +643,7 @@ fn flow(block: &Block, left: i32, right: i32, mut y: i32, fonts: &mut Fonts, lin
                 for c in word.chars() {
                     let cw = fonts.get(face).measure(c.encode_utf8(&mut buf));
                     if x + part_w + cw > right as f32 && !part.is_empty() {
-                        line.push(Piece { x, face, style: span.style, text: std::mem::take(&mut part), cell: false });
+                        line.push(Piece { x, face, style: span.style, text: std::mem::take(&mut part), col: 0, tabbed: false });
                         finish(&mut line, &mut y, fonts, &mut marker, lines, End::Wrap);
                         x = left as f32;
                         part_w = 0.0;
@@ -618,14 +651,14 @@ fn flow(block: &Block, left: i32, right: i32, mut y: i32, fonts: &mut Fonts, lin
                     part.push(c);
                     part_w += cw;
                 }
-                line.push(Piece { x, face, style: span.style, text: part, cell: false });
+                line.push(Piece { x, face, style: span.style, text: part, col: 0, tabbed: false });
                 x += part_w;
                 continue;
             }
             // Joined to the piece before when it looks the same, so a line is drawn in a few goes.
             match line.last_mut() {
                 Some(last) if last.face == face && last.style == span.style => last.text.push_str(word),
-                _ => line.push(Piece { x, face, style: span.style, text: word.to_string(), cell: false }),
+                _ => line.push(Piece { x, face, style: span.style, text: word.to_string(), col: 0, tabbed: false }),
             }
             x += w;
         }
@@ -688,11 +721,7 @@ fn table(cells: &[Block], left: i32, right: i32, mut y: i32, fonts: &mut Fonts, 
             x += w;
             let mut own = Vec::new();
             flow(cell, from, to, 0, fonts, &mut own);
-            if c > 0
-                && let Some(first) = own.first_mut().and_then(|l| l.pieces.first_mut())
-            {
-                first.cell = true;
-            }
+            own.iter_mut().flat_map(|l| l.pieces.iter_mut()).for_each(|p| p.col = c as u16);
             for (k, mut line) in own.into_iter().enumerate() {
                 let shift = match cell.kind {
                     Kind::Cell { align: Align::Left, .. } => 0.0,
@@ -794,8 +823,8 @@ pub struct Ink {
     pub on_selection: u32,
 }
 
-/// Draws the lines in view, `scroll` pixels down, inside `area`.
-/// Draws the lines in view. `selected` is a range of offsets, drawn in the selection's colours.
+/// Draws the lines in view, `scroll` pixels down, inside `area`. `selected` is a range of
+/// offsets, drawn in the selection's colours.
 pub fn paint(c: &mut Canvas, area: Rect, scroll: i32, layout: &Layout, fonts: &mut Fonts, ink: Ink, selected: Option<(usize, usize)>) {
     let selected = selected.filter(|(a, b)| a < b);
     let bar = fonts.px(3.0).max(1);
@@ -840,7 +869,7 @@ pub fn paint(c: &mut Canvas, area: Rect, scroll: i32, layout: &Layout, fonts: &m
             let start = at;
             at += piece.text.len();
             let picked = selected.map(|(a, b)| (a.max(start).min(at) - start, b.min(at).max(start) - start)).filter(|(a, b)| a < b);
-            if picked.is_some() || piece.text.contains('\t') {
+            if picked.is_some() || (piece.tabbed && piece.text.contains('\t')) {
                 // Before the code box below: the box goes under the selection.
                 let t = fonts.get(piece.face);
                 let among = !matches!(line.mark, Mark::Code(..)) && (matches!(line.mark, Mark::Table { .. }) || line.pieces.len() > 1);
@@ -861,7 +890,7 @@ pub fn paint(c: &mut Canvas, area: Rect, scroll: i32, layout: &Layout, fonts: &m
                 let t = fonts.get(piece.face);
                 let mut run = 0;
                 for (k, &(byte, _)) in stops.iter().enumerate().skip(1) {
-                    let tab = piece.text[stops[k - 1].0..byte] == *"\t";
+                    let tab = piece.tabbed && piece.text[stops[k - 1].0..byte] == *"\t";
                     let edge = picked.is_some_and(|(a, b)| byte == a || byte == b);
                     let last = k + 1 == stops.len();
                     if tab || edge || last {
@@ -1033,6 +1062,35 @@ mod tests {
         let tabbed = &layout.lines[1];
         let x_after_tab = tabbed.pieces[0].x + advance * 4.2;
         assert_eq!(layout.text(tabbed.at, layout.offset_at(x_after_tab, tabbed.y + 2, &mut fonts)), "\t", "the tab is one character four columns wide");
+    }
+
+    #[test]
+    fn a_table_row_copies_cell_by_cell_however_its_cells_wrap() {
+        let Some(mut fonts) = fonts() else { return };
+        let long = "word ".repeat(30);
+        let md = format!("| Name | Note | Last |\n|---|---|---|\n| é | {} | z |\n| a | | c |\n", long.trim_end());
+        let wide = lay_out(&doc::markdown(&md, false), 3000, &mut fonts);
+        let want = format!("Name\tNote\tLast\né\t{}\tz\na\t\tc\n", long.trim_end());
+        assert_eq!(wide.text(0, wide.total), want, "on one line each");
+        let narrow = lay_out(&doc::markdown(&md, false), 360, &mut fonts);
+        assert!(narrow.lines.len() > wide.lines.len(), "the long cell wraps");
+        assert_eq!(narrow.text(0, narrow.total), want, "wrapped, still cell by cell, with the empty cell kept");
+        // A selection made at one width and copied at another can't cut a character in two.
+        for a in 0..narrow.total {
+            let _ = narrow.text(a, narrow.total);
+            let _ = narrow.text(0, a);
+        }
+    }
+
+    #[test]
+    fn a_double_click_at_the_start_of_a_wrapped_line_takes_its_first_word() {
+        let Some(mut fonts) = fonts() else { return };
+        let layout = lay_out(&doc::markdown(&format!("{}\n", "alpha beta ".repeat(40)), false), 300, &mut fonts);
+        let second = &layout.lines[1];
+        assert_eq!(layout.lines[0].end, End::Wrap);
+        let (a, b) = layout.word_at(second.at);
+        let first_word = second.pieces[0].text.split(' ').next().unwrap();
+        assert_eq!(layout.text(a, b), first_word);
     }
 
     #[test]

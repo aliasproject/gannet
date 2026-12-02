@@ -9677,6 +9677,12 @@ mod tests {
         // Ctrl+A takes the lot.
         r.ctrl(k::KEY_a);
         assert_eq!(copied(&mut r).as_deref(), Some("DB_HOST=localhost\nDB_PASS=hunter2\n\tand a tab\n"));
+        // Shift+click after it takes less: from the start to the click.
+        r.app.input(Input::Mods(Mods { shift: true, ..Mods::default() }));
+        let at = doc_point(&mut r, 1, 7.0);
+        click_at(&mut r, at);
+        r.app.input(Input::Mods(Mods::default()));
+        assert_eq!(copied(&mut r).as_deref(), Some("DB_HOST=localhost\nDB_PASS"));
         // Over the title, the pointer is the usual one.
         r.app.input(Input::Move { x: 40.0, y: 4.0 });
         assert_eq!(r.app.pointer_cursor, Cursor::Default);
