@@ -1046,6 +1046,6 @@ mod tests {
         assert!(matches!(one("bsdtar: error while loading shared libraries: libicudata.so.78: failed to map segment from shared object"), Failed::Memory(_)));
         assert_eq!(Failed::Memory(2 << 30).message(), "Unpacking it needs more than 2.1 GB of memory, so nothing was extracted");
         assert_eq!(Failed::Full { keep: 1 << 30, started: true }.message(), "Stopped: unpacking would leave less than 1.1 GB free on this disk, so nothing was extracted");
-        assert_eq!(Failed::Full { keep: 172_000_000_000, started: false }.message(), "Extracting keeps 172 GB free on this disk, and there's less than that, so nothing was extracted");
+        assert_eq!(Failed::Full { keep: 10 << 30, started: false }.message(), "Extracting keeps 10.7 GB free on this disk, and there's less than that, so nothing was extracted");
     }
 }
