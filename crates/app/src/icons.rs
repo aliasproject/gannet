@@ -60,8 +60,9 @@ fn path_of(i: Icon) -> &'static str {
         Icon::Video => "M3 2h10a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2ZM6 5v6l5-3Z",
         // Each stem's right side is its head's right edge, so no corner of it shows past the head.
         Icon::Audio => "M5.75 4.25 13.75 1.75v1.75L6.75 5.7V12.5H5.75V4.25ZM12.75 3h1v8.5h-1ZM2.25 12.5a2.25 2.25 0 0 1 4.5 0a2.25 2.25 0 0 1-4.5 0ZM9.25 11.5a2.25 2.25 0 0 1 4.5 0a2.25 2.25 0 0 1-4.5 0Z",
-        Icon::Play => "M4.5 2.25v11.5L13.5 8Z",
-        Icon::Pause => "M3.75 2.5h3v11h-3ZM9.25 2.5h3v11h-3Z",
+        // Straight edges on whole pixels, so they're crisp; only the slants are smoothed.
+        Icon::Play => "M4 2v12l10-6Z",
+        Icon::Pause => "M4 2h3v12H4ZM9 2h3v12H9Z",
         Icon::Speaker => "M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298ZM16 9a5 5 0 0 1 0 6M19.364 18.364a9 9 0 0 0 0-12.728",
         // Muted crosses the waves out, so it isn't told by its colour alone.
         Icon::Muted => "M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298ZM22 9 16 15M16 9 22 15",
