@@ -281,6 +281,7 @@ impl Engine {
             force_no_sendfile: self.force_no_sendfile,
             extractor: self.extractor.clone(),
             extract_limits: self.extract_limits,
+            asked_expands: false,
             errors: 0,
             noted_leftovers: 0,
             private_seen: false,
@@ -490,6 +491,9 @@ struct Run {
     force_no_sendfile: bool,
     extractor: OsString,
     extract_limits: crate::archive::Limits,
+    /// Whether this job has asked about an archive unpacking far more than its size. It asks
+    /// once: Keep going covers the rest of the job's archives too.
+    asked_expands: bool,
     errors: usize,
     /// Items left in place on purpose, so a folder that won't empty isn't a surprise.
     noted_leftovers: usize,
@@ -635,6 +639,7 @@ impl Run {
         }
         let (progress, sink, job, cancel) = (self.job.progress.clone(), self.sink.clone(), self.job.id, self.job.cancel.clone());
         let mut last = Instant::now();
+        let mut asked = self.asked_expands;
         let unpacked = crate::archive::unpack(
             &self.extractor,
             &file,
@@ -656,6 +661,10 @@ impl Run {
                 !cancel.load(Ordering::Relaxed)
             },
             |written| {
+                if asked {
+                    return true;
+                }
+                asked = true;
                 let (tx, rx) = mpsc::sync_channel(1);
                 sink(Event::Expands(Expands { job, archive: archive.to_path_buf(), size, written, reply: tx }));
                 loop {
@@ -672,6 +681,7 @@ impl Run {
                 false
             },
         );
+        self.asked_expands = asked;
         if let Err(why) = unpacked {
             remove_partial(&tmp);
             if !matches!(why, crate::archive::Failed::Cancelled) {
@@ -3685,10 +3695,26 @@ mod tests {
             },
             true,
         );
-        assert_eq!(asked, 1, "asks once for each archive");
+        assert_eq!(asked, 1, "asks once");
         assert!(done.errors.is_empty(), "{:?}", done.errors);
         assert!(!done.outcome.cancelled);
         assert_eq!(fs::metadata(work.join("bomb/big")).unwrap().len(), 64 << 16, "kept going to the end");
+    }
+
+    #[test]
+    fn keep_going_covers_the_jobs_other_archives() {
+        let s = Scratch::new();
+        let (mut e, rx) = engine_asking_early(&s);
+        e.extractor = writing_tool(&s, 64, "0.01");
+        let work = s.dir("work");
+        let (one, two) = (s.file("work/one.zip", b"PK"), s.file("work/two.zip", b"PK"));
+        e.start(Request::Extract { archives: vec![one, two] });
+        let (done, asked) = finish_asked(&rx, |_| {}, true);
+        assert_eq!(asked, 1, "asks once for the whole job");
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        for name in ["one", "two"] {
+            assert_eq!(fs::metadata(work.join(name).join("big")).unwrap().len(), 64 << 16, "{name} unpacked in full");
+        }
     }
 
     #[test]

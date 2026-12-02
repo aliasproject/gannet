@@ -185,6 +185,12 @@ impl Failed {
     /// was allowed.
     fn from_messages(lines: &[String], memory: u64) -> Failed {
         let said = |s: &str| lines.iter().any(|l| l.contains(s));
+        // An entry that failed is listed as "x name: why", and only the why is bsdtar's: a file
+        // called "Out of memory.txt" that failed for another reason isn't short of memory.
+        let why = |s: &str| lines.iter().any(|l| match l.strip_prefix("x ") {
+            Some(entry) => entry.split_once(": ").is_some_and(|(_, why)| why.contains(s)),
+            None => l.contains(s),
+        });
         // Only bubblewrap's own messages start like this: bsdtar's start with "bsdtar:" or "x ".
         if lines.iter().any(|l| l.starts_with("bwrap: ")) {
             Failed::JailFailed
@@ -194,7 +200,7 @@ impl Failed {
             Failed::Unsafe
         } else if said("No space left") || said("Disk quota") {
             Failed::NoSpace
-        } else if OUT_OF_MEMORY.iter().any(|m| said(m)) {
+        } else if OUT_OF_MEMORY.iter().any(|m| why(m)) {
             Failed::Memory(memory)
         } else {
             Failed::Unreadable
@@ -248,10 +254,13 @@ pub fn unpack(
     let mut reading = archive.try_clone().map_err(Failed::Io)?;
     reading.rewind().map_err(Failed::Io)?;
     let out = open_folder(into, false)?;
-    // Asked of the folder itself, so it's the disk bsdtar writes to.
-    let disk = rustix::fs::fstatvfs(&out).map_err(|e| Failed::Io(e.into()))?;
-    let keep = limits.keep_free.max(disk.f_blocks.saturating_mul(disk.f_frsize) / 100 * limits.keep_free_percent);
-    let free_at_start = disk.f_bavail.saturating_mul(disk.f_frsize);
+    // Asked of the folder itself, so it's the disk bsdtar writes to. One that can't say how big
+    // it is, as GVfs's folders for network shares say 0, isn't held to a reserve: nothing could
+    // be extracted onto it otherwise.
+    let disk = rustix::fs::fstatvfs(&out).ok().filter(|d| d.f_blocks > 0);
+    let keep = disk.as_ref().map_or(0, |d| limits.keep_free.max(d.f_blocks.saturating_mul(d.f_frsize) / 100 * limits.keep_free_percent));
+    let free_at_start = disk.as_ref().map_or(u64::MAX, |d| d.f_bavail.saturating_mul(d.f_frsize));
+    let sized = disk.is_some();
     if free_at_start < keep {
         return Err(Failed::Full { keep, started: false });
     }
@@ -259,6 +268,9 @@ pub fn unpack(
     let args = ["-x", "-v", "--no-same-owner", "--no-same-permissions", "--passphrase", "gannet", "-f", "-", "-C", JAILED_OUT];
     let jailed = Jailed { tool, folder: (out, false), file: None, args: &args, stdin: Stdio::from(input), feed: None, memory: Some(limits.memory) };
     let mut writer: Option<Writer> = None;
+    // bsdtar is there within a tick or two of starting. If it can't be found by then, it isn't
+    // looked for on every tick after: the ratio goes unchecked, and the space left still counts.
+    let mut looks = 0;
     let mut asked = false;
     let mut furthest = 0;
     // Why it was stopped, when it wasn't Cancel.
@@ -278,14 +290,15 @@ pub fn unpack(
                 return false;
             }
             furthest = furthest.max(at);
-            if writer.is_none() {
+            if writer.is_none() && looks < 40 {
+                looks += 1;
                 writer = Writer::find(jail);
             }
             let written = writer.as_ref().and_then(Writer::written);
             // btrfs counts what's written only once it's committed, up to 30 seconds later, and a
             // disk that compresses takes less than was written. So what was free at the start,
             // less what bsdtar has written, counts too, whichever is less.
-            let free = rustix::fs::fstatvfs(&watched).map_or(u64::MAX, |s| s.f_bavail.saturating_mul(s.f_frsize));
+            let free = if !sized { u64::MAX } else { rustix::fs::fstatvfs(&watched).map_or(u64::MAX, |s| s.f_bavail.saturating_mul(s.f_frsize)) };
             if free.min(free_at_start.saturating_sub(written.unwrap_or(0))) < keep {
                 stopped = Some(Failed::Full { keep, started: true });
                 return false;
@@ -1007,6 +1020,7 @@ mod tests {
         assert!(matches!(one("bsdtar: Error opening archive: Lzma library error: Cannot allocate memory"), Failed::Memory(m) if m == 2 << 30));
         assert!(matches!(one("x r.bin: Lzma library error: Cannot allocate memory: Cannot allocate memory"), Failed::Memory(_)));
         assert!(matches!(one("bsdtar: Can't allocate data for gzip decompression"), Failed::Memory(_)));
+        assert!(matches!(one("x Out of memory.txt: Damaged tar archive"), Failed::Unreadable), "an entry's name isn't why it failed");
         assert!(matches!(one("bsdtar: error while loading shared libraries: libicudata.so.78: failed to map segment from shared object"), Failed::Memory(_)));
         assert_eq!(Failed::Memory(2 << 30).message(), "Unpacking it needs more than 2.1 GB of memory, so nothing was extracted");
         assert_eq!(Failed::Full { keep: 1 << 30, started: true }.message(), "Stopped: unpacking would leave less than 1.1 GB free on this disk, so nothing was extracted");
