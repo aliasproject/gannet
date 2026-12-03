@@ -344,9 +344,12 @@ def main_window(h, sr, tour, disks):
     step("Ctrl+L, slow, Return; type “big”; Ctrl+C", lambda: (go(fs / "slow"), go_to(a, "big.bin"), a.key("c", mods=("ctrl",)), time.sleep(0.1)))
     step("Ctrl+L, dst, Return", lambda: go(fs / "dst"))
     heard = step("Ctrl+V (big.bin, 24 s to copy)", lambda: (a.key("v", mods=("ctrl",)), a.wait(lambda s: s["visible_jobs"] == 1, "the job shows", timeout=10)), settle=1.5)
-    for _ in range(4):
+    # Orca reads the bar as it shows, then again at its own interval (10 s by default). The
+    # copy lasts 24 s, so a late second read on a busy machine still comes before it ends.
+    for _ in range(6):
+        if sum("percent" in x for x in heard) >= 2:
+            break
         heard += step("Wait 3 s", lambda: time.sleep(3), settle=0.5)
-    # Orca reads the bar as it shows, then again at its own interval (10 s by default).
     assert sum("percent" in x for x in heard) >= 2, heard
     tour.note("Ctrl+. stops the newest operation: Gannet's own key, so it works where Orca gets no keys of its own")
     def stop():
