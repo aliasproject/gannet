@@ -161,14 +161,22 @@ pub enum Method {
 
 /// A value one thread hands to a task waiting for it. If the sender goes without sending,
 /// the waiter gets `None`, so it can never be left waiting.
-struct Slot<T> {
+pub(crate) struct Slot<T> {
     state: Mutex<(Option<Option<T>>, Option<Waker>)>,
 }
 
-struct Handing<T>(Arc<Slot<T>>, bool);
+#[cfg(test)]
+impl<T> Slot<T> {
+    /// What was handed over, if anything yet: `Some(None)` if the sender went without sending.
+    pub(crate) fn take_for_test(&self) -> Option<Option<T>> {
+        self.state.lock().unwrap().0.take()
+    }
+}
+
+pub(crate) struct Handing<T>(Arc<Slot<T>>, bool);
 
 impl<T> Handing<T> {
-    fn send(mut self, v: T) {
+    pub(crate) fn send(mut self, v: T) {
         self.put(Some(v));
     }
 
@@ -190,12 +198,12 @@ impl<T> Drop for Handing<T> {
     }
 }
 
-fn hand_over<T>() -> (Handing<T>, Arc<Slot<T>>) {
+pub(crate) fn hand_over<T>() -> (Handing<T>, Arc<Slot<T>>) {
     let slot = Arc::new(Slot { state: Mutex::new((None, None)) });
     (Handing(slot.clone(), false), slot)
 }
 
-async fn wait_for<T>(slot: Arc<Slot<T>>) -> Option<T> {
+pub(crate) async fn wait_for<T>(slot: Arc<Slot<T>>) -> Option<T> {
     poll_fn(|cx| {
         let mut s = slot.state.lock().unwrap();
         match s.0.take() {

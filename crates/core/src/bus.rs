@@ -117,8 +117,14 @@ impl Bus {
 
     /// As `connect`, giving up on connecting, and later on each method call, after `limit`.
     pub fn connect_with_limit(address: &str, limit: Duration) -> zbus::Result<Self> {
-        let conn = block_on_for(zbus::conn::Builder::address(address).method_timeout(limit).build(), limit)?;
-        Ok(Self { conn, limit })
+        Self::connect_with_limits(address, limit, limit)
+    }
+
+    /// As `connect`, giving up on connecting after `connect`, and on each method call after
+    /// `calls`: longer, for a call that waits on someone answering a question.
+    pub fn connect_with_limits(address: &str, connect: Duration, calls: Duration) -> zbus::Result<Self> {
+        let conn = block_on_for(zbus::conn::Builder::address(address).method_timeout(calls).build(), connect)?;
+        Ok(Self { conn, limit: connect })
     }
 
     /// The zbus connection, for anything this module doesn't wrap.

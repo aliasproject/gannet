@@ -78,7 +78,7 @@ At run time, Gannet uses these:
 | `xdg-terminal-exec` | Open in terminal, in whichever terminal is set up | Open in terminal isn't offered |
 | `libmpv` (part of `mpv` on many systems) and `bubblewrap` | Video and sound previews | Videos show a message saying what's needed |
 | `udisks2` | Mounting, unlocking and ejecting drives | Only drives that are already mounted show |
-| `gvfs` | Network shares (SFTP, FTP, WebDAV, NFS; SMB with `gvfs-smb`) | No Network section in the sidebar |
+| `gvfs` | Network shares and connecting to servers: SFTP and FTP; SMB with `gvfs-smb` (which brings `smbclient`), NFS with `gvfs-nfs`, WebDAV with `gvfs-dnssd` | Connecting says GVfs isn't installed, and no shares show; an address for a missing backend says which package it needs |
 | `shared-mime-info` | Saying what a file is, like "PDF document" | Previews name types like `application/pdf` |
 | `poppler` (`pdfinfo`, `pdftoppm`) and `bubblewrap` | PDF previews | PDFs say what they are, or show a thumbnailer's picture |
 | Thumbnailers, like `glycin` and `libgsf`, and `bubblewrap` | Previews of HEIC, JPEG XL, SVG, office files and more | Those files say what they are |
@@ -464,8 +464,31 @@ the one you picked, as another stick put in can take the same place.
 
 ## Network shares
 
+To connect to a server, type its address in the path bar (Ctrl+L), like
+`sftp://mike@nas.local/srv/photos` or `smb://nas/photos`, and press Enter. Gannet connects
+through GVfs and opens that folder. The "Connect…" row at the end of the Network
+section opens the path bar with `sftp://` filled in. Addresses Gannet connects to:
+
+| Address | Needs |
+|---|---|
+| `sftp://` (or `ssh://`), `ftp://`, `ftps://` | `gvfs` |
+| `smb://server/share` | `gvfs-smb`, which brings `smbclient` |
+| `nfs://` | `gvfs-nfs` |
+| `dav://`, `davs://` (WebDAV) | `gvfs-dnssd` on Arch, which also brings Avahi |
+
+A password, a key's passphrase or a question about a server's key is asked in Gannet's own
+dialog, where a password can be pasted. "Remember password" keeps it in the keyring, through
+GVfs, where one is running. A password typed into an address is never kept or shown.
+
+The servers you've connected to are offered under the path bar as you type an address, newest
+first: Up and Down pick one, Enter connects, and Shift+Delete forgets the one picked. They're
+kept in `$XDG_STATE_HOME/gannet/servers`, without passwords. There's no list of computers found
+on the network: that needs Avahi running all the time and never shows servers reached over a VPN.
+
 Shares you've connected to, such as an SFTP server or a NAS's SMB share, show in the sidebar
-under Network, after the drives. They're ordinary folders, so browsing, copying, previewing and
+under Network, after the drives. Each is called by its share's name, like `photos`, or by the
+server's for SFTP and FTP, like `nas.local`; two that would be called the same keep GVfs's longer
+names, like `mike on nas.local`. They're ordinary folders, so browsing, copying, previewing and
 searching work as they do anywhere else. Each has a disconnect button, which also takes the
 window home first if it's showing the share. Right-click a share for Open and Disconnect, or
 press F6, move to it and press the Menu key. If another program has files on the share open,
@@ -476,7 +499,9 @@ folder doesn't update by itself when files change on the server: open it again t
 
 This goes through GVfs, which connects the shares and makes each a folder under
 `$XDG_RUNTIME_DIR/gvfs`. Gannet only asks GVfs while it's running, so it never starts GVfs
-itself, and when nothing is connected it costs nothing.
+itself until you connect to a server, and when nothing is connected it costs nothing. Right after
+a share is disconnected and connected again, GVfs's folder answers with I/O errors for a moment;
+Gannet waits that out, for up to four seconds, before showing it.
 
 ## Thumbnails
 
