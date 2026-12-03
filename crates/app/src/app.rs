@@ -10202,7 +10202,7 @@ mod tests {
         let generation = r.app.preview_gen;
         let (remote, frames) = parts_for_test();
         r.app.on_msg(Msg::Preview(Event { generation, found: Found::VideoStarted { remote, frames } }));
-        let playing = PlayState { position: 1.0, duration: 9.0, paused: false, volume: 100.0, muted: false };
+        let playing = PlayState { position: 1.0, duration: 9.0, paused: false, volume: 100.0, muted: false, ended: false };
         let report = |state| Msg::Preview(Event { generation, found: Found::VideoState(state) });
         let shown = |r: &Rig| match &r.app.preview.as_ref().unwrap().content {
             Content::Video(video) => video.state,

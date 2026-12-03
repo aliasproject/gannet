@@ -1082,8 +1082,8 @@ mod bench {
         let rect = a.preview_rect();
         let video = match &p.content {
             Content::Video(v) => format!(
-                "{{\"shown\":{},\"position\":{:.3},\"duration\":{:.3},\"paused\":{},\"volume\":{:.0},\"muted\":{}}}",
-                v.frames_shown, v.state.position, v.state.duration, v.state.paused, v.state.volume, v.state.muted
+                "{{\"shown\":{},\"position\":{:.3},\"duration\":{:.3},\"paused\":{},\"volume\":{:.0},\"muted\":{},\"ended\":{}}}",
+                v.frames_shown, v.state.position, v.state.duration, v.state.paused, v.state.volume, v.state.muted, v.state.ended
             ),
             _ => "null".to_string(),
         };

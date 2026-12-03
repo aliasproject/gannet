@@ -740,10 +740,10 @@ fn play(path: &Path, size: (i32, i32), cancel: &OwnedFd, send: &dyn Fn(Found), o
     if !video.metadata().is_ok_and(|m| m.is_file()) {
         return message("This file has changed. Look at it again to see what it is now.");
     }
-    let started = match media::start_jailed(video, size, &[media::ARG], true) {
+    let started = match media::start(video, size) {
         Ok(started) => started,
-        Err(StartError::NoBubblewrap) => return message(NO_BUBBLEWRAP),
-        Err(StartError::Other) => return message(NO_JAIL),
+        Err(StartError::NotFound) => return message(NO_BUBBLEWRAP),
+        Err(StartError::Other(_)) => return message(NO_JAIL),
     };
     send(Found::VideoStarted { remote: started.remote, frames: started.frames });
     let mut hello = false;
@@ -1364,7 +1364,7 @@ impl App {
                 let Some(p) = self.preview.as_mut() else { return };
                 let mut remote = remote;
                 // The window may have changed since the player was started.
-                remote.set_size(area.w.max(1), area.h.max(1));
+                remote.set_size(area.w.max(1) as u32, area.h.max(1) as u32);
                 // What it starts as, so a key pressed before it first reports does the right thing.
                 let state = PlayState { volume: 100.0, ..PlayState::default() };
                 p.content = Content::Video(Video { remote, frames, frame: None, state, frames_shown: 0, sound: None, settled_at: Instant::now() });
@@ -1470,7 +1470,7 @@ impl App {
         self.pdf_draw_next();
         let area = self.preview_geometry().area;
         if let Some(Preview { content: Content::Video(video), .. }) = self.preview.as_mut() {
-            video.remote.set_size(area.w.max(1), area.h.max(1));
+            video.remote.set_size(area.w.max(1) as u32, area.h.max(1) as u32);
         }
         let Some(view) = self.preview_view() else { return };
         let hub = self.hub.clone();
@@ -1830,7 +1830,7 @@ impl App {
         }
         let Some(video) = self.video_mut() else { return };
         match what {
-            Scrub::Seek => video.remote.seek_to(fraction_along(c.seek, x)),
+            Scrub::Seek => video.remote.seek_to_fraction(fraction_along(c.seek, x)),
             Scrub::Volume => video.remote.set_volume(fraction_along(c.volume, x) * 100.0),
         }
     }

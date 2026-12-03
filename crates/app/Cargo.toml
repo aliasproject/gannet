@@ -13,6 +13,9 @@ gannet-core = { path = "../core" }
 zbus.workspace = true
 rustix.workspace = true
 libc.workspace = true
+# The jailed libmpv player, shared with Alias View and Nitrate. Pinned, so a release build gets
+# the same code every time; move the pin on purpose.
+alias-playback = { git = "https://github.com/aliasproject/alias-playback", rev = "fef4a47593f34a24c7c0d7702a2581764cb3020c" }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 xkbcommon = { version = "0.9", default-features = false }
