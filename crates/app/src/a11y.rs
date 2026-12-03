@@ -816,7 +816,7 @@ impl Link {
         };
         let rows = Rows { era: self.era, listing: app.listing.clone(), order, index, selected, area: l.list, row_h: l.row_h.max(1), scroll: app.scroll, here: self.here.clone(), columns: columns(app, &l), sort: (column, sort.descending) };
 
-        let place_h = app.px(30.0);
+        let place_h = app.place_h();
         let places: Vec<Node> = app.places.iter().enumerate().map(|(i, p)| {
                 // Placed as drawn, with the sidebar scrolled.
                 let rect = Rect::new(l.sidebar.x, app.place_top(i), l.sidebar.w, place_h);
@@ -824,7 +824,6 @@ impl Link {
                 Node::new(PLACE0 + i as u64, Role::ListItem, p.label.clone(), rect, SIDEBAR).selected(app.is_here(p)).showing(showing).doing(Action::new("activate", "Open", "")).also(app.place_has_menu(i).then_some(SHOW_MENU))
             })
             .collect();
-        let b = app.px(36.0);
         // As the window's title says it, so Recent and the Trash are called that.
         let title = app.crumb_label(&app.dir);
         let (side, sidebar) = sidebar(app, &l, places);
@@ -848,7 +847,7 @@ impl Link {
         frame_kids.extend(field(NAME_FIELD));
         let mut fixed = vec![
             Node::new(FRAME, Role::Frame, format!("{title} - Gannet"), Rect::new(0, 0, app.w, app.h), 0).with_children(frame_kids),
-            Node::new(BACK, Role::PushButton, "Back", Rect::new(app.px(6.0), 0, b, l.toolbar.h), FRAME).enabled(app.history.can_go_back()).doing(click("Go back", "<Alt>Left")),
+            Node::new(BACK, Role::PushButton, "Back", app.nav_rect(0), FRAME).enabled(app.history.can_go_back()).doing(click("Go back", "<Alt>Left")),
             Node::new(SIDEBAR, Role::List, "Places", l.sidebar, FRAME).with_children(side),
             // What the list says when it has no rows: that the folder's empty, or why it can't be shown.
             // Not while a new folder is being named in it, which takes that message's place.
@@ -984,7 +983,7 @@ pub struct PreviewText {
 fn menu(app: &App) -> Option<(Vec<Node>, Modal, u64)> {
     let m = app.menu.as_ref()?;
     let r = app.menu_rect(m);
-    let (row, top) = (app.px(28.0), r.y + app.px(4.0));
+    let (row, top) = (app.menu_row_h(m.items.len()), r.y + app.px(4.0));
     let items: Vec<Node> = m.items.iter().enumerate().map(|(i, item)| {
             let rect = Rect::new(r.x + app.px(4.0), top + i as i32 * row, r.w - app.px(8.0), row);
             // The shortcut is said after the name, as it's drawn after it.
@@ -1159,9 +1158,9 @@ fn sidebar(app: &App, l: &Layout, mut places: Vec<Node>) -> (Vec<u64>, Vec<Node>
 fn path_bar(app: &mut App, l: &Layout) -> (Node, Vec<Node>) {
     let typing = matches!(app.edit, Edit::Path(_));
     let laid = if typing { Vec::new() } else { app.crumbs() };
-    let h = (l.toolbar.h - app.px(16.0)).max(0);
     let crumbs: Vec<Node> = app.crumb_parts().into_iter().enumerate().map(|(i, (_, path))| {
-            let at = laid.iter().find(|(_, _, p)| *p == path).map(|&(x, w, _)| Rect::new(x, app.px(8.0), w, h));
+            // As tall as the toolbar, which is how much of it takes the crumb's clicks.
+            let at = laid.iter().find(|(_, _, p)| *p == path).map(|&(x, w, _)| Rect::new(x, l.toolbar.y, w, l.toolbar.h));
             Node::new(CRUMB0 + i as u64, Role::Link, app.crumb_label(&path), at.unwrap_or_default(), PATH).selected(path == app.dir).showing(at.is_some() && !typing).doing(Action::new("jump", "Go to this folder", ""))
         })
         .collect();
@@ -1175,11 +1174,11 @@ fn path_bar(app: &mut App, l: &Layout) -> (Node, Vec<Node>) {
 /// under way, with its Stop button, then each notice, with its Dismiss button. Only the first
 /// four of each are drawn.
 fn panel(app: &App, l: &Layout) -> (Node, Vec<Node>, News) {
-    let row = app.px(30.0);
+    let row = app.panel_row_h();
     let mut parts = Vec::new();
     let mut jobs = Vec::new();
     let place = |k: usize| Rect::new(l.notices.x, l.notices.y + k as i32 * row, l.notices.w, row);
-    let close = |k: usize| Rect::new(l.notices.right() - row, l.notices.y + k as i32 * row, row, row);
+    let close = |k: usize| app.panel_close_rect(k);
     for (k, j) in app.visible_jobs().enumerate() {
         let p = &j.job.progress;
         let (total, done) = (p.total_bytes.load(Ordering::Relaxed), p.done_bytes.load(Ordering::Relaxed));

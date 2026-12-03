@@ -93,6 +93,49 @@ impl AsFd for Watch {
     }
 }
 
+/// Notices a file in a folder of `$XDG_CONFIG_HOME` changing, whoever changes it. It watches
+/// the folder the file is in, as programs replace the file rather than write into it, or
+/// `$XDG_CONFIG_HOME` until that folder exists.
+pub struct ConfigWatch {
+    pub watch: Watch,
+    config_home: PathBuf,
+    folder: &'static str,
+}
+
+impl ConfigWatch {
+    pub fn new(config_home: PathBuf, folder: &'static str) -> rustix::io::Result<Self> {
+        let w = Self { watch: Watch::new()?, config_home, folder };
+        w.rearm();
+        Ok(w)
+    }
+
+    fn dir(&self) -> PathBuf {
+        let dir = self.config_home.join(self.folder);
+        if dir.is_dir() { dir } else { self.config_home.clone() }
+    }
+
+    fn rearm(&self) {
+        // Set, then looked at again: the folder can appear or go in between.
+        for _ in 0..4 {
+            let dir = self.dir();
+            self.watch.set_dirs(std::slice::from_ref(&dir));
+            if self.dir() == dir {
+                break;
+            }
+        }
+    }
+
+    /// Call when the watch's fd is readable. True if the file should be read again, which is
+    /// done after this, so a file written while the folder was being watched anew isn't missed.
+    pub fn changed(&mut self) -> bool {
+        let any = self.watch.drain();
+        if any {
+            self.rearm();
+        }
+        any
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

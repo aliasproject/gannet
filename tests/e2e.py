@@ -3345,6 +3345,82 @@ def f10_in_a_tiny_window(h):
     a.close()
 
 
+def settings_file(a):
+    return Path(a.env["XDG_CONFIG_HOME"]) / "gannet/config.toml"
+
+
+def write_settings(conf, text):
+    """Writes the settings file as an editor saves it: a new file renamed over the old."""
+    conf.parent.mkdir(parents=True, exist_ok=True)
+    temp = conf.with_name(".config.toml.new")
+    temp.write_text(text)
+    temp.rename(conf)
+
+
+def all_44(rects):
+    return bool(rects) and all(w >= 44 and h >= 44 for _, _, w, h in rects)
+
+
+@check
+def larger_targets_from_the_settings_file_without_a_restart(h):
+    fs = fresh_fs()
+    tree(fs, {"docs/inner/" + n: "x" * i for i, n in enumerate(["a.txt", "b.txt", "c.txt", "d.txt"])})
+    conf = settings_file(App(h, fs, launch=False))
+    write_settings(conf, '# Bigger rows and buttons\ntargets = "large"\n\n[other]\ntargets = "normal"\n')
+    try:
+        a = App(h, fs / "docs/inner")
+        s = a.wait(lambda s: s["count"] == 4 and s["targets"]["large"], "read at start")
+        t = s["targets"]
+        assert t["nav"] == [[6, 0, 44, 44], [50, 0, 44, 44], [94, 0, 44, 44]], t["nav"]
+        assert all_44(t["crumbs"]) and all_44(t["places"]), t
+        assert t["row_h"] >= 44 and t["header"][3] >= 44, t
+        # A click near the bottom of the second row is on that row, not the third.
+        list_y = BAR + t["header"][3]
+        a.click(ROW_X, list_y + t["row_h"] + t["row_h"] - 3)
+        a.wait(lambda s: s["selected"] == ["b.txt"], "the second row, 44 tall")
+        a.shot("targets-large")
+        # The list's menu at 44 an item needs a taller screen than 800. In a shorter window its
+        # items take less, so it fits.
+        a.click(ROW_X, list_y + 4, button=0x111)
+        s = a.wait(lambda s: s["menu"] and s["targets"]["menu"], "the menu")
+        items = s["targets"]["menu"]
+        assert items[-1][1] + items[-1][3] <= 800 and all(28 <= h < 44 for _, _, _, h in items), items
+        a.key("Escape")
+        a.wait(lambda s: not s["menu"])
+        a.sway("output HEADLESS-1 resolution 1280x900")
+        time.sleep(0.3)
+        a.click(ROW_X, list_y + 4, button=0x111)
+        s = a.wait(lambda s: s["menu"] and s["targets"]["menu"] and all_44(s["targets"]["menu"]), "the menu at 44 an item")
+        a.shot("targets-large-menu")
+        a.key("Escape")
+        selected = a.wait(lambda s: not s["menu"])["selected"]
+        # A dialog's buttons grow, and it grows to hold them.
+        a.key("Delete", mods=["shift"])
+        a.wait(lambda s: s["dialog"] == "delete", "asks first")
+        a.shot("targets-large-dialog")
+        a.key("Escape")
+        a.wait(lambda s: s["dialog"] == "", "asked no more")
+        a.sway("output HEADLESS-1 resolution 1280x800")
+        time.sleep(0.3)
+        # Back to the default, with no restart: today's sizes again, but Back, Forward and Up
+        # stay 44 apart.
+        write_settings(conf, "targets = 'normal'\n")
+        s = a.wait(lambda s: not s["targets"]["large"], "the change seen")
+        t = s["targets"]
+        assert t["row_h"] == ROW and t["header"][3] == HEAD and t["nav"][2] == [94, 0, 44, 44], t
+        assert all(r[3] == 30 for r in t["places"]), t["places"]
+        a.shot("targets-default")
+        # And on again, from a file that's deleted and written anew.
+        conf.unlink()
+        conf.write_text('targets = "large"\n')
+        a.wait(lambda s: s["targets"]["large"] and s["targets"]["row_h"] >= 44, "on again")
+        assert a.state()["selected"] == selected, "nothing else changed"
+        a.close()
+    finally:
+        conf.unlink(missing_ok=True)
+        h.cmd.call(0, b"output HEADLESS-1 resolution 1280x800")
+
+
 def png_bytes(w, h, rgb=(40, 120, 200), text=None, exif=None, claim=None):
     """A real PNG, made by hand so these checks need nothing installed. `rgb` may be a function
     of the row, for a picture with something in it."""
@@ -4106,7 +4182,7 @@ def a_video_plays_in_the_popup_and_answers_its_controls(h):
     a.wait(lambda s: video_of(s)["paused"], "a click on the picture pauses")
     a.click(x + 23, foot)
     a.wait(lambda s: not video_of(s)["paused"], "the play button resumes")
-    a.click(x + 160, foot)
+    a.click(x + 180, foot)
     a.wait(lambda s: video_of(s)["position"] < 8, "a click near the start of the bar seeks there")
     a.click(x + w - 10, foot)
     a.wait(lambda s: video_of(s)["volume"] > 90, "the end of the volume bar")
@@ -5542,6 +5618,8 @@ def main():
             shutil.rmtree(SCRATCH / "client/state/gannet", ignore_errors=True)
             # Nor any pins: they're in GTK's bookmarks file, which every window shares.
             shutil.rmtree(SCRATCH / "client/config/gtk-3.0", ignore_errors=True)
+            # Nor any settings, so every check but the one that sets them has the default sizes.
+            shutil.rmtree(SCRATCH / "client/config/gannet", ignore_errors=True)
             # Nor thumbnails, which the list makes of any picture or video it shows.
             shutil.rmtree(SCRATCH / "client/cache/thumbnails", ignore_errors=True)
             try:

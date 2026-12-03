@@ -150,7 +150,10 @@ impl App {
         self.text.draw_fitted(c, &line, (b.x + self.px(14.0)) as f32, by, (r.x - b.x - self.px(28.0)) as f32, co.muted);
         let on = self.can_empty_trash();
         let bg = if on && self.hover == Hit::EmptyTrash { gannet_core::theme::blend(co.hover, co.foreground, 0.08) } else { co.hover };
-        c.rrect(r, self.px(5.0), bg);
+        // Drawn inside the space that takes its clicks, so with larger targets, which make that
+        // space the strip's full height, the strip's edges still show around it.
+        let pill = Rect::new(r.x, r.y + self.px(3.0), r.w, r.h - self.px(6.0));
+        c.rrect(if r.h >= l.trash_bar.h { pill } else { r }, self.px(5.0), bg);
         let w = self.text.measure("Empty Trash");
         self.text.draw_str(c, "Empty Trash", r.x as f32 + (r.w as f32 - w) / 2.0, self.baseline(r.y, r.h), if on { co.foreground } else { co.muted });
     }
@@ -160,14 +163,16 @@ impl App {
         let co = self.colors;
         c.fill(l.toolbar, co.surface);
         c.fill(Rect::new(0, l.toolbar.bottom() - 1, l.toolbar.w, 1), co.border);
-        let (b, pad, icon) = (self.px(36.0), self.px(6.0), self.px(16.0));
+        let icon = self.px(16.0);
         let buttons = [(Hit::Back, Icon::Back, self.history.can_go_back()), (Hit::Forward, Icon::Forward, self.history.can_go_forward()), (Hit::Up, Icon::Up, self.up_target().is_some())];
         for (i, (hit, ic, on)) in buttons.into_iter().enumerate() {
-            let x = pad + i as i32 * b;
+            // The highlight shows all the button takes clicks across.
+            let b = self.nav_rect(i);
             if on && self.hover == hit {
-                c.rrect(Rect::new(x + 2, self.px(6.0), b - 4, l.toolbar.h - self.px(12.0)), self.px(5.0), co.hover);
+                let inset = if self.large_targets { self.px(2.0) } else { self.px(6.0) };
+                c.rrect(Rect::new(b.x, b.y + inset, b.w, b.h - 2 * inset), self.px(5.0), co.hover);
             }
-            self.icons.draw(c, ic, x + (b - icon) / 2, (l.toolbar.h - icon) / 2, icon, if on { co.foreground } else { co.border });
+            self.icons.draw(c, ic, b.x + (b.w - icon) / 2, b.y + (b.h - icon) / 2, icon, if on { co.foreground } else { co.border });
         }
         let y = self.baseline(0, l.toolbar.h);
         if let Edit::Path(f) = &self.edit {
@@ -178,12 +183,16 @@ impl App {
             let crumbs = self.crumbs();
             let last = crumbs.len().saturating_sub(1);
             let gap = self.px(14.0);
+            // With larger targets, the highlight shows all of the crumb's height that takes clicks.
+            let inset = if self.large_targets { self.px(2.0) } else { self.px(8.0) };
             for (i, (x, w, path)) in crumbs.into_iter().enumerate() {
                 if self.hover == Hit::Crumb(i) {
-                    c.rrect(Rect::new(x, self.px(8.0), w, l.toolbar.h - self.px(16.0)), self.px(5.0), co.hover);
+                    c.rrect(Rect::new(x, inset, w, l.toolbar.h - 2 * inset), self.px(5.0), co.hover);
                 }
                 let label = self.crumb_label(&path);
-                self.text.draw_str(c, &label, (x + self.px(6.0)) as f32, y, if i == last { co.foreground } else { co.muted });
+                // In the middle, for a crumb made wider than its name.
+                let tx = x as f32 + (w as f32 - self.text.measure(&label)) / 2.0;
+                self.text.draw_str(c, &label, tx.max((x + self.px(6.0)) as f32), y, if i == last { co.foreground } else { co.muted });
                 if i != last {
                     self.icons.draw(c, Icon::Crumb, x + w + (gap - self.px(10.0)) / 2, (l.toolbar.h - self.px(10.0)) / 2, self.px(10.0), co.muted);
                 }
@@ -356,7 +365,7 @@ impl App {
         let co = self.colors;
         // The scroll bar's room, when there is one, comes off the rows' right.
         let room = self.side_bar_room();
-        let row = self.px(30.0);
+        let row = self.place_h();
         let icon = self.px(16.0);
         // Worked out while the places are still here: they're moved out while they're drawn.
         let ejects: Vec<Option<Rect>> = (0..self.places.len()).map(|i| self.eject_rect(i)).collect();
@@ -413,10 +422,13 @@ impl App {
             let max = right as f32 - tx;
             let by = self.baseline(y, row);
             self.text.draw_fitted(c, &p.label, tx, by, max, color);
-            if let Some(e) = eject {
+            if let Some(area) = eject {
+                // The highlight covers all of the space that takes the button's clicks, so what
+                // lights up is what a click there does. The icon stays where it was.
                 if self.hover == Hit::Eject(i) {
-                    c.rrect(Rect::new(e.x + self.px(2.0), e.y + self.px(3.0), e.w - self.px(4.0), e.h - self.px(6.0)), self.px(4.0), if here { co.accent } else { co.border });
+                    c.rrect(Rect::new(area.x + self.px(2.0), area.y + self.px(3.0), area.w - self.px(4.0), area.h - self.px(6.0)), self.px(4.0), if here { co.accent } else { co.border });
                 }
+                let e = self.eject_face(area);
                 let s = self.px(16.0);
                 let ink = match (here, self.hover == Hit::Eject(i)) {
                     (true, true) => co.on_accent,
@@ -620,7 +632,7 @@ impl App {
     fn paint_notices(&mut self, c: &mut Canvas) {
         let l = self.layout();
         let co = self.colors;
-        let row = self.px(30.0);
+        let row = self.panel_row_h();
         let shown_jobs: Vec<_> = self.visible_jobs().take(4).map(|j| (j.job.label.clone(), j.job.progress.clone(), j.job.is_cancelled())).collect();
         let job_rows = shown_jobs.len();
         for (i, (label, p, stopping)) in shown_jobs.into_iter().enumerate() {
@@ -632,7 +644,7 @@ impl App {
             let (items, done_items) = (p.total_items.load(Ordering::Relaxed), p.done_items.load(Ordering::Relaxed));
             let scanning = p.scanning.load(Ordering::Relaxed);
             let fraction = if total > 0 { done as f32 / total as f32 } else if items > 0 { done_items as f32 / items as f32 } else { 0.0 };
-            let bar = Rect::new(r.right() - self.px(240.0), y + (row - self.px(6.0)) / 2, self.px(200.0), self.px(6.0));
+            let bar = self.job_bar_rect(i);
             let text_max = (bar.x - self.px(12.0) - r.x - self.px(14.0)) as f32;
             let detail = if stopping {
                 format!("{label}: stopping…")
@@ -650,7 +662,8 @@ impl App {
             c.rrect(Rect::new(bar.x, bar.y, fill, bar.h), bar.h / 2, co.accent_mark);
             let s = self.px(12.0);
             let color = if self.hover == Hit::JobCancel(i) { co.foreground } else { co.muted };
-            self.icons.draw(c, Icon::Close, r.right() - self.px(22.0), y + (row - s) / 2, s, color);
+            let stop = self.panel_close_rect(i);
+            self.icons.draw(c, Icon::Close, stop.right() - self.px(22.0), stop.y + (stop.h - s) / 2, s, color);
         }
         let count = self.notices.len().min(4);
         let shown: Vec<String> = self.notices.iter().take(count).cloned().collect();
@@ -664,10 +677,12 @@ impl App {
             let by = self.baseline(y, row);
             let more = self.notices.len() - count;
             let line = if more > 0 && i + 1 == count { format!("{msg} (and {more} more)") } else { msg.clone() };
-            self.text.draw_fitted(c, &line, (r.x + self.px(14.0)) as f32, by, (r.w - self.px(52.0)) as f32, co.foreground);
+            // The text stops short of the close button, so none of it is under the button's clicks.
+            let close = self.panel_close_rect(job_rows + i);
+            self.text.draw_fitted(c, &line, (r.x + self.px(14.0)) as f32, by, (close.x - r.x - self.px(14.0)) as f32, co.foreground);
             let s = self.px(12.0);
             let color = if self.hover == Hit::NoticeClose(i) { co.foreground } else { co.muted };
-            self.icons.draw(c, Icon::Close, r.right() - self.px(22.0), y + (row - s) / 2, s, color);
+            self.icons.draw(c, Icon::Close, close.right() - self.px(22.0), close.y + (close.h - s) / 2, s, color);
         }
     }
 
@@ -709,7 +724,9 @@ impl App {
             let by = self.baseline(fr.y, fr.h);
             self.text.draw_fitted(c, &"•".repeat(n), fx, by, (fr.w - self.px(16.0)) as f32, co.foreground);
             let caret_x = (fx + dot * before as f32).min((fr.right() - self.px(8.0)) as f32) as i32;
-            c.fill(Rect::new(caret_x, fr.y + self.px(5.0), self.px(1.0).max(1), fr.h - self.px(10.0)), co.foreground);
+            // A line of text tall, in the middle, however tall larger targets make the field.
+            let caret_h = (fr.h - self.px(10.0)).min(self.text.line_height() as i32);
+            c.fill(Rect::new(caret_x, fr.y + (fr.h - caret_h) / 2, self.px(1.0).max(1), caret_h), co.foreground);
         }
         if let Dialog::Conflict { apply_to_all, .. } = &d {
             let cr = self.dialog_check_rect();
@@ -855,7 +872,7 @@ impl App {
         let r = self.menu_rect(&m);
         c.rrect(r, self.px(6.0), co.surface);
         c.frame(r, 1, co.border);
-        let row = self.px(28.0);
+        let row = self.menu_row_h(m.items.len());
         let top = r.y + self.px(4.0);
         for (i, item) in m.items.iter().enumerate() {
             let y = top + i as i32 * row;

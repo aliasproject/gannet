@@ -10,7 +10,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crate::uri::{from_file_uri, to_file_uri};
-use crate::watch::Watch;
 
 /// Where the file is, under `$XDG_CONFIG_HOME`.
 pub const FILE: &str = "gtk-3.0/bookmarks";
@@ -188,46 +187,8 @@ pub fn save(file: &Path, text: &[u8]) -> std::io::Result<()> {
     written
 }
 
-/// Notices the file changing, whoever changes it. It watches the folder the file is in, as
-/// programs replace the file rather than write into it, or `$XDG_CONFIG_HOME` until that
-/// folder exists.
-pub struct BookmarksWatch {
-    pub watch: Watch,
-    config_home: PathBuf,
-}
-
-impl BookmarksWatch {
-    pub fn new(config_home: PathBuf) -> rustix::io::Result<Self> {
-        let w = Self { watch: Watch::new()?, config_home };
-        w.rearm();
-        Ok(w)
-    }
-
-    fn dir(&self) -> PathBuf {
-        let gtk = self.config_home.join("gtk-3.0");
-        if gtk.is_dir() { gtk } else { self.config_home.clone() }
-    }
-
-    fn rearm(&self) {
-        // Set, then looked at again: the folder can appear or go in between.
-        for _ in 0..4 {
-            let dir = self.dir();
-            self.watch.set_dirs(std::slice::from_ref(&dir));
-            if self.dir() == dir {
-                break;
-            }
-        }
-    }
-
-    /// Call when the watch's fd is readable. True if the file should be read again.
-    pub fn changed(&mut self) -> bool {
-        let any = self.watch.drain();
-        if any {
-            self.rearm();
-        }
-        any
-    }
-}
+/// The folder the file is in, under `$XDG_CONFIG_HOME`, which a [`ConfigWatch`] watches.
+pub const FOLDER: &str = "gtk-3.0";
 
 #[cfg(test)]
 mod tests {
@@ -340,7 +301,7 @@ mod tests {
     fn the_watch_sees_the_folder_appear_and_the_file_replaced() {
         let s = Scratch::new();
         let config = s.dir("config");
-        let mut w = BookmarksWatch::new(config.clone()).unwrap();
+        let mut w = crate::watch::ConfigWatch::new(config.clone(), FOLDER).unwrap();
         assert!(!w.changed());
         std::fs::create_dir(config.join("gtk-3.0")).unwrap();
         assert!(w.changed(), "the folder appearing");

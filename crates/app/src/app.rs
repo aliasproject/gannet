@@ -43,6 +43,12 @@ pub const BTN_EXTRA: u32 = 0x114;
 /// first, in unscaled pixels.
 pub const SIDEBAR_HEADING: f64 = 24.0;
 pub const SIDEBAR_GAP: f64 = 10.0;
+/// The least a target measures each way, in unscaled pixels: WCAG 2.2's enhanced target size.
+/// Back, Forward and Up always have it, and every target does with larger targets on.
+pub const TARGET: f64 = 44.0;
+/// The width of the eject button drawn at a place's right. It takes clicks over [`TARGET`]
+/// wide, reaching left from there.
+const SMALL_BUTTON: f64 = 26.0;
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 const TYPE_AHEAD_RESET: Duration = Duration::from_millis(900);
 const HOLD_FOR_LOAD: Duration = Duration::from_millis(16);
@@ -546,6 +552,9 @@ pub struct App {
     pub w: i32,
     pub h: i32,
     pub scale: f64,
+    /// Every row, button and menu item is at least [`TARGET`] each way, as the settings file
+    /// can ask. See [`App::target`].
+    pub large_targets: bool,
     pub dirty: Rect,
     pub cmds: Vec<Cmd>,
 
@@ -763,6 +772,7 @@ impl App {
             w,
             h,
             scale,
+            large_targets: false,
             dirty: FULL,
             cmds: Vec::new(),
             dir,
@@ -886,6 +896,36 @@ impl App {
         (v * self.scale).round() as i32
     }
 
+    /// The size of something pressed, `v` unscaled pixels as `px` gives it, or at least
+    /// [`TARGET`] with larger targets on. Only targets use this: text and icons keep their size,
+    /// and sit in the middle of the room they get.
+    pub fn target(&self, v: f64) -> i32 {
+        self.px(if self.large_targets { v.max(TARGET) } else { v })
+    }
+
+    /// Turns larger targets on or off, as the settings file says. The rows grow or shrink
+    /// around the one at the top, which stays there.
+    pub fn set_large_targets(&mut self, on: bool) {
+        if on == self.large_targets {
+            return;
+        }
+        let (row, place) = (self.layout().row_h.max(1) as f64, self.place_h().max(1) as f64);
+        self.large_targets = on;
+        self.scroll *= self.layout().row_h as f64 / row;
+        self.side_scroll *= self.place_h() as f64 / place;
+        self.clamp_scroll();
+        self.clamp_side_scroll();
+        // More or fewer rows show, so the sizes and dates wanted are different.
+        self.stats_range = (0, 0);
+        self.request_stats();
+        let (x, y) = self.pointer;
+        if x >= 0 && self.file_drag.is_none() && self.pin_drag.is_none() {
+            let h = self.hit(x, y);
+            self.set_hover(h);
+        }
+        self.invalidate_all();
+    }
+
     pub fn invalidate(&mut self, r: Rect) {
         self.dirty = self.dirty.union(r);
     }
@@ -918,11 +958,11 @@ impl App {
     pub fn layout(&self) -> Layout {
         let (w, h) = (self.w, self.h);
         let bar = self.px(44.0);
-        // A chooser's bar holds a name field and buttons.
-        let status = self.px(if self.chooser.is_some() { 54.0 } else { 26.0 });
+        // A chooser's bar holds a name field and buttons, with room around them.
+        let status = if self.chooser.is_some() { self.px(54.0) - self.px(32.0) + self.target(32.0) } else { self.px(26.0) };
         let side = self.px(190.0).min(w / 3);
-        let header = self.px(28.0);
-        let notice_h = self.px(30.0) * self.panel_rows() as i32;
+        let header = self.target(28.0);
+        let notice_h = self.panel_row_h() * self.panel_rows() as i32;
         let list_w = w - side;
         let strip = if self.trash_bar_shows() { self.px(44.0) } else { 0 };
         let trash_bar = Rect::new(side, bar, list_w, strip);
@@ -937,7 +977,7 @@ impl App {
             list: Rect::new(side, top, list_w, (bottom - top).max(0)),
             notices: Rect::new(side, bottom, list_w, notice_h),
             status: Rect::new(0, h - status, w, status),
-            row_h: self.px(26.0),
+            row_h: self.target(26.0),
             col_size: self.px(90.0),
             col_date: self.px(130.0),
         }
@@ -951,6 +991,26 @@ impl App {
     /// Quick operations never show, so the layout doesn't flicker.
     pub fn visible_jobs(&self) -> impl Iterator<Item = &JobView> {
         self.jobs.iter().filter(|j| j.started.elapsed() >= JOB_SHOW_AFTER)
+    }
+
+    /// How tall a row of the panel above the status bar is: a job under way, or a notice.
+    pub fn panel_row_h(&self) -> i32 {
+        self.target(30.0)
+    }
+
+    /// The button at the right of the panel's row `k`, Stop on a job or Close on a notice:
+    /// [`TARGET`] wide and the row's height, with its icon drawn at the right.
+    pub fn panel_close_rect(&self, k: usize) -> Rect {
+        let (n, row, w) = (self.layout().notices, self.panel_row_h(), self.px(TARGET));
+        Rect::new(n.right() - w, n.y + k as i32 * row, w, row)
+    }
+
+    /// A copy's progress bar, in row `k` of the panel: it ends short of the Stop button, so no
+    /// click on the bar stops the copy.
+    pub fn job_bar_rect(&self, k: usize) -> Rect {
+        let (stop, h) = (self.panel_close_rect(k), self.px(6.0));
+        let w = self.px(200.0);
+        Rect::new(stop.x - self.px(4.0) - w, stop.y + (stop.h - h) / 2, w, h)
     }
 
     // ---- Loading ----
@@ -2348,7 +2408,7 @@ impl App {
             return None;
         }
         let w = self.text.measure("Empty Trash") as i32 + self.px(28.0);
-        let h = self.px(30.0);
+        let h = self.target(30.0).min(b.h);
         Some(Rect::new(b.right() - self.px(12.0) - w, b.y + (b.h - h) / 2, w, h))
     }
 
@@ -3071,8 +3131,17 @@ impl App {
         self.invalidate_all();
     }
 
+    /// A dialog with a line above its buttons: a conflict's "Do the same for the rest", or the
+    /// passphrase field.
     pub fn dialog_rect(&self) -> Rect {
-        let (w, h) = (self.px(520.0).min(self.w), self.px(170.0).min(self.h));
+        self.dialog_rect_sized(true)
+    }
+
+    /// The same size at the default density. Larger targets make it taller by what they add to
+    /// the buttons, and to the line above them when it has one.
+    fn dialog_rect_sized(&self, line: bool) -> Rect {
+        let grow = self.dialog_button_h() - self.px(30.0) + if line { self.target(24.0) - self.px(24.0) } else { 0 };
+        let (w, h) = (self.px(520.0).min(self.w), (self.px(170.0) + grow).min(self.h));
         Rect::new((self.w - w) / 2, (self.h - h) / 2, w, h)
     }
 
@@ -3080,14 +3149,16 @@ impl App {
     pub fn dialog_rect_for(&self, d: &Dialog) -> Rect {
         match d {
             Dialog::RenameMany(rm) => self.rename_rect(rm.names.len()),
-            _ => self.dialog_rect(),
+            Dialog::Conflict { .. } | Dialog::Unlock { .. } => self.dialog_rect(),
+            _ => self.dialog_rect_sized(false),
         }
     }
 
     /// The rename dialog's size: tall enough for `rows` names, from four up to as many as fit.
     pub(crate) fn rename_rect(&self, rows: usize) -> Rect {
         // Everything but the names: title, fields, headings, the line under the names, buttons.
-        let fixed = self.px(228.0);
+        let grow = 2 * (self.target(30.0) - self.px(30.0)) + self.dialog_button_h() - self.px(30.0);
+        let fixed = self.px(228.0) + grow;
         let list = self.px(24.0) * rows.clamp(4, 40) as i32;
         let (w, h) = (self.px(680.0).min(self.w - self.px(24.0)).max(1), (fixed + list).min(self.px(560.0)).min(self.h - self.px(24.0)).max(1));
         Rect::new((self.w - w) / 2, (self.h - h) / 2, w, h)
@@ -3108,13 +3179,13 @@ impl App {
         let r = self.rename_rect(rows);
         let pad = self.px(16.0);
         let label = self.px(104.0);
-        let field_h = self.px(30.0);
+        let field_h = self.target(30.0);
         let top = r.y + self.px(12.0) + self.px(26.0) + self.px(8.0);
         let find = Rect::new(r.x + pad + label, top, r.w - 2 * pad - label, field_h);
         let replace = Rect::new(find.x, find.bottom() + self.px(8.0), find.w, field_h);
         let headings = Rect::new(r.x + pad, replace.bottom() + self.px(12.0), r.w - 2 * pad, self.px(22.0));
         let summary_h = self.px(26.0);
-        let buttons_top = r.bottom() - self.px(12.0) - self.px(30.0);
+        let buttons_top = r.bottom() - self.px(12.0) - self.dialog_button_h();
         let summary = Rect::new(r.x + pad, buttons_top - self.px(8.0) - summary_h, r.w - 2 * pad, summary_h);
         let list = Rect::new(r.x + pad, headings.bottom(), r.w - 2 * pad, (summary.y - self.px(4.0) - headings.bottom()).max(0));
         RenameLayout { find, replace, headings, list, summary, row_h: self.px(24.0).max(1) }
@@ -3130,12 +3201,13 @@ impl App {
     pub fn dialog_button_rects(&mut self, d: &Dialog) -> Vec<Rect> {
         let r = self.dialog_rect_for(d);
         let buttons = Self::dialog_buttons(d);
-        let h = self.px(30.0);
+        let h = self.dialog_button_h();
         let y = r.bottom() - h - self.px(12.0);
         let mut x = r.right() - self.px(12.0);
         let mut out = vec![Rect::default(); buttons.len()];
         for (i, b) in buttons.iter().enumerate().rev() {
-            let w = self.text.measure(b.label) as i32 + self.px(24.0);
+            // A short label, like "No", makes a narrow button, so larger targets make it wider.
+            let w = (self.text.measure(b.label) as i32 + self.px(24.0)).max(self.target(0.0));
             x -= w;
             out[i] = Rect::new(x, y, w, h);
             x -= self.px(8.0);
@@ -3143,9 +3215,17 @@ impl App {
         out
     }
 
+    /// How tall a dialog's buttons are.
+    pub fn dialog_button_h(&self) -> i32 {
+        self.target(30.0)
+    }
+
+    /// The line above a dialog's buttons: "Do the same for the rest", or the passphrase field.
     pub fn dialog_check_rect(&self) -> Rect {
         let r = self.dialog_rect();
-        Rect::new(r.x + self.px(16.0), r.bottom() - self.px(76.0), r.w - self.px(32.0), self.px(24.0))
+        let h = self.target(24.0);
+        let y = r.bottom() - self.px(12.0) - self.dialog_button_h() - self.px(10.0) - h;
+        Rect::new(r.x + self.px(16.0), y, r.w - self.px(32.0), h)
     }
 
     /// Closing the window would stop what's running, so that gets asked first.
@@ -3562,7 +3642,7 @@ impl App {
             return None;
         }
         let (first, n) = self.pins_at();
-        let (row, edge) = (self.px(30.0), self.px(PIN_EDGE));
+        let (row, edge) = (self.place_h(), self.px(PIN_EDGE));
         let above = if first > 0 { self.place_top(first - 1) + row - edge } else { l.sidebar.y };
         let below = if first + n < self.places.len() { self.place_top(first + n) } else { l.sidebar.bottom() };
         if n == 0 {
@@ -3587,14 +3667,14 @@ impl App {
     /// is below it. It only moves among the pins, wherever the pointer goes.
     fn reorder_gap_at(&self, y: i32) -> usize {
         let (first, n) = self.pins_at();
-        let half = self.px(15.0);
+        let half = self.place_h() / 2;
         (0..n).filter(|&j| y >= self.place_top(first + j) + half).count()
     }
 
     /// The height of the bar that marks where pins would land, `gap` pins down.
     pub fn pin_bar_y(&self, gap: usize) -> i32 {
         let (first, n) = self.pins_at();
-        let row = self.px(30.0);
+        let row = self.place_h();
         match (n, gap) {
             (0, _) if first > 0 => self.place_top(first - 1) + row + self.px(SIDEBAR_GAP) / 2,
             (0, _) => self.layout().sidebar.y + self.px(8.0) - self.side_scroll as i32,
@@ -3708,14 +3788,14 @@ impl App {
     fn place_offset(&self, i: usize) -> i32 {
         let headings = self.sidebar_headings().iter().filter(|(h, _)| *h <= i).count() as i32;
         let above = headings * self.px(SIDEBAR_HEADING) + (headings - 1).max(0) * self.px(SIDEBAR_GAP);
-        self.px(8.0) + i as i32 * self.px(30.0) + above
+        self.px(8.0) + i as i32 * self.place_h() + above
     }
 
     /// How tall the sidebar's places are, with the same space below the last as above the first.
     fn sidebar_height(&self) -> i32 {
         match self.places.len() {
             0 => 0,
-            n => self.place_offset(n - 1) + self.px(30.0) + self.px(8.0),
+            n => self.place_offset(n - 1) + self.place_h() + self.px(8.0),
         }
     }
 
@@ -3763,7 +3843,7 @@ impl App {
         }
         let side = self.layout().sidebar;
         let heading = if self.sidebar_headings().iter().any(|&(h, _)| h == i) { self.px(SIDEBAR_HEADING) } else { 0 };
-        let (top, bottom) = (self.place_offset(i) - heading - self.px(8.0), self.place_offset(i) + self.px(30.0) + self.px(8.0));
+        let (top, bottom) = (self.place_offset(i) - heading - self.px(8.0), self.place_offset(i) + self.place_h() + self.px(8.0));
         if (top as f64) < self.side_scroll {
             self.side_scroll_to(top as f64);
         } else if bottom as f64 > self.side_scroll + side.h as f64 {
@@ -3818,7 +3898,7 @@ impl App {
 
     /// The place whose row is at `y`, if any: the heading isn't one.
     fn place_at(&self, y: i32) -> Option<usize> {
-        let row = self.px(30.0);
+        let row = self.place_h();
         (0..self.places.len()).find(|&i| (self.place_top(i)..self.place_top(i) + row).contains(&y))
     }
 
@@ -3830,8 +3910,20 @@ impl App {
             return None;
         }
         let l = self.layout();
-        let w = self.px(26.0);
-        Some(Rect::new(l.sidebar.right() - self.px(7.0) - self.side_bar_room() - w, self.place_top(i), w, self.px(30.0)))
+        let w = self.px(TARGET);
+        Some(Rect::new(l.sidebar.right() - self.px(7.0) - self.side_bar_room() - w, self.place_top(i), w, self.place_h()))
+    }
+
+    /// Where an eject button's icon is drawn: in the middle of the space that takes its clicks,
+    /// so the hover highlight over that space sits evenly around it.
+    pub fn eject_face(&self, e: Rect) -> Rect {
+        let w = self.px(SMALL_BUTTON).min(e.w);
+        Rect::new(e.x + (e.w - w) / 2, e.y, w, e.h)
+    }
+
+    /// How tall a place's row in the sidebar is.
+    pub fn place_h(&self) -> i32 {
+        self.target(30.0)
     }
 
     /// The list's menu, with "Open with…" after Open, "Extract", "Compress to ZIP" and "Set as
@@ -4035,8 +4127,15 @@ impl App {
         self.invalidate_all();
     }
 
+    /// How tall each of a menu's `items` is. With larger targets, a long menu in a short window
+    /// takes less, down to the default, so all of it shows and every item can be pressed.
+    pub fn menu_row_h(&self, items: usize) -> i32 {
+        let fits = (self.h - self.px(8.0)) / items.max(1) as i32;
+        self.target(28.0).min(fits).max(self.px(28.0))
+    }
+
     pub fn menu_rect(&self, m: &Menu) -> Rect {
-        let (w, row) = (self.px(250.0), self.px(28.0));
+        let (w, row) = (self.px(250.0), self.menu_row_h(m.items.len()));
         let h = row * m.items.len() as i32 + self.px(8.0);
         Rect::new(m.x.min(self.w - w).max(0), m.y.min(self.h - h).max(0), w, h)
     }
@@ -4103,7 +4202,7 @@ impl App {
                     self.preview_scroll(lines, pixels);
                 } else if self.menu.is_none() && self.layout().sidebar.contains(self.pointer.0, self.pointer.1) && self.scrollbar_visible(Pane::Sidebar) {
                     // Over a sidebar that all fits, the wheel goes on scrolling the list.
-                    let row = self.px(30.0) as f64;
+                    let row = self.place_h() as f64;
                     self.side_scroll_to(self.side_scroll + lines * 3.0 * row + pixels * self.scale);
                 } else if self.menu.is_none() {
                     let row = self.layout().row_h as f64;
@@ -4350,7 +4449,7 @@ impl App {
         }
         self.reveal_place(i);
         let side = self.layout().sidebar;
-        let y = (self.place_top(i) + self.px(30.0)).min(side.bottom()).max(side.y);
+        let y = (self.place_top(i) + self.place_h()).min(side.bottom()).max(side.y);
         self.open_place_menu(i, side.x + self.px(40.0), y);
         if let Some(m) = self.menu.as_mut() {
             m.at = next_enabled(&m.items, usize::MAX, 1);
@@ -4702,7 +4801,7 @@ impl App {
         if let Some(m) = &self.menu {
             let r = self.menu_rect(m);
             if r.contains(x, y) {
-                let i = (y - r.y - self.px(4.0)) / self.px(28.0).max(1);
+                let i = (y - r.y - self.px(4.0)) / self.menu_row_h(m.items.len()).max(1);
                 if (i as usize) < m.items.len() && i >= 0 {
                     return Hit::MenuItem(i as usize);
                 }
@@ -4720,14 +4819,13 @@ impl App {
             return if on { Hit::EmptyTrash } else { Hit::None };
         }
         if l.toolbar.contains(x, y) {
-            let b = self.px(36.0);
-            let pad = self.px(6.0);
             for (i, hit) in [Hit::Back, Hit::Forward, Hit::Up].into_iter().enumerate() {
-                if Rect::new(pad + i as i32 * b, 0, b, l.toolbar.h).contains(x, y) {
+                if self.nav_rect(i).contains(x, y) {
                     return hit;
                 }
             }
-            if self.filter_rect().is_some_and(|r| r.contains(x, y)) {
+            // The box takes clicks across the toolbar's height, as a crumb does, so it's 44 tall.
+            if self.filter_rect().is_some_and(|r| (r.x..r.right()).contains(&x)) {
                 return Hit::FilterBox;
             }
             if let Edit::Path(_) = self.edit {
@@ -4766,8 +4864,8 @@ impl App {
             });
         }
         if l.notices.contains(x, y) {
-            let i = ((y - l.notices.y) / self.px(30.0).max(1)) as usize;
-            if x >= l.notices.right() - self.px(30.0) {
+            let i = ((y - l.notices.y) / self.panel_row_h().max(1)) as usize;
+            if self.panel_close_rect(i).contains(x, y) {
                 let jobs = self.visible_jobs().count().min(4);
                 return if i < jobs { Hit::JobCancel(i) } else { Hit::NoticeClose(i - jobs) };
             }
@@ -4806,6 +4904,18 @@ impl App {
         (y, h)
     }
 
+    /// Back's, Forward's or Up's button, by its place in the toolbar: a [`TARGET`] square,
+    /// pressed anywhere in it, however small its icon.
+    pub fn nav_rect(&self, i: usize) -> Rect {
+        let b = self.px(TARGET);
+        Rect::new(self.px(6.0) + i as i32 * b, 0, b, b)
+    }
+
+    /// Where the path starts, after Up.
+    pub fn crumbs_start(&self) -> i32 {
+        self.nav_rect(2).right() + self.px(8.0)
+    }
+
     pub fn filter_rect(&self) -> Option<Rect> {
         if !matches!(self.edit, Edit::Filter(_)) && self.filter.is_empty() {
             return None;
@@ -4817,11 +4927,13 @@ impl App {
 
     /// The path's clickable parts: (start x, width, folder), trimmed from the left to fit.
     pub fn crumbs(&mut self) -> Vec<(i32, i32, PathBuf)> {
-        let start = self.px(6.0) + self.px(36.0) * 3 + self.px(8.0);
+        let start = self.crumbs_start();
         let end = self.filter_rect().map_or(self.w - self.px(8.0), |r| r.x - self.px(8.0));
         let parts = self.crumb_parts();
         let gap = self.px(14.0) as f32;
-        let widths: Vec<f32> = parts.iter().map(|(s, _)| self.text.measure(s) + self.px(12.0) as f32).collect();
+        // A short name, like "/", is a narrow target, so larger targets make it wider.
+        let least = self.target(0.0) as f32;
+        let widths: Vec<f32> = parts.iter().map(|(s, _)| (self.text.measure(s) + self.px(12.0) as f32).max(least)).collect();
         let room = (end - start) as f32;
         let mut first = 0;
         let mut total: f32 = widths.iter().sum::<f32>() + gap * parts.len().saturating_sub(1) as f32;
@@ -5241,7 +5353,7 @@ impl App {
     /// The box the path or filter field draws in, for placing the caret from a click.
     pub fn path_box(&mut self) -> Rect {
         let l = self.layout();
-        let start = self.px(6.0) + self.px(36.0) * 3 + self.px(8.0);
+        let start = self.crumbs_start();
         let end = self.filter_rect().map_or(self.w - self.px(8.0), |r| r.x - self.px(8.0));
         Rect::new(start, self.px(7.0), end - start, l.toolbar.h - self.px(14.0))
     }
@@ -12062,5 +12174,273 @@ mod tests {
         assert!(matches!(r.app.edit, Edit::Filter(_)));
         r.app.on_msg(Msg::A11y(Act::EditText(CHOOSER_SAVE_NAME, edit_gen, TextEdit::Replace(0, 0, "x".into()))));
         assert_eq!(name(&r), "b.txt");
+    }
+
+    // ---- Targets ----
+
+    #[test]
+    fn back_forward_and_up_are_each_pressed_anywhere_in_a_44_square() {
+        let mut r = Rig::new("targets-nav");
+        let t = r.app.px(TARGET);
+        for (i, want) in [Hit::Back, Hit::Forward, Hit::Up].into_iter().enumerate() {
+            let b = r.app.nav_rect(i);
+            assert_eq!((b.w, b.h), (t, t), "{want:?}: {b:?}");
+            for (x, y) in [(b.x, b.y), (b.right() - 1, b.y), (b.x, b.bottom() - 1), (b.right() - 1, b.bottom() - 1)] {
+                assert_eq!(r.app.hit(x, y), want, "every corner of {want:?}'s square, at {x},{y}");
+            }
+        }
+        assert_eq!(r.app.nav_rect(0).right(), r.app.nav_rect(1).x, "side by side, none overlapping");
+        assert!(r.app.crumbs().first().is_some_and(|c| c.0 >= r.app.nav_rect(2).right()), "the path starts after Up");
+        // A screen reader finds Back where it's pressed.
+        let s = crate::a11y::Link::new().build(&mut r.app);
+        assert_eq!(s.fixed.iter().find(|n| n.id == crate::a11y::BACK).map(|n| n.rect), Some(r.app.nav_rect(0)));
+    }
+
+    #[test]
+    fn eject_takes_clicks_44_wide_across_its_row_and_no_further() {
+        let mut r = drive_rig("targets-eject");
+        let mount = r.root.join("media/PHOTOS");
+        fs::create_dir_all(&mount).unwrap();
+        r.app.on_msg(Msg::Volumes(vec![stick(&r, Some("PHOTOS"), Some(&mount), false), stick(&r, Some("CARD"), None, false)]));
+        let (e, row) = (r.app.eject_rect(1).unwrap(), r.app.place_h());
+        assert_eq!((e.w, e.h, e.y), (r.app.px(TARGET), row, r.app.place_top(1)), "44 wide, as tall as its row: {e:?}");
+        assert!(e.x >= r.app.layout().sidebar.x && e.right() <= r.app.layout().sidebar.right(), "inside the sidebar");
+        for (x, y) in [(e.x, e.y), (e.right() - 1, e.bottom() - 1)] {
+            assert_eq!(r.app.hit(x, y), Hit::Eject(1), "at {x},{y}");
+        }
+        assert_eq!(r.app.hit(e.x - 1, e.y + e.h / 2), Hit::Place(1), "the place itself left of it");
+        assert_eq!(r.app.hit(e.x, e.bottom()), Hit::Eject(2), "the next drive's eject right under it, not this one's");
+        assert_eq!(r.app.eject_rect(2).unwrap().y, e.bottom(), "and the two don't overlap");
+        let face = r.app.eject_face(e);
+        assert!(face.w < e.w && e.contains(face.x, face.y) && e.contains(face.right() - 1, face.y), "drawn inside it: {face:?}");
+        assert!(((face.x - e.x) - (e.right() - face.right())).abs() <= 1, "in its middle: {face:?} in {e:?}");
+    }
+
+    #[test]
+    fn close_on_a_notice_takes_clicks_44_wide_across_its_row() {
+        let mut r = Rig::new("targets-notice");
+        r.app.notice("first".into());
+        r.app.notice("second".into());
+        let l = r.app.layout();
+        let row = r.app.panel_row_h();
+        for k in 0..2 {
+            let c = r.app.panel_close_rect(k);
+            assert_eq!(c, Rect::new(l.notices.right() - r.app.px(TARGET), l.notices.y + k as i32 * row, r.app.px(TARGET), row));
+            assert_eq!(r.app.hit(c.x, c.y), Hit::NoticeClose(k));
+            assert_eq!(r.app.hit(c.right() - 1, c.bottom() - 1), Hit::NoticeClose(k));
+            assert_eq!(r.app.hit(c.x - 1, c.y + c.h / 2), Hit::None, "the notice's text isn't a button");
+        }
+        // A screen reader's Dismiss buttons are where they're pressed.
+        let s = crate::a11y::Link::new().build(&mut r.app);
+        let dismiss: Vec<Rect> = s.fixed.iter().filter(|n| n.name == "Dismiss").map(|n| n.rect).collect();
+        assert_eq!(dismiss, [r.app.panel_close_rect(0), r.app.panel_close_rect(1)]);
+    }
+
+    /// A folder of `n` files, open, with larger targets as given.
+    fn target_rig(tag: &str, n: usize, large: bool) -> Rig {
+        let mut r = Rig::new(tag);
+        for i in 0..n {
+            fs::write(r.work().join(format!("f{i:03}.txt")), "x").unwrap();
+        }
+        r.app.set_large_targets(large);
+        r.open(r.work());
+        r
+    }
+
+    #[test]
+    fn a_target_is_its_size_or_44_with_larger_targets() {
+        let mut r = Rig::new("targets-size");
+        assert_eq!((r.app.target(26.0), r.app.target(50.0)), (26, 50));
+        r.app.set_large_targets(true);
+        assert_eq!((r.app.target(26.0), r.app.target(50.0), r.app.target(0.0)), (44, 50, 44), "never smaller than before");
+        r.app.resized(1280, 800, 2.0);
+        assert_eq!(r.app.target(26.0), 88, "scaled as everything else is");
+        r.app.resized(1280, 800, 1.0);
+        r.app.set_large_targets(false);
+        assert_eq!(r.app.target(26.0), 26);
+    }
+
+    #[test]
+    fn a_copys_progress_bar_ends_short_of_its_stop_button() {
+        for large in [false, true] {
+            let r = target_rig(if large { "targets-bar-large" } else { "targets-bar" }, 3, large);
+            for k in 0..2 {
+                let (bar, stop) = (r.app.job_bar_rect(k), r.app.panel_close_rect(k));
+                assert!(bar.right() <= stop.x && bar.y >= stop.y && bar.bottom() <= stop.bottom(), "large: {large}: {bar:?} {stop:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn each_kind_of_target_keeps_its_size_or_takes_44() {
+        for (large, row, header, place, menu, panel, button, check) in [(false, 26, 28, 30, 28, 30, 30, 24), (true, 44, 44, 44, 44, 44, 44, 44)] {
+            let mut r = target_rig(if large { "targets-kinds-large" } else { "targets-kinds" }, 3, large);
+            let l = r.app.layout();
+            assert_eq!((l.row_h, l.header.h, r.app.place_h(), r.app.menu_row_h(5), r.app.panel_row_h()), (row, header, place, menu, panel), "large: {large}");
+            assert_eq!(l.list.y, l.header.bottom(), "the list starts under the headings");
+            // A dialog's buttons and the line above them, and it's tall enough for both.
+            r.app.dialog = Some(Dialog::ConfirmQuit { at: 1 });
+            let d = r.app.dialog.take().unwrap();
+            let (rects, plain) = (r.app.dialog_button_rects(&d), r.app.dialog_rect_for(&d));
+            assert!(rects.iter().all(|b| b.h == button && b.w >= r.app.target(0.0) && plain.contains(b.x, b.y) && b.bottom() < plain.bottom()), "large: {large}: {rects:?}");
+            // One with a line above its buttons, a conflict's or the passphrase's.
+            let (check_r, dialog) = (r.app.dialog_check_rect(), r.app.dialog_rect());
+            let buttons_y = dialog.bottom() - r.app.px(12.0) - button;
+            assert_eq!(check_r.h, check);
+            assert!(check_r.y >= dialog.y + r.app.px(12.0 + 26.0 * 2.0) && check_r.bottom() < buttons_y, "the line is between the text and the buttons: {check_r:?} {buttons_y}");
+            let base_h = r.app.px(170.0);
+            assert_eq!(dialog.h, base_h + (button - 30) + (check - 24), "only as much taller as its targets grew");
+            assert_eq!(plain.h, base_h + (button - 30), "and one with no line above its buttons doesn't grow for one");
+            // The rename dialog's fields and buttons.
+            let rl = r.app.rename_layout(5);
+            assert_eq!((rl.find.h, rl.replace.h), (button, button));
+            assert!(rl.list.h >= rl.row_h * 4, "room for four names still: {}", rl.list.h);
+            // The path: no crumb narrower than a target.
+            let crumbs = r.app.crumbs();
+            assert!(crumbs.iter().all(|c| c.1 >= r.app.target(0.0)), "{crumbs:?}");
+            // Back, Forward and Up are 44 either way.
+            assert!((0..3).all(|i| r.app.nav_rect(i).w == 44 && r.app.nav_rect(i).h == 44));
+        }
+    }
+
+    #[test]
+    fn a_choosers_bar_grows_with_its_buttons() {
+        for (large, button, bar) in [(false, 32, 54), (true, 44, 66)] {
+            let mut r = Rig::new(if large { "targets-chooser-large" } else { "targets-chooser" });
+            r.app.set_large_targets(large);
+            let spec = crate::chooser::Spec { mode: crate::chooser::Mode::Save, name: Some("new.txt".into()), ..crate::chooser::Spec::default() };
+            r.app.chooser = Some(crate::chooser::Chooser::new(spec, &[], None));
+            let status = r.app.layout().status;
+            assert_eq!(status.h, bar);
+            let b = r.app.chooser_bar();
+            for part in [b.accept, b.cancel, b.name.unwrap().0] {
+                assert_eq!(part.h, button);
+                assert!(part.y > status.y && part.bottom() < status.bottom(), "inside the bar, with room around it: {part:?}");
+            }
+            assert_eq!(r.app.hit(b.accept.x + 1, b.accept.y + 1), if r.app.chooser_can_accept() { Hit::ChooserAccept } else { Hit::None });
+            assert_eq!(r.app.hit(b.cancel.x, b.cancel.bottom() - 1), Hit::ChooserCancel);
+        }
+    }
+
+    #[test]
+    fn with_larger_targets_every_place_eject_and_notice_button_is_44_square() {
+        let mut r = drive_rig("targets-large-side");
+        r.app.set_large_targets(true);
+        let mount = r.root.join("media/PHOTOS");
+        fs::create_dir_all(&mount).unwrap();
+        r.app.on_msg(Msg::Volumes(vec![stick(&r, Some("PHOTOS"), Some(&mount), false), stick(&r, Some("CARD"), None, false)]));
+        let x = r.app.layout().sidebar.x + r.app.px(40.0);
+        for i in 0..3 {
+            let top = r.app.place_top(i);
+            assert_eq!((r.app.hit(x, top), r.app.hit(x, top + 43)), (Hit::Place(i), Hit::Place(i)), "place {i} is 44 tall");
+        }
+        assert_eq!(r.app.place_top(2), r.app.place_top(1) + 44, "one under the other");
+        for i in [1, 2] {
+            let e = r.app.eject_rect(i).unwrap();
+            assert_eq!((e.w, e.h), (44, 44), "{i}: {e:?}");
+            assert_eq!((r.app.hit(e.x, e.y), r.app.hit(e.right() - 1, e.bottom() - 1)), (Hit::Eject(i), Hit::Eject(i)));
+        }
+        r.app.notice("one".into());
+        r.app.notice("two".into());
+        let (a, b) = (r.app.panel_close_rect(0), r.app.panel_close_rect(1));
+        assert_eq!((a.w, a.h, b.y), (44, 44, a.bottom()), "44 square, the second right under the first");
+        assert_eq!(r.app.layout().notices.h, 88);
+        assert_eq!((r.app.hit(a.x, a.bottom() - 1), r.app.hit(b.x, b.y)), (Hit::NoticeClose(0), Hit::NoticeClose(1)));
+        // A screen reader finds each where it's pressed.
+        let s = crate::a11y::Link::new().build(&mut r.app);
+        let rect = |name: &str| s.fixed.iter().find(|n| n.name == name).map(|n| n.rect);
+        assert_eq!(rect("Home").map(|r| r.h), Some(44));
+        assert_eq!(rect("Eject PHOTOS"), r.app.eject_rect(1));
+        let dismiss: Vec<Rect> = s.fixed.iter().filter(|n| n.name == "Dismiss").map(|n| n.rect).collect();
+        assert_eq!(dismiss, [a, b]);
+    }
+
+    #[test]
+    fn with_larger_targets_rows_headings_crumbs_and_menu_items_are_44_tall() {
+        let mut r = target_rig("targets-large-list", 5, true);
+        // Tall enough for the whole menu at 44 an item.
+        r.app.resized(1280, 1000, 1.0);
+        let l = r.app.layout();
+        let x = l.list.x + r.app.px(60.0);
+        for i in 0..3 {
+            let top = l.list.y + i * 44;
+            assert_eq!((r.app.hit(x, top), r.app.hit(x, top + 43)), (Hit::Row(i as usize), Hit::Row(i as usize)));
+        }
+        assert_eq!((r.app.hit(x, l.header.y), r.app.hit(x, l.header.bottom() - 1)), (Hit::Header(SortKey::Name), Hit::Header(SortKey::Name)));
+        for (i, (cx, w, _)) in r.app.crumbs().into_iter().enumerate() {
+            assert!(w >= 44);
+            assert_eq!((r.app.hit(cx, 0), r.app.hit(cx + w - 1, l.toolbar.bottom() - 1)), (Hit::Crumb(i), Hit::Crumb(i)), "crumb {i} across the toolbar's height");
+        }
+        r.app.input(Input::Move { x: x as f64, y: (l.list.y + 10) as f64 });
+        r.app.input(Input::Button { button: BTN_RIGHT, pressed: true });
+        r.app.input(Input::Button { button: BTN_RIGHT, pressed: false });
+        let m = r.app.menu.as_ref().expect("a menu");
+        let (mr, n) = (r.app.menu_rect(m), m.items.len() as i32);
+        assert_eq!(mr.h, n * 44 + r.app.px(8.0));
+        let top = mr.y + r.app.px(4.0);
+        for i in [0, n - 1] {
+            assert_eq!((r.app.hit(mr.x + 20, top + i * 44), r.app.hit(mr.x + 20, top + i * 44 + 43)), (Hit::MenuItem(i as usize), Hit::MenuItem(i as usize)));
+        }
+        let s = crate::a11y::Link::new().build(&mut r.app);
+        let items: Vec<Rect> = s.fixed.iter().filter(|n| n.role == crate::a11y::Role::MenuItem).map(|n| n.rect).collect();
+        assert!(items.len() == n as usize && items.iter().all(|i| i.h == 44), "{items:?}");
+        assert_eq!(s.rows.row_h, 44, "a screen reader finds the rows where they're drawn");
+        let crumbs: Vec<Rect> = s.fixed.iter().filter(|n| n.role == crate::a11y::Role::Link && n.showing).map(|n| n.rect).collect();
+        assert!(!crumbs.is_empty() && crumbs.iter().all(|c| c.h == 44 && c.w >= 44), "{crumbs:?}");
+    }
+
+    #[test]
+    fn the_filter_box_takes_clicks_across_the_toolbars_height() {
+        let mut r = target_rig("targets-filter", 3, false);
+        r.app.start_filter("");
+        let f = r.app.filter_rect().expect("the box");
+        assert!(f.h < 44);
+        let t = r.app.layout().toolbar;
+        for y in [t.y, f.y + f.h / 2, t.bottom() - 1] {
+            assert_eq!(r.app.hit(f.x + 5, y), Hit::FilterBox, "at {y}");
+        }
+        assert_ne!(r.app.hit(f.x - 1, t.y), Hit::FilterBox, "not left of it");
+    }
+
+    #[test]
+    fn with_larger_targets_a_long_menu_still_fits_a_short_window() {
+        let mut r = target_rig("targets-short-menu", 3, true);
+        r.app.resized(900, 700, 1.0);
+        let l = r.app.layout();
+        r.app.input(Input::Move { x: (l.list.x + 60) as f64, y: (l.list.y + 10) as f64 });
+        r.app.input(Input::Button { button: BTN_RIGHT, pressed: true });
+        r.app.input(Input::Button { button: BTN_RIGHT, pressed: false });
+        let m = r.app.menu.as_ref().expect("a menu");
+        let (mr, n) = (r.app.menu_rect(m), m.items.len());
+        let row = r.app.menu_row_h(n);
+        assert!(n * 44 > 700 && (28..44).contains(&row), "{n} items, each {row} tall");
+        assert!(mr.y >= 0 && mr.bottom() <= 700, "all of it in the window: {mr:?}");
+        let last = mr.y + r.app.px(4.0) + (n as i32 - 1) * row;
+        assert_eq!(r.app.hit(mr.x + 20, last + row - 1), Hit::MenuItem(n - 1), "the last item can be pressed");
+        r.app.resized(900, 2000, 1.0);
+        assert_eq!(r.app.menu_row_h(n), 44, "and with room, they're 44 again");
+    }
+
+    #[test]
+    fn turning_larger_targets_on_and_off_keeps_the_top_row_and_repaints() {
+        let mut r = target_rig("targets-toggle", 200, false);
+        r.app.scroll_to(26.0 * 40.0);
+        assert_eq!(r.app.scroll, 26.0 * 40.0);
+        r.app.dirty = Rect::default();
+        r.app.set_large_targets(true);
+        assert_eq!(r.app.scroll, 44.0 * 40.0, "row 40 still at the top");
+        assert_eq!(r.app.dirty, FULL, "all of it repainted");
+        r.app.set_large_targets(false);
+        assert_eq!(r.app.scroll, 26.0 * 40.0);
+        // Near the end, the list can't scroll as far once its rows are smaller.
+        r.app.set_large_targets(true);
+        let end = r.app.max_scroll_in(Pane::List);
+        r.app.scroll_to(end);
+        r.app.set_large_targets(false);
+        assert_eq!(r.app.scroll, r.app.max_scroll_in(Pane::List));
+        // The same setting again does nothing.
+        r.app.dirty = Rect::default();
+        r.app.set_large_targets(false);
+        assert!(r.app.dirty.is_empty());
     }
 }
