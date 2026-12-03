@@ -934,10 +934,19 @@ pub struct Video {
     /// player sends a report only when something changes, so one that came in that time and was
     /// right would otherwise never come again, and the footer could stay wrong while paused.
     held: Option<PlayState>,
-    /// A press hasn't settled yet. If no report came in its time, what it asked for is said once
-    /// more when it does: the player doesn't wait for commands, so one sent while it was too busy
-    /// to read is lost, and with no change to report it would never say so.
-    settling: bool,
+    /// What a press that hasn't settled yet changed. If no report came in its time, which is so
+    /// only while paused (a playing video reports its position), that one thing is said once more
+    /// when it settles: the player doesn't wait for commands, so one sent while it was too busy to
+    /// read is lost, and with no change to report it would never say so.
+    settling: Option<Asked>,
+}
+
+/// What a key press asked the player to change.
+#[derive(Clone, Copy)]
+enum Asked {
+    Pause,
+    Mute,
+    Volume,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1273,19 +1282,22 @@ impl App {
             self.preview_start_job();
         }
         if let Some(video) = self.video_mut()
-            && video.settling
             && video.settled_at <= now
+            && let Some(asked) = video.settling.take()
         {
-            video.settling = false;
             if let Some(state) = video.held.take() {
                 video.state = state;
                 let r = self.preview_geometry();
                 self.invalidate(Rect::new(r.rect.x, r.area.bottom(), r.rect.w, r.rect.bottom() - r.area.bottom()));
             } else {
-                let asked = video.state;
-                video.remote.set_paused(asked.paused);
-                video.remote.set_muted(asked.muted);
-                video.remote.set_volume(asked.volume);
+                // Only what was pressed, so nothing else the player has been told since is undone:
+                // a mute press doesn't say "play", which at the end would start the video again.
+                let state = video.state;
+                match asked {
+                    Asked::Pause => video.remote.set_paused(state.paused),
+                    Asked::Mute => video.remote.set_muted(state.muted),
+                    Asked::Volume => video.remote.set_volume(state.volume),
+                }
             }
         }
         self.preview_animate(now);
@@ -1294,7 +1306,7 @@ impl App {
     pub fn preview_deadline(&self) -> Option<Instant> {
         let p = self.preview.as_ref()?;
         let held = match &p.content {
-            Content::Video(v) if v.settling => Some(v.settled_at),
+            Content::Video(v) if v.settling.is_some() => Some(v.settled_at),
             _ => None,
         };
         [p.start_at, p.loading_at, p.frame_at, held].into_iter().flatten().min()
@@ -1398,7 +1410,7 @@ impl App {
                 remote.set_size(area.w.max(1) as u32, area.h.max(1) as u32);
                 // What it starts as, so a key pressed before it first reports does the right thing.
                 let state = PlayState { volume: 100.0, ..PlayState::default() };
-                p.content = Content::Video(Video { remote, frames, frame: None, state, frames_shown: 0, sound: None, settled_at: Instant::now(), held: None, settling: false });
+                p.content = Content::Video(Video { remote, frames, frame: None, state, frames_shown: 0, sound: None, settled_at: Instant::now(), held: None, settling: None });
             }
             Found::VideoFrame { index, w, h } => {
                 if let Content::Video(video) = &mut p.content {
@@ -1429,7 +1441,7 @@ impl App {
                         // The player has spoken since the press settled, so there's nothing to say again.
                         video.state = state;
                         video.held = None;
-                        video.settling = false;
+                        video.settling = None;
                     }
                     let r = self.preview_geometry();
                     let foot = Rect::new(r.rect.x, r.area.bottom(), r.rect.w, r.rect.bottom() - r.area.bottom());
@@ -1610,7 +1622,7 @@ impl App {
             video.state.paused = !video.state.paused;
             video.settled_at = Instant::now() + REPORTS_CATCH_UP;
             video.held = None;
-            video.settling = true;
+            video.settling = Some(Asked::Pause);
             let paused = video.state.paused;
             video.remote.set_paused(paused);
         }
@@ -1621,7 +1633,7 @@ impl App {
             video.state.muted = !video.state.muted;
             video.settled_at = Instant::now() + REPORTS_CATCH_UP;
             video.held = None;
-            video.settling = true;
+            video.settling = Some(Asked::Mute);
             let muted = video.state.muted;
             video.remote.set_muted(muted);
         }
@@ -1632,7 +1644,7 @@ impl App {
             video.state.volume = (video.state.volume + by).clamp(0.0, 100.0);
             video.settled_at = Instant::now() + REPORTS_CATCH_UP;
             video.held = None;
-            video.settling = true;
+            video.settling = Some(Asked::Volume);
             let volume = video.state.volume;
             video.remote.set_volume(volume);
         }

@@ -10283,8 +10283,13 @@ mod tests {
             wakes += 1;
             assert!(wakes < 10, "the settle wake doesn't repeat");
         }
-        assert!(wakes >= 1, "a wake when the press settles");
+        assert_eq!(wakes, 1, "one wake, when the press settles");
         assert!(shown(&r).paused, "what was asked for still shows");
+        // A report that comes after a press has settled ends its wait, with no wake for it.
+        r.key(k::KEY_m, "m");
+        std::thread::sleep(Duration::from_millis(300));
+        r.app.on_msg(Msg::Preview(Event { generation, found: Found::VideoState(PlayState { paused: true, muted: true, ..playing }) }));
+        assert!(r.app.next_deadline().is_none_or(|t| t > Instant::now() + Duration::from_millis(300)), "no wake once the player has answered");
     }
 
     #[test]
