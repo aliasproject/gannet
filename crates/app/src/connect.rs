@@ -200,6 +200,15 @@ impl ServerAsk {
         }
     }
 
+    /// Whether pressing button `i` means not going on: Cancel, or a question's last answer, which
+    /// is how GVfs words it ("Cancel Login"). Not going on isn't worth a notice.
+    pub fn declines(&self, i: usize) -> bool {
+        match &self.kind {
+            AskKind::Question { choices, .. } => choices.len() > 1 && i + 1 == choices.len(),
+            AskKind::Login { .. } => self.answer_for(i) == Reply::Abort,
+        }
+    }
+
     /// Answers GVfs. Pressing Cancel, or Escape, aborts.
     pub fn answer(mut self, r: Reply) -> bool {
         let cancelled = r == Reply::Abort;
@@ -320,6 +329,7 @@ mod tests {
         assert_eq!(a.body(), "Verifying the identity of “nas” failed.\n\nThe identity sent is “???”.");
         assert_eq!(a.buttons(), ["Log In Anyway", "Cancel Login"]);
         assert_eq!((a.focus, a.default_button()), (Stop::Button(1), 1), "not going on, unless chosen");
+        assert!(a.declines(1) && !a.declines(0));
         assert_eq!(a.answer_for(0), Reply::Choice(0));
         assert!(a.answer(Reply::Abort), "Escape cancels");
         assert_eq!(slot.take_for_test(), Some(Some(Reply::Abort)));

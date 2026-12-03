@@ -3144,9 +3144,10 @@ impl App {
             Dialog::Server(a) => {
                 let reply = a.answer_for(i);
                 let connect = a.connect;
-                if a.answer(reply) {
+                if a.declines(i) {
                     self.connect_cancelled = Some(connect);
                 }
+                a.answer(reply);
                 // A paste asked for in it mustn't land in a field after it.
                 self.edit_gen += 1;
             }
@@ -12898,6 +12899,7 @@ mod tests {
         r.app.dialog = Some(d);
         r.key(k::KEY_Return, "");
         assert_eq!(slot.take_for_test(), Some(Some(Reply::Choice(1))), "Cancel Login, unless chosen");
+        assert_eq!(r.app.connect_cancelled, Some(9), "which needs no notice when the connection fails");
         let slot = ask(&mut r, 9, q());
         r.key(k::KEY_Left, "");
         r.key(k::KEY_Return, "");
