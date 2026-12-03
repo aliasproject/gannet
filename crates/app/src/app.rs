@@ -2616,7 +2616,12 @@ impl App {
             return;
         }
         self.cmds.push(Cmd::SetClipboard(clipboard::encode(&paths, cut)));
-        self.cut_paths = Arc::new(if cut { paths } else { Vec::new() });
+        // A copy leaves an empty list as it was, so the screen reader's snapshot isn't redone.
+        if cut {
+            self.cut_paths = Arc::new(paths);
+        } else if !self.cut_paths.is_empty() {
+            self.cut_paths = Arc::default();
+        }
         self.invalidate_list();
     }
 
