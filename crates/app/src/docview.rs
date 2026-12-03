@@ -7,13 +7,15 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
+use gannet_core::tokens::{size, spacing, type_scale};
+
 use crate::canvas::{Canvas, Rect};
 use crate::doc::{self, Align, Block, Doc, Kind, Starts};
 use crate::text::{self, Text};
 
-const BODY_PX: f32 = 15.0;
-const MONO_PX: f32 = 13.5;
-const HEADING_PX: [f32; 3] = [24.0, 20.0, 17.0];
+const BODY_PX: f32 = type_scale::doc::BODY;
+const MONO_PX: f32 = type_scale::doc::MONO;
+const HEADING_PX: [f32; 3] = [type_scale::doc::HEADING_1, type_scale::doc::HEADING_2, type_scale::doc::HEADING_3];
 /// Spaces a tab stands for.
 const TAB: usize = 4;
 
@@ -154,8 +156,8 @@ impl Fonts {
         self.all().map(|t| t.generation).sum()
     }
 
-    fn px(&self, v: f64) -> i32 {
-        (v * self.scale).round() as i32
+    fn px(&self, v: impl Into<f64>) -> i32 {
+        (v.into() * self.scale).round() as i32
     }
 }
 
@@ -497,12 +499,12 @@ fn wrap_columns(line: &str, fit: usize) -> Vec<String> {
 
 /// Lays `doc` out for a window `width` pixels wide.
 pub fn lay_out(doc: &Doc, width: i32, fonts: &mut Fonts) -> Layout {
-    let pad = fonts.px(20.0);
-    let indent_w = fonts.px(22.0);
-    let quote_w = fonts.px(16.0);
+    let pad = fonts.px(spacing::DOC_MARGIN);
+    let indent_w = fonts.px(spacing::DOC_INDENT);
+    let quote_w = fonts.px(spacing::DOC_QUOTE);
     let gap = fonts.body.line_height() as i32;
     let mut out = Layout { width, generation: fonts.generation(), height: 0, lines: Vec::new(), total: 0 };
-    let mut y = fonts.px(16.0);
+    let mut y = fonts.px(spacing::SPACE_16);
     let mut i = 0;
     while let Some(block) = doc.blocks.get(i) {
         let left = pad + block.indent as i32 * indent_w + block.quote as i32 * quote_w;
@@ -519,7 +521,7 @@ pub fn lay_out(doc: &Doc, width: i32, fonts: &mut Fonts) -> Layout {
         match &block.kind {
             Kind::Plain | Kind::Code => {
                 let code = block.kind == Kind::Code;
-                let inset = if code { fonts.px(10.0) } else { 0 };
+                let inset = if code { fonts.px(spacing::SPACE_10) } else { 0 };
                 let mono = &mut fonts.mono;
                 let advance = mono.measure("0").max(1.0);
                 let fit = ((right - left - inset * 2) as f32 / advance).floor().max(1.0) as usize;
@@ -572,7 +574,7 @@ pub fn lay_out(doc: &Doc, width: i32, fonts: &mut Fonts) -> Layout {
             }
         }
     }
-    out.height = y + fonts.px(24.0);
+    out.height = y + fonts.px(spacing::SPACE_24);
     // Nothing comes after the last line to be set apart from.
     if let Some(last) = out.lines.last_mut().filter(|l| l.end == End::Para) {
         last.end = End::Break;
@@ -628,7 +630,7 @@ fn flow(block: &Block, left: i32, right: i32, mut y: i32, fonts: &mut Fonts, lin
         Kind::Item(marker) => {
             let face = fonts.get(Face::Body);
             let w = face.measure(marker);
-            Some((left as f32 - w - fonts.px(8.0) as f32, marker.clone()))
+            Some((left as f32 - w - fonts.px(spacing::SPACE_8) as f32, marker.clone()))
         }
         _ => None,
     };
@@ -700,7 +702,7 @@ fn flow(block: &Block, left: i32, right: i32, mut y: i32, fonts: &mut Fonts, lin
 /// Lays out a table's cells from `y`, returning where the next block starts. Its columns are as
 /// wide as their words when there's room, and share what room there is when there isn't.
 fn table(cells: &[Block], left: i32, right: i32, mut y: i32, fonts: &mut Fonts, lines: &mut Vec<Line>) -> i32 {
-    let (pad, vpad) = (fonts.px(10.0), fonts.px(6.0));
+    let (pad, vpad) = (fonts.px(spacing::SPACE_10), fonts.px(spacing::SPACE_6));
     let mut rows: Vec<Vec<Cow<Block>>> = Vec::new();
     for cell in cells {
         if rows.is_empty() || matches!(cell.kind, Kind::Cell { starts: Starts::Row, .. }) {
@@ -848,9 +850,9 @@ pub struct Ink {
 /// offsets, drawn in the selection's colours.
 pub fn paint(c: &mut Canvas, area: Rect, scroll: i32, layout: &Layout, fonts: &mut Fonts, ink: Ink, selected: Option<(usize, usize)>) {
     let selected = selected.filter(|(a, b)| a < b);
-    let bar = fonts.px(3.0).max(1);
-    let pad = fonts.px(20.0);
-    let quote_w = fonts.px(16.0);
+    let bar = fonts.px(size::QUOTE_BAR).max(1);
+    let pad = fonts.px(spacing::DOC_MARGIN);
+    let quote_w = fonts.px(spacing::DOC_QUOTE);
     let top = area.y - scroll;
     for line in &layout.lines[layout.line_at(scroll)..] {
         let y = top + line.y;
@@ -858,10 +860,10 @@ pub fn paint(c: &mut Canvas, area: Rect, scroll: i32, layout: &Layout, fonts: &m
             break;
         }
         match line.mark {
-            Mark::Rule => c.fill(Rect::new(area.x + pad, y + line.h / 2, area.w - pad * 2, fonts.px(1.0).max(1)), ink.rule),
+            Mark::Rule => c.fill(Rect::new(area.x + pad, y + line.h / 2, area.w - pad * 2, fonts.px(size::RULE).max(1)), ink.rule),
             Mark::Code(l, r) => c.fill(Rect::new(area.x + l, y, r - l, line.h), ink.code),
             Mark::Table { left, right, wash, above, below, .. } => {
-                let (x, w, thin) = (area.x + left, right - left, fonts.px(1.0).max(1));
+                let (x, w, thin) = (area.x + left, right - left, fonts.px(size::RULE).max(1));
                 if wash {
                     c.fill(Rect::new(x, y, w, line.h), ink.code);
                 }
@@ -962,17 +964,17 @@ pub fn paint(c: &mut Canvas, area: Rect, scroll: i32, layout: &Layout, fonts: &m
             && a <= at
             && at < b
         {
-            c.fill(Rect::new(ends_at.floor() as i32, y, fonts.px(6.0).max(2), line.h), ink.selection);
+            c.fill(Rect::new(ends_at.floor() as i32, y, fonts.px(size::LINE_END_MARK).max(2), line.h), ink.selection);
         }
     }
     // Where in the document this is, when there's more of it than fits.
     if layout.height > area.h && area.h > 0 {
-        let track = area.h - fonts.px(8.0);
-        let thumb = ((area.h as f64 / layout.height as f64) * track as f64).max(fonts.px(24.0) as f64) as i32;
+        let track = area.h - fonts.px(spacing::SPACE_8);
+        let thumb = ((area.h as f64 / layout.height as f64) * track as f64).max(fonts.px(size::SCROLL_THUMB_MIN) as f64) as i32;
         let along = scroll as f64 / (layout.height - area.h).max(1) as f64;
-        let y = area.y + fonts.px(4.0) + ((track - thumb) as f64 * along.clamp(0.0, 1.0)) as i32;
-        let w = fonts.px(4.0).max(2);
-        c.rrect(Rect::new(area.right() - w - fonts.px(3.0), y, w, thumb), w / 2, ink.rule);
+        let y = area.y + fonts.px(spacing::SPACE_4) + ((track - thumb) as f64 * along.clamp(0.0, 1.0)) as i32;
+        let w = fonts.px(size::DOC_SCROLLBAR).max(2);
+        c.rrect(Rect::new(area.right() - w - fonts.px(spacing::SPACE_3), y, w, thumb), w / 2, ink.rule);
     }
 }
 

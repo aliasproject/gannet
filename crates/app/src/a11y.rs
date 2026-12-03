@@ -16,6 +16,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 use gannet_core::listing::{Kind, Listing, SortKey, Stat};
+use gannet_core::tokens::{size, spacing};
 
 use crate::app::{App, Edit, Layout};
 use crate::canvas::Rect;
@@ -1005,9 +1006,9 @@ pub struct PreviewText {
 fn menu(app: &App) -> Option<(Vec<Node>, Modal, u64)> {
     let m = app.menu.as_ref()?;
     let r = app.menu_rect(m);
-    let (row, top) = (app.menu_row_h(m.items.len()), r.y + app.px(4.0));
+    let (row, top) = (app.menu_row_h(m.items.len()), r.y + app.px(spacing::SPACE_4));
     let items: Vec<Node> = m.items.iter().enumerate().map(|(i, item)| {
-            let rect = Rect::new(r.x + app.px(4.0), top + i as i32 * row, r.w - app.px(8.0), row);
+            let rect = Rect::new(r.x + app.px(spacing::SPACE_4), top + i as i32 * row, r.w - app.px(spacing::SPACE_8), row);
             // The shortcut is said after the name, as it's drawn after it.
             Node::new(MENU_ITEM0 + i as u64, Role::MenuItem, item.label, rect, MENU).described(item.keys).enabled(item.enabled).selected(i == m.at && item.enabled).doing(click("Choose it", ""))
         })
@@ -1125,15 +1126,15 @@ fn dialog(app: &mut App) -> Option<(Vec<Node>, Modal, u64)> {
 /// too narrow for it, but not out of what a screen reader hears.
 fn columns(app: &App, l: &Layout) -> Vec<Col> {
     let area = l.list;
-    let date_x = area.right() - app.px(14.0) - l.col_date;
+    let date_x = area.right() - app.px(spacing::SPACE_14) - l.col_date;
     let size_x = date_x - l.col_size;
-    let name_x = area.x + app.px(38.0);
+    let name_x = area.x + app.px(size::NAME_INSET);
     let listing = app.listing.as_deref();
     let trash = listing.is_some_and(|l| l.is_trash());
     let recent = listing.is_some_and(|l| l.is_recent());
     let search = listing.is_some_and(|l| l.search().is_some());
     let origin = (trash || recent || search).then(|| app.origin_column(area, size_x));
-    let name_end = origin.flatten().map_or(size_x, |(ox, _)| ox) - app.px(10.0);
+    let name_end = origin.flatten().map_or(size_x, |(ox, _)| ox) - app.px(spacing::SPACE_10);
     let mut out = vec![Col { column: Column::Name, name: "Name", x: name_x, w: (name_end - name_x).max(0) }];
     if let Some(o) = origin {
         let (x, w) = o.unwrap_or((size_x, 0));
@@ -1155,7 +1156,7 @@ fn columns(app: &App, l: &Layout) -> Vec<Col> {
 /// and nothing sorts by where a row is.
 fn heading(app: &App, l: &Layout, c: &Col) -> Node {
     // The Name heading starts left of the names, over their icons, as it's drawn.
-    let x = if c.column == Column::Name { l.header.x + app.px(14.0) } else { c.x };
+    let x = if c.column == Column::Name { l.header.x + app.px(spacing::SPACE_14) } else { c.x };
     let n = Node::new(c.column.heading(), Role::ColumnHeader, c.name, Rect::new(x, l.header.y, c.x + c.w - x, l.header.h), FRAME).showing(c.w > 0);
     let action = match c.column {
         Column::Name => click("Sort by name", "<Control>1"),
@@ -1215,7 +1216,7 @@ fn suggestions(app: &mut App) -> Vec<Node> {
         .iter()
         .enumerate()
         .map(|(i, uri)| {
-            let rect = Rect::new(r.x, r.y + app.px(4.0) + i as i32 * row, r.w, row);
+            let rect = Rect::new(r.x, r.y + app.px(spacing::SPACE_4) + i as i32 * row, r.w, row);
             Node::new(SUGGESTION0 + i as u64, Role::ListItem, uri.clone(), rect, SUGGESTIONS).selected(s.at == Some(i)).showing(rect.bottom() <= r.bottom()).doing(click("Connect to it", ""))
         })
         .collect();

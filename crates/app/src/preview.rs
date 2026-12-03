@@ -24,13 +24,14 @@ use gannet_core::listing::{SortSpec, Stat};
 use gannet_core::mime::{self, MimeDb};
 use gannet_core::thumbcache;
 use gannet_core::thumbnailers::Thumbnailers;
+use gannet_core::tokens::{motion, radius, size, spacing};
 use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll};
 use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, fstat, memfd_create};
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
 use rustix::pipe::{PipeFlags, pipe_with};
 use xkbcommon::xkb::keysyms as k;
 
-use crate::app::{App, BTN_EXTRA, BTN_LEFT, BTN_SIDE, Cmd, Hit, Hub, Msg};
+use crate::app::{App, BTN_EXTRA, BTN_LEFT, BTN_SIDE, Cmd, HAIRLINE, Hit, Hub, Msg};
 use crate::canvas::{Canvas, Rect};
 use crate::decode;
 use crate::doc::{self, Doc};
@@ -42,11 +43,11 @@ use crate::media::{self, Ending, Frames, PlayState, Remote, Said, StartError};
 use crate::wl::Mods;
 
 /// A file arriving this fast never shows its thumbnail, or a flash of one.
-const THUMBNAIL_AFTER: Duration = Duration::from_millis(30);
+const THUMBNAIL_AFTER: Duration = motion::THUMBNAIL_AFTER;
 /// Words on screen for a blink look like a glitch, so they wait.
-const LOADING_AFTER: Duration = Duration::from_millis(120);
+const LOADING_AFTER: Duration = motion::LOADING_AFTER;
 /// Holding an arrow runs through files. Only stopping on one is worth a process.
-const MOVE_SETTLE: Duration = Duration::from_millis(40);
+const MOVE_SETTLE: Duration = motion::MOVE_SETTLE;
 const THUMBNAIL_LIMIT: Duration = Duration::from_secs(2);
 /// Longer than the decoder's CPU limit, for a file on a stalled disk.
 const DECODE_LIMIT: Duration = Duration::from_secs(30);
@@ -57,8 +58,8 @@ const ZOOM_MAX: f64 = 16.0;
 const REPORTS_CATCH_UP: Duration = Duration::from_millis(250);
 const SEEK_STEP: f64 = 5.0;
 const VOLUME_STEP: f64 = 5.0;
-const TITLE_H: f64 = 38.0;
-const FOOT_H: f64 = 32.0;
+const TITLE_H: f32 = size::PREVIEW_TITLE;
+const FOOT_H: f32 = size::PREVIEW_FOOT;
 
 const DAMAGED: &str = "This image can't be read. It may be damaged.";
 const DAMAGED_TEXT: &str = "This file can't be read as text";
@@ -955,7 +956,7 @@ pub struct TextSel {
 }
 
 /// Clicks this close together, in time and place, count as one double or triple click.
-const CLICK_TIME: Duration = Duration::from_millis(400);
+const CLICK_TIME: Duration = motion::DOUBLE_CLICK;
 const CLICK_NEAR: i32 = 4;
 
 /// Where the video controls go, in the footer.
@@ -1074,12 +1075,12 @@ impl App {
         let co = self.colors;
         let controls = self.video_controls(frame);
         // Icons drawn on their grid, smooth at any scale, centred in their click areas.
-        let s = self.px(16.0);
+        let s = self.px(size::ICON);
         let centred = |r: Rect| (r.x + (r.w - s) / 2, r.y + (r.h - s) / 2);
         let (px, py) = centred(controls.play);
         self.icons.draw(c, if state.paused { Icon::Play } else { Icon::Pause }, px, py, s, co.foreground);
         let time = format!("{} / {}", clock(state.position), clock(state.duration));
-        self.text.draw_fitted(c, &time, controls.time_x as f32, text_y, (controls.seek.x - controls.time_x - self.px(4.0)).max(0) as f32, co.muted);
+        self.text.draw_fitted(c, &time, controls.time_x as f32, text_y, (controls.seek.x - controls.time_x - self.px(spacing::SPACE_4)).max(0) as f32, co.muted);
         let along = if state.duration > 0.0 { state.position / state.duration } else { 0.0 };
         self.paint_track(c, controls.seek, along);
         // Muted, the waves become a cross, and it turns the danger colour.
@@ -1095,12 +1096,12 @@ impl App {
             return;
         }
         let co = self.colors;
-        let h = self.px(4.0).max(2);
+        let h = self.px(size::SEEK_TRACK).max(2);
         let y = track.y + (track.h - h) / 2;
         c.rrect(Rect::new(track.x, y, track.w, h), h / 2, co.hover);
         let done = (track.w as f64 * along.clamp(0.0, 1.0)) as i32;
         c.rrect(Rect::new(track.x, y, done, h), h / 2, co.accent_mark);
-        let knob = self.px(10.0);
+        let knob = self.px(size::SEEK_KNOB);
         c.rrect(Rect::new(track.x + done - knob / 2, track.y + (track.h - knob) / 2, knob, knob), knob / 2, co.accent_mark);
     }
 
@@ -1429,16 +1430,16 @@ impl App {
 
     fn video_controls(&self, frame: Frame) -> Controls {
         let (y, h) = (frame.area.bottom(), self.foot_h());
-        let pad = self.px(10.0);
+        let pad = self.px(spacing::SPACE_10);
         // Play and mute are small icons, each pressed anywhere in a target's width.
         let button = self.px(crate::app::TARGET);
         let play = Rect::new(frame.rect.x + pad, y, button, h);
-        let time_x = play.right() + self.px(6.0);
-        let volume_w = self.px(70.0);
+        let time_x = play.right() + self.px(spacing::SPACE_6);
+        let volume_w = self.px(size::VOLUME_WIDTH);
         let volume = Rect::new(frame.rect.right() - pad - volume_w, y, volume_w, h);
-        let mute = Rect::new(volume.x - button - self.px(2.0), y, button, h);
-        let seek_x = time_x + self.px(104.0);
-        let seek = Rect::new(seek_x, y, (mute.x - self.px(10.0) - seek_x).max(0), h);
+        let mute = Rect::new(volume.x - button - self.px(spacing::SPACE_2), y, button, h);
+        let seek_x = time_x + self.px(size::TIME_WIDTH);
+        let seek = Rect::new(seek_x, y, (mute.x - self.px(spacing::SPACE_10) - seek_x).max(0), h);
         Controls { play, time_x, seek, mute, volume }
     }
 
@@ -1865,9 +1866,9 @@ impl App {
         let Some(mut p) = self.preview.take() else { return };
         let co = self.colors;
         c.fill(r, co.surface);
-        c.fill(Rect::new(r.x, area.y - 1, r.w, 1), co.border);
-        c.fill(Rect::new(r.x, area.bottom(), r.w, 1), co.border);
-        let pad = self.px(14.0);
+        c.fill(Rect::new(r.x, area.y - HAIRLINE, r.w, HAIRLINE), co.border);
+        c.fill(Rect::new(r.x, area.bottom(), r.w, HAIRLINE), co.border);
+        let pad = self.px(spacing::SPACE_14);
         let max = (r.w - pad * 2).max(0) as f32;
         let name = display_name(&p.path);
         let title_y = self.baseline(r.y, self.px(TITLE_H));
@@ -1968,7 +1969,7 @@ impl App {
     /// Where a PDF's pages go in the window as it is, if one's showing.
     fn pdf_layout(&self) -> Option<PdfLayout> {
         let Content::Pdf(pdf) = &self.preview.as_ref()?.content else { return None };
-        Some(pdf_layout(&pdf.pages, self.preview_geometry().area.w, self.px(16.0), self.px(12.0)))
+        Some(pdf_layout(&pdf.pages, self.preview_geometry().area.w, self.px(spacing::SPACE_16), self.px(spacing::SPACE_12)))
     }
 
     /// Draws the next page that's in view, or nearly, and isn't drawn at this width, and lets go of
@@ -2013,7 +2014,7 @@ impl App {
     /// for each still to come.
     fn paint_pdf(&mut self, c: &mut Canvas, area: Rect, p: &mut Preview) {
         let Content::Pdf(pdf) = &p.content else { return };
-        let layout = pdf_layout(&pdf.pages, area.w, self.px(16.0), self.px(12.0));
+        let layout = pdf_layout(&pdf.pages, area.w, self.px(spacing::SPACE_16), self.px(spacing::SPACE_12));
         p.scroll = p.scroll.clamp(0.0, (layout.height - area.h).max(0) as f64);
         let co = self.colors;
         let top = area.y - p.scroll as i32;
@@ -2045,7 +2046,7 @@ impl App {
     }
 
     fn doc_line(&mut self) -> f64 {
-        let fallback = self.px(20.0) as f64;
+        let fallback = self.px(size::DOC_LINE_FALLBACK) as f64;
         self.doc_fonts.as_mut().map_or(fallback, docview::Layout::line_height)
     }
 
@@ -2170,16 +2171,16 @@ struct InfoLayout {
 
 impl App {
     fn info_layout(&self, area: Rect) -> InfoLayout {
-        let side = ((area.w.min(area.h) as f64 * 0.4) as i32).clamp(self.px(48.0), self.px(256.0));
+        let side = ((area.w.min(area.h) as f64 * 0.4) as i32).clamp(self.px(size::INFO_ICON_MIN), self.px(size::INFO_ICON_MAX));
         // A whole multiple of the icons' grid, so the file's icon is as sharp as the small ones.
-        let unit = self.px(16.0).max(1);
+        let unit = self.px(size::ICON).max(1);
         let side = (side / unit).max(1) * unit;
-        let (gap, line, button) = (self.px(18.0), self.px(24.0), self.target(32.0));
+        let (gap, line, button) = (self.px(spacing::SPACE_18), self.px(size::INFO_LINE), self.target(size::BAR_CONTROL));
         let top = area.y + (area.h - (side + gap + line * 2 + gap + button)).max(0) / 2;
         let picture = Rect::new(area.x + (area.w - side) / 2, top, side, side);
         let first = Rect::new(area.x, picture.bottom() + gap, area.w, line);
         let second = Rect::new(area.x, first.bottom(), area.w, line);
-        let open_w = self.px(104.0);
+        let open_w = self.px(size::INFO_OPEN_WIDTH);
         let open = Rect::new(area.x + (area.w - open_w) / 2, second.bottom() + gap, open_w, button);
         InfoLayout { picture, lines: [first, second], open }
     }
@@ -2207,14 +2208,14 @@ impl App {
         self.paint_line(c, l.lines[0], &info.description, co.foreground);
         self.paint_line(c, l.lines[1], &details.join("  ·  "), co.muted);
         if let Some(open) = open {
-            c.rrect(open, self.px(6.0), co.accent);
+            c.rrect(open, self.px(radius::LARGE_BUTTON), co.accent);
             self.paint_line(c, open, "Open", co.on_accent);
         }
     }
 
     /// One line of text in the middle of `r`, cut short if it doesn't fit.
     fn paint_line(&mut self, c: &mut Canvas, r: Rect, text: &str, color: u32) {
-        let pad = self.px(12.0);
+        let pad = self.px(spacing::SPACE_12);
         let max = (r.w - pad * 2).max(0) as f32;
         let w = self.text.measure(text).min(max);
         let x = r.x as f32 + (r.w as f32 - w) / 2.0;

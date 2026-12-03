@@ -120,7 +120,7 @@ fn stroked(i: Icon) -> bool {
 const LUCIDE_GRID: f32 = 24.0;
 const LUCIDE_STROKE: f32 = 2.0;
 /// The thinnest a chevron's stroke gets, in pixels, so those drawn at 10 or 14 pixels don't fade.
-const MIN_STROKE_PX: f32 = 1.25;
+const MIN_STROKE_PX: f32 = gannet_core::tokens::size::ICON_STROKE_MIN;
 
 /// The grid an icon is drawn on, in pixels. It's sharp drawn at that size or a whole multiple of
 /// it: the close cross is drawn smaller than the rest, so it has a grid of its own.
