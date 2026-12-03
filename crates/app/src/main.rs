@@ -14,6 +14,7 @@ mod format;
 mod icons;
 mod media;
 mod network;
+mod connect;
 mod openwith;
 mod paint;
 mod portal;
@@ -241,6 +242,7 @@ fn main() {
     let engine = Engine::new(trash, Arc::new(move |e| op_hub.send(Msg::Op(e))));
     let mut app = App::new(hub.clone(), engine, d.data.join("Trash/files"), colors, source, text, places, start_dir.clone(), w, h, wl.scale());
     app.folder_sorts = gannet_core::folder_sorts::FolderSorts::new(d.state.join("gannet/sorts"), gannet_core::places::newest_first_dirs(&d.home, &d.config));
+    app.servers_file = Some(d.state.join("gannet/servers"));
     let dir_watch = Watch::new().ok().map(Arc::new);
     app.watch = dir_watch.clone();
     app.cache_home = Some(d.cache.clone());
@@ -882,7 +884,7 @@ mod bench {
             Edit::NewFolder(f) => format!("newfolder:{}", f.text),
         };
         format!(
-            "{{\"dir\":{},\"loading\":{},\"count\":{},\"names\":{},\"cursor\":{},\"cursor_shown\":{},\"selected\":{},\"filter\":{},\"edit\":{},\"name_error\":{},\"hidden\":{},\"sort\":{},\"desc\":{},\"scroll\":{},\"notices\":{},\"menu\":{},\"menu_items\":{},\"error\":{},\"base\":{},\"can_back\":{},\"can_forward\":{},\"jobs\":{},\"visible_jobs\":{},\"dialog\":{},\"undo\":{},\"redo\":{},\"panel\":{},\"preview\":{},\"previewing\":{},\"drag\":{},\"places\":{},\"headings\":{},\"side_scroll\":{},\"side_max\":{},\"chooser\":{},\"searching\":{},\"found\":{},\"locations\":{},\"status\":{},\"thumbs\":{},\"side_focus\":{},\"targets\":{}}}\n",
+            "{{\"dir\":{},\"loading\":{},\"count\":{},\"names\":{},\"cursor\":{},\"cursor_shown\":{},\"selected\":{},\"filter\":{},\"edit\":{},\"name_error\":{},\"hidden\":{},\"sort\":{},\"desc\":{},\"scroll\":{},\"notices\":{},\"menu\":{},\"menu_items\":{},\"error\":{},\"base\":{},\"can_back\":{},\"can_forward\":{},\"jobs\":{},\"visible_jobs\":{},\"dialog\":{},\"undo\":{},\"redo\":{},\"panel\":{},\"preview\":{},\"previewing\":{},\"drag\":{},\"places\":{},\"headings\":{},\"side_scroll\":{},\"side_max\":{},\"chooser\":{},\"searching\":{},\"found\":{},\"locations\":{},\"status\":{},\"thumbs\":{},\"side_focus\":{},\"server\":{},\"suggest\":{},\"targets\":{}}}\n",
             esc(&a.dir.to_string_lossy()),
             a.loading,
             a.rows.len(),
@@ -919,6 +921,8 @@ mod bench {
                 Some(crate::app::Dialog::Unlock { .. }) => "unlock",
                 Some(crate::app::Dialog::RenameMany(d)) if !d.can_rename() => "rename-many-blocked",
                 Some(crate::app::Dialog::RenameMany(_)) => "rename-many",
+                Some(crate::app::Dialog::Server(a)) if a.is_login() => "server-login",
+                Some(crate::app::Dialog::Server(_)) => "server-question",
             }),
             a.undo.len(),
             a.redo.len(),
@@ -937,8 +941,37 @@ mod bench {
             esc(&a.status_text()),
             thumbs(a),
             a.side_focus().map_or(-1, |i| i as i64),
+            server(a),
+            suggest(a),
             targets,
         )
+    }
+
+    /// A server dialog's title, lines, fields (a password as its length), buttons and which part
+    /// has the keyboard.
+    fn server(a: &App) -> String {
+        let Some(crate::app::Dialog::Server(d)) = &a.dialog else { return "null".to_string() };
+        let fields: Vec<String> = d.fields().iter().map(|(stop, name)| {
+                let f = d.field(*stop).map_or(String::new(), |f| if *stop == crate::connect::Stop::Password { format!("{} characters", f.text.chars().count()) } else { f.text.clone() });
+                format!("[{},{}]", esc(name), esc(&f))
+            })
+            .collect();
+        format!(
+            "{{\"title\":{},\"body\":{},\"fields\":[{}],\"buttons\":{},\"focus\":{},\"save\":{},\"can_save\":{}}}",
+            esc(&d.title()),
+            esc(&d.body()),
+            fields.join(","),
+            list(d.buttons().into_iter().map(|b| b.into_owned())),
+            esc(&format!("{:?}", d.focus)),
+            d.saving(),
+            d.can_save()
+        )
+    }
+
+    /// The recent servers offered under the path bar, and which is picked.
+    fn suggest(a: &App) -> String {
+        let Some(s) = &a.suggest else { return "null".to_string() };
+        format!("{{\"items\":{},\"at\":{}}}", list(s.items.iter().cloned()), s.at.map_or(-1, |i| i as i64))
     }
 
     /// The names of the rows, of the first 300, that are drawn with a thumbnail, and each one's
@@ -992,6 +1025,9 @@ mod bench {
                         s.push_str(word);
                     }
                 }
+            }
+            if p.kind == gannet_core::places::PlaceKind::Connect {
+                s.push_str("|connect");
             }
             if p.kind == gannet_core::places::PlaceKind::Network {
                 s.push_str("|network");

@@ -13,6 +13,7 @@ use crate::field::Field;
 use crate::format;
 use crate::icons::Icon;
 use crate::rename_many::{Focus, RenameMany};
+use crate::connect::{AskKind, ServerAsk, Stop as ServerStop};
 
 impl App {
     pub fn paint(&mut self, c: &mut Canvas) {
@@ -48,6 +49,9 @@ impl App {
             let co = self.colors;
             c.tint(b.rect, co.accent, 48);
             c.frame(b.rect, 1, co.accent_mark);
+        }
+        if self.suggest.is_some() {
+            self.paint_suggestions(c);
         }
         if self.menu.is_some() {
             self.paint_menu(c);
@@ -402,6 +406,7 @@ impl App {
                 PlaceKind::Trash => Icon::Trash,
                 PlaceKind::Disk => Icon::Disk,
                 PlaceKind::Network => Icon::Server,
+                PlaceKind::Connect => Icon::Connect,
                 PlaceKind::Documents => Icon::Document,
                 PlaceKind::Downloads => Icon::Download,
                 PlaceKind::Music => Icon::Audio,
@@ -701,6 +706,12 @@ impl App {
             self.dialog = Some(d);
             return;
         }
+        if let Dialog::Server(a) = &d {
+            self.paint_server_dialog(c, a);
+            self.paint_dialog_buttons(c, &d, a.default_button(), false);
+            self.dialog = Some(d);
+            return;
+        }
         let (title, line2) = self.dialog_text(&d);
         let at = App::dialog_default(&d);
         let x = (r.x + self.px(16.0)) as f32;
@@ -743,6 +754,73 @@ impl App {
         self.dialog = Some(d);
     }
 
+    /// A server's login or question dialog: its title, GVfs's words wrapped under it, then any
+    /// fields, each with its label, and the "Remember password" box. Passwords show as a dot for
+    /// each character.
+    fn paint_server_dialog(&mut self, c: &mut Canvas, a: &ServerAsk) {
+        let co = self.colors;
+        let l = self.server_layout(a);
+        let r = l.rect;
+        let x = (r.x + self.px(16.0)) as f32;
+        let max = (r.w - self.px(32.0)) as f32;
+        let row = self.px(26.0);
+        let top = r.y + self.px(12.0);
+        self.text.draw_fitted(c, &a.title(), x, self.baseline(top, row), max, co.foreground);
+        let color = if matches!(a.kind, AskKind::Login { again: true, .. }) { co.danger } else { co.muted };
+        for (i, line) in l.lines.iter().enumerate() {
+            self.text.draw_fitted(c, line, x, self.baseline(top + row * (i as i32 + 1), row), max, color);
+        }
+        for (stop, label, fr) in &l.fields {
+            self.text.draw_fitted(c, label, x, self.baseline(fr.y, fr.h), (fr.x - r.x) as f32 - self.px(24.0) as f32, co.muted);
+            let Some(f) = a.field(*stop) else { continue };
+            let shown = if *stop == ServerStop::Password { dotted(f) } else { f.clone() };
+            self.paint_field(c, *fr, &shown, a.focus == *stop);
+        }
+        if let Some(cr) = l.check {
+            let s = self.px(14.0);
+            let bx = Rect::new(cr.x, cr.y + (cr.h - s) / 2, s, s);
+            let on = a.saving();
+            // Filled when it's ticked, as the conflict dialog's box is.
+            if on {
+                c.rrect(bx, self.px(3.0), co.accent_mark);
+            }
+            c.frame(bx, 1, if on { co.accent_mark } else { co.control_border });
+            let label = "Remember password";
+            let lw = self.text.measure(label) as i32;
+            self.text.draw_str(c, label, (cr.x + s + self.px(8.0)) as f32, self.baseline(cr.y, cr.h), co.foreground);
+            if a.focus == ServerStop::Remember {
+                let ring = Rect::new(cr.x - self.px(4.0), cr.y, s + self.px(16.0) + lw, cr.h);
+                c.frame(ring, self.px(2.0).max(1), co.accent_mark);
+            }
+        }
+    }
+
+    /// The recent servers offered under the path bar, with the one picked by Up or Down, or under
+    /// the pointer, highlighted.
+    fn paint_suggestions(&mut self, c: &mut Canvas) {
+        let Some((r, row)) = self.suggestions_rect() else { return };
+        let Some(s) = self.suggest.clone() else { return };
+        let co = self.colors;
+        c.rrect(r, self.px(6.0), co.surface);
+        c.frame(r, 1, co.border);
+        let icon = self.px(16.0);
+        let top = r.y + self.px(4.0);
+        for (i, item) in s.items.iter().enumerate() {
+            let y = top + i as i32 * row;
+            if y + row > r.bottom() {
+                break;
+            }
+            let picked = s.at == Some(i);
+            if picked || self.hover == Hit::Suggestion(i) {
+                c.rrect(Rect::new(r.x + self.px(4.0), y, r.w - self.px(8.0), row), self.px(4.0), if picked { co.selection } else { co.hover });
+            }
+            let fg = if picked { co.on_selection } else { co.foreground };
+            self.icons.draw(c, Icon::Server, r.x + self.px(12.0), y + (row - icon) / 2, icon, fg);
+            let tx = (r.x + self.px(12.0) + icon + self.px(8.0)) as f32;
+            self.text.draw_fitted(c, item, tx, self.baseline(y, row), (r.right() - self.px(12.0)) as f32 - tx, fg);
+        }
+    }
+
     /// The dialog's buttons, with the one at `at` focused. `first_off` shows the first one can't
     /// be pressed now.
     fn paint_dialog_buttons(&mut self, c: &mut Canvas, d: &Dialog, at: usize, first_off: bool) {
@@ -755,9 +833,9 @@ impl App {
             let bg = if focused { if b.danger { co.danger } else { co.accent } } else { co.hover };
             c.rrect(*br, self.px(5.0), bg);
             let fg = if off { co.muted } else if focused { if b.danger { co.on_danger } else { co.on_accent } } else if b.danger { co.danger } else { co.foreground };
-            let w = self.text.measure(b.label);
+            let w = self.text.measure(&b.label);
             let by = self.baseline(br.y, br.h);
-            self.text.draw_str(c, b.label, br.x as f32 + (br.w as f32 - w) / 2.0, by, fg);
+            self.text.draw_str(c, &b.label, br.x as f32 + (br.w as f32 - w) / 2.0, by, fg);
         }
     }
 
@@ -896,3 +974,11 @@ impl App {
     }
 }
 
+/// A password as it's drawn: a dot for each character, with the caret and selection where they
+/// are among them.
+pub(crate) fn dotted(f: &Field) -> Field {
+    let dot = |b: usize| f.text[..b].chars().count() * '•'.len_utf8();
+    let mut d = Field::new(&"•".repeat(f.text.chars().count()));
+    (d.caret, d.anchor) = (dot(f.caret), dot(f.anchor));
+    d
+}

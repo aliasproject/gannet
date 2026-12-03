@@ -88,6 +88,13 @@ pub const PASSPHRASE: u64 = 33;
 pub const RENAME_FIND: u64 = 34;
 pub const RENAME_REPLACE: u64 = 35;
 pub const RENAME_NAMES: u64 = 36;
+/// A server's login dialog's user name and domain. Its password is `PASSPHRASE`, and its
+/// "Remember password" `DIALOG_CHECK`.
+pub const SERVER_USER: u64 = 37;
+pub const SERVER_DOMAIN: u64 = 38;
+/// The recent servers offered under the path bar, and each by its place among them.
+pub const SUGGESTIONS: u64 = 39;
+pub const SUGGESTION0: u64 = 1 << 21;
 pub const MENU_ITEM0: u64 = 1 << 17;
 pub const DIALOG_BUTTON0: u64 = 1 << 18;
 pub const RENAME_NAME0: u64 = 1 << 19;
@@ -821,7 +828,9 @@ impl Link {
                 // Placed as drawn, with the sidebar scrolled.
                 let rect = Rect::new(l.sidebar.x, app.place_top(i), l.sidebar.w, place_h);
                 let showing = rect.y + rect.h > l.sidebar.y && rect.y < l.sidebar.y + l.sidebar.h;
-                Node::new(PLACE0 + i as u64, Role::ListItem, p.label.clone(), rect, SIDEBAR).selected(app.is_here(p)).showing(showing).doing(Action::new("activate", "Open", "")).also(app.place_has_menu(i).then_some(SHOW_MENU))
+                // The row for connecting says what it opens, as its label is short.
+                let what = if p.kind == gannet_core::places::PlaceKind::Connect { "Connect to a server: type its address in the path bar" } else { "" };
+                Node::new(PLACE0 + i as u64, Role::ListItem, p.label.clone(), rect, SIDEBAR).described(what).selected(app.is_here(p)).showing(showing).doing(Action::new("activate", "Open", "")).also(app.place_has_menu(i).then_some(SHOW_MENU))
             })
             .collect();
         // As the window's title says it, so Recent and the Trash are called that.
@@ -837,6 +846,8 @@ impl Link {
         // top of the list, the field a row is renamed in.
         let mut frame_kids = vec![BACK];
         frame_kids.extend(field(PATH_FIELD));
+        let suggestions = suggestions(app);
+        frame_kids.extend(suggestions.first().map(|n| n.id));
         frame_kids.push(PATH);
         frame_kids.extend(field(FILTER));
         let empty_trash = app.empty_trash_rect().map(|r| Node::new(EMPTY_TRASH, Role::PushButton, "Empty Trash", r, FRAME).enabled(app.can_empty_trash()).doing(click("Ask to empty the Trash", "")));
@@ -856,6 +867,7 @@ impl Link {
             panel,
         ];
         fixed.extend(empty_trash);
+        fixed.extend(suggestions);
         fixed.extend(sidebar);
         fixed.extend(headings);
         fixed.extend(crumbs);
@@ -916,7 +928,7 @@ impl Link {
         };
         if let Edit::Path(f) = &app.edit {
             let f = f.clone();
-            add(PATH_FIELD, "Path".into(), "Enter a full path, starting with / or ~", app.path_box(), f);
+            add(PATH_FIELD, "Path".into(), "Enter a full path, starting with / or ~, or a server's address, like sftp://nas", app.path_box(), f);
         }
         if let Some(r) = app.filter_rect() {
             let f = match &app.edit {
@@ -1030,6 +1042,34 @@ fn dialog(app: &mut App) -> Option<(Vec<Node>, Modal, u64)> {
             // Typing goes to it, whichever button Enter presses.
             has = PASSPHRASE;
         }
+        Dialog::Server(a) => {
+            use crate::connect::Stop;
+            let l = app.server_layout(a);
+            for (stop, label, rect) in &l.fields {
+                let Some(f) = a.field(*stop) else { continue };
+                // The password as it's drawn, a dot for each character, never as itself.
+                let (id, role, field) = match stop {
+                    Stop::Password => (PASSPHRASE, Role::PasswordText, crate::paint::dotted(f)),
+                    Stop::Domain => (SERVER_DOMAIN, Role::Entry, f.clone()),
+                    _ => (SERVER_USER, Role::Entry, f.clone()),
+                };
+                let mut n = Node::new(id, role, *label, *rect, DIALOG);
+                n.field = Some(field);
+                parts.push(n);
+            }
+            if let Some(cr) = l.check {
+                let mut check = Node::new(DIALOG_CHECK, Role::CheckBox, "Remember password", cr, DIALOG).doing(Action::new("toggle", "Keep the password in the keyring", ""));
+                check.checked = Some(a.saving());
+                parts.push(check);
+            }
+            has = match a.focus {
+                Stop::User => SERVER_USER,
+                Stop::Domain => SERVER_DOMAIN,
+                Stop::Password => PASSPHRASE,
+                Stop::Remember => DIALOG_CHECK,
+                Stop::Button(i) => DIALOG_BUTTON0 + i as u64,
+            };
+        }
         Dialog::RenameMany(rm) => {
             let l = app.rename_layout(rm.names.len());
             let mut find = Node::new(RENAME_FIND, Role::Entry, "Find", l.find, DIALOG);
@@ -1058,13 +1098,14 @@ fn dialog(app: &mut App) -> Option<(Vec<Node>, Modal, u64)> {
         // The rename dialog's Rename waits until something changes and nothing clashes.
         let can = !matches!(&d, Dialog::RenameMany(rm) if i == 0 && !rm.can_rename());
         let keys = if b.key == "Esc" { "Escape" } else { b.key };
-        parts.push(Node::new(DIALOG_BUTTON0 + i as u64, Role::PushButton, b.label, rect, DIALOG).enabled(can).doing(click("Press it", keys)));
+        parts.push(Node::new(DIALOG_BUTTON0 + i as u64, Role::PushButton, b.label.as_ref(), rect, DIALOG).enabled(can).doing(click("Press it", keys)));
     }
-    let role = if matches!(d, Dialog::Unlock { .. } | Dialog::RenameMany(_)) { Role::Dialog } else { Role::Alert };
+    // A login is a form to fill in; a question that has to be answered first is an alert.
+    let role = if matches!(&d, Dialog::Unlock { .. } | Dialog::RenameMany(_)) || matches!(&d, Dialog::Server(a) if a.is_login()) { Role::Dialog } else { Role::Alert };
     let kids = parts.iter().filter(|n| n.parent == DIALOG).map(|n| n.id).collect();
     // Lines drawn one under another are heard as one.
     parts.insert(0, Node::new(DIALOG, role, title, r, FRAME).described(message.replace('\n', " ")).with_children(kids));
-    let asked = matches!(d, Dialog::Conflict { .. } | Dialog::Expands { .. }).then(|| app.dialog_asked()).flatten();
+    let asked = matches!(d, Dialog::Conflict { .. } | Dialog::Expands { .. } | Dialog::Server(_)).then(|| app.dialog_asked()).flatten();
     app.dialog = Some(d);
     Some((parts, Modal { id: DIALOG, default: Some(default), asked }, has))
 }
@@ -1151,6 +1192,26 @@ fn sidebar(app: &App, l: &Layout, mut places: Vec<Node>) -> (Vec<u64>, Vec<Node>
     }
     places.extend(extra);
     (side, places)
+}
+
+/// The recent servers offered under the path bar while it's typed in: a list, and each server in
+/// it, with the one picked by Up or Down selected. Picking one puts it in the field, which is
+/// what a screen reader hears; the list says what else there is.
+fn suggestions(app: &mut App) -> Vec<Node> {
+    let Some((r, row)) = app.suggestions_rect() else { return Vec::new() };
+    let Some(s) = app.suggest.as_ref() else { return Vec::new() };
+    let items: Vec<Node> = s
+        .items
+        .iter()
+        .enumerate()
+        .map(|(i, uri)| {
+            let rect = Rect::new(r.x, r.y + app.px(4.0) + i as i32 * row, r.w, row);
+            Node::new(SUGGESTION0 + i as u64, Role::ListItem, uri.clone(), rect, SUGGESTIONS).selected(s.at == Some(i)).showing(rect.bottom() <= r.bottom()).doing(click("Connect to it", ""))
+        })
+        .collect();
+    let mut out = vec![Node::new(SUGGESTIONS, Role::List, "Recent servers", r, FRAME).described("Up and Down pick one, Shift+Delete forgets it").with_children(items.iter().map(|n| n.id).collect())];
+    out.extend(items);
+    out
 }
 
 /// The path bar: a list of links, one for each folder of the path, and the parts in it. The

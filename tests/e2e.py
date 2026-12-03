@@ -21,7 +21,7 @@ SHOTS = ROOT / ".bench/shots"
 
 
 class App:
-    def __init__(self, h, start, extra_env=None, path_prefix=None, args=None, bwrap_extra=(), state_name="state.json", window=True, launch=True):
+    def __init__(self, h, start, extra_env=None, path_prefix=None, args=None, bwrap_extra=(), state_name="state.json", window=True, launch=True, wrap=None):
         self.h = h
         self.fs = SCRATCH / "fs"
         self.state_file = SCRATCH / state_name
@@ -38,6 +38,8 @@ class App:
             # Something else starts the window, and this only watches it.
             return
         cmd = sandboxed(args if args is not None else [str(start)], bwrap_extra)
+        if wrap:
+            cmd = wrap(cmd)
         self.proc = subprocess.Popen(cmd, env=self.env, stderr=open(SCRATCH / "stderr.log", "a"), stdout=subprocess.DEVNULL)
         if window:
             h.wait_window(10)
@@ -1540,6 +1542,147 @@ def network_shares_browse_and_disconnect_from_the_sidebar(h):
         gvfs.stop()
 
 
+class Sftp:
+    """A throwaway SFTP server on the sandbox's own loopback, reached through the real GVfs on a
+    private bus. The client's key and its passphrase are made for each run; the server takes
+    only that key. GVfs runs with the real home hidden, so the server's key is never added to a
+    real known_hosts. GVfs's folders (gvfsd-fuse) need a FUSE mount, which only a namespace of
+    their own allows here, so the window runs in that namespace too (see `wrap`).
+
+    Addressed as [::ffff:127.0.0.1], loopback written as IPv6, which ssh doesn't count as this
+    computer, so it asks about the server's key as it would of another."""
+
+    PORT = 2222
+
+    def __init__(self):
+        self.root = SCRATCH / "sftp"
+        shutil.rmtree(self.root, ignore_errors=True)
+        self.share = self.root / "share"
+        tree(self.share, {"docs/readme.txt": "hello"})
+        self.ssh = self.root / "ssh"
+        self.ssh.mkdir(parents=True)
+        self.passphrase = "throwaway-" + os.urandom(6).hex()
+        keygen = lambda f, pw: subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", pw, "-f", str(f)], check=True, capture_output=True)
+        keygen(self.root / "hostkey", "")
+        keygen(self.ssh / "id_ed25519", self.passphrase)
+        self.authorized = self.root / "authorized_keys"
+        shutil.copy(self.ssh / "id_ed25519.pub", self.authorized)
+        conf = self.root / "sshd_config"
+        conf.write_text(f"""Port {self.PORT}
+ListenAddress 127.0.0.1
+HostKey {self.root / "hostkey"}
+AuthorizedKeysFile {self.authorized}
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+UsePAM no
+StrictModes no
+PidFile {self.root / "sshd.pid"}
+Subsystem sftp internal-sftp
+AllowUsers {os.environ.get("USER") or subprocess.run(["id", "-un"], capture_output=True, text=True).stdout.strip()}
+""")
+        home = os.path.expanduser("~")
+        hidden = ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", home, "--bind", str(SCRATCH), str(SCRATCH)]
+        log = open(SCRATCH / "stderr.log", "a")
+        self.sshd = subprocess.Popen(["bwrap", "--die-with-parent", *hidden, "/usr/bin/sshd", "-D", "-e", "-f", str(conf)], stdout=log, stderr=log)
+        self.bus = PrivateBus(name="sftp-bus")
+        self.run = self.root / "run"
+        (self.run / "gvfs").mkdir(parents=True)
+        # ssh refuses a config file it doesn't own, and in the sandbox root's files aren't root's.
+        quiet = ["--tmpfs", "/etc/ssh/ssh_config.d"] if Path("/etc/ssh/ssh_config.d").is_dir() else []
+        env = ["--setenv", "DBUS_SESSION_BUS_ADDRESS", self.bus.address, "--setenv", "XDG_RUNTIME_DIR", str(self.run)]
+        self.gvfsd = subprocess.Popen(["bwrap", "--die-with-parent", *hidden, "--bind", str(self.ssh), f"{home}/.ssh", *quiet, *env, "/usr/lib/gvfsd", "--no-fuse"], stdout=log, stderr=log)
+        for _ in range(200):
+            if "org.gtk.vfs.Daemon" in self.bus.call("list").stdout:
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError("GVfs didn't start")
+
+    def wrap(self, cmd):
+        """Runs the window where GVfs's folders are mounted: a namespace that can mount FUSE, with
+        gvfsd-fuse started in it first. The window's own sandbox gets none of that power."""
+        fuse = str(self.run / "gvfs")
+        script = f"""DBUS_SESSION_BUS_ADDRESS={self.bus.address} XDG_RUNTIME_DIR={self.run} /usr/lib/gvfsd-fuse {fuse} -f 2>>{SCRATCH / "stderr.log"} &
+for i in $(seq 100); do grep -q " {fuse} " /proc/self/mountinfo && break; sleep 0.05; done
+exec setpriv --ambient-caps -all --inh-caps -all -- "$@"
+"""
+        return ["bwrap", "--die-with-parent", "--unshare-user", "--cap-add", "CAP_SYS_ADMIN", "--dev-bind", "/", "/", "--proc", "/proc", "--", "sh", "-c", script, "sh", *cmd]
+
+    def add_plain_key(self):
+        """A second key, with no passphrase, which ssh tries first: connecting again asks nothing."""
+        subprocess.run(["ssh-keygen", "-q", "-t", "ecdsa", "-N", "", "-f", str(self.ssh / "id_ecdsa")], check=True, capture_output=True)
+        with open(self.authorized, "a") as f:
+            f.write((self.ssh / "id_ecdsa.pub").read_text())
+
+    def stop(self):
+        for p in (self.gvfsd, self.sshd):
+            p.kill()
+            p.wait()
+        self.bus.stop()
+
+
+SFTP_HOST = f"[::ffff:127.0.0.1]:{Sftp.PORT}"
+
+
+@check
+def connecting_to_a_server_from_the_path_bar(h):
+    fs = fresh_fs()
+    sftp = Sftp()
+    try:
+        a = App(h, fs, extra_env={"DBUS_SESSION_BUS_ADDRESS": sftp.bus.address}, wrap=sftp.wrap)
+        s = a.wait(lambda s: not s["loading"] and place_flags(s, "Connect…") == {"connect"}, "the Connect to server row")
+        assert s["headings"][-1] == place_index(s, "Connect…"), "under Network, with no shares yet"
+        click_place(a, s, "Connect…")
+        a.wait(lambda s: s["edit"] == "path:sftp://", "the path bar, ready for an address")
+        a.type(f"{SFTP_HOST}{sftp.share}")
+        a.key("Return")
+        # The server's key isn't known: GVfs asks, in Gannet's own dialog.
+        s = a.wait(lambda s: s["dialog"] == "server-question", "the server's key question", timeout=20)
+        assert s["server"]["buttons"] == ["Log In Anyway", "Cancel Login"], s["server"]
+        assert s["server"]["focus"] == "Button(1)", "Enter would cancel"
+        a.shot("connect-host-key")
+        time.sleep(0.5)
+        a.key("Left", "Return")
+        # Then the key's passphrase. A wrong one is asked again.
+        s = a.wait(lambda s: s["dialog"] == "server-login", "the passphrase", timeout=20)
+        assert s["server"]["fields"] == [["Password", "0 characters"]] and s["server"]["title"].startswith("Connect to"), s["server"]
+        a.shot("connect-password")
+        time.sleep(0.5)
+        a.type("wrong")
+        a.key("Return")
+        s = a.wait(lambda s: s["dialog"] == "server-login" and s["server"]["body"] == "That wasn't accepted. Try again.", "asked again", timeout=20)
+        a.shot("connect-password-again")
+        time.sleep(0.5)
+        # Pasted, as from a password manager.
+        subprocess.Popen(["wl-copy", "--", sftp.passphrase], env=a.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).wait(5)
+        a.key("v", mods=["ctrl"])
+        a.wait(lambda s: s["server"] and s["server"]["fields"] == [["Password", f"{len(sftp.passphrase)} characters"]], "pasted")
+        a.key("Return")
+        s = a.wait(lambda s: s["dir"].endswith(str(sftp.share)) and s["names"] == ["docs"] and not s["loading"], "the share, at the path typed", timeout=20)
+        assert s["dir"].startswith(str(sftp.run / "gvfs")) and s["error"] is None and s["dialog"] == "", s
+        assert not any("Connecting" in n or "Couldn't" in n for n in s["notices"]), s["notices"]
+        share = next(p.split("|")[0] for p in s["places"] if "|network" in p)
+        a.shot("connect-connected")
+        recent = (Path(a.env["XDG_STATE_HOME"]) / "gannet/servers").read_text().split()
+        assert recent == [f"sftp://{SFTP_HOST}{sftp.share}"], recent
+        # Disconnected, then connected again at once from the recent servers, with nothing asked:
+        # GVfs's folder gives I/O errors for a moment, which the window waits out.
+        sftp.add_plain_key()
+        click_place(a, s, share, eject=True)
+        s = a.wait(lambda s: not any("|network" in p for p in s["places"]), "disconnected", timeout=10)
+        a.key("l", mods=["ctrl"])
+        a.type("sftp://")
+        s = a.wait(lambda s: s["suggest"] and s["suggest"]["items"] == recent, "the recent server offered")
+        a.shot("connect-recent")
+        a.key("Down", "Return")
+        s = a.wait(lambda s: s["dir"].endswith(str(sftp.share)) and not s["loading"] and (s["names"] or s["error"]), "connected again", timeout=20)
+        assert s["names"] == ["docs"] and s["error"] is None, f"read straight after reconnecting: {s['error']}"
+        assert a.alive()
+        a.close()
+    finally:
+        sftp.stop()
+
+
 FM1 = ["org.freedesktop.FileManager1", "/org/freedesktop/FileManager1", "org.freedesktop.FileManager1"]
 
 
@@ -2187,7 +2330,7 @@ def a_screen_reader_reads_and_edits_the_text_fields(h):
         a.wait(lambda s: s["edit"].startswith("path:"), "typing a path")
         f = one("Path")
         assert (f["text"], f["selections"], f["focused"]) == (str(fs / "docs"), [[0, len(str(fs / "docs"))]], True), f
-        assert f["description"] == "Enter a full path, starting with / or ~", f
+        assert f["description"] == "Enter a full path, starting with / or ~, or a server's address, like sftp://nas", f
         assert sr.ask(f"set_text Path {fs / 'other'}") is True
         a.wait(lambda s: s["edit"] == f"path:{fs / 'other'}", "the path set through AT-SPI")
         sr.ask("events")

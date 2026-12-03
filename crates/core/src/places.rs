@@ -22,6 +22,9 @@ pub enum PlaceKind {
     Disk,
     /// A network share connected through GVfs (see `gvfs`).
     Network,
+    /// The "Connect…" row at the end of the network shares, for connecting to a server. It has
+    /// no folder: it opens the path bar for a server's address.
+    Connect,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -114,6 +117,12 @@ pub fn all_disk_places(volumes: &[Volume], mounts: &[Mount], unnamed: impl Fn(&V
 /// The sidebar's network shares, under their own heading after the disks.
 pub fn network_places(shares: &[crate::gvfs::Share]) -> Vec<Place> {
     shares.iter().map(|s| Place { label: s.name.clone(), path: s.path.clone(), kind: PlaceKind::Network, volume: None }).collect()
+}
+
+/// The row after the network shares for connecting to another server. "Connect to server…" is
+/// cut short in the sidebar's width, and under Network, "Connect…" says the same.
+pub fn connect_place() -> Place {
+    Place { label: "Connect…".into(), path: PathBuf::new(), kind: PlaceKind::Connect, volume: None }
 }
 
 /// Mounted disks worth showing: real devices and network shares, not system internals.

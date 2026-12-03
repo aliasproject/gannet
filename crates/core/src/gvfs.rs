@@ -192,6 +192,182 @@ pub fn disconnect(bus: &Bus, share: &Share) -> Result<(), ShareError> {
     }
 }
 
+/// GIO's error code in an error a GVfs program sent, with its message. They come over as
+/// `…g_2dio_2derror_2dquark.CodeN`, with N from GIOErrorEnum.
+fn gio_code(e: &zbus::Error) -> Option<(u32, String)> {
+    let zbus::Error::MethodError(name, message, _) = e else { return None };
+    let (quark, code) = name.as_str().rsplit_once(".Code")?;
+    quark.ends_with("g_2dio_2derror_2dquark").then_some(())?;
+    Some((code.parse().ok()?, message.clone().unwrap_or_default()))
+}
+
+/// Why connecting to a server didn't work, in words the window can show.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConnectError {
+    /// Someone cancelled a question it asked.
+    Cancelled,
+    /// GVfs has no backend for this kind of server: its package isn't installed.
+    Unsupported,
+    /// GVfs itself isn't installed.
+    NoGvfs,
+    NotFound,
+    Unreachable,
+    Refused,
+    TimedOut,
+    LoginFailed,
+    /// It connected, but GVfs's folders aren't there to browse it through.
+    NoFolder,
+    Other(String),
+}
+
+impl std::fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => write!(f, "it was cancelled"),
+            Self::Unsupported => write!(f, "GVfs can't connect to this kind of server here"),
+            Self::NoGvfs => write!(f, "GVfs isn't installed"),
+            Self::NotFound => write!(f, "there's no server by that name"),
+            Self::Unreachable => write!(f, "the server can't be reached"),
+            Self::Refused => write!(f, "the server refused the connection"),
+            Self::TimedOut => write!(f, "the server didn't answer in time"),
+            Self::LoginFailed => write!(f, "the login wasn't accepted"),
+            Self::NoFolder => write!(f, "GVfs's folders aren't available (gvfsd-fuse isn't running)"),
+            Self::Other(why) => write!(f, "{why}"),
+        }
+    }
+}
+
+fn connect_error(e: zbus::Error) -> ConnectError {
+    if let Some((code, message)) = gio_code(&e) {
+        return match code {
+            // G_IO_ERROR_FAILED_HANDLED: a question was cancelled, and that's been said.
+            30 => ConnectError::Cancelled,
+            // G_IO_ERROR_NOT_MOUNTED, from MountLocation: "Location is not mountable".
+            16 => ConnectError::Unsupported,
+            // HOST_NOT_FOUND
+            28 => ConnectError::NotFound,
+            // HOST_UNREACHABLE, NETWORK_UNREACHABLE
+            37 | 38 => ConnectError::Unreachable,
+            // CONNECTION_REFUSED
+            39 => ConnectError::Refused,
+            // TIMED_OUT
+            24 => ConnectError::TimedOut,
+            // PERMISSION_DENIED
+            14 => ConnectError::LoginFailed,
+            _ if !message.is_empty() => ConnectError::Other(message),
+            _ => ConnectError::Other(format!("GVfs's error {code}")),
+        };
+    }
+    match &e {
+        zbus::Error::FDO(f) if matches!(**f, zbus::fdo::Error::ServiceUnknown(_) | zbus::fdo::Error::NameHasNoOwner(_)) => ConnectError::NoGvfs,
+        zbus::Error::InputOutput(io) if io.kind() == std::io::ErrorKind::TimedOut => ConnectError::TimedOut,
+        zbus::Error::FDO(f) if matches!(**f, zbus::fdo::Error::NoReply(_) | zbus::fdo::Error::Timeout(_) | zbus::fdo::Error::TimedOut(_)) => ConnectError::TimedOut,
+        zbus::Error::MethodError(_, Some(m), _) if !m.is_empty() => ConnectError::Other(m.clone()),
+        _ => ConnectError::Other(e.to_string()),
+    }
+}
+
+/// A byte string as GVfs sends one: with a zero byte on the end.
+fn bytestring(b: &[u8]) -> Vec<u8> {
+    let mut v = b.to_vec();
+    v.push(0);
+    v
+}
+
+/// A mount spec as GVfs takes one over the bus: the path, then each key with its value as a
+/// byte string.
+type Spec = (Vec<u8>, HashMap<String, OwnedVariant>);
+
+fn spec_of(spec: &[(String, String)], path: &[u8]) -> Spec {
+    let items = spec.iter().map(|(k, v)| (k.clone(), OwnedVariant::try_from(Variant::from(bytestring(v.as_bytes()))).expect("a byte string is a value"))).collect();
+    (bytestring(path), items)
+}
+
+/// The spec's keys and values, as the mount tracker sends them.
+fn items_of(items: &HashMap<String, OwnedVariant>) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = items
+        .iter()
+        .filter_map(|(k, v)| {
+            let Variant::Array(a) = &**v else { return None };
+            let b: Vec<u8> = a.iter().map(|v| if let Variant::U8(b) = v { Some(*b) } else { None }).collect::<Option<_>>()?;
+            Some((k.clone(), String::from_utf8(trimmed(b)).ok()?))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The folder a mount's info says to browse `path` on the server in: where it is in the mount's
+/// folder, the mount being of the server's prefix and below. A path outside it, or one that
+/// climbs, is the mount's folder itself.
+fn folder_in(info: Info, path: &[u8]) -> Result<PathBuf, ConnectError> {
+    let (_, _, _, _, _, _, _, _, _, fuse, (prefix, _), _) = info;
+    let fuse = trimmed(fuse);
+    if fuse.is_empty() {
+        return Err(ConnectError::NoFolder);
+    }
+    Ok(start_in(&PathBuf::from(OsString::from_vec(fuse)), prefix, path.to_vec()))
+}
+
+/// The folder to browse `path` on an already connected server in, if it's connected: GVfs's
+/// own lookup, which matches the spec exactly.
+pub fn lookup(bus: &Bus, spec: &[(String, String)], path: &[u8]) -> Result<Option<PathBuf>, ConnectError> {
+    let r: zbus::Result<(Info,)> = bus.call(SERVICE, TRACKER_PATH, TRACKER, "LookupMount", &(spec_of(spec, path),));
+    match r {
+        Ok((info,)) => folder_in(info, path).map(Some),
+        // G_IO_ERROR_NOT_MOUNTED
+        Err(e) if gio_code(&e).is_some_and(|(c, _)| c == 16) => Ok(None),
+        Err(e) => Err(connect_error(e)),
+    }
+}
+
+/// Whether a connected mount is the one asked for, though the backend has added keys to its
+/// spec, as an SMB backend adds the user and domain someone logged in with.
+fn loosely(mount: &[(String, String)], spec: &[(String, String)]) -> bool {
+    let added = |k: &str| matches!(k, "user" | "domain");
+    spec.iter().all(|kv| added(&kv.0) || mount.contains(kv)) && mount.iter().all(|kv| added(&kv.0) || spec.contains(kv))
+}
+
+/// Like `lookup`, for a mount whose spec the backend changed as it connected.
+pub fn find(bus: &Bus, spec: &[(String, String)], path: &[u8]) -> Result<Option<PathBuf>, ConnectError> {
+    let (infos,): (Vec<Info>,) = bus.call(SERVICE, TRACKER_PATH, TRACKER, "ListMounts2", &(false,)).map_err(connect_error)?;
+    let found = infos.into_iter().find(|i| {
+        let (prefix, items) = &i.10;
+        let p = trimmed(prefix.clone());
+        let under = p.is_empty() || p == b"/" || path.starts_with(&p) && matches!(path.get(p.len()), None | Some(b'/'));
+        under && loosely(&items_of(items), spec)
+    });
+    found.map(|i| folder_in(i, path)).transpose()
+}
+
+/// Asks GVfs to connect to a server. It asks its questions, a password or whether to trust a
+/// server's key, of the `org.gtk.vfs.MountOperation` object at `asker` on the bus connection
+/// named `asker_name`, and waits for the answers, so `bus` should have a long time limit.
+/// Already connected counts as done.
+pub fn mount(bus: &Bus, spec: &[(String, String)], path: &[u8], asker_name: &str, asker: &str) -> Result<(), ConnectError> {
+    let source = (asker_name.to_string(), OwnedObjectPath::try_from(asker).map_err(|e| ConnectError::Other(e.to_string()))?);
+    let r: zbus::Result<()> = bus.call(SERVICE, TRACKER_PATH, TRACKER, "MountLocation", &(spec_of(spec, path), source));
+    match r {
+        // G_IO_ERROR_ALREADY_MOUNTED
+        Err(e) if gio_code(&e).is_some_and(|(c, _)| c == 17) => Ok(()),
+        r => r.map_err(connect_error),
+    }
+}
+
+/// Waits, up to `limit`, until a share's folder can be read. GVfs's folders answer with I/O
+/// errors for a moment when a share is connected again soon after it was disconnected, as GVfs
+/// still has the old connection's folder. Anything else is left for the window to say.
+pub fn settle(folder: &Path, limit: std::time::Duration) {
+    let until = std::time::Instant::now() + limit;
+    loop {
+        let r = std::fs::read_dir(folder).and_then(|mut d| d.next().transpose().map(|_| ()));
+        match r {
+            Err(e) if e.raw_os_error() == Some(libc::EIO) && std::time::Instant::now() < until => std::thread::sleep(std::time::Duration::from_millis(100)),
+            _ => return,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,6 +411,49 @@ mod tests {
         assert_eq!(at(b"/photos\0", b"/elsewhere\0"), root, "outside it");
         assert_eq!(at(b"/photos\0", b"/photos-old/2020\0"), root, "a name that only starts the same");
         assert_eq!(at(b"/\0", b"/a/../../etc\0"), root, "nothing that climbs out");
+    }
+
+    #[test]
+    fn a_spec_goes_to_gvfs_as_byte_strings_and_comes_back() {
+        let spec = vec![("host".to_string(), "nas".to_string()), ("type".to_string(), "sftp".to_string())];
+        let (path, items) = spec_of(&spec, b"/srv");
+        assert_eq!(path, b"/srv\0", "with the zero byte GVfs's byte strings have");
+        let Variant::Array(a) = &*items["host"] else { panic!("not an array") };
+        assert_eq!(a.element_signature().to_string(), "y");
+        assert_eq!(items_of(&items), spec);
+    }
+
+    #[test]
+    fn a_connected_server_is_browsed_at_the_path_asked_for() {
+        let at = |prefix: &[u8], fuse: &[u8], path: &[u8]| folder_in(info_at("nas", "sftp", true, fuse, prefix, b"/\0"), path);
+        let root = PathBuf::from("/run/user/1/gvfs/sftp:host=nas");
+        assert_eq!(at(b"/\0", b"/run/user/1/gvfs/sftp:host=nas\0", b"/srv/photos"), Ok(root.join("srv/photos")));
+        assert_eq!(at(b"/\0", b"/run/user/1/gvfs/sftp:host=nas\0", b"/"), Ok(root.clone()));
+        assert_eq!(at(b"/photos\0", b"/run/user/1/gvfs/sftp:host=nas\0", b"/photos/2026"), Ok(root.join("2026")), "under the mount's prefix");
+        assert_eq!(at(b"/\0", b"", b"/srv"), Err(ConnectError::NoFolder), "no FUSE folder to browse");
+    }
+
+    #[test]
+    fn a_mount_whose_backend_added_the_user_still_counts() {
+        let kv = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+        let asked = kv(&[("server", "nas"), ("share", "photos"), ("type", "smb-share")]);
+        assert!(loosely(&kv(&[("domain", "WORK"), ("server", "nas"), ("share", "photos"), ("type", "smb-share"), ("user", "bob")]), &asked));
+        assert!(!loosely(&kv(&[("server", "nas"), ("share", "music"), ("type", "smb-share")]), &asked), "another share");
+        assert!(!loosely(&kv(&[("port", "1445"), ("server", "nas"), ("share", "photos"), ("type", "smb-share")]), &asked), "another port");
+    }
+
+    #[test]
+    fn connect_errors_say_what_happened() {
+        let err = |code: u32, message: &str| zbus::Error::MethodError(zbus::names::OwnedErrorName::try_from(format!("org.gtk.GDBus.UnmappedGError.Quark._g_2dio_2derror_2dquark.Code{code}")).unwrap(), Some(message.into()), zbus::message::Message::method_call("/", "x").build(&()).unwrap());
+        assert_eq!(connect_error(err(30, "Password dialog cancelled")), ConnectError::Cancelled);
+        assert_eq!(connect_error(err(16, "Location is not mountable")), ConnectError::Unsupported);
+        assert_eq!(connect_error(err(28, "x")), ConnectError::NotFound);
+        assert_eq!(connect_error(err(39, "x")), ConnectError::Refused);
+        assert_eq!(connect_error(err(14, "x")), ConnectError::LoginFailed);
+        assert_eq!(connect_error(err(0, "Connection failed")), ConnectError::Other("Connection failed".into()));
+        let fdo = |e: zbus::fdo::Error| zbus::Error::FDO(Box::new(e));
+        assert_eq!(connect_error(fdo(zbus::fdo::Error::ServiceUnknown("x".into()))), ConnectError::NoGvfs);
+        assert_eq!(connect_error(zbus::Error::InputOutput(std::sync::Arc::new(std::io::Error::from(std::io::ErrorKind::TimedOut)))), ConnectError::TimedOut);
     }
 
     #[test]

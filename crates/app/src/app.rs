@@ -18,7 +18,8 @@ use gannet_core::trash;
 use gannet_core::ops::{self, Answer, Choice, Conflict, Engine, Expands, Job, Request, Undo};
 use gannet_core::watch::Watch;
 use gannet_core::disks::{DiskError, Volume};
-use gannet_core::gvfs::{Share, ShareError};
+use gannet_core::gvfs::{ConnectError, Share, ShareError};
+use gannet_core::servers::{self, Address};
 use gannet_core::bookmarks::{self, Spot};
 use gannet_core::places::{Place, PlaceKind};
 use crate::drives::Doing;
@@ -27,6 +28,7 @@ use rustix::fd::OwnedFd;
 use xkbcommon::xkb::keysyms as k;
 
 use crate::canvas::Rect;
+use crate::connect::{ServerAsk, Stop as ServerStop, Suggest};
 use crate::field::Field;
 use crate::icons::Icons;
 use crate::preview::{self, Preview};
@@ -94,6 +96,12 @@ pub enum Msg {
     Shares(Vec<Share>),
     /// A share has been disconnected, or couldn't be.
     ShareDone { share: Share, result: Result<(), ShareError> },
+    /// GVfs asks something while it connects to a server.
+    ServerAsks(crate::network::Asked),
+    /// GVfs gave up on its question while connecting.
+    ServerAskGone { connect: u64 },
+    /// Connecting to a server has finished: where to show it, or why it couldn't.
+    Connected { connect: u64, address: Address, result: Result<crate::network::Arrived, ConnectError> },
     DesktopDark(bool),
     /// Whether the desktop portal can set the background now.
     CanSetBackground(bool),
@@ -233,12 +241,15 @@ pub enum Dialog {
     Unlock { volume: Volume, field: Field, at: usize, error: Option<String>, waiting: bool },
     /// Renaming the items selected, each old name beside its new one.
     RenameMany(Box<RenameMany>),
+    /// A password, or a question, GVfs asks while connecting to a server.
+    Server(Box<ServerAsk>),
 }
 
 /// A question a job is waiting on, kept while another dialog is open.
 pub enum Asked {
     Conflict(Conflict),
     Expands(Expands),
+    Server(Box<ServerAsk>),
 }
 
 /// Where the rename dialog's parts are. See [`App::rename_layout`].
@@ -251,9 +262,23 @@ pub struct RenameLayout {
     pub row_h: i32,
 }
 
+/// Where a server dialog's parts are. See [`App::server_layout`].
+pub struct ServerLayout {
+    pub rect: Rect,
+    /// The lines under the title.
+    pub lines: Vec<String>,
+    /// Each field, with its label, top to bottom.
+    pub fields: Vec<(ServerStop, &'static str, Rect)>,
+    /// "Remember password", where GVfs can keep it.
+    pub check: Option<Rect>,
+}
+
+/// How many recent servers are offered under the path bar at most.
+pub const SUGGESTIONS: usize = 8;
+
 /// One dialog button: its label and the key that presses it.
 pub struct DialogButton {
-    pub label: &'static str,
+    pub label: std::borrow::Cow<'static, str>,
     pub key: &'static str,
     pub danger: bool,
 }
@@ -294,6 +319,10 @@ pub enum Hit {
     DialogCheck,
     /// One of the rename dialog's fields: Find or Replace.
     DialogField(Focus),
+    /// A field, or the "Remember password" box, in a server's login dialog.
+    ServerField(ServerStop),
+    /// A recent server offered under the path bar.
+    Suggestion(usize),
     PreviewBody,
     /// A chooser's bar: its name field, file-type list and buttons.
     ChooserName,
@@ -627,6 +656,22 @@ pub struct App {
     pub shares_busy: Vec<PathBuf>,
     /// Where the session bus is, for GVfs. `None` until shares are being followed.
     pub network_bus: Option<String>,
+    /// Where the recent servers are kept, `$XDG_STATE_HOME/gannet/servers`.
+    pub servers_file: Option<PathBuf>,
+    /// The recent servers, read as the path bar opens.
+    recent_servers: Vec<String>,
+    /// The recent servers offered under the path bar for what's typed in it.
+    pub suggest: Option<Suggest>,
+    /// The connection under way, by its number, and the server.
+    pub connecting: Option<(u64, Address)>,
+    next_connect: u64,
+    /// A connection whose question was cancelled, which needn't say it didn't connect.
+    connect_cancelled: Option<u64>,
+    /// The notice saying a connection is under way, taken away when it's done.
+    connect_note: Option<String>,
+    /// The connection a password was last asked for, so asking again says the last one wasn't
+    /// accepted.
+    asked_password: Option<u64>,
     /// Where GVfs puts its shares' folders, `$XDG_RUNTIME_DIR/gvfs`. Files there are fetched over
     /// the network, so they get no thumbnails.
     pub gvfs_root: Option<PathBuf>,
@@ -811,7 +856,7 @@ impl App {
             side_scroll_at: None,
             history: History::default(),
             cache: Vec::new(),
-            standard_places: places.iter().filter(|p| !matches!(p.kind, PlaceKind::Disk | PlaceKind::Network)).cloned().collect(),
+            standard_places: places.iter().filter(|p| !matches!(p.kind, PlaceKind::Disk | PlaceKind::Network | PlaceKind::Connect)).cloned().collect(),
             places,
             system_bus: None,
             session_bus: None,
@@ -823,6 +868,14 @@ impl App {
             share_menu: None,
             shares_busy: Vec::new(),
             network_bus: None,
+            servers_file: None,
+            recent_servers: Vec::new(),
+            suggest: None,
+            connecting: None,
+            next_connect: 1,
+            connect_cancelled: None,
+            connect_note: None,
+            asked_password: None,
             gvfs_root: None,
             bookmarks: None,
             pins: Vec::new(),
@@ -1046,6 +1099,7 @@ impl App {
         self.search_below = stop.search.is_some();
         self.filter = stop.search.unwrap_or_default();
         self.edit = Edit::None;
+        self.suggest = None;
         self.edit_gen += 1;
         self.pending_select.clear();
         self.landing = None;
@@ -1513,6 +1567,9 @@ impl App {
             Msg::DiskDone { volume, doing, result } => self.drive_done(volume, doing, result),
             Msg::Shares(shares) => self.set_shares(shares),
             Msg::ShareDone { share, result } => self.share_done(share, result),
+            Msg::ServerAsks(asked) => self.server_asks(asked),
+            Msg::ServerAskGone { connect } => self.server_ask_gone(connect),
+            Msg::Connected { connect, address, result } => self.connected(connect, address, result),
             Msg::DocFont(role, path, index) => {
                 if self.doc_fonts.as_mut().is_some_and(|f| f.set_role(role, &path, index)) {
                     self.invalidate_all();
@@ -1575,6 +1632,11 @@ impl App {
             // The rename dialog's field with the keyboard.
             Edit::None if matches!(self.dialog, Some(Dialog::RenameMany(_))) => match &mut self.dialog {
                 Some(Dialog::RenameMany(d)) => d.field_mut(),
+                _ => None,
+            },
+            // A server's login dialog's field with the keyboard.
+            Edit::None if matches!(self.dialog, Some(Dialog::Server(_))) => match &mut self.dialog {
+                Some(Dialog::Server(a)) => a.focused_field(),
                 _ => None,
             },
             // The passphrase, while it isn't being tried.
@@ -1690,6 +1752,12 @@ impl App {
         // The screen reader was told the rest can't, and a request about it is dropped.
         if self.dialog.is_some() {
             return self.a11y_dialog_act(act);
+        }
+        // A recent server offered under the path bar, connected to as clicking it does.
+        if let Act::Press(id) = act
+            && let Some(i) = id.checked_sub(crate::a11y::SUGGESTION0).filter(|&i| i < SUGGESTIONS as u64)
+        {
+            return self.choose_suggestion(i as usize);
         }
         if self.menu.is_some() {
             return self.a11y_menu_act(act);
@@ -1827,7 +1895,7 @@ impl App {
     /// What a screen reader asked of the dialog that's open: a button pressed, which waits out a
     /// new clash as a key does, the box ticked, or the keyboard moved to a part.
     fn a11y_dialog_act(&mut self, act: crate::a11y::Act) {
-        use crate::a11y::{Act, DIALOG_BUTTON0, DIALOG_CHECK, PASSPHRASE, RENAME_FIND, RENAME_REPLACE};
+        use crate::a11y::{Act, DIALOG_BUTTON0, DIALOG_CHECK, PASSPHRASE, RENAME_FIND, RENAME_REPLACE, SERVER_DOMAIN, SERVER_USER};
         let guarded = self.dialog_guarded();
         let edit_gen = self.edit_gen;
         let Some(d) = self.dialog.as_mut() else { return };
@@ -1837,9 +1905,33 @@ impl App {
                 let Some(i) = button(id).filter(|&i| Self::dialog_buttons(d).get(i).is_some_and(|b| b.label == name)) else { return };
                 self.press_dialog_button(i);
             }
-            Act::Press(DIALOG_CHECK) if !guarded => {
-                if let Dialog::Conflict { apply_to_all, .. } = d {
-                    *apply_to_all = !*apply_to_all;
+            Act::Press(DIALOG_CHECK) if !guarded => match d {
+                Dialog::Conflict { apply_to_all, .. } => *apply_to_all = !*apply_to_all,
+                Dialog::Server(a) => a.toggle_save(),
+                _ => return,
+            },
+            // A server login's user name or domain: given the keyboard, then changed as typing
+            // would.
+            Act::EditText(id @ (SERVER_USER | SERVER_DOMAIN), asked, op) if asked == edit_gen && !guarded => {
+                let Dialog::Server(a) = d else { return };
+                let stop = if id == SERVER_USER { ServerStop::User } else { ServerStop::Domain };
+                if a.field(stop).is_none() {
+                    return;
+                }
+                a.focus = stop;
+                return self.a11y_edit(op);
+            }
+            // Its password, as the passphrase is: never copied or cut out.
+            Act::EditText(PASSPHRASE, asked, op) if asked == edit_gen && !guarded && matches!(d, Dialog::Server(_)) => {
+                use crate::a11y::TextEdit;
+                let Dialog::Server(a) = d else { return };
+                a.focus = ServerStop::Password;
+                let Some(field) = a.focused_field() else { return };
+                match op {
+                    TextEdit::Caret(at) => field.select_chars(at, at),
+                    TextEdit::Select(from, to) => field.select_chars(from, to),
+                    TextEdit::Replace(from, to, with) => field.replace_chars(from, to, &with),
+                    TextEdit::Copy(..) | TextEdit::Cut(..) | TextEdit::Paste(_) => return,
                 }
             }
             // A change to Find or Replace gives it the keyboard first, as clicking it does, then
@@ -1870,6 +1962,20 @@ impl App {
                     (Dialog::RenameMany(rm), RENAME_FIND) => rm.focus = Focus::Find,
                     (Dialog::RenameMany(rm), RENAME_REPLACE) => rm.focus = Focus::Replace,
                     (Dialog::RenameMany(rm), id) if button(id).is_some_and(|i| i < n) => rm.focus = Focus::Button(button(id).unwrap_or(0)),
+                    (Dialog::Server(a), id) => {
+                        let stop = match id {
+                            SERVER_USER => ServerStop::User,
+                            SERVER_DOMAIN => ServerStop::Domain,
+                            PASSPHRASE => ServerStop::Password,
+                            DIALOG_CHECK => ServerStop::Remember,
+                            id if button(id).is_some_and(|i| i < n) => ServerStop::Button(button(id).unwrap_or(0)),
+                            _ => return,
+                        };
+                        if !a.stops().contains(&stop) {
+                            return;
+                        }
+                        a.focus = stop;
+                    }
                     (Dialog::Conflict { at, .. } | Dialog::Expands { at, .. } | Dialog::ConfirmDelete { at, .. } | Dialog::ConfirmQuit { at } | Dialog::Unlock { at, .. } | Dialog::ConfirmReplace { at, .. }, id) if button(id).is_some_and(|i| i < n) => *at = button(id).unwrap_or(0),
                     _ => return,
                 }
@@ -2419,6 +2525,9 @@ impl App {
             self.edit_gen += 1;
         }
         self.edit = e;
+        if !matches!(self.edit, Edit::Path(_)) && self.suggest.take().is_some() {
+            self.invalidate_all();
+        }
         self.invalidate(self.layout().toolbar);
         // A new folder's room above the rows goes with its field.
         self.scroll_to(self.scroll);
@@ -2428,6 +2537,8 @@ impl App {
         let mut f = Field::new(&self.dir.to_string_lossy());
         f.select_all();
         self.set_edit(Edit::Path(f));
+        self.read_recent_servers();
+        self.update_suggestions();
     }
 
     fn start_filter(&mut self, initial: &str) {
@@ -2513,8 +2624,20 @@ impl App {
     }
 
     fn commit_path(&mut self, text: &str) {
-        let expanded = expand_home(text, self.places.first().map(|p| p.path.as_path()));
         self.set_edit(Edit::None);
+        // A server's address connects to it, and a file: URI is a path.
+        match servers::parse(text) {
+            Some(Ok(address)) => return self.connect_to(address),
+            Some(Err(why)) => {
+                self.notice(why);
+                return self.invalidate_all();
+            }
+            None => {}
+        }
+        if let Some(p) = gannet_core::uri::from_file_uri(text.trim()) {
+            return self.navigate(clean(&p), None);
+        }
+        let expanded = expand_home(text, self.places.first().map(|p| p.path.as_path()));
         if !expanded.is_absolute() {
             self.notice("Enter a full path, starting with / or ~".to_string());
             self.invalidate_all();
@@ -2793,7 +2916,7 @@ impl App {
     }
 
     pub fn dialog_buttons(d: &Dialog) -> Vec<DialogButton> {
-        let b = |label, key, danger| DialogButton { label, key, danger };
+        let b = |label: &'static str, key, danger| DialogButton { label: label.into(), key, danger };
         match d {
             Dialog::Conflict { conflict, .. } => {
                 let mut v = Vec::new();
@@ -2814,6 +2937,12 @@ impl App {
             Dialog::ConfirmReplace { .. } => vec![b("Replace", "", true), b("Cancel", "Esc", false)],
             Dialog::Unlock { .. } => vec![b("Unlock", "", false), b("Cancel", "Esc", false)],
             Dialog::RenameMany(_) => vec![b("Rename", "", false), b("Cancel", "Esc", false)],
+            // Escape cancels, whatever the last button says.
+            Dialog::Server(a) => {
+                let labels = a.buttons();
+                let n = labels.len();
+                labels.into_iter().enumerate().map(|(i, label)| DialogButton { label, key: if i + 1 == n { "Esc" } else { "" }, danger: false }).collect()
+            }
         }
     }
 
@@ -2870,6 +2999,7 @@ impl App {
                 (format!("Unlock “{}”", Self::drive_name(volume)), line)
             }
             Dialog::RenameMany(d) => (d.title(), d.summary().0),
+            Dialog::Server(a) => (a.title(), a.body()),
         }
     }
 
@@ -2879,6 +3009,7 @@ impl App {
         match d {
             Dialog::Conflict { at, .. } | Dialog::Expands { at, .. } | Dialog::ConfirmDelete { at, .. } | Dialog::ConfirmQuit { at } | Dialog::Unlock { at, .. } | Dialog::ConfirmReplace { at, .. } => *at,
             Dialog::RenameMany(d) => if let Focus::Button(i) = d.focus { i } else { 0 },
+            Dialog::Server(a) => a.default_button(),
         }
     }
 
@@ -2910,6 +3041,13 @@ impl App {
                 self.dialog = Some(Dialog::Expands { question, at: 1 });
                 self.dialog_guard = Some(Instant::now());
             }
+            // It appears on its own, so typing meant for the window doesn't answer it, and a
+            // paste asked for before mustn't land in it.
+            Asked::Server(a) => {
+                self.edit_gen += 1;
+                self.dialog = Some(Dialog::Server(a));
+                self.dialog_guard = Some(Instant::now());
+            }
         }
     }
 
@@ -2932,11 +3070,12 @@ impl App {
 
     fn press_dialog_button(&mut self, i: usize) {
         let Some(d) = self.dialog.take() else { return };
-        let labels: Vec<&str> = Self::dialog_buttons(&d).iter().map(|b| b.label).collect();
-        let Some(&label) = labels.get(i) else {
+        let buttons = Self::dialog_buttons(&d);
+        let Some(label) = buttons.get(i).map(|b| b.label.clone()) else {
             self.dialog = Some(d);
             return;
         };
+        let label: &str = &label;
         match d {
             Dialog::Conflict { conflict, apply_to_all, .. } => {
                 let choice = match label {
@@ -2993,6 +3132,15 @@ impl App {
                     }
                     self.start_job(Request::RenameMany { renames: d.renames() });
                 }
+            }
+            Dialog::Server(a) => {
+                let reply = a.answer_for(i);
+                let connect = a.connect;
+                if a.answer(reply) {
+                    self.connect_cancelled = Some(connect);
+                }
+                // A paste asked for in it mustn't land in a field after it.
+                self.edit_gen += 1;
             }
             Dialog::ConfirmQuit { .. } => {
                 if label != "Keep working" {
@@ -3059,6 +3207,9 @@ impl App {
         if matches!(self.dialog, Some(Dialog::RenameMany(_))) {
             return self.rename_dialog_key(sym, utf8, m);
         }
+        if matches!(self.dialog, Some(Dialog::Server(_))) {
+            return self.server_dialog_key(sym, utf8, m);
+        }
         let Some(d) = self.dialog.as_mut() else { return };
         let buttons = Self::dialog_buttons(d);
         let n = buttons.len();
@@ -3107,8 +3258,8 @@ impl App {
         }
         let at = match d {
             Dialog::Conflict { at, .. } | Dialog::Expands { at, .. } | Dialog::ConfirmDelete { at, .. } | Dialog::ConfirmQuit { at } | Dialog::Unlock { at, .. } | Dialog::ConfirmReplace { at, .. } => at,
-            // Has its own keys, above.
-            Dialog::RenameMany(_) => return,
+            // Have their own keys, above.
+            Dialog::RenameMany(_) | Dialog::Server(_) => return,
         };
         match sym {
             k::KEY_Left => *at = (*at + n - 1) % n,
@@ -3146,9 +3297,10 @@ impl App {
     }
 
     /// Where a dialog goes. The rename dialog is bigger, to list the names.
-    pub fn dialog_rect_for(&self, d: &Dialog) -> Rect {
+    pub fn dialog_rect_for(&mut self, d: &Dialog) -> Rect {
         match d {
             Dialog::RenameMany(rm) => self.rename_rect(rm.names.len()),
+            Dialog::Server(a) => self.server_layout(a).rect,
             Dialog::Conflict { .. } | Dialog::Unlock { .. } => self.dialog_rect(),
             _ => self.dialog_rect_sized(false),
         }
@@ -3207,7 +3359,7 @@ impl App {
         let mut out = vec![Rect::default(); buttons.len()];
         for (i, b) in buttons.iter().enumerate().rev() {
             // A short label, like "No", makes a narrow button, so larger targets make it wider.
-            let w = (self.text.measure(b.label) as i32 + self.px(24.0)).max(self.target(0.0));
+            let w = (self.text.measure(&b.label) as i32 + self.px(24.0)).max(self.target(0.0));
             x -= w;
             out[i] = Rect::new(x, y, w, h);
             x -= self.px(8.0);
@@ -3250,6 +3402,8 @@ impl App {
         let Some(p) = self.places.get(i) else { return };
         match p.volume.clone() {
             Some(v) => self.open_volume(v),
+            // The row for connecting opens the path bar for a server's address.
+            None if p.kind == PlaceKind::Connect => self.start_connect_edit(),
             // A share opens at its default location, like the account's home on an SFTP server.
             None => match self.share_at(i) {
                 Some(share) => self.navigate(share.start, None),
@@ -3342,7 +3496,7 @@ impl App {
     /// Closes the dialog, and shows the next question a job is waiting on, if there is one.
     fn close_dialog(&mut self) {
         // A paste asked for in a passphrase prompt mustn't land in a field after it.
-        if matches!(self.dialog, Some(Dialog::Unlock { .. })) {
+        if matches!(self.dialog, Some(Dialog::Unlock { .. } | Dialog::Server(_))) {
             self.edit_gen += 1;
         }
         self.dialog = None;
@@ -3383,7 +3537,7 @@ impl App {
         let mut places = self.standard_places.clone();
         places.extend(self.pins.iter().cloned());
         places.extend(gannet_core::places::all_disk_places(&volumes, &mounts, Self::drive_name));
-        places.extend(gannet_core::places::network_places(&self.shares));
+        places.extend(self.network_rows());
         // While udisks2 is away, what it last said is kept, so a drive pulled out meanwhile is
         // noticed when it's back.
         if leave {
@@ -3530,8 +3684,8 @@ impl App {
         let gone: Vec<PathBuf> = self.shares.iter().map(|s| s.path.clone()).filter(|p| !shares.iter().any(|s| s.path == *p)).collect();
         self.shares_busy.retain(|p| shares.iter().any(|s| s.path == *p));
         self.shares = shares;
-        let mut places: Vec<Place> = self.places.iter().filter(|p| p.kind != PlaceKind::Network).cloned().collect();
-        places.extend(gannet_core::places::network_places(&self.shares));
+        let mut places: Vec<Place> = self.places.iter().filter(|p| !matches!(p.kind, PlaceKind::Network | PlaceKind::Connect)).cloned().collect();
+        places.extend(self.network_rows());
         if places != self.places {
             self.places = places;
             self.clamp_side_scroll();
@@ -3550,6 +3704,255 @@ impl App {
             Err(e) => self.notice(format!("Couldn't disconnect “{}”: {e}", share.name)),
         }
         self.invalidate_all();
+    }
+
+    // ---- Connecting to servers ----
+
+    /// The sidebar's Network rows: each share, then the row for connecting to a server, in a
+    /// window that can, as it has GVfs's bus.
+    fn network_rows(&self) -> Vec<Place> {
+        let mut rows = gannet_core::places::network_places(&self.shares);
+        rows.extend(self.network_bus.is_some().then(gannet_core::places::connect_place));
+        rows
+    }
+
+    /// Opens the path bar for a server's address, with `sftp://` filled in and the recent
+    /// servers offered under it.
+    pub fn start_connect_edit(&mut self) {
+        self.leave_sidebar();
+        let f = Field::new("sftp://");
+        self.set_edit(Edit::Path(f));
+        self.read_recent_servers();
+        self.update_suggestions();
+    }
+
+    fn read_recent_servers(&mut self) {
+        self.recent_servers = self.servers_file.as_deref().map(servers::read).unwrap_or_default();
+    }
+
+    /// Offers the recent servers that fit what's typed in the path bar. Picking one with Up or
+    /// Down puts it in the field, so what's offered stays as it was meanwhile.
+    fn update_suggestions(&mut self) {
+        let Edit::Path(f) = &self.edit else {
+            self.suggest = None;
+            return;
+        };
+        if self.suggest.as_ref().is_some_and(|s| s.at.is_some_and(|i| s.items.get(i) == Some(&f.text))) {
+            return;
+        }
+        let items: Vec<String> = servers::suggestions(&self.recent_servers, &f.text).into_iter().take(SUGGESTIONS).map(|i| self.recent_servers[i].clone()).collect();
+        let new = (!items.is_empty()).then(|| Suggest { items, at: None, typed: f.text.clone() });
+        if new != self.suggest {
+            self.suggest = new;
+            self.invalidate_all();
+        }
+    }
+
+    /// Keys for the recent servers under the path bar: Up and Down pick one, and Shift+Delete
+    /// forgets the one picked. True if the key was for them.
+    fn suggestion_key(&mut self, sym: u32, m: Mods) -> bool {
+        let Some(s) = self.suggest.as_mut() else { return false };
+        match sym {
+            k::KEY_Up | k::KEY_Down if !m.ctrl && !m.alt => {
+                let text = s.step(if sym == k::KEY_Down { 1 } else { -1 });
+                if let Edit::Path(f) = &mut self.edit {
+                    *f = Field::new(&text);
+                }
+            }
+            k::KEY_Delete if m.shift && s.at.is_some() => {
+                let Some(uri) = s.at.map(|i| s.items[i].clone()) else { return false };
+                if let Some(file) = &self.servers_file {
+                    let _ = servers::forget(file, &uri);
+                }
+                self.recent_servers.retain(|r| *r != uri);
+                let typed = s.typed.clone();
+                if let Edit::Path(f) = &mut self.edit {
+                    *f = Field::new(&typed);
+                }
+                self.suggest = None;
+                self.update_suggestions();
+            }
+            _ => return false,
+        }
+        self.invalidate_all();
+        true
+    }
+
+    /// Picks a recent server under the path bar with the pointer: it's connected to at once.
+    pub(crate) fn choose_suggestion(&mut self, i: usize) {
+        let Some(uri) = self.suggest.as_ref().and_then(|s| s.items.get(i)).cloned() else { return };
+        if let Edit::Path(f) = &mut self.edit {
+            *f = Field::new(&uri);
+        }
+        self.field_commit();
+    }
+
+    /// Connects to the server at `address`, through GVfs, and shows it when it's connected.
+    fn connect_to(&mut self, address: Address) {
+        let Some(bus) = self.network_bus.clone() else {
+            self.notice(format!("Couldn't connect to “{}”: there's no session bus", address.uri));
+            return;
+        };
+        if let Some((_, under_way)) = &self.connecting {
+            self.notice(format!("Still connecting to “{}”. Try again when that's done", under_way.uri));
+            return;
+        }
+        let connect = self.next_connect;
+        self.next_connect += 1;
+        let note = format!("Connecting to “{}”…", address.uri);
+        self.note(note.clone());
+        self.connect_note = Some(note);
+        self.connecting = Some((connect, address.clone()));
+        crate::network::connect(self.hub.clone(), bus, connect, address, self.servers_file.clone());
+    }
+
+    /// GVfs asks for a password, or a question, while it connects. One for a connection that's
+    /// no longer under way is cancelled.
+    fn server_asks(&mut self, asked: crate::network::Asked) {
+        let Some((connect, address)) = self.connecting.as_ref().filter(|(c, _)| *c == asked.connect) else { return };
+        // Asked again for the same connection: the last answer wasn't accepted.
+        let password = matches!(asked.ask, crate::network::Ask::Password { .. });
+        let again = password && self.asked_password == Some(*connect);
+        if password {
+            self.asked_password = Some(*connect);
+        }
+        let a = ServerAsk::new(asked.connect, address.host.clone(), asked.ask, asked.reply, again);
+        self.ask_or_queue(Asked::Server(Box::new(a)));
+    }
+
+    /// GVfs stopped waiting for an answer: its question goes.
+    fn server_ask_gone(&mut self, connect: u64) {
+        self.pending_questions.retain(|q| !matches!(q, Asked::Server(a) if a.connect == connect));
+        if matches!(&self.dialog, Some(Dialog::Server(a)) if a.connect == connect) {
+            self.close_dialog();
+        }
+    }
+
+    fn connected(&mut self, connect: u64, address: Address, result: Result<crate::network::Arrived, ConnectError>) {
+        if self.connecting.as_ref().is_some_and(|(c, _)| *c == connect) {
+            self.connecting = None;
+        }
+        self.asked_password = None;
+        // A question still open for it has nothing to answer.
+        self.server_ask_gone(connect);
+        if let Some(note) = self.connect_note.take() {
+            self.notices.retain(|n| *n != note);
+            self.clamp_scroll();
+        }
+        let cancelled = self.connect_cancelled.take() == Some(connect);
+        match result {
+            Ok((dir, cursor)) => self.navigate(dir, cursor),
+            Err(_) if cancelled => {}
+            Err(ConnectError::Cancelled) => {}
+            Err(ConnectError::Unsupported) => self.notice(format!("Couldn't connect to “{}”: {}:// needs the {} package", address.uri, address.scheme, address.package())),
+            Err(e) => self.notice(format!("Couldn't connect to “{}”: {e}", address.uri)),
+        }
+        self.invalidate_all();
+    }
+
+    /// Keys in a server's login or question dialog. Tab goes round its fields, its box and its
+    /// buttons; typing goes to the field with the keyboard; Enter presses Connect from a field, or
+    /// the button with the keyboard; Escape cancels.
+    fn server_dialog_key(&mut self, sym: u32, utf8: &str, m: Mods) {
+        let Some(Dialog::Server(a)) = self.dialog.as_mut() else { return };
+        let n = a.buttons().len();
+        let focus = a.focus;
+        match sym {
+            k::KEY_Escape => {
+                let Some(Dialog::Server(a)) = self.dialog.take() else { return };
+                self.connect_cancelled = Some(a.connect);
+                a.answer(crate::network::Reply::Abort);
+                self.edit_gen += 1;
+                self.show_next_asked();
+            }
+            k::KEY_Return | k::KEY_KP_Enter => {
+                let i = a.default_button();
+                return self.press_dialog_button(i);
+            }
+            k::KEY_Tab | k::KEY_ISO_Left_Tab => {
+                a.tab(m.shift || sym == k::KEY_ISO_Left_Tab);
+                // A paste asked for in one field mustn't land in another.
+                self.edit_gen += 1;
+            }
+            k::KEY_Left | k::KEY_Right if matches!(focus, ServerStop::Button(_)) => {
+                let ServerStop::Button(i) = focus else { return };
+                a.focus = ServerStop::Button(if sym == k::KEY_Right { (i + 1) % n } else { (i + n - 1) % n });
+            }
+            k::KEY_space if focus == ServerStop::Remember => a.toggle_save(),
+            k::KEY_space if matches!(focus, ServerStop::Button(_)) => {
+                let ServerStop::Button(i) = focus else { return };
+                return self.press_dialog_button(i);
+            }
+            k::KEY_v if m.ctrl && a.focused_field().is_some() => {
+                self.cmds.push(Cmd::ReadClipboard(Paste::IntoField { edit: self.edit_gen }));
+                return;
+            }
+            _ => {
+                let Some(f) = a.focused_field() else { return };
+                match sym {
+                    k::KEY_Left => f.left(m.ctrl, m.shift),
+                    k::KEY_Right => f.right(m.ctrl, m.shift),
+                    k::KEY_Home => f.move_to(0, m.shift),
+                    k::KEY_End => f.move_to(f.text.len(), m.shift),
+                    k::KEY_BackSpace => f.backspace(m.ctrl),
+                    k::KEY_Delete => f.delete(m.ctrl),
+                    k::KEY_a if m.ctrl => f.select_all(),
+                    _ if !m.ctrl && !m.alt && !m.logo && !utf8.is_empty() && !utf8.chars().any(char::is_control) => f.insert(utf8),
+                    _ => return,
+                }
+            }
+        }
+        self.invalidate_all();
+    }
+
+    /// Where a server dialog's parts are: its lines under the title, wrapped to fit, each field
+    /// with its label, and the "Remember password" box.
+    pub fn server_layout(&mut self, a: &ServerAsk) -> ServerLayout {
+        let w = self.px(560.0).min(self.w - self.px(24.0)).max(1);
+        let pad = self.px(16.0);
+        let row = self.px(26.0);
+        let max = (w - 2 * pad) as f32;
+        let text = &mut self.text;
+        let lines = crate::connect::wrap(&a.body(), max, |s| text.measure(s));
+        let field_h = self.target(30.0);
+        let label = self.px(104.0);
+        let fields = a.fields();
+        let check_h = if a.can_save() { self.target(24.0) + self.px(10.0) } else { 0 };
+        let fields_h = if fields.is_empty() { 0 } else { self.px(8.0) + fields.len() as i32 * (field_h + self.px(8.0)) };
+        let h = self.px(12.0) + row * (1 + lines.len() as i32) + fields_h + check_h + self.px(10.0) + self.dialog_button_h() + self.px(12.0);
+        let h = h.min(self.h - self.px(24.0)).max(1);
+        let rect = Rect::new((self.w - w) / 2, (self.h - h) / 2, w, h);
+        let mut y = rect.y + self.px(12.0) + row * (1 + lines.len() as i32) + self.px(8.0);
+        let fields = fields
+            .into_iter()
+            .map(|(stop, name)| {
+                let r = Rect::new(rect.x + pad + label, y, w - 2 * pad - label, field_h);
+                y += field_h + self.px(8.0);
+                (stop, name, r)
+            })
+            .collect();
+        let check = a.can_save().then(|| Rect::new(rect.x + pad, y + self.px(2.0), w - 2 * pad, self.target(24.0)));
+        ServerLayout { rect, lines, fields, check }
+    }
+
+    /// Where the recent servers are offered, under the path bar, and how tall each row is.
+    pub fn suggestions_rect(&mut self) -> Option<(Rect, i32)> {
+        let n = self.suggest.as_ref()?.items.len();
+        let bar = self.path_box();
+        let row = self.target(28.0);
+        let l = self.layout();
+        let h = (row * n as i32 + self.px(8.0)).min((self.h - bar.bottom() - self.px(4.0)).max(0));
+        Some((Rect::new(bar.x, l.toolbar.bottom() + self.px(2.0), bar.w.max(self.px(320.0)).min(self.w - bar.x - self.px(8.0)), h), row))
+    }
+
+    /// The recent server offered at a point, if any.
+    pub fn suggestion_at(&mut self, x: i32, y: i32) -> Option<usize> {
+        let (r, row) = self.suggestions_rect()?;
+        if !r.contains(x, y) {
+            return None;
+        }
+        let i = ((y - r.y - self.px(4.0)).max(0) / row.max(1)) as usize;
+        (i < self.suggest.as_ref()?.items.len()).then_some(i)
     }
 
     // ---- Pins ----
@@ -3573,7 +3976,7 @@ impl App {
         self.pins = pins;
         let mut places = self.standard_places.clone();
         places.extend(self.pins.iter().cloned());
-        places.extend(self.places.iter().filter(|p| matches!(p.kind, PlaceKind::Disk | PlaceKind::Network)).cloned());
+        places.extend(self.places.iter().filter(|p| matches!(p.kind, PlaceKind::Disk | PlaceKind::Network | PlaceKind::Connect)).cloned());
         self.places = places;
         self.clamp_side_scroll();
         // A pin being carried that's gone has nothing left to move.
@@ -3599,7 +4002,7 @@ impl App {
     /// Where the pins are in the sidebar: the first one's place, and how many there are. With
     /// none, where the first would go.
     pub fn pins_at(&self) -> (usize, usize) {
-        let first = self.places.iter().position(|p| matches!(p.kind, PlaceKind::Pinned | PlaceKind::Disk | PlaceKind::Network)).unwrap_or(self.places.len());
+        let first = self.places.iter().position(|p| matches!(p.kind, PlaceKind::Pinned | PlaceKind::Disk | PlaceKind::Network | PlaceKind::Connect)).unwrap_or(self.places.len());
         (first, self.pins.len())
     }
 
@@ -3766,14 +4169,15 @@ impl App {
 
     /// The sidebar's sections, as the place each starts at and its heading: Places from the
     /// top, Pinned from the first pin, Devices from the first drive or mount, and Network from the
-    /// first share, if there are any.
+    /// first share, or the row for connecting to a server.
     pub fn sidebar_headings(&self) -> Vec<(usize, &'static str)> {
         if self.places.is_empty() {
             return Vec::new();
         }
         let mut out = vec![(0, "Places")];
         for (kind, heading) in [(PlaceKind::Pinned, "Pinned"), (PlaceKind::Disk, "Devices"), (PlaceKind::Network, "Network")] {
-            out.extend(self.places.iter().position(|p| p.kind == kind).filter(|&i| i > 0).map(|i| (i, heading)));
+            let first = self.places.iter().position(|p| p.kind == kind || (kind == PlaceKind::Network && p.kind == PlaceKind::Connect));
+            out.extend(first.filter(|&i| i > 0).map(|i| (i, heading)));
         }
         out
     }
@@ -4502,6 +4906,9 @@ impl App {
             self.set_search_below(!self.search_below);
             return;
         }
+        if matches!(self.edit, Edit::Path(_)) && self.suggestion_key(sym, m) {
+            return;
+        }
         let Some(f) = self.field_mut() else { return };
         match sym {
             k::KEY_Left => f.left(m.ctrl, m.shift),
@@ -4541,6 +4948,7 @@ impl App {
     /// whatever made it: the filter narrows the list, and the rename dialog shows the new names.
     fn field_edited(&mut self) {
         self.apply_filter_field();
+        self.update_suggestions();
         // Once a name has been refused, it's checked again as it's typed, so the error goes as
         // soon as the name will do, and says what's wrong with it now.
         if self.name_field().is_some_and(|f| f.error.is_some()) {
@@ -4780,9 +5188,19 @@ impl App {
             let rects = self.dialog_button_rects(&d);
             let check = matches!(d, Dialog::Conflict { .. }) && self.dialog_check_rect().contains(x, y);
             let renaming = matches!(d, Dialog::RenameMany(_));
+            let server = match &d {
+                Dialog::Server(a) => {
+                    let l = self.server_layout(a);
+                    l.fields.iter().find(|f| f.2.contains(x, y)).map(|f| f.0).or_else(|| l.check.filter(|c| c.contains(x, y)).map(|_| ServerStop::Remember))
+                }
+                _ => None,
+            };
             self.dialog = Some(d);
             if check {
                 return Hit::DialogCheck;
+            }
+            if let Some(stop) = server {
+                return Hit::ServerField(stop);
             }
             if renaming {
                 let l = self.rename_layout(self.rename_count());
@@ -4797,6 +5215,10 @@ impl App {
         }
         if self.preview.is_some() {
             return if self.preview_rect().contains(x, y) { Hit::PreviewBody } else { Hit::Outside };
+        }
+        // The recent servers offered under the path bar are over the list.
+        if let Some(i) = self.suggestion_at(x, y) {
+            return Hit::Suggestion(i);
         }
         if let Some(m) = &self.menu {
             let r = self.menu_rect(m);
@@ -5074,7 +5496,7 @@ impl App {
     }
 
     fn invalidate_chrome(&mut self) {
-        if self.menu.is_some() || self.dialog.is_some() {
+        if self.menu.is_some() || self.dialog.is_some() || self.suggest.is_some() {
             self.invalidate_all();
             return;
         }
@@ -5210,6 +5632,19 @@ impl App {
                             self.invalidate_all();
                         }
                     }
+                    Hit::ServerField(stop) => {
+                        if let Some(Dialog::Server(a)) = self.dialog.as_mut() {
+                            if stop == ServerStop::Remember {
+                                a.toggle_save();
+                            }
+                            if a.focus != stop {
+                                a.focus = stop;
+                                // A paste asked for in another field mustn't land in this one.
+                                self.edit_gen += 1;
+                            }
+                            self.invalidate_all();
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -5227,6 +5662,13 @@ impl App {
             BTN_SIDE => return self.go_back(),
             BTN_EXTRA => return self.go_forward(),
             _ => {}
+        }
+        // A recent server under the path bar is connected to. The path bar stays open meanwhile.
+        if let Hit::Suggestion(i) = hit {
+            if button == BTN_LEFT {
+                self.choose_suggestion(i);
+            }
+            return;
         }
         // A click on the rename or new folder field, or on the error under it, leaves it open,
         // with what's typed and why it can't be used.
@@ -5328,7 +5770,7 @@ impl App {
                     j.job.cancel();
                 }
             }
-            Hit::DialogButton(_) | Hit::DialogCheck | Hit::DialogField(_) | Hit::PreviewBody | Hit::PinGap(_) => {}
+            Hit::DialogButton(_) | Hit::DialogCheck | Hit::DialogField(_) | Hit::ServerField(_) | Hit::Suggestion(_) | Hit::PreviewBody | Hit::PinGap(_) => {}
             Hit::ChooserName | Hit::ChooserFilter | Hit::ChooserAccept | Hit::ChooserCancel => self.chooser_click(hit, x),
             Hit::Row(row) => {
                 self.chooser_clicked_list(Some(row));
@@ -7222,7 +7664,7 @@ mod tests {
         let mut r = Rig::new("expands-enter");
         let answers = expands(&mut r);
         let d = r.app.dialog.as_ref().expect("asks");
-        assert_eq!(App::dialog_buttons(d).iter().map(|b| b.label).collect::<Vec<_>>(), ["Keep going", "Stop"]);
+        assert_eq!(App::dialog_buttons(d).iter().map(|b| b.label.clone()).collect::<Vec<_>>(), ["Keep going", "Stop"]);
         assert_eq!(r.app.dialog_text(d), ("This archive unpacks to far more than its size.".to_string(), "Keep going or Stop?\n“bomb.zip” is 42.0 kB, and has unpacked 1.1 GB so far.".to_string()));
         r.key(k::KEY_Return, "\r");
         assert!(r.app.dialog.is_some() && answers.try_recv().is_err(), "a keystroke right as it appears must not answer it");
@@ -12181,6 +12623,311 @@ mod tests {
         assert!(matches!(answers.try_recv(), Ok(Answer { choice: Choice::Skip, .. })));
         let s = snapshot(&mut r);
         assert!(s.modal.and_then(|m| m.asked).is_some_and(|t| Some(t) != asked), "asked again");
+    }
+
+    // ---- Connecting to servers ----
+
+    /// A window that can connect: GVfs's bus is somewhere (nowhere real), and recent servers are
+    /// kept in the rig's state folder.
+    fn connect_rig(tag: &str) -> Rig {
+        let mut r = drive_rig(tag);
+        r.app.network_bus = Some("unix:path=/nonexistent".into());
+        r.app.servers_file = Some(r.root.join("state/gannet/servers"));
+        r.app.on_msg(Msg::Volumes(vec![]));
+        r.app.on_msg(Msg::Shares(vec![]));
+        r
+    }
+
+    fn address(text: &str) -> Address {
+        servers::parse(text).unwrap().unwrap()
+    }
+
+    /// GVfs asking connection `connect` something, as its backend would. Returns what the window
+    /// answers, once it has.
+    fn ask(r: &mut Rig, connect: u64, ask: crate::network::Ask) -> Arc<crate::portal::Slot<crate::network::Reply>> {
+        let (reply, slot) = crate::network::Replier::for_test();
+        r.app.on_msg(Msg::ServerAsks(crate::network::Asked { connect, ask, reply }));
+        // It appeared on its own: typing meant for the window waits a moment.
+        r.app.dialog_guard = None;
+        slot
+    }
+
+    fn login(flags: u32) -> crate::network::Ask {
+        crate::network::Ask::Password { message: "Authentication Required\nEnter password for “nas”:".into(), user: String::new(), domain: String::new(), flags }
+    }
+
+    fn server_dialog(r: &Rig) -> &ServerAsk {
+        match &r.app.dialog {
+            Some(Dialog::Server(a)) => a,
+            _ => panic!("no server dialog"),
+        }
+    }
+
+    #[test]
+    fn connect_to_server_is_the_last_row_under_network_and_opens_the_path_bar() {
+        let mut r = connect_rig("connect-row");
+        let i = r.app.places.iter().position(|p| p.kind == PlaceKind::Connect).expect("the row");
+        assert_eq!((i + 1, r.app.places[i].label.as_str()), (r.app.places.len(), "Connect…"));
+        assert_eq!(r.app.sidebar_headings().last(), Some(&(i, "Network")), "the Network heading shows with no shares");
+        assert!(!r.app.place_has_menu(i) && r.app.eject_rect(i).is_none(), "no menu or button");
+        let nas = r.root.join("gvfs/sftp:host=nas");
+        fs::create_dir_all(&nas).unwrap();
+        r.app.on_msg(Msg::Shares(vec![share("nas", &nas)]));
+        assert_eq!(r.app.places.iter().rev().map(|p| p.kind).take(2).collect::<Vec<_>>(), [PlaceKind::Connect, PlaceKind::Network], "after the shares");
+        let heading = r.app.sidebar_headings().last().copied();
+        assert_eq!(heading, Some((i, "Network")), "one heading, over the share");
+        // Drives and pins coming and going keep it.
+        r.app.on_msg(Msg::Volumes(vec![]));
+        assert!(r.app.places.last().is_some_and(|p| p.kind == PlaceKind::Connect));
+        fs::create_dir_all(r.root.join("state/gannet")).unwrap();
+        fs::write(r.root.join("state/gannet/servers"), "smb://nas/photos\nsftp://mike@web\n").unwrap();
+        let i = r.app.places.len() - 1;
+        r.app.open_place(i);
+        assert!(matches!(&r.app.edit, Edit::Path(f) if f.text == "sftp://" && f.caret == f.text.len()), "sftp:// filled in, ready to type after");
+        assert_eq!(r.app.suggest.as_ref().map(|s| s.items.clone()), Some(vec!["smb://nas/photos".to_string(), "sftp://mike@web".to_string()]), "every recent server");
+        r.type_text("mi");
+        assert_eq!(r.app.suggest.as_ref().map(|s| s.items.clone()), Some(vec!["sftp://mike@web".to_string()]), "narrowed as it's typed");
+        r.key(k::KEY_Escape, "");
+        assert!(r.app.suggest.is_none() && r.app.edit == Edit::None);
+    }
+
+    #[test]
+    fn a_window_without_gvfs_has_no_connect_row() {
+        let mut r = drive_rig("connect-no-bus");
+        r.app.on_msg(Msg::Shares(vec![]));
+        assert!(!r.app.places.iter().any(|p| p.kind == PlaceKind::Connect));
+    }
+
+    #[test]
+    fn an_address_in_the_path_bar_connects_and_one_gannet_cant_use_says_why() {
+        let mut r = connect_rig("connect-typed");
+        r.app.start_path_edit();
+        r.app.edit = Edit::Path(Field::new("http://example.org"));
+        r.key(k::KEY_Return, "");
+        assert_eq!(r.app.notices.last().map(String::as_str), Some("Gannet can't connect to http:// addresses. Try sftp://, smb://, ftp://, dav:// or nfs://"));
+        r.app.start_path_edit();
+        r.app.edit = Edit::Path(Field::new("sftp://mike:pw@nas/srv"));
+        r.key(k::KEY_Return, "");
+        assert_eq!(r.app.connecting.as_ref().map(|(_, a)| a.uri.as_str()), Some("sftp://mike@nas/srv"), "under way, without the password");
+        assert!(r.app.notices.iter().any(|n| n == "Connecting to “sftp://mike@nas/srv”…"), "{:?}", r.app.notices);
+        // A second while one's under way waits.
+        r.app.start_path_edit();
+        r.app.edit = Edit::Path(Field::new("smb://nas/x"));
+        r.key(k::KEY_Return, "");
+        assert!(r.app.notices.iter().any(|n| n.starts_with("Still connecting to “sftp://mike@nas/srv”")));
+        // There's no bus there, which it says once it's tried.
+        r.pump_until("tried", |a| a.connecting.is_none());
+        assert!(!r.app.notices.iter().any(|n| n.starts_with("Connecting to")), "the note goes: {:?}", r.app.notices);
+        assert_eq!(r.app.notices.last().map(String::as_str), Some("Couldn't connect to “sftp://mike@nas/srv”: there's no session bus"));
+        assert!(servers::read(&r.root.join("state/gannet/servers")).is_empty(), "not remembered, as it didn't connect");
+        // A file: URI is a path.
+        let work = r.root.join("work");
+        r.app.start_path_edit();
+        r.app.edit = Edit::Path(Field::new(&gannet_core::uri::to_file_uri(&work)));
+        r.key(k::KEY_Return, "");
+        assert_eq!(r.app.dir, work);
+    }
+
+    #[test]
+    fn connected_goes_to_the_folder_with_a_file_named_under_the_cursor() {
+        let mut r = connect_rig("connect-done");
+        let share = r.root.join("gvfs/sftp:host=nas/srv");
+        fs::create_dir_all(&share).unwrap();
+        fs::write(share.join("notes.txt"), "x").unwrap();
+        r.app.connecting = Some((4, address("sftp://nas/srv/notes.txt")));
+        r.app.on_msg(Msg::Connected { connect: 4, address: address("sftp://nas/srv/notes.txt"), result: Ok((share.clone(), Some(b"notes.txt".to_vec()))) });
+        r.pump_until("listed", |a| !a.loading);
+        assert_eq!(r.app.dir, share);
+        assert_eq!(r.app.rows.get(r.app.cursor).map(|&i| r.app.listing.as_ref().unwrap().name(i).to_vec()), Some(b"notes.txt".to_vec()));
+        assert!(r.app.connecting.is_none());
+        // Why one didn't, in words: a missing backend names its package.
+        r.app.on_msg(Msg::Connected { connect: 5, address: address("smb://nas/photos"), result: Err(ConnectError::Unsupported) });
+        assert_eq!(r.app.notices.last().map(String::as_str), Some("Couldn't connect to “smb://nas/photos”: smb:// needs the gvfs-smb package"));
+        r.app.on_msg(Msg::Connected { connect: 6, address: address("sftp://gone"), result: Err(ConnectError::NotFound) });
+        assert_eq!(r.app.notices.last().map(String::as_str), Some("Couldn't connect to “sftp://gone”: there's no server by that name"));
+    }
+
+    #[test]
+    fn a_password_is_asked_for_in_gannets_own_dialog_and_can_be_pasted() {
+        use crate::network::{NEED_PASSWORD, NEED_USERNAME, Reply, SAVING_SUPPORTED};
+        let mut r = connect_rig("connect-login");
+        r.app.connecting = Some((7, address("sftp://nas")));
+        // One for a connection that isn't under way is cancelled, unasked.
+        let stale = ask(&mut r, 3, login(NEED_PASSWORD));
+        assert!(r.app.dialog.is_none());
+        assert_eq!(stale.take_for_test(), Some(None), "GVfs hears it was aborted");
+        let slot = ask(&mut r, 7, login(NEED_USERNAME | NEED_PASSWORD | SAVING_SUPPORTED));
+        let (title, body) = r.app.dialog_text(r.app.dialog.as_ref().unwrap());
+        assert_eq!((title.as_str(), body.as_str()), ("Connect to “nas”", "Enter password for “nas”"));
+        assert_eq!(server_dialog(&r).focus, ServerStop::User);
+        r.type_text("bob");
+        r.key(k::KEY_Tab, "");
+        r.type_text("x");
+        r.ctrl(k::KEY_v);
+        let Some(Cmd::ReadClipboard(asked)) = r.app.cmds.pop() else { panic!("no paste asked for") };
+        r.app.on_msg(Msg::Clipboard(Some(b"s3cret\nmore".to_vec()), clipboard::TEXT.to_string(), asked));
+        r.key(k::KEY_Tab, "");
+        r.key(k::KEY_space, "");
+        assert!(server_dialog(&r).saving(), "Space ticks Remember password");
+        r.key(k::KEY_Return, "");
+        assert!(r.app.dialog.is_none());
+        assert_eq!(slot.take_for_test(), Some(Some(Reply::Login { user: "bob".into(), domain: String::new(), password: "xs3cret".into(), save: true })), "Enter connects from anywhere but a button");
+        // Asked again: what was given wasn't accepted.
+        let slot = ask(&mut r, 7, login(NEED_PASSWORD));
+        assert_eq!(server_dialog(&r).body(), "That wasn't accepted. Try again.");
+        // Escape cancels, and the window doesn't then say it didn't connect.
+        r.key(k::KEY_Escape, "");
+        assert_eq!(slot.take_for_test(), Some(Some(Reply::Abort)));
+        let before = r.app.notices.len();
+        r.app.on_msg(Msg::Connected { connect: 7, address: address("sftp://nas"), result: Err(ConnectError::Other("Password dialog cancelled".into())) });
+        assert_eq!(r.app.notices.len(), before - 1, "only the note goes: {:?}", r.app.notices);
+    }
+
+    #[test]
+    fn a_paste_asked_for_in_one_field_doesnt_land_in_another() {
+        use crate::network::{NEED_PASSWORD, NEED_USERNAME};
+        let mut r = connect_rig("connect-paste-moved");
+        r.app.connecting = Some((7, address("sftp://nas")));
+        let _slot = ask(&mut r, 7, login(NEED_USERNAME | NEED_PASSWORD));
+        r.ctrl(k::KEY_v);
+        let Some(Cmd::ReadClipboard(asked)) = r.app.cmds.pop() else { panic!("no paste asked for") };
+        r.key(k::KEY_Tab, "");
+        r.app.on_msg(Msg::Clipboard(Some(b"s3cret".to_vec()), clipboard::TEXT.to_string(), asked));
+        let a = server_dialog(&r);
+        assert_eq!((a.field(ServerStop::User).unwrap().text.as_str(), a.field(ServerStop::Password).unwrap().text.as_str()), ("", ""));
+    }
+
+    #[test]
+    fn a_servers_question_offers_its_answers_and_enter_takes_the_safe_one() {
+        use crate::network::{Ask, Reply};
+        let mut r = connect_rig("connect-question");
+        r.app.connecting = Some((9, address("sftp://nas")));
+        let q = || Ask::Question { message: "Identity Verification Failed\nVerifying the identity of “nas” failed, this happens when you log in to a computer the first time.\n\nThe identity sent by the remote computer is “SHA256:abc”.".into(), choices: vec!["Log In Anyway".into(), "Cancel Login".into()] };
+        let slot = ask(&mut r, 9, q());
+        let d = r.app.dialog.take().unwrap();
+        assert_eq!(App::dialog_buttons(&d).iter().map(|b| b.label.clone()).collect::<Vec<_>>(), ["Log In Anyway", "Cancel Login"]);
+        // The question wraps to fit (see `connect::wrap`), and the dialog grows to hold it.
+        let Dialog::Server(a) = &d else { unreachable!() };
+        let l = r.app.server_layout(a);
+        assert!(l.lines.len() >= 3, "{:?}", l.lines);
+        let rects = r.app.dialog_button_rects(&d);
+        assert!(rects.iter().all(|b| b.y > l.rect.y + r.app.px(26.0) * (1 + l.lines.len() as i32)), "the buttons are under the words");
+        r.app.dialog = Some(d);
+        r.key(k::KEY_Return, "");
+        assert_eq!(slot.take_for_test(), Some(Some(Reply::Choice(1))), "Cancel Login, unless chosen");
+        let slot = ask(&mut r, 9, q());
+        r.key(k::KEY_Left, "");
+        r.key(k::KEY_Return, "");
+        assert_eq!(slot.take_for_test(), Some(Some(Reply::Choice(0))));
+        // GVfs giving up on it closes it.
+        let slot = ask(&mut r, 9, q());
+        r.app.on_msg(Msg::ServerAskGone { connect: 9 });
+        assert!(r.app.dialog.is_none());
+        assert_eq!(slot.take_for_test(), Some(None));
+    }
+
+    #[test]
+    fn a_servers_question_waits_behind_another_dialog() {
+        use crate::network::NEED_PASSWORD;
+        let mut r = connect_rig("connect-queued");
+        r.app.connecting = Some((2, address("sftp://nas")));
+        r.app.dialog = Some(Dialog::ConfirmQuit { at: 1 });
+        let _slot = ask(&mut r, 2, login(NEED_PASSWORD));
+        assert!(matches!(r.app.dialog, Some(Dialog::ConfirmQuit { .. })));
+        r.key(k::KEY_Escape, "");
+        assert!(matches!(r.app.dialog, Some(Dialog::Server(_))), "asked once the other's answered");
+    }
+
+    #[test]
+    fn up_and_down_pick_a_recent_server_and_shift_delete_forgets_it() {
+        let mut r = connect_rig("connect-suggest");
+        let file = r.root.join("state/gannet/servers");
+        for a in ["sftp://web", "smb://nas/photos", "sftp://mike@nas/srv"] {
+            servers::remember(&file, &address(a)).unwrap();
+        }
+        r.app.start_connect_edit();
+        let items = |r: &Rig| r.app.suggest.as_ref().map(|s| s.items.clone()).unwrap_or_default();
+        assert_eq!(items(&r), ["sftp://mike@nas/srv", "smb://nas/photos", "sftp://web"], "newest first");
+        r.key(k::KEY_Down, "");
+        r.key(k::KEY_Down, "");
+        assert!(matches!(&r.app.edit, Edit::Path(f) if f.text == "smb://nas/photos"), "the one picked is in the field");
+        assert_eq!(items(&r).len(), 3, "and the rest are still offered");
+        r.app.key(k::KEY_Delete, "", Mods { shift: true, ..Mods::default() });
+        assert_eq!(servers::read(&file), ["sftp://mike@nas/srv", "sftp://web"], "forgotten");
+        assert!(matches!(&r.app.edit, Edit::Path(f) if f.text == "sftp://"), "back to what was typed");
+        assert_eq!(items(&r), ["sftp://mike@nas/srv", "sftp://web"]);
+        r.key(k::KEY_Up, "");
+        r.key(k::KEY_Return, "");
+        assert_eq!(r.app.connecting.as_ref().map(|(_, a)| a.uri.as_str()), Some("sftp://web"), "Enter connects to it");
+        assert!(r.app.suggest.is_none());
+        // A path typed offers none.
+        r.app.start_path_edit();
+        assert!(r.app.suggest.is_none());
+    }
+
+    #[test]
+    fn a_recent_server_can_be_clicked() {
+        let mut r = connect_rig("connect-suggest-click");
+        servers::remember(&r.root.join("state/gannet/servers"), &address("sftp://web")).unwrap();
+        r.app.start_connect_edit();
+        let (rect, row) = r.app.suggestions_rect().unwrap();
+        assert!(row >= r.app.target(28.0) && rect.y >= r.app.layout().toolbar.bottom(), "under the path bar");
+        let (x, y) = (rect.x + 40, rect.y + r.app.px(4.0) + row / 2);
+        assert_eq!(r.app.hit(x, y), Hit::Suggestion(0));
+        r.app.pointer = (x, y);
+        r.app.button(BTN_LEFT, true);
+        assert_eq!(r.app.connecting.as_ref().map(|(_, a)| a.uri.as_str()), Some("sftp://web"));
+    }
+
+    #[test]
+    fn a_server_password_is_never_given_to_a_screen_reader() {
+        use crate::a11y::{Act, DIALOG, DIALOG_CHECK, Focus as Has, PASSPHRASE, Role, SERVER_USER, TextEdit};
+        use crate::network::{NEED_PASSWORD, NEED_USERNAME, SAVING_SUPPORTED};
+        let mut r = connect_rig("connect-a11y");
+        r.app.connecting = Some((7, address("sftp://nas")));
+        let _slot = ask(&mut r, 7, login(NEED_USERNAME | NEED_PASSWORD | SAVING_SUPPORTED));
+        r.type_text("bob");
+        r.key(k::KEY_Tab, "");
+        r.type_text("pä");
+        let s = snapshot(&mut r);
+        assert_eq!(s.get(DIALOG).map(|d| (d.role, d.name.as_str(), d.description.as_str())), Some((Role::Dialog, "Connect to “nas”", "Enter password for “nas”")));
+        assert_eq!(s.get(SERVER_USER).and_then(|n| n.field.as_ref()).map(|f| f.text.as_str()), Some("bob"));
+        let p = s.get(PASSPHRASE).unwrap();
+        assert_eq!((p.role, p.name.as_str(), p.field.as_ref().unwrap().text.as_str()), (Role::PasswordText, "Password", "••"), "a dot for each character");
+        assert_eq!(s.focus, Has::Node(PASSPHRASE));
+        assert_eq!(s.get(DIALOG_CHECK).map(|c| (c.name.as_str(), c.checked)), Some(("Remember password", Some(false))));
+        // It can type in it, and tick the box, but never take the password out.
+        let asked = r.app.edit_gen;
+        r.app.on_msg(Msg::A11y(Act::EditText(PASSPHRASE, asked, TextEdit::Replace(2, 2, "x".into()))));
+        r.app.on_msg(Msg::A11y(Act::EditText(PASSPHRASE, asked, TextEdit::Copy(0, 3))));
+        assert!(!r.app.cmds.iter().any(|c| matches!(c, Cmd::SetClipboard(_))));
+        assert_eq!(server_dialog(&r).field(ServerStop::Password).unwrap().text, "päx");
+        r.app.on_msg(Msg::A11y(Act::Press(DIALOG_CHECK)));
+        assert!(server_dialog(&r).saving());
+        r.app.on_msg(Msg::A11y(Act::Focus(SERVER_USER)));
+        assert_eq!(server_dialog(&r).focus, ServerStop::User);
+    }
+
+    #[test]
+    fn a_hosts_question_is_an_alert_and_its_fields_are_44_px_with_large_targets() {
+        use crate::a11y::{DIALOG, DIALOG_BUTTON0, Role};
+        use crate::network::{Ask, NEED_PASSWORD, SAVING_SUPPORTED};
+        let mut r = connect_rig("connect-a11y-question");
+        r.app.connecting = Some((7, address("sftp://nas")));
+        let _slot = ask(&mut r, 7, Ask::Question { message: "Identity Verification Failed\nNot known.".into(), choices: vec!["Log In Anyway".into(), "Cancel Login".into()] });
+        let s = snapshot(&mut r);
+        assert_eq!(s.get(DIALOG).map(|d| (d.role, d.name.as_str())), Some((Role::Alert, "Identity Verification Failed")));
+        assert_eq!(s.get(DIALOG_BUTTON0 + 1).map(|b| b.name.as_str()), Some("Cancel Login"));
+        r.key(k::KEY_Escape, "");
+        r.app.set_large_targets(true);
+        let _slot = ask(&mut r, 7, login(NEED_PASSWORD | SAVING_SUPPORTED));
+        let d = r.app.dialog.take().unwrap();
+        let Dialog::Server(a) = &d else { unreachable!() };
+        let l = r.app.server_layout(a);
+        let big = r.app.target(0.0);
+        assert!(l.fields.iter().all(|f| f.2.h >= big) && l.check.is_some_and(|c| c.h >= big), "{l:?}", l = l.fields);
+        assert!(r.app.dialog_button_rects(&d).iter().all(|b| b.h >= big && b.w >= big));
+        r.app.dialog = Some(d);
     }
 
     #[test]

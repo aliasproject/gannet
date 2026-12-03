@@ -27,6 +27,8 @@ pub enum Icon {
     Disk,
     /// A network share.
     Server,
+    /// A plus, for connecting to a server.
+    Connect,
     ArrowUp,
     ArrowDown,
     Close,
@@ -83,6 +85,8 @@ fn path_of(i: Icon) -> &'static str {
         Icon::Disk => "M22 12L2 12M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11zM6 16L6.01 16M10 16L10.01 16",
         // Lucide's server.
         Icon::Server => "M4 2h16a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2ZM4 14h16a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2ZM6 6L6.01 6M6 18L6.01 18",
+        // Lucide's plus.
+        Icon::Connect => "M5 12h14M12 5v14",
         Icon::Eject => "M7 3h2v1h-2ZM6 4h4v1h-4ZM5 5h6v1h-6ZM4 6h8v1h-8ZM3 7h10v1h-10ZM2 8h12v1h-12ZM2 10h12v1h-12ZM2 11h12v1h-12Z",
         // Lucide's lock.
         Icon::Lock => "M5 11h14a2 2 0 0 1 2 2v7a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-7a2 2 0 0 1 2 -2ZM7 11V7a5 5 0 0 1 10 0v4",
@@ -103,10 +107,10 @@ fn path_of(i: Icon) -> &'static str {
     }
 }
 
-/// The chevrons, the drive, the server, the lock, the alert and the speakers are Lucide's (https://lucide.dev, ISC; see LICENSES/lucide.txt): outlines on a
+/// The chevrons, the drive, the server, the plus, the lock, the alert and the speakers are Lucide's (https://lucide.dev, ISC; see LICENSES/lucide.txt): outlines on a
 /// 24-unit grid, stroked 2 units wide with round ends, as Lucide draws them. The rest are solid.
 fn stroked(i: Icon) -> bool {
-    matches!(i, Icon::Back | Icon::Forward | Icon::Up | Icon::Crumb | Icon::ArrowUp | Icon::ArrowDown | Icon::Disk | Icon::Server | Icon::Lock | Icon::Alert | Icon::Speaker | Icon::Muted)
+    matches!(i, Icon::Back | Icon::Forward | Icon::Up | Icon::Crumb | Icon::ArrowUp | Icon::ArrowDown | Icon::Disk | Icon::Server | Icon::Connect | Icon::Lock | Icon::Alert | Icon::Speaker | Icon::Muted)
 }
 /// Lucide's grid and stroke, in its units.
 const LUCIDE_GRID: f32 = 24.0;
