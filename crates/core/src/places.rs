@@ -116,7 +116,7 @@ pub fn all_disk_places(volumes: &[Volume], mounts: &[Mount], unnamed: impl Fn(&V
 
 /// The sidebar's network shares, under their own heading after the disks.
 pub fn network_places(shares: &[crate::gvfs::Share]) -> Vec<Place> {
-    shares.iter().map(|s| Place { label: s.name.clone(), path: s.path.clone(), kind: PlaceKind::Network, volume: None }).collect()
+    shares.iter().map(|s| Place { label: s.label.clone(), path: s.path.clone(), kind: PlaceKind::Network, volume: None }).collect()
 }
 
 /// The row after the network shares for connecting to another server. "Connect to server…" is

@@ -833,8 +833,13 @@ impl Link {
                 // Placed as drawn, with the sidebar scrolled.
                 let rect = Rect::new(l.sidebar.x, app.place_top(i), l.sidebar.w, place_h);
                 let showing = rect.y + rect.h > l.sidebar.y && rect.y < l.sidebar.y + l.sidebar.h;
-                // The row for connecting says what it opens, as its label is short.
-                let what = if p.kind == gannet_core::places::PlaceKind::Connect { "Connect to a server: type its address in the path bar" } else { "" };
+                // The row for connecting says what it opens, as its label is short, and a share
+                // says which server it's on.
+                let what = match app.share_at(i) {
+                    _ if p.kind == gannet_core::places::PlaceKind::Connect => "Connect to a server: type its address in the path bar".to_string(),
+                    Some(s) if s.name != s.label => s.name,
+                    _ => String::new(),
+                };
                 Node::new(PLACE0 + i as u64, Role::ListItem, p.label.clone(), rect, SIDEBAR).described(what).selected(app.is_here(p)).showing(showing).doing(Action::new("activate", "Open", "")).also(app.place_has_menu(i).then_some(SHOW_MENU))
             })
             .collect();

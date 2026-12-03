@@ -37,8 +37,12 @@ const NETWORK: [&str; 14] = ["sftp", "ftp", "ftps", "ftpis", "dav", "davs", "smb
 /// A connected network share.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Share {
-    /// What GVfs calls it, like "sftp on example.org" or "photos on nas".
+    /// What GVfs calls it, like "mike on example.org" or "photos on nas".
     pub name: String,
+    /// What the sidebar calls it: the share's name for one share of a server, like "photos",
+    /// and the server's for a whole server, like "example.org". GVfs's own name when another
+    /// share would be called the same, or when there's nothing shorter.
+    pub label: String,
     /// Its folder under `$XDG_RUNTIME_DIR/gvfs`.
     pub path: PathBuf,
     /// The folder in it to open, like the account's home on an SFTP server, as GVfs says.
@@ -124,12 +128,34 @@ fn shares_of(infos: Vec<Info>) -> Vec<Share> {
             }
             let path = PathBuf::from(OsString::from_vec(fuse));
             let start = start_in(&path, prefix, default);
-            Some(Share { name, path, start, kind, backend, object: object.to_string() })
+            let label = short_name(&kind, &items_of(&items)).unwrap_or_else(|| name.clone());
+            Some(Share { name, label, path, start, kind, backend, object: object.to_string() })
         })
         .collect();
+    // Two that would be called the same, like one server's shares as two users, keep GVfs's
+    // names, which say more.
+    let labels: Vec<String> = out.iter().map(|s| s.label.to_lowercase()).collect();
+    for (i, s) in out.iter_mut().enumerate() {
+        if labels.iter().filter(|l| **l == labels[i]).count() > 1 {
+            s.label = s.name.clone();
+        }
+    }
     // The tracker's order is when each was connected, which changes as they come and go.
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.path.cmp(&b.path)));
+    out.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()).then_with(|| a.path.cmp(&b.path)));
     out
+}
+
+/// A share's short name, from its mount spec: the share or volume for one share of a server,
+/// the server for a whole one. None for kinds without one, like an online account.
+fn short_name(kind: &str, items: &[(String, String)]) -> Option<String> {
+    let get = |k: &str| items.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone()).filter(|v| !v.is_empty());
+    match kind {
+        "smb-share" => get("share"),
+        "afp-volume" => get("volume"),
+        "smb-server" => get("server"),
+        "sftp" | "ftp" | "ftps" | "ftpis" | "dav" | "davs" | "nfs" | "afp-server" => get("host"),
+        _ => None,
+    }
 }
 
 fn share_error(e: zbus::Error) -> ShareError {
@@ -381,7 +407,13 @@ mod tests {
     }
 
     fn info_at(name: &str, kind: &str, visible: bool, fuse: &[u8], prefix: &[u8], default: &[u8]) -> Info {
-        let items = HashMap::from([("type".to_string(), OwnedVariant::try_from(Variant::from([kind.as_bytes(), b"\0"].concat())).unwrap())]);
+        info_with(name, kind, &[], visible, fuse, prefix, default)
+    }
+
+    fn info_with(name: &str, kind: &str, spec: &[(&str, &str)], visible: bool, fuse: &[u8], prefix: &[u8], default: &[u8]) -> Info {
+        let bytes = |v: &str| OwnedVariant::try_from(Variant::from([v.as_bytes(), b"\0"].concat())).unwrap();
+        let mut items = HashMap::from([("type".to_string(), bytes(kind))]);
+        items.extend(spec.iter().map(|(k, v)| (k.to_string(), bytes(v))));
         (":1.7".into(), OwnedObjectPath::try_from("/org/gtk/vfs/mount/1").unwrap(), name.into(), String::new(), String::new(), String::new(), String::new(), String::new(), visible, fuse.to_vec(), (prefix.to_vec(), items), default.to_vec())
     }
 
@@ -400,6 +432,25 @@ mod tests {
         assert_eq!(names, ["example.org", "photos on nas"], "sorted by name, whatever order they connected in");
         assert_eq!(s[1].path, PathBuf::from("/run/user/1/gvfs/smb-share:server=nas,share=photos"), "without the zero byte");
         assert_eq!((s[1].kind.as_str(), s[1].backend.as_str(), s[1].object.as_str()), ("smb-share", ":1.7", "/org/gtk/vfs/mount/1"));
+    }
+
+    #[test]
+    fn the_sidebar_calls_a_share_by_its_short_name() {
+        let share = |name: &str, kind: &str, spec: &[(&str, &str)], fuse: &str| info_with(name, kind, spec, true, format!("/run/user/1/gvfs/{fuse}\0").as_bytes(), b"/\0", b"");
+        let s = shares_of(vec![
+            share("files on 192.168.1.76", "smb-share", &[("server", "192.168.1.76"), ("share", "files"), ("user", "mike")], "smb-share:server=192.168.1.76,share=files,user=mike"),
+            share("mike on 192.168.1.76", "sftp", &[("host", "192.168.1.76"), ("user", "mike")], "sftp:host=192.168.1.76,user=mike"),
+            share("Google Drive", "google-drive", &[("host", "gmail.com"), ("user", "mike")], "google-drive:host=gmail.com,user=mike"),
+        ]);
+        let labels: Vec<(&str, &str)> = s.iter().map(|s| (s.label.as_str(), s.name.as_str())).collect();
+        assert_eq!(labels, [("192.168.1.76", "mike on 192.168.1.76"), ("files", "files on 192.168.1.76"), ("Google Drive", "Google Drive")], "sorted by what the sidebar shows");
+        let s = shares_of(vec![
+            share("mike on nas", "sftp", &[("host", "nas"), ("user", "mike")], "sftp:host=nas,user=mike"),
+            share("root on nas", "sftp", &[("host", "nas"), ("user", "root")], "sftp:host=nas,user=root"),
+            share("photos on nas", "smb-share", &[("server", "nas"), ("share", "photos")], "smb-share:server=nas,share=photos"),
+        ]);
+        let labels: Vec<&str> = s.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(labels, ["mike on nas", "photos", "root on nas"], "one server as two users keeps GVfs's names");
     }
 
     #[test]

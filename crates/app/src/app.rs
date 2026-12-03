@@ -10428,7 +10428,7 @@ mod tests {
     }
 
     fn share(name: &str, path: &Path) -> Share {
-        Share { name: name.into(), path: path.to_path_buf(), start: path.to_path_buf(), kind: "sftp".into(), backend: ":1.0".into(), object: "/org/gtk/vfs/mount/1".into() }
+        Share { name: name.into(), label: name.into(), path: path.to_path_buf(), start: path.to_path_buf(), kind: "sftp".into(), backend: ":1.0".into(), object: "/org/gtk/vfs/mount/1".into() }
     }
 
     #[test]
@@ -12442,6 +12442,25 @@ mod tests {
         assert!(r.app.notices.is_empty());
         r.app.on_msg(Msg::A11y(Act::Eject(1, "PHOTOS".into())));
         assert!(r.app.notices.iter().any(|n| n.starts_with("Couldn't eject “PHOTOS”")), "the drive was asked to eject: {:?}", r.app.notices);
+    }
+
+    #[test]
+    fn a_share_shows_its_short_name_and_a_screen_reader_hears_its_server() {
+        use crate::a11y::{EJECT0, PLACE0};
+        let mut r = drive_rig("a11y-share-name");
+        let nas = r.root.join("gvfs/smb-share:server=192.168.1.76,share=files");
+        let box_ = r.root.join("gvfs/sftp:host=box");
+        fs::create_dir_all(&nas).unwrap();
+        fs::create_dir_all(&box_).unwrap();
+        r.app.on_msg(Msg::Shares(vec![share("box", &box_), Share { label: "files".into(), ..share("files on 192.168.1.76", &nas) }]));
+        let i = r.app.places.iter().position(|p| p.path == nas).unwrap();
+        assert_eq!(r.app.places[i].label, "files", "the sidebar shows the share's own name");
+        let s = a11y_snapshot(&mut r.app);
+        let place = s.get(PLACE0 + i as u64).unwrap();
+        assert_eq!((place.name.as_str(), place.description.as_str()), ("files", "files on 192.168.1.76"), "and says which server it's on");
+        assert_eq!(s.get(EJECT0 + i as u64).unwrap().name, "Disconnect files");
+        let other = s.get(PLACE0 + r.app.places.iter().position(|p| p.path == box_).unwrap() as u64).unwrap();
+        assert_eq!((other.name.as_str(), other.description.as_str()), ("box", ""), "nothing said twice");
     }
 
     #[test]
