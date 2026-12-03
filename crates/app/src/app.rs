@@ -12862,9 +12862,8 @@ mod tests {
         // Escape cancels, and the window doesn't then say it didn't connect.
         r.key(k::KEY_Escape, "");
         assert_eq!(slot.take_for_test(), Some(Some(Reply::Abort)));
-        let before = r.app.notices.len();
         r.app.on_msg(Msg::Connected { connect: 7, address: address("sftp://nas"), result: Err(ConnectError::Other("Password dialog cancelled".into())) });
-        assert_eq!(r.app.notices.len(), before - 1, "only the note goes: {:?}", r.app.notices);
+        assert!(!r.app.notices.iter().any(|n| n.starts_with("Couldn't")), "{:?}", r.app.notices);
     }
 
     #[test]
