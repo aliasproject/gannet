@@ -1680,6 +1680,22 @@ def connecting_to_a_server_from_the_path_bar(h):
         a.key("Down", "Return")
         s = a.wait(lambda s: s["dir"].endswith(str(sftp.share)) and not s["loading"] and (s["names"] or s["error"]), "connected again", timeout=20)
         assert s["names"] == ["docs"] and s["error"] is None, f"read straight after reconnecting: {s['error']}"
+        # With no path, the account's home, as the sidebar opens a share: in the server's
+        # sandbox that's this user's home, hidden behind an empty one.
+        home = os.path.expanduser("~")
+        a.key("l", mods=["ctrl"])
+        a.key("a", mods=["ctrl"])
+        a.type(f"sftp://{SFTP_HOST}")
+        a.key("Return")
+        s = a.wait(lambda s: s["dir"].endswith(home) and not s["loading"], "the account's home, not /", timeout=20)
+        assert s["dir"].startswith(str(sftp.run / "gvfs")) and s["error"] is None, s
+        # A kind of server whose GVfs package isn't installed says which package it needs.
+        if not Path("/usr/share/gvfs/mounts/smb.mount").exists():
+            a.key("l", mods=["ctrl"])
+            a.key("a", mods=["ctrl"])
+            a.type("smb://gannet-test.invalid/media/files")
+            a.key("Return")
+            a.wait(lambda s: any("smb:// needs the gvfs-smb package" in n for n in s["notices"]), "the package it needs", timeout=20)
         assert a.alive()
         a.close()
     finally:

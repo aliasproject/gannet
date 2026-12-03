@@ -242,8 +242,10 @@ fn connect_error(e: zbus::Error) -> ConnectError {
         return match code {
             // G_IO_ERROR_FAILED_HANDLED: a question was cancelled, and that's been said.
             30 => ConnectError::Cancelled,
-            // G_IO_ERROR_NOT_MOUNTED, from MountLocation: "Location is not mountable".
-            16 => ConnectError::Unsupported,
+            // G_IO_ERROR_NOT_MOUNTED, from MountLocation: "Location is not mountable". And
+            // G_IO_ERROR_NOT_SUPPORTED, from LookupMount: "The specified location is not
+            // supported". Both mean GVfs has no backend for the kind of server.
+            15 | 16 => ConnectError::Unsupported,
             // HOST_NOT_FOUND
             28 => ConnectError::NotFound,
             // HOST_UNREACHABLE, NETWORK_UNREACHABLE
@@ -299,14 +301,16 @@ fn items_of(items: &HashMap<String, OwnedVariant>) -> Vec<(String, String)> {
 
 /// The folder a mount's info says to browse `path` on the server in: where it is in the mount's
 /// folder, the mount being of the server's prefix and below. A path outside it, or one that
-/// climbs, is the mount's folder itself.
+/// climbs, is the mount's folder itself. An address with no path, or only `/`, opens where the
+/// sidebar opens the share: its default location, like an SFTP account's home.
 fn folder_in(info: Info, path: &[u8]) -> Result<PathBuf, ConnectError> {
-    let (_, _, _, _, _, _, _, _, _, fuse, (prefix, _), _) = info;
+    let (_, _, _, _, _, _, _, _, _, fuse, (prefix, _), default) = info;
     let fuse = trimmed(fuse);
     if fuse.is_empty() {
         return Err(ConnectError::NoFolder);
     }
-    Ok(start_in(&PathBuf::from(OsString::from_vec(fuse)), prefix, path.to_vec()))
+    let path = if path.iter().all(|&b| b == b'/') { default } else { path.to_vec() };
+    Ok(start_in(&PathBuf::from(OsString::from_vec(fuse)), prefix, path))
 }
 
 /// The folder to browse `path` on an already connected server in, if it's connected: GVfs's
@@ -434,6 +438,16 @@ mod tests {
     }
 
     #[test]
+    fn a_server_with_no_path_opens_at_its_default_location() {
+        let at = |default: &[u8], path: &[u8]| folder_in(info_at("nas", "sftp", true, b"/run/user/1/gvfs/sftp:host=nas\0", b"/\0", default), path);
+        let root = PathBuf::from("/run/user/1/gvfs/sftp:host=nas");
+        assert_eq!(at(b"/home/mike\0", b""), Ok(root.join("home/mike")), "sftp://mike@nas opens the account's home");
+        assert_eq!(at(b"/home/mike\0", b"/"), Ok(root.join("home/mike")), "and so does sftp://mike@nas/");
+        assert_eq!(at(b"/home/mike\0", b"/srv"), Ok(root.join("srv")), "a path asked for wins");
+        assert_eq!(at(b"\0", b""), Ok(root), "none given");
+    }
+
+    #[test]
     fn a_mount_whose_backend_added_the_user_still_counts() {
         let kv = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
         let asked = kv(&[("server", "nas"), ("share", "photos"), ("type", "smb-share")]);
@@ -447,6 +461,7 @@ mod tests {
         let err = |code: u32, message: &str| zbus::Error::MethodError(zbus::names::OwnedErrorName::try_from(format!("org.gtk.GDBus.UnmappedGError.Quark._g_2dio_2derror_2dquark.Code{code}")).unwrap(), Some(message.into()), zbus::message::Message::method_call("/", "x").build(&()).unwrap());
         assert_eq!(connect_error(err(30, "Password dialog cancelled")), ConnectError::Cancelled);
         assert_eq!(connect_error(err(16, "Location is not mountable")), ConnectError::Unsupported);
+        assert_eq!(connect_error(err(15, "The specified location is not supported")), ConnectError::Unsupported, "LookupMount, for a kind GVfs has no backend for");
         assert_eq!(connect_error(err(28, "x")), ConnectError::NotFound);
         assert_eq!(connect_error(err(39, "x")), ConnectError::Refused);
         assert_eq!(connect_error(err(14, "x")), ConnectError::LoginFailed);
