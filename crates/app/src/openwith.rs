@@ -418,7 +418,7 @@ impl Window {
         let offer = self.picker.can_always();
         let (h, always_h) = (self.target(size::BAR_CONTROL), self.target(size::ALWAYS_ROW));
         let grow = h - self.px(size::BAR_CONTROL) + if offer { always_h - self.px(size::ALWAYS_ROW) } else { 0 };
-        let bar_h = self.px(if offer { 96.0 } else { 60.0 }) + grow;
+        let bar_h = self.px(if offer { size::OPEN_WITH_BAR_ALWAYS } else { size::OPEN_WITH_BAR }) + grow;
         let bar = Rect::new(0, self.h - bar_h, self.w, bar_h);
         let list_top = search.bottom() + self.px(spacing::SPACE_10);
         let list = Rect::new(0, list_top, self.w, (bar.y - list_top).max(0));

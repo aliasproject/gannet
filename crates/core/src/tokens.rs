@@ -993,6 +993,12 @@ pub mod size {
     /// Open With's "Always use this app" checkbox row.
     pub const ALWAYS_ROW: f32 = 28.0;
 
+    /// Open With's bottom bar with only its buttons, before it grows for large targets.
+    pub const OPEN_WITH_BAR: f32 = 60.0;
+
+    /// Open With's bottom bar with the "Always use this app" row above its buttons, before it grows for large targets.
+    pub const OPEN_WITH_BAR_ALWAYS: f32 = 96.0;
+
     /// A sidebar heading's height, like Devices (crates/app/src/app.rs SIDEBAR_HEADING).
     pub const SIDEBAR_HEADING: f32 = 24.0;
 

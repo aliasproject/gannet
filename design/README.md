@@ -19,7 +19,7 @@
 2. Run `design/build` from anywhere in the repo. It needs only Cargo.
 3. Commit `tokens.json` and `crates/core/src/tokens.rs` together. A colour changes in `crates/core/src/theme.rs`, not here: change the derivation, then copy what it gives into the tokens (the test says which theme differs).
 
-In the code, use the constants (`self.px(size::ROW)`, `radius::CONTROL`, `motion::DOUBLE_CLICK`) instead of a literal value. A size made from others stays a sum (`self.px(spacing::SPACE_14 * 2.0)`), so it rounds as it did. The `space-*` steps are the scale for paddings and gaps; a size with a meaning of its own gets its own token. Behaviour stays in the code: how far a key, the wheel or a drag's autoscroll moves, Quick View's zoom, seek and volume steps, and how far the pointer moves before a press becomes a drag.
+In the code, use the constants (`self.px(size::ROW)`, `radius::CONTROL`, `motion::DOUBLE_CLICK`) instead of a literal value. A size made from others stays a sum (`self.px(spacing::SPACE_14 * 2.0)`), so it rounds as it did. The `space-*` steps are the scale for paddings and gaps; a size with a meaning of its own gets its own token. Behaviour stays in the code: how far a key, the wheel or a drag's or menu's autoscroll moves, Quick View's pan, zoom, seek and volume steps, how far the pointer moves before a press becomes a drag, and timings that pace work rather than what's seen (a drag's grace period, how often the rubber band scrolls, how long Quick View waits for a document's reports to catch up).
 
 ## The check
 

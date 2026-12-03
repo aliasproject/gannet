@@ -531,8 +531,9 @@ mod tests {
 
     #[test]
     fn semantic_names_stand_in_for_numbered_colors() {
-        let c = parse_colors("background = \"#ffffff\"\nforeground = \"#000000\"\nred = \"#aa0000\"\nblue = \"#0000aa\"\nyellow = \"#aaaa00\"\n").unwrap();
+        let c = parse_colors("background = \"#ffffff\"\nforeground = \"#000000\"\nred = \"#aa0000\"\nblue = \"#0000aa\"\nyellow = \"#aaaa00\"\nselection = \"#c0d0e0\"\n").unwrap();
         assert_eq!(c.danger, 0xaa0000);
+        assert_eq!(c.selection, 0xc0d0e0);
         assert_eq!(c.accent, 0x0000aa);
         assert_eq!(c.warning, 0xaaaa00);
         assert!(!c.dark);

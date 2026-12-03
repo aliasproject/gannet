@@ -698,8 +698,9 @@ spacing, corner radii, sizes (the 44 px target, row and bar heights, icon sizes,
 focus outline, the 3 px selection bar, the smallest window) and timings such as the 400 ms
 double-click. `design/build` writes them to `crates/core/src/tokens.rs`, which is generated
 and never edited by hand, and the drawing code takes every size, timing and font from it.
-Behaviour stays in the code: how far a key, the wheel or a drag's autoscroll moves, and
-Quick View's zoom, seek and volume steps. See `design/README.md`.
+Behaviour stays in the code: how far a key, the wheel or a drag's or menu's autoscroll
+moves, Quick View's pan, zoom, seek and volume steps, and timings that pace work rather than
+what's seen (a drag's grace period, how often the rubber band scrolls). See `design/README.md`.
 
 Colours aren't fixed values here: Gannet takes them from the aliasOS theme at run time and
 derives the rest, held to WCAG AA (`crates/core/src/theme.rs`). The token file lists what it
