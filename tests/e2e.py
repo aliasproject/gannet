@@ -1503,18 +1503,19 @@ def network_shares_browse_and_disconnect_from_the_sidebar(h):
     gvfs = Tracker()
     try:
         a = App(h, fs, extra_env={"DBUS_SESSION_BUS_ADDRESS": gvfs.bus.address})
-        s = a.wait(lambda s: not s["loading"], "listed")
-        assert not any("|network" in p for p in s["places"]), "no shares, no Network section"
+        s = a.wait(lambda s: not s["loading"] and place_flags(s, "Connect…") == {"connect"}, "listed")
+        assert not any("|network" in p for p in s["places"]), "no shares yet"
+        assert s["headings"][-1] == place_index(s, "Connect…"), "the Network heading, over the row for connecting"
         headings = len(s["headings"])
         # A share connected while the window's open shows under its own heading.
         gvfs.say(f"connect photos-on-nas smb-share {shares / 'nas'}")
         s = a.wait(lambda s: place_flags(s, "photos-on-nas") == {"network"}, "the share")
-        assert len(s["headings"]) == headings + 1 and s["headings"][-1] == place_index(s, "photos-on-nas"), s["headings"]
+        assert len(s["headings"]) == headings and s["headings"][-1] == place_index(s, "photos-on-nas"), s["headings"]
         # An SFTP account's home is where GVfs says to open it.
         gvfs.say(f"connect example.org sftp {shares / 'web'} /home/mike")
         s = a.wait(lambda s: place_flags(s, "example.org") == {"network"}, "the second share")
         names = [p.split("|")[0] for p in s["places"]]
-        assert names[-2:] == ["example.org", "photos-on-nas"], f"sorted by name: {names}"
+        assert names[-3:] == ["example.org", "photos-on-nas", "Connect…"], f"sorted by name, before Connect…: {names}"
         a.shot("network-sidebar")
         # A click opens it, like any folder.
         click_place(a, s, "photos-on-nas")
@@ -1536,7 +1537,7 @@ def network_shares_browse_and_disconnect_from_the_sidebar(h):
         a.wait(lambda s: s["dir"] == str(shares / "web/home/mike") and s["names"] == ["index.html"], "the other share, at its account's home")
         gvfs.say(f"gone {shares / 'web'}")
         s = a.wait(lambda s: not any("|network" in p for p in s["places"]) and not s["dir"].startswith(str(shares)), "gone, and the window with it")
-        assert len(s["headings"]) == headings, "the Network heading went with the last share"
+        assert len(s["headings"]) == headings and s["headings"][-1] == place_index(s, "Connect…"), "the Network heading stays over Connect…"
         assert not any("disconnect" in n for n in s["notices"][1:]), s["notices"]
         assert a.alive()
         a.close()
