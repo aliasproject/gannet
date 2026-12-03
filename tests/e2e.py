@@ -4405,11 +4405,14 @@ def a_video_plays_in_the_popup_and_answers_its_controls(h):
     a.wait(lambda s: not video_of(s)["paused"], "the play button resumes")
     a.click(x + 180, foot)
     a.wait(lambda s: video_of(s)["position"] < 8, "a click near the start of the bar seeks there")
-    a.click(x + w - 10, foot)
+    # The volume bar is 70 wide and ends 29 from the right: the play icon's 24 px margin, plus
+    # the half of its knob that overhangs the end at full volume.
+    a.click(x + w - 30, foot)
     a.wait(lambda s: video_of(s)["volume"] > 90, "the end of the volume bar")
-    a.click(x + w - 80 + 35, foot)
+    a.click(x + w - 29 - 35, foot)
     a.wait(lambda s: 30 < video_of(s)["volume"] < 70, "the middle of the volume bar")
-    a.click(x + w - 80 - 15, foot)
+    # The speaker's 44 px target sits 2 px left of the volume bar.
+    a.click(x + w - 29 - 70 - 2 - 22, foot)
     a.wait(lambda s: video_of(s)["muted"], "the speaker mutes")
     # Going to the next file stops it, and closing frees everything.
     a.key("Down")
