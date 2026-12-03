@@ -671,7 +671,7 @@ pub struct App {
     connect_note: Option<String>,
     /// The connection a password was last asked for, so asking again says the last one wasn't
     /// accepted.
-    asked_password: Option<u64>,
+    asked_password: Option<(u64, String)>,
     /// Where GVfs puts its shares' folders, `$XDG_RUNTIME_DIR/gvfs`. Files there are fetched over
     /// the network, so they get no thumbnails.
     pub gvfs_root: Option<PathBuf>,
@@ -3051,7 +3051,10 @@ impl App {
             }
             // It appears on its own, so typing meant for the window doesn't answer it, and a
             // paste asked for before mustn't land in it.
+            // A field open under it, like the path bar opened again while it connected, closes,
+            // so a paste meant for the dialog can't land in it.
             Asked::Server(a) => {
+                self.set_edit(Edit::None);
                 self.edit_gen += 1;
                 self.dialog = Some(Dialog::Server(a));
                 self.dialog_guard = Some(Instant::now());
@@ -3819,12 +3822,16 @@ impl App {
     /// no longer under way is cancelled.
     fn server_asks(&mut self, asked: crate::network::Asked) {
         let Some((connect, address)) = self.connecting.as_ref().filter(|(c, _)| *c == asked.connect) else { return };
-        // Asked again for the same connection: the last answer wasn't accepted.
-        let password = matches!(asked.ask, crate::network::Ask::Password { .. });
-        let again = password && self.asked_password == Some(*connect);
-        if password {
-            self.asked_password = Some(*connect);
-        }
+        // Asked the same again for the same connection: the last answer wasn't accepted. A
+        // different ask, like a password after a key's passphrase, is a new one.
+        let again = match &asked.ask {
+            crate::network::Ask::Password { message, .. } => {
+                let asked_before = self.asked_password.as_ref().is_some_and(|(c, m)| c == connect && m == message);
+                self.asked_password = Some((*connect, message.clone()));
+                asked_before
+            }
+            _ => false,
+        };
         let a = ServerAsk::new(asked.connect, address.host.clone(), asked.ask, asked.reply, again);
         self.ask_or_queue(Asked::Server(Box::new(a)));
     }
@@ -3922,13 +3929,23 @@ impl App {
         let row = self.px(26.0);
         let max = (w - 2 * pad) as f32;
         let text = &mut self.text;
-        let lines = crate::connect::wrap(&a.body(), max, |s| text.measure(s));
+        let mut lines = crate::connect::wrap(&a.body(), max, |s| text.measure(s));
         let field_h = self.target(30.0);
         let label = self.px(104.0);
         let fields = a.fields();
         let check_h = if a.can_save() { self.target(24.0) + self.px(10.0) } else { 0 };
         let fields_h = if fields.is_empty() { 0 } else { self.px(8.0) + fields.len() as i32 * (field_h + self.px(8.0)) };
-        let h = self.px(12.0) + row * (1 + lines.len() as i32) + fields_h + check_h + self.px(10.0) + self.dialog_button_h() + self.px(12.0);
+        let rest = self.px(12.0) + row + fields_h + check_h + self.px(10.0) + self.dialog_button_h() + self.px(12.0);
+        // In a short window, the lines that don't fit above the fields and buttons go, the last
+        // one kept ending in "…". A screen reader still has them all.
+        let room = ((self.h - self.px(24.0) - rest) / row.max(1)).max(1) as usize;
+        if lines.len() > room {
+            lines.truncate(room);
+            if let Some(last) = lines.last_mut() {
+                last.push('…');
+            }
+        }
+        let h = rest + row * lines.len() as i32;
         let h = h.min(self.h - self.px(24.0)).max(1);
         let rect = Rect::new((self.w - w) / 2, (self.h - h) / 2, w, h);
         let mut y = rect.y + self.px(12.0) + row * (1 + lines.len() as i32) + self.px(8.0);
@@ -12877,13 +12894,38 @@ mod tests {
         assert!(r.app.dialog.is_none());
         assert_eq!(slot.take_for_test(), Some(Some(Reply::Login { user: "bob".into(), domain: String::new(), password: "xs3cret".into(), save: true })), "Enter connects from anywhere but a button");
         // Asked again: what was given wasn't accepted.
-        let slot = ask(&mut r, 7, login(NEED_PASSWORD));
+        let _refused = ask(&mut r, 7, login(NEED_PASSWORD));
         assert_eq!(server_dialog(&r).body(), "That wasn't accepted. Try again.");
+        r.key(k::KEY_Escape, "");
+        // Something else asked after it, like a password after a key's passphrase, is new.
+        let passphrase = crate::network::Ask::Password { message: "Enter passphrase for secure key\nEnter passphrase for secure key for “nas”".into(), user: String::new(), domain: String::new(), flags: NEED_PASSWORD };
+        let _other = ask(&mut r, 7, passphrase);
+        assert_eq!(server_dialog(&r).body(), "Enter passphrase for secure key for “nas”", "not taken for a refusal");
+        r.key(k::KEY_Escape, "");
+        let slot = ask(&mut r, 7, login(NEED_PASSWORD));
+        assert_eq!(server_dialog(&r).body(), "Enter password for “nas”");
         // Escape cancels, and the window doesn't then say it didn't connect.
         r.key(k::KEY_Escape, "");
         assert_eq!(slot.take_for_test(), Some(Some(Reply::Abort)));
         r.app.on_msg(Msg::Connected { connect: 7, address: address("sftp://nas"), result: Err(ConnectError::Other("Password dialog cancelled".into())) });
         assert!(!r.app.notices.iter().any(|n| n.starts_with("Couldn't")), "{:?}", r.app.notices);
+    }
+
+    #[test]
+    fn a_login_asked_over_the_path_bar_takes_the_paste_and_the_path_bar_closes() {
+        use crate::network::{NEED_PASSWORD, Reply};
+        let mut r = connect_rig("connect-paste-over-path");
+        r.app.connecting = Some((7, address("sftp://nas")));
+        // The path bar opened again while it connects.
+        r.ctrl(k::KEY_l);
+        assert!(matches!(r.app.edit, Edit::Path(_)));
+        let slot = ask(&mut r, 7, login(NEED_PASSWORD));
+        assert!(matches!(r.app.edit, Edit::None), "the path bar closes under the dialog");
+        r.ctrl(k::KEY_v);
+        let Some(Cmd::ReadClipboard(asked)) = r.app.cmds.pop() else { panic!("no paste asked for") };
+        r.app.on_msg(Msg::Clipboard(Some(b"s3cret".to_vec()), clipboard::TEXT.to_string(), asked));
+        r.key(k::KEY_Return, "");
+        assert_eq!(slot.take_for_test(), Some(Some(Reply::Login { user: String::new(), domain: String::new(), password: "s3cret".into(), save: false })), "the paste went to the password");
     }
 
     #[test]
@@ -12915,6 +12957,14 @@ mod tests {
         assert!(l.lines.len() >= 3, "{:?}", l.lines);
         let rects = r.app.dialog_button_rects(&d);
         assert!(rects.iter().all(|b| b.y > l.rect.y + r.app.px(26.0) * (1 + l.lines.len() as i32)), "the buttons are under the words");
+        // At twice the size in a short window, the words that don't fit go, rather than run
+        // under the buttons.
+        r.app.resized(400, 320, 2.0);
+        let l = r.app.server_layout(a);
+        let rects = r.app.dialog_button_rects(&d);
+        assert!(l.lines.last().is_some_and(|s| s.ends_with('…')), "{:?}", l.lines);
+        assert!(rects.iter().all(|b| b.y >= l.rect.y + r.app.px(12.0) + r.app.px(26.0) * (1 + l.lines.len() as i32)), "the buttons are still under the words");
+        r.app.resized(1000, 700, 1.0);
         r.app.dialog = Some(d);
         r.key(k::KEY_Return, "");
         assert_eq!(slot.take_for_test(), Some(Some(Reply::Choice(1))), "Cancel Login, unless chosen");

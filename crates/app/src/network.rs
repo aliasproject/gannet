@@ -162,7 +162,13 @@ pub fn connect(hub: Hub, bus_address: String, connect: u64, address: Address, re
 fn arrive(hub: &Hub, bus_address: &str, connect: u64, address: &Address) -> Result<Arrived, ConnectError> {
     let bus = Bus::connect_with_limits(bus_address, gannet_core::bus::TIME_LIMIT, ANSWER_LIMIT).map_err(|_| ConnectError::Other("there's no session bus".into()))?;
     let (spec, path) = (&address.spec, &address.path);
-    let folder = match gvfs::lookup(&bus, spec, path)? {
+    // Connected already, maybe by another app, and maybe with the user it logged in as added
+    // to its spec, which GVfs's own lookup doesn't match.
+    let connected = match gvfs::lookup(&bus, spec, path)? {
+        Some(f) => Some(f),
+        None => gvfs::find(&bus, spec, path)?,
+    };
+    let folder = match connected {
         Some(f) => f,
         None => {
             let asker = format!("/com/aliasproject/Gannet/MountOperation/{}", NEXT_ASKER.fetch_add(1, Ordering::Relaxed));

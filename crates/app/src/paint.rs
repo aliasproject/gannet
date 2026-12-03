@@ -831,7 +831,7 @@ impl App {
     /// the pointer, highlighted.
     fn paint_suggestions(&mut self, c: &mut Canvas) {
         let Some((r, row)) = self.suggestions_rect() else { return };
-        let Some(s) = self.suggest.clone() else { return };
+        let Some(s) = &self.suggest else { return };
         let co = self.colors;
         c.rrect(r, self.px(6.0), co.surface);
         c.frame(r, 1, co.border);

@@ -78,7 +78,7 @@ At run time, Gannet uses these:
 | `xdg-terminal-exec` | Open in terminal, in whichever terminal is set up | Open in terminal isn't offered |
 | `libmpv` (part of `mpv` on many systems) and `bubblewrap` | Video and sound previews | Videos show a message saying what's needed |
 | `udisks2` | Mounting, unlocking and ejecting drives | Only drives that are already mounted show |
-| `gvfs` | Network shares and connecting to servers: SFTP and FTP; SMB with `gvfs-smb` (which brings `smbclient`), NFS with `gvfs-nfs`, WebDAV with `gvfs-dnssd` | No Network section in the sidebar; an address for a missing backend says which package it needs |
+| `gvfs` | Network shares and connecting to servers: SFTP and FTP; SMB with `gvfs-smb` (which brings `smbclient`), NFS with `gvfs-nfs`, WebDAV with `gvfs-dnssd` | Connecting says GVfs isn't installed, and no shares show; an address for a missing backend says which package it needs |
 | `shared-mime-info` | Saying what a file is, like "PDF document" | Previews name types like `application/pdf` |
 | `poppler` (`pdfinfo`, `pdftoppm`) and `bubblewrap` | PDF previews | PDFs say what they are, or show a thumbnailer's picture |
 | Thumbnailers, like `glycin` and `libgsf`, and `bubblewrap` | Previews of HEIC, JPEG XL, SVG, office files and more | Those files say what they are |

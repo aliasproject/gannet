@@ -268,10 +268,9 @@ fn connect_error(e: zbus::Error) -> ConnectError {
         return match code {
             // G_IO_ERROR_FAILED_HANDLED: a question was cancelled, and that's been said.
             30 => ConnectError::Cancelled,
-            // G_IO_ERROR_NOT_MOUNTED, from MountLocation: "Location is not mountable". And
-            // G_IO_ERROR_NOT_SUPPORTED, from LookupMount: "The specified location is not
-            // supported". Both mean GVfs has no backend for the kind of server.
-            15 | 16 => ConnectError::Unsupported,
+            // G_IO_ERROR_NOT_MOUNTED, from MountLocation: "Location is not mountable", as GVfs
+            // has no backend for the kind of server.
+            16 => ConnectError::Unsupported,
             // HOST_NOT_FOUND
             28 => ConnectError::NotFound,
             // HOST_UNREACHABLE, NETWORK_UNREACHABLE
@@ -347,15 +346,19 @@ pub fn lookup(bus: &Bus, spec: &[(String, String)], path: &[u8]) -> Result<Optio
         Ok((info,)) => folder_in(info, path).map(Some),
         // G_IO_ERROR_NOT_MOUNTED
         Err(e) if gio_code(&e).is_some_and(|(c, _)| c == 16) => Ok(None),
+        // G_IO_ERROR_NOT_SUPPORTED: "The specified location is not supported", as GVfs has no
+        // backend for the kind of server. Only here: from a backend it means something else.
+        Err(e) if gio_code(&e).is_some_and(|(c, _)| c == 15) => Err(ConnectError::Unsupported),
         Err(e) => Err(connect_error(e)),
     }
 }
 
 /// Whether a connected mount is the one asked for, though the backend has added keys to its
-/// spec, as an SMB backend adds the user and domain someone logged in with.
+/// spec, as an SMB backend adds the user and domain someone logged in with. A user or domain
+/// asked for has to match.
 fn loosely(mount: &[(String, String)], spec: &[(String, String)]) -> bool {
-    let added = |k: &str| matches!(k, "user" | "domain");
-    spec.iter().all(|kv| added(&kv.0) || mount.contains(kv)) && mount.iter().all(|kv| added(&kv.0) || spec.contains(kv))
+    let added = |k: &str| matches!(k, "user" | "domain") && !spec.iter().any(|(key, _)| key == k);
+    spec.iter().all(|kv| mount.contains(kv)) && mount.iter().all(|kv| added(&kv.0) || spec.contains(kv))
 }
 
 /// Like `lookup`, for a mount whose spec the backend changed as it connected.
@@ -505,6 +508,9 @@ mod tests {
         assert!(loosely(&kv(&[("domain", "WORK"), ("server", "nas"), ("share", "photos"), ("type", "smb-share"), ("user", "bob")]), &asked));
         assert!(!loosely(&kv(&[("server", "nas"), ("share", "music"), ("type", "smb-share")]), &asked), "another share");
         assert!(!loosely(&kv(&[("port", "1445"), ("server", "nas"), ("share", "photos"), ("type", "smb-share")]), &asked), "another port");
+        let as_ann = kv(&[("server", "nas"), ("share", "photos"), ("type", "smb-share"), ("user", "ann")]);
+        assert!(!loosely(&kv(&[("server", "nas"), ("share", "photos"), ("type", "smb-share"), ("user", "bob")]), &as_ann), "connected as someone else");
+        assert!(loosely(&kv(&[("domain", "WORK"), ("server", "nas"), ("share", "photos"), ("type", "smb-share"), ("user", "ann")]), &as_ann));
     }
 
     #[test]
@@ -512,7 +518,7 @@ mod tests {
         let err = |code: u32, message: &str| zbus::Error::MethodError(zbus::names::OwnedErrorName::try_from(format!("org.gtk.GDBus.UnmappedGError.Quark._g_2dio_2derror_2dquark.Code{code}")).unwrap(), Some(message.into()), zbus::message::Message::method_call("/", "x").build(&()).unwrap());
         assert_eq!(connect_error(err(30, "Password dialog cancelled")), ConnectError::Cancelled);
         assert_eq!(connect_error(err(16, "Location is not mountable")), ConnectError::Unsupported);
-        assert_eq!(connect_error(err(15, "The specified location is not supported")), ConnectError::Unsupported, "LookupMount, for a kind GVfs has no backend for");
+        assert_eq!(connect_error(err(15, "Not supported by the server")), ConnectError::Other("Not supported by the server".into()), "from a backend, it's the backend's to say");
         assert_eq!(connect_error(err(28, "x")), ConnectError::NotFound);
         assert_eq!(connect_error(err(39, "x")), ConnectError::Refused);
         assert_eq!(connect_error(err(14, "x")), ConnectError::LoginFailed);

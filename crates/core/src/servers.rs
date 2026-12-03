@@ -141,7 +141,7 @@ fn split(text: &str, scheme: &str) -> Result<Parts, String> {
         }
     };
     let port = match port {
-        Some(p) => Some(p.parse::<u32>().ok().filter(|&n| n > 0 && n < 65536).ok_or_else(|| format!("“{p}” isn't a port number"))?),
+        Some(p) => Some(p.parse::<u32>().ok().filter(|&n| n > 0 && n < 65536).ok_or("The port in that address isn't a number from 1 to 65535")?),
         None => None,
     };
     let path = unescape(&hier[authority_end..], b"/").ok_or("The path in that address isn't valid")?;
@@ -404,8 +404,11 @@ mod tests {
     fn addresses_gannet_cant_use_say_why() {
         assert_eq!(parse("http://example.org"), Some(Err("Gannet can't connect to http:// addresses. Try sftp://, smb://, ftp://, dav:// or nfs://".into())));
         assert_eq!(parse("sftp://"), Some(Err("Add the server's name after sftp://".into())));
-        assert_eq!(parse("sftp://nas:abc/"), Some(Err("“abc” isn't a port number".into())));
-        assert_eq!(parse("sftp://nas:0/"), Some(Err("“0” isn't a port number".into())));
+        assert_eq!(parse("sftp://nas:abc/"), Some(Err("The port in that address isn't a number from 1 to 65535".into())));
+        assert_eq!(parse("sftp://nas:0/"), Some(Err("The port in that address isn't a number from 1 to 65535".into())));
+        // A password with a `/` in it, unescaped, ends the server's name early: none of it is said.
+        let Some(Err(why)) = parse("sftp://mike:pa/ss@nas") else { panic!("taken for an address") };
+        assert!(!why.contains("pa"), "{why}");
         assert_eq!(parse("sftp://nas/a%2Fb"), Some(Err("The path in that address isn't valid".into())), "an escaped slash");
         assert_eq!(parse("sftp://nas/a%zz"), Some(Err("The path in that address isn't valid".into())));
         assert_eq!(parse("sftp://[fe80::1/"), Some(Err("That address has a `[` with no `]`".into())));
