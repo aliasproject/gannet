@@ -110,9 +110,12 @@ fn split(text: &str, scheme: &str) -> Result<Parts, String> {
     let authority_end = hier.find('/').unwrap_or(hier.len());
     let authority = &hier[..authority_end];
     // A password with an unescaped `/`, `?` or `#` in it ends the server's name early, leaving
-    // the rest of the password and the `@` after it. Said without repeating any of it, and never
-    // connected to, shown or kept.
-    if !authority.contains('@') && authority.contains(':') && rest[authority_end.min(rest.len())..].contains('@') {
+    // the rest of the password and the `@` after it in the next part of the address. Said
+    // without repeating any of it, and never connected to, shown or kept. An `@` further on, as
+    // in `nas:2222/home/me@example.org.txt`, is a name in a path.
+    let next = rest[authority_end.min(rest.len())..].get(1..).unwrap_or("");
+    let next = &next[..next.find(['/', '?', '#']).unwrap_or(next.len())];
+    if !authority.contains('@') && !authority.starts_with('[') && authority.contains(':') && next.contains('@') {
         return Err("A password in an address can't have /, ? or # in it. Leave the password out, and Gannet asks for it".into());
     }
     // The last `@`, so one in a user name that should have been escaped still works.
@@ -423,6 +426,9 @@ mod tests {
         }
         assert!(parse("sftp://mike@nas/srv/a@b").unwrap().is_ok(), "an @ in a path is fine");
         assert!(parse("sftp://nas/a@b").unwrap().is_ok());
+        for text in ["sftp://nas:2222/home/mike/me@example.org.txt", "ftp://files:21/pub/a@b", "dav://host:8080/x?email=a@b", "sftp://[::1]/a@b", "sftp://[::1]:22/a@b"] {
+            assert!(parse(text).unwrap().is_ok(), "an @ in a path or query after a port: {text}");
+        }
         assert_eq!(parse("sftp://[::1]2222/"), Some(Err("The port in that address needs a : before it".into())));
         assert!(parse("sftp://[::1]:2222/").unwrap().is_ok());
         assert_eq!(parse("sftp://nas/a%2Fb"), Some(Err("The path in that address isn't valid".into())), "an escaped slash");
