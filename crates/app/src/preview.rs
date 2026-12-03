@@ -927,6 +927,10 @@ pub struct Video {
     pub sound: Option<Info>,
     /// What was asked for stands until then, as reports on their way may be from before it.
     settled_at: Instant,
+    /// The last report that came while what was asked for stood, applied once it's settled. The
+    /// player sends a report only when something changes, so one that came in that time and was
+    /// right would otherwise never come again, and the footer could stay wrong while paused.
+    held: Option<PlayState>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1261,12 +1265,24 @@ impl App {
         if self.preview.as_ref().is_some_and(|p| p.start_at.is_some_and(|t| t <= now)) {
             self.preview_start_job();
         }
+        if let Some(video) = self.video_mut()
+            && video.settled_at <= now
+            && let Some(state) = video.held.take()
+        {
+            video.state = state;
+            let r = self.preview_geometry();
+            self.invalidate(Rect::new(r.rect.x, r.area.bottom(), r.rect.w, r.rect.bottom() - r.area.bottom()));
+        }
         self.preview_animate(now);
     }
 
     pub fn preview_deadline(&self) -> Option<Instant> {
         let p = self.preview.as_ref()?;
-        [p.start_at, p.loading_at, p.frame_at].into_iter().flatten().min()
+        let held = match &p.content {
+            Content::Video(v) if v.held.is_some() => Some(v.settled_at),
+            _ => None,
+        };
+        [p.start_at, p.loading_at, p.frame_at, held].into_iter().flatten().min()
     }
 
     /// Moves an animation on to the frame that's due.
@@ -1367,7 +1383,7 @@ impl App {
                 remote.set_size(area.w.max(1) as u32, area.h.max(1) as u32);
                 // What it starts as, so a key pressed before it first reports does the right thing.
                 let state = PlayState { volume: 100.0, ..PlayState::default() };
-                p.content = Content::Video(Video { remote, frames, frame: None, state, frames_shown: 0, sound: None, settled_at: Instant::now() });
+                p.content = Content::Video(Video { remote, frames, frame: None, state, frames_shown: 0, sound: None, settled_at: Instant::now(), held: None });
             }
             Found::VideoFrame { index, w, h } => {
                 if let Content::Video(video) = &mut p.content {
@@ -1393,8 +1409,10 @@ impl App {
                     if Instant::now() < video.settled_at {
                         video.state.position = state.position;
                         video.state.duration = state.duration;
+                        video.held = Some(state);
                     } else {
                         video.state = state;
+                        video.held = None;
                     }
                     let r = self.preview_geometry();
                     let foot = Rect::new(r.rect.x, r.area.bottom(), r.rect.w, r.rect.bottom() - r.area.bottom());
@@ -1574,6 +1592,7 @@ impl App {
         if let Some(video) = self.video_mut() {
             video.state.paused = !video.state.paused;
             video.settled_at = Instant::now() + REPORTS_CATCH_UP;
+            video.held = None;
             let paused = video.state.paused;
             video.remote.set_paused(paused);
         }
@@ -1583,6 +1602,7 @@ impl App {
         if let Some(video) = self.video_mut() {
             video.state.muted = !video.state.muted;
             video.settled_at = Instant::now() + REPORTS_CATCH_UP;
+            video.held = None;
             let muted = video.state.muted;
             video.remote.set_muted(muted);
         }
@@ -1592,6 +1612,7 @@ impl App {
         if let Some(video) = self.video_mut() {
             video.state.volume = (video.state.volume + by).clamp(0.0, 100.0);
             video.settled_at = Instant::now() + REPORTS_CATCH_UP;
+            video.held = None;
             let volume = video.state.volume;
             video.remote.set_volume(volume);
         }

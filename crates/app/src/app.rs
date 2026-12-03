@@ -10224,6 +10224,36 @@ mod tests {
     }
 
     #[test]
+    fn a_report_held_back_by_a_key_press_is_shown_once_the_press_settles() {
+        use crate::media::{PlayState, parts_for_test};
+        use crate::preview::{Content, Event, Found};
+        let mut r = viewer_rig("held-report", "a");
+        let generation = r.app.preview_gen;
+        let (remote, frames) = parts_for_test();
+        r.app.on_msg(Msg::Preview(Event { generation, found: Found::VideoStarted { remote, frames } }));
+        let playing = PlayState { position: 1.0, duration: 9.0, paused: false, volume: 100.0, muted: false, ended: false };
+        let report = |state| Msg::Preview(Event { generation, found: Found::VideoState(state) });
+        let shown = |r: &Rig| match &r.app.preview.as_ref().unwrap().content {
+            Content::Video(video) => video.state,
+            _ => panic!("no video"),
+        };
+        r.app.on_msg(report(playing));
+        r.key(k::KEY_p, "p");
+        assert!(shown(&r).paused);
+        // The player answers inside the press's window that it's still playing, and, as nothing
+        // changes after that, never says so again.
+        r.app.on_msg(report(playing));
+        assert!(shown(&r).paused, "the press stands for now");
+        // Each wake the app asks for, in turn: one of them is for when the press settles.
+        let limit = Instant::now() + Duration::from_millis(300);
+        while shown(&r).paused {
+            let due = r.app.next_deadline().filter(|&t| t <= limit).expect("a wake for the held report, when the press settles");
+            r.app.on_timer(due);
+        }
+        assert!(!shown(&r).paused, "then the player's last word is shown");
+    }
+
+    #[test]
     fn an_animation_steps_through_its_frames_in_time_and_round_again() {
         use crate::preview::{Content, Event, Found, ImageBuf};
         let mut r = viewer_rig("animation", "a");
