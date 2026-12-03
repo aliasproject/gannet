@@ -965,6 +965,38 @@ def the_open_folder_deleted_or_trashed_says_so_and_offers_a_way_out(h):
 
 
 @check
+def a_folder_above_the_open_one_trashed_or_deleted_is_noticed(h):
+    """The open folder is empty, so it hears nothing of going itself, and a move two folders up
+    tells only the folder moved and the one it was in."""
+    fs = fresh_fs()
+    middle = fs / "tmp-gone/New Folder/New Folder"
+    deepest = middle / "New Folder"
+    deepest.mkdir(parents=True)
+    a = App(h, deepest)
+    a.wait(lambda s: s["message"] == "This folder is empty", "the empty folder")
+    data = Path(a.env["XDG_DATA_HOME"])
+    shutil.rmtree(data / "Trash", ignore_errors=True)
+
+    # Gannet's own Trash, as another window's Delete does.
+    r = subprocess.run(sandboxed(["trash", str(middle)]), env=a.env, capture_output=True, timeout=20)
+    assert r.returncode == 0, r.stderr
+    s = a.wait(lambda s: s["message"] == "This folder was moved to the Trash" and len(gone_buttons(s)) == 2, "the Trash message")
+    assert [b[0] for b in gone_buttons(s)] == ["Restore", "Go to “New Folder”"], gone_buttons(s)
+    a.shot("folder-above-trashed")
+    x, y, w, bh = gone_buttons(s)[0][1]
+    a.click(x + w // 2, y + bh // 2)
+    a.wait(lambda s: s["message"] == "This folder is empty" and not gone_buttons(s) and s["jobs"] == 0, "the folder above restored, and this one back")
+    assert deepest.is_dir() and not list((data / "Trash/files").iterdir()), "restored from the Trash"
+
+    # Deleted from outside, two folders up.
+    shutil.rmtree(middle)
+    s = a.wait(lambda s: s["message"] == "This folder was deleted or moved" and gone_buttons(s), "the message")
+    assert [b[0] for b in gone_buttons(s)] == ["Go to “New Folder”"], gone_buttons(s)
+    assert s["dir"] == str(deepest)
+    a.close()
+
+
+@check
 def a_screen_reader_hears_once_that_the_open_folder_went_and_reaches_its_buttons(h):
     assert REGISTRYD.exists(), "needs at-spi2-core"
     fs = fresh_fs()

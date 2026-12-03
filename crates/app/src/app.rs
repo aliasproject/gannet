@@ -84,6 +84,8 @@ pub enum Msg {
     Load(LoadEvent),
     /// Where the folder that went is in a Trash, if it is: the answer to `App::folder_gone`.
     GoneLooked { dir: PathBuf, trashed: Option<trash::Trashed> },
+    /// The folder showing isn't the one at its path any more: the answer to `App::check_folder`.
+    NotTheSame(PathBuf),
     Stats(u64),
     Derived { generation: u64, listing: Arc<Listing>, sorted: Arc<Vec<u32>>, rows: Vec<u32>, sort: SortSpec },
     Font(PathBuf, u32),
@@ -1550,6 +1552,11 @@ impl App {
                 }
             }
             Msg::Load(LoadEvent::Ready(l)) => self.on_loaded(l),
+            Msg::NotTheSame(dir) => {
+                if dir == self.dir {
+                    self.folder_changed();
+                }
+            }
             Msg::GoneLooked { dir, trashed } => {
                 if let Some(g) = self.gone.as_mut().filter(|g| g.dir == dir) {
                     g.trashed = trashed;
@@ -2583,8 +2590,8 @@ impl App {
         Some(Rect::new(b.right() - self.px(spacing::SPACE_12) - w, b.y + (b.h - h) / 2, w, h))
     }
 
-    /// The folder showing has gone. The first time, the Trash is looked in on another thread,
-    /// as a disk's Trash can be slow to read; reloads while it's gone only follow where the
+    /// The folder showing has gone, or a folder above it has. The first time, the Trash is
+    /// looked in on another thread, as a disk's Trash can be slow to read; reloads while it's gone only follow where the
     /// nearest folder above it is now. Only a folder that showed counts: a path typed that was
     /// never there keeps the system's words for it.
     fn folder_gone(&mut self, dir: PathBuf, above: PathBuf) {
@@ -2594,16 +2601,21 @@ impl App {
         }
         let Some(folder) = self.listing.as_ref().filter(|l| l.dir == dir && !l.is_trash() && !l.is_recent() && l.search().is_none()).and_then(|l| l.folder()) else { return };
         self.gone = Some(Gone { dir: dir.clone(), above: above.clone(), trashed: None, looked: false, focus: None });
-        let (hub, home, uid, mounts) = (self.hub.clone(), self.home_trash(), rustix::process::geteuid().as_raw(), self.trash_mounts.clone());
+        let (hub, home, uid) = (self.hub.clone(), self.home_trash(), rustix::process::geteuid().as_raw());
         let spawned = std::thread::Builder::new().name("gannet-gone".into()).spawn(move || {
-            use std::os::unix::fs::MetadataExt;
-            let trashed = folder.metadata().ok().and_then(|m| {
-                let top = gannet_core::mounts::mount_point_of(&mounts.unwrap_or_else(gannet_core::mounts::read_mounts), &above);
-                // A Trash records where something was with links resolved, which the path shown
-                // may not have been.
-                let real = dir.parent().and_then(|p| std::fs::canonicalize(p).ok()).zip(dir.file_name()).map(|(p, n)| p.join(n));
-                trash::find_trashed(&home, uid, top.as_deref(), |p| p == dir || real.as_deref() == Some(p), m.dev(), m.ino())
+            use std::os::fd::AsRawFd;
+            let home = home.canonicalize().unwrap_or(home);
+            // Where the folder is now, from the kernel's record of it held open: in a Trash if
+            // it, or a folder above it, was moved there.
+            let now_at = std::fs::read_link(format!("/proc/self/fd/{}", folder.as_raw_fd())).ok();
+            // A Trash records where something was with links resolved, which the path shown
+            // may not have been.
+            let real = above.canonicalize().ok().zip(dir.strip_prefix(&above).ok()).map(|(a, rest)| a.join(rest));
+            let trashed = now_at.and_then(|p| trash::trashed_holding(&home, uid, &p)).filter(|(t, rest)| {
+                let was = t.original.join(rest);
+                was == dir || real.as_ref() == Some(&was)
             });
+            let trashed = trashed.map(|(t, _)| t);
             hub.send(Msg::GoneLooked { dir, trashed });
         });
         if spawned.is_err()
@@ -2612,6 +2624,24 @@ impl App {
             g.looked = true;
             self.say_gone();
         }
+    }
+
+    /// On getting the keyboard back, looks once at whether the folder showing is still the one
+    /// at its path, for what the watches can't see, such as its disk unmounted under it. One
+    /// stat of each, on another thread, as a stat can hang on a disk that's stopped answering.
+    fn check_folder(&mut self) {
+        let Some(folder) = self.listing.as_ref().filter(|l| l.dir == self.dir && !l.is_trash() && !l.is_recent() && l.search().is_none()).and_then(|l| l.folder()) else { return };
+        if self.loading || self.gone.is_some() {
+            return;
+        }
+        let (hub, dir) = (self.hub.clone(), self.dir.clone());
+        let _ = std::thread::Builder::new().name("gannet-check".into()).spawn(move || {
+            use std::os::unix::fs::MetadataExt;
+            let id = |m: std::fs::Metadata| (m.dev(), m.ino());
+            if folder.metadata().ok().map(id) != std::fs::metadata(&dir).ok().map(id) {
+                hub.send(Msg::NotTheSame(dir));
+            }
+        });
     }
 
     fn gone_message(g: &Gone) -> &'static str {
@@ -4838,6 +4868,7 @@ impl App {
             Input::Focus(true) => {
                 self.has_keyboard = true;
                 self.ask_desktop_theme();
+                self.check_folder();
             }
             // The release can go to whichever window has the pointer now. A Wayland drag is the
             // compositor's, and many compositors take the keyboard away during one.
@@ -13868,7 +13899,7 @@ mod tests {
         fs::write(dir.join("new.txt"), "x").unwrap();
         r.pump_watching("back by itself", |a| !a.loading && a.gone.is_none() && a.rows.len() == 1);
         assert_eq!(r.row_names(), ["new.txt"]);
-        assert_eq!(r.app.watch.as_ref().unwrap().watched(), [dir.clone(), r.work().join("a")], "the folder, and its parent for it going");
+        assert_eq!(r.app.watch.as_ref().unwrap().watched(), watch_set(&dir), "the folder, and each folder above it on its disk for it going");
         // Leaving a gone folder leaves nothing watching it or above it.
         fs::remove_dir_all(r.work().join("a")).unwrap();
         r.pump_watching("gone again", gone_looked);
@@ -13876,7 +13907,65 @@ mod tests {
         fs::create_dir(&elsewhere).unwrap();
         r.app.navigate(elsewhere.clone(), None);
         r.pump_watching("left", |a| !a.loading && a.gone.is_none());
-        assert_eq!(r.app.watch.as_ref().unwrap().watched(), [elsewhere, r.root.clone()]);
+        assert_eq!(r.app.watch.as_ref().unwrap().watched(), watch_set(&elsewhere));
+    }
+
+    /// What's watched while a folder shows: it, and each folder above it up to the top of its disk.
+    fn watch_set(dir: &Path) -> Vec<PathBuf> {
+        use std::os::unix::fs::MetadataExt;
+        let dev = |p: &Path| fs::metadata(p).unwrap().dev();
+        std::iter::once(dir).chain(dir.ancestors().skip(1).take_while(|a| dev(a) == dev(dir))).map(Path::to_path_buf).collect()
+    }
+
+    #[test]
+    fn a_folder_above_moved_to_the_trash_or_deleted_is_noticed_and_restore_brings_back_that_one() {
+        let mut r = Rig::new("gone-above");
+        r.watching();
+        let middle = r.work().join("New Folder/New Folder");
+        let dir = middle.join("New Folder");
+        fs::create_dir_all(&dir).unwrap();
+        r.open(dir.clone());
+        assert_eq!(r.app.watch.as_ref().unwrap().watched(), watch_set(&dir));
+        // Two folders up, as another window's Delete does. The folder showing is empty, and held
+        // open, so it hears nothing itself.
+        let mut cfg = TrashConfig::new(&r.root.join("data"), 1000);
+        cfg.mount_of = Arc::new(|_| None);
+        let t = gannet_core::trash::trash(&cfg, &middle).unwrap();
+        r.pump_watching("found in the Trash", gone_looked);
+        assert_eq!(r.app.list_message().unwrap().0, "This folder was moved to the Trash");
+        assert_eq!(r.app.gone.as_ref().unwrap().trashed, Some(t), "the folder above is what's restored");
+        assert_eq!(r.gone_labels(), ["Restore", "Go to “New Folder”"]);
+        r.key(k::KEY_Tab, "");
+        r.key(k::KEY_Return, "");
+        r.pump_watching("restored, and back by itself", |a| a.jobs.is_empty() && !a.loading && a.gone.is_none() && a.listing.is_some());
+        assert!(dir.is_dir() && r.app.notices.is_empty(), "{:?}", r.app.notices);
+        // Deleted from outside, two folders up.
+        fs::remove_dir_all(&middle).unwrap();
+        r.pump_watching("found gone", gone_looked);
+        assert_eq!(r.app.list_message().unwrap().0, "This folder was deleted or moved");
+        assert_eq!(r.gone_labels(), ["Go to “New Folder”"]);
+        assert_eq!(r.app.gone.as_ref().unwrap().above, r.work().join("New Folder"));
+    }
+
+    #[test]
+    fn getting_the_keyboard_back_notices_a_folder_put_in_the_place_of_the_one_showing() {
+        let mut r = Rig::new("gone-focus");
+        let dir = r.work().join("d");
+        fs::create_dir(&dir).unwrap();
+        r.open(dir.clone());
+        // Nothing watches here, as nothing can see a disk unmounted under a folder.
+        fs::rename(&dir, r.work().join("old")).unwrap();
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("new.txt"), "x").unwrap();
+        r.app.input(Input::Focus(true));
+        r.pump_until("looked again", |a| !a.loading && a.rows.len() == 1);
+        assert_eq!(r.row_names(), ["new.txt"]);
+        // The same folder, looked at again, isn't read again.
+        let loads = r.app.loads();
+        r.app.input(Input::Focus(true));
+        std::thread::sleep(Duration::from_millis(200));
+        r.pump_until("idle", |a| !a.loading);
+        assert_eq!(r.app.loads(), loads);
     }
 
     #[test]

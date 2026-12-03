@@ -14,13 +14,14 @@ use rustix::io::Errno;
 pub struct Watch {
     fd: OwnedFd,
     current: Mutex<Vec<(PathBuf, i32)>>,
-    /// A folder's own parent, watched only for that folder going: its watch, and the name.
-    named: Mutex<Option<(i32, OsString)>>,
+    /// The folders above a folder, each watched only for the way down to it going: its watch,
+    /// and the name of the next folder down.
+    named: Mutex<Vec<(i32, OsString)>>,
 }
 
 impl Watch {
     pub fn new() -> rustix::io::Result<Self> {
-        Ok(Self { fd: inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?, current: Mutex::new(Vec::new()), named: Mutex::new(None) })
+        Ok(Self { fd: inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?, current: Mutex::new(Vec::new()), named: Mutex::new(Vec::new()) })
     }
 
     /// Watches these folders for entries changing. Folders already watched keep their
@@ -34,17 +35,37 @@ impl Watch {
     /// As `set_dirs`, but does nothing further if `stale` says this request has been
     /// overtaken while the lookups ran.
     pub fn set_dirs_unless<P: AsRef<Path>>(&self, dirs: &[P], stale: impl Fn() -> bool) {
-        self.set(dirs, None, stale);
+        self.set(dirs, &[], stale);
     }
 
-    /// Watches one folder, as `set_dirs_unless` does, and also notices it going. A folder held
-    /// open, as a listing's is, hears nothing of being deleted until it's closed, so its parent
-    /// is watched too, for that one name being deleted or moved away, and nothing else there.
+    /// Watches one folder, as `set_dirs_unless` does, and also notices it going, or any folder
+    /// above it going, up to the top of its disk. A folder held open, as a listing's is, hears
+    /// nothing of being deleted until it's closed, and nothing at all of a folder above it
+    /// being moved, so each folder above is watched too: for itself being deleted or moved, and
+    /// for the next folder down being deleted, moved away, or replaced, and nothing else there.
     pub fn set_folder_unless(&self, dir: &Path, stale: impl Fn() -> bool) {
-        self.set(&[dir], dir.parent().zip(dir.file_name()), stale);
+        self.set(&[dir], &Self::above(dir), stale);
     }
 
-    fn set<P: AsRef<Path>>(&self, dirs: &[P], parent: Option<(&Path, &OsStr)>, stale: impl Fn() -> bool) {
+    /// Each folder above `dir` on the same disk, with the name of the next one down.
+    fn above(dir: &Path) -> Vec<(&Path, &OsStr)> {
+        use std::os::unix::fs::MetadataExt;
+        let dev = |p: &Path| std::fs::metadata(p).ok().map(|m| m.dev());
+        let Some(disk) = dev(dir) else { return Vec::new() };
+        let mut out = Vec::new();
+        let mut child = dir;
+        for a in dir.ancestors().skip(1) {
+            let Some(name) = child.file_name() else { break };
+            if dev(a) != Some(disk) {
+                break;
+            }
+            out.push((a, name));
+            child = a;
+        }
+        out
+    }
+
+    fn set<P: AsRef<Path>>(&self, dirs: &[P], above: &[(&Path, &OsStr)], stale: impl Fn() -> bool) {
         let flags = WatchFlags::CREATE
             | WatchFlags::DELETE
             | WatchFlags::MOVED_FROM
@@ -56,20 +77,23 @@ impl Watch {
             | WatchFlags::ONLYDIR;
         // Adding is idempotent: the same inode gets the same watch back, and a replaced
         // folder gets a new one. Adds come before removes so nothing goes unwatched.
-        let mut next: Vec<(PathBuf, i32)> = Vec::with_capacity(dirs.len() + 1);
+        let mut next: Vec<(PathBuf, i32)> = Vec::with_capacity(dirs.len() + above.len());
         for d in dirs {
             let d = d.as_ref();
             if let Ok(wd) = inotify::add_watch(&self.fd, d, flags) {
                 next.push((d.to_path_buf(), wd));
             }
         }
-        // Only the folder going, or another put in its place, wakes the window, not every change
-        // beside it.
-        let named = parent.and_then(|(p, name)| {
-            let wd = inotify::add_watch(&self.fd, p, WatchFlags::DELETE | WatchFlags::MOVED_FROM | WatchFlags::MOVED_TO | WatchFlags::ONLYDIR).ok()?;
-            next.push((p.to_path_buf(), wd));
-            Some((wd, name.to_os_string()))
-        });
+        // Only the way down going, or another folder put in its place, wakes the window, not
+        // every change beside it.
+        let way_down = WatchFlags::DELETE | WatchFlags::MOVED_FROM | WatchFlags::MOVED_TO | WatchFlags::DELETE_SELF | WatchFlags::MOVE_SELF | WatchFlags::ONLYDIR;
+        let mut named = Vec::with_capacity(above.len());
+        for (p, name) in above {
+            if let Ok(wd) = inotify::add_watch(&self.fd, *p, way_down) {
+                next.push((p.to_path_buf(), wd));
+                named.push((wd, name.to_os_string()));
+            }
+        }
         let (Ok(mut current), Ok(mut was_named)) = (self.current.lock(), self.named.lock()) else { return };
         if stale() {
             // A newer request owns the list now. Anything only this one added has to go.
@@ -89,23 +113,23 @@ impl Watch {
         }
     }
 
-    /// The folders being watched, a folder's parent watched for it going among them.
+    /// The folders being watched, the folders above a folder watched for it going among them.
     pub fn watched(&self) -> Vec<PathBuf> {
         self.current.lock().map(|c| c.iter().map(|(p, _)| p.clone()).collect()).unwrap_or_default()
     }
 
     /// Reads everything pending; true if anything changed. Removing a watch queues an
     /// "ignored" event, which isn't a change and doesn't count, and nor does anything in a
-    /// folder's parent but that folder going.
+    /// folder above a folder but the way down to it going.
     pub fn drain(&self) -> bool {
-        let named = self.named.lock().ok().and_then(|n| n.clone());
+        let Ok(named) = self.named.lock() else { return false };
         let counts = |ev: &inotify::Event<'_>| {
             if ev.events().contains(ReadFlags::IGNORED) {
                 return false;
             }
-            match &named {
-                Some((wd, name)) if ev.wd() == *wd => ev.file_name().is_some_and(|n| n.to_bytes() == name.as_bytes()),
-                _ => true,
+            match named.iter().find(|(wd, _)| *wd == ev.wd()) {
+                Some((_, name)) => ev.events().intersects(ReadFlags::DELETE_SELF | ReadFlags::MOVE_SELF) || ev.file_name().is_some_and(|n| n.to_bytes() == name.as_bytes()),
+                None => true,
             }
         };
         let mut any = false;
@@ -267,5 +291,37 @@ mod tests {
         w.drain();
         std::fs::rename(&d, s.path().join("moved")).unwrap();
         assert!(w.drain());
+    }
+
+    #[test]
+    fn a_folder_above_going_is_noticed_and_changes_beside_the_way_down_arent() {
+        let s = Scratch::new();
+        let d = s.dir("a/b/c");
+        let held = std::fs::File::open(&d).unwrap();
+        let w = Watch::new().unwrap();
+        w.set_folder_unless(&d, || false);
+        // Every folder above it on the same disk, up to the top of the disk.
+        let above: Vec<PathBuf> = d.ancestors().skip(1).take_while(|a| dev(a) == dev(&d)).map(Path::to_path_buf).collect();
+        assert!(above.len() >= 3, "{above:?}");
+        assert_eq!(w.watched(), std::iter::once(d.clone()).chain(above).collect::<Vec<_>>());
+        s.dir("a/beside");
+        std::fs::remove_dir(s.path().join("a/beside")).unwrap();
+        s.file("a/b/file", b"");
+        assert!(!w.drain(), "changes beside the way down aren't one");
+        // A folder two above moved away tells only itself and its parent.
+        std::fs::rename(s.path().join("a/b"), s.path().join("moved")).unwrap();
+        assert!(w.drain());
+        drop(held);
+        // Watching somewhere else lets go of all of it.
+        let e = s.dir("elsewhere");
+        w.set_dirs(&[&e]);
+        assert_eq!(w.watched(), [e]);
+        std::fs::rename(s.path().join("moved"), s.path().join("a/b")).unwrap();
+        assert!(!w.drain());
+    }
+
+    fn dev(p: &Path) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(p).unwrap().dev()
     }
 }
