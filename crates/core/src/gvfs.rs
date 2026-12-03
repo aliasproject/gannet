@@ -266,8 +266,9 @@ impl std::fmt::Display for ConnectError {
 fn connect_error(e: zbus::Error) -> ConnectError {
     if let Some((code, message)) = gio_code(&e) {
         return match code {
-            // G_IO_ERROR_FAILED_HANDLED: a question was cancelled, and that's been said.
-            30 => ConnectError::Cancelled,
+            // G_IO_ERROR_FAILED_HANDLED: a question was cancelled, and that's been said. And
+            // G_IO_ERROR_CANCELLED.
+            19 | 30 => ConnectError::Cancelled,
             // G_IO_ERROR_NOT_MOUNTED, from MountLocation: "Location is not mountable", as GVfs
             // has no backend for the kind of server.
             16 => ConnectError::Unsupported,
@@ -517,6 +518,7 @@ mod tests {
     fn connect_errors_say_what_happened() {
         let err = |code: u32, message: &str| zbus::Error::MethodError(zbus::names::OwnedErrorName::try_from(format!("org.gtk.GDBus.UnmappedGError.Quark._g_2dio_2derror_2dquark.Code{code}")).unwrap(), Some(message.into()), zbus::message::Message::method_call("/", "x").build(&()).unwrap());
         assert_eq!(connect_error(err(30, "Password dialog cancelled")), ConnectError::Cancelled);
+        assert_eq!(connect_error(err(19, "Operation was cancelled")), ConnectError::Cancelled);
         assert_eq!(connect_error(err(16, "Location is not mountable")), ConnectError::Unsupported);
         assert_eq!(connect_error(err(15, "Not supported by the server")), ConnectError::Other("Not supported by the server".into()), "from a backend, it's the backend's to say");
         assert_eq!(connect_error(err(28, "x")), ConnectError::NotFound);

@@ -109,6 +109,12 @@ fn split(text: &str, scheme: &str) -> Result<Parts, String> {
     };
     let authority_end = hier.find('/').unwrap_or(hier.len());
     let authority = &hier[..authority_end];
+    // A password with an unescaped `/`, `?` or `#` in it ends the server's name early, leaving
+    // the rest of the password and the `@` after it. Said without repeating any of it, and never
+    // connected to, shown or kept.
+    if !authority.contains('@') && authority.contains(':') && rest[authority_end.min(rest.len())..].contains('@') {
+        return Err("A password in an address can't have /, ? or # in it. Leave the password out, and Gannet asks for it".into());
+    }
     // The last `@`, so one in a user name that should have been escaped still works.
     let (userinfo, hostport) = match authority.rfind('@') {
         Some(at) => (Some(&authority[..at]), &authority[at + 1..]),
@@ -133,6 +139,9 @@ fn split(text: &str, scheme: &str) -> Result<Parts, String> {
     let (host, port) = if hostport.starts_with('[') {
         let close = hostport.find(']').ok_or("That address has a `[` with no `]`")?;
         let after = &hostport[close + 1..];
+        if !after.is_empty() && !after.starts_with(':') {
+            return Err("The port in that address needs a : before it".into());
+        }
         (hostport[..=close].to_string(), after.strip_prefix(':'))
     } else {
         match hostport.split_once(':') {
@@ -406,9 +415,16 @@ mod tests {
         assert_eq!(parse("sftp://"), Some(Err("Add the server's name after sftp://".into())));
         assert_eq!(parse("sftp://nas:abc/"), Some(Err("The port in that address isn't a number from 1 to 65535".into())));
         assert_eq!(parse("sftp://nas:0/"), Some(Err("The port in that address isn't a number from 1 to 65535".into())));
-        // A password with a `/` in it, unescaped, ends the server's name early: none of it is said.
-        let Some(Err(why)) = parse("sftp://mike:pa/ss@nas") else { panic!("taken for an address") };
-        assert!(!why.contains("pa"), "{why}");
+        // A password with a `/`, `?` or `#` in it, unescaped, ends the server's name early: none
+        // of it is said, and it isn't taken for a server called "mike".
+        for text in ["sftp://mike:pa/ss@nas", "sftp://mike:12345#abc@nas", "sftp://mike:12?x@nas/srv"] {
+            let Some(Err(why)) = parse(text) else { panic!("taken for an address: {text}") };
+            assert!(why.starts_with("A password in an address can't have"), "{why}");
+        }
+        assert!(parse("sftp://mike@nas/srv/a@b").unwrap().is_ok(), "an @ in a path is fine");
+        assert!(parse("sftp://nas/a@b").unwrap().is_ok());
+        assert_eq!(parse("sftp://[::1]2222/"), Some(Err("The port in that address needs a : before it".into())));
+        assert!(parse("sftp://[::1]:2222/").unwrap().is_ok());
         assert_eq!(parse("sftp://nas/a%2Fb"), Some(Err("The path in that address isn't valid".into())), "an escaped slash");
         assert_eq!(parse("sftp://nas/a%zz"), Some(Err("The path in that address isn't valid".into())));
         assert_eq!(parse("sftp://[fe80::1/"), Some(Err("That address has a `[` with no `]`".into())));
