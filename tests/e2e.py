@@ -3636,6 +3636,60 @@ def text_and_markdown_show_as_documents(h):
 
 
 @check
+def text_in_a_preview_can_be_selected_and_copied(h):
+    fs = fresh_fs()
+    env = "DB_HOST=localhost\nDB_PASS=hunter2\n\tindented\n" + "long " * 200 + "\nlast\n"
+    (fs / "a.env").write_text(env)
+    (fs / "b-notes.md").write_text("# Notes\n\nSome *fine* words.\n\n| Key | Value |\n|---|---|\n| a | 1 |\n")
+    a = App(h, fs, extra_env={"LANG": "C.UTF-8"})
+    a.wait(lambda s: s["count"] == 2, "listing")
+    a.key("space")
+    s = a.wait(lambda s: preview_of(s).get("name") == "a.env" and len(doc_of(s).get("line_starts", [])) > 4, "the .env, laid out")
+    starts = doc_of(s)["line_starts"]
+    wx, wy, _, _ = a.preview_window()
+    at = lambda line: (wx + starts[line][0] + 1, wy + starts[line][1])
+
+    def pasted():
+        a.key("c", mods=["ctrl"])
+        time.sleep(0.2)
+        return wl_tool(a, ["wl-paste", "-n", "-t", "text/plain;charset=utf-8"]).stdout.decode()
+
+    # A drag from the first line's start to the third's takes the first two lines.
+    a.move(*at(0))
+    h.pointer(f"button {BTN_LEFT} 1")
+    time.sleep(0.03)
+    a.move(at(1)[0] + 40, at(1)[1])
+    a.move(*at(2))
+    h.pointer(f"button {BTN_LEFT} 0")
+    s = a.wait(lambda s: doc_of(s).get("selected") == "DB_HOST=localhost\nDB_PASS=hunter2\n", "the first two lines selected")
+    a.shot("preview-text-selected")
+    got = pasted()
+    assert got == "DB_HOST=localhost\nDB_PASS=hunter2\n", repr(got)[:300]
+    # A triple click takes the long line whole, though it wraps on screen.
+    for _ in range(3):
+        a.click(*at(3))
+    s = a.wait(lambda s: doc_of(s).get("selected") == "long " * 200, "the wrapped line")
+    got = pasted()
+    assert got == "long " * 200, repr(got)[:300]
+    # Ctrl+A takes it all, tab and all.
+    a.key("a", mods=["ctrl"])
+    a.wait(lambda s: doc_of(s).get("selected") == env, "everything")
+    got = pasted()
+    assert got == env, repr(got)[:300]
+    # Markdown copies as it reads, its table's cells apart by tabs.
+    a.key("Down")
+    s = a.wait(lambda s: preview_of(s).get("name") == "b-notes.md" and doc_of(s).get("lines", 0) > 0, "the Markdown")
+    assert doc_of(s)["selected"] == "", "nothing carried over from the last file"
+    a.key("a", mods=["ctrl"])
+    a.wait(lambda s: doc_of(s).get("selected"), "everything")
+    a.shot("preview-markdown-selected")
+    got = pasted()
+    assert got == "Notes\n\nSome fine words.\n\nKey\tValue\na\t1\n", repr(got)[:300]
+    assert a.alive()
+    a.close()
+
+
+@check
 def markdown_tables_show_as_tables(h):
     fs = fresh_fs()
     # A menu as one is often written, with nothing over its second column, and a table with

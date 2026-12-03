@@ -4532,7 +4532,7 @@ impl App {
     }
 
     /// Puts a field's text on the clipboard, as Ctrl+C in one does.
-    fn copy_text(&mut self, t: String) {
+    pub(crate) fn copy_text(&mut self, t: String) {
         let t = t.into_bytes();
         self.cmds.push(Cmd::SetClipboard(vec![(clipboard::TEXT, t.clone()), (clipboard::TEXT_PLAIN, t.clone()), (clipboard::UTF8_STRING, t)]));
     }
@@ -5162,6 +5162,11 @@ impl App {
             self.invalidate_all();
         }
         self.set_hover(h);
+        // A document's text can be selected, which the pointer shows over it, but not over the
+        // preview's title or footer.
+        if h == Hit::PreviewBody {
+            self.set_cursor(if self.over_doc_text(px, py) { Cursor::Text } else { Cursor::Default });
+        }
     }
 
     fn button(&mut self, button: u32, pressed: bool) {
@@ -9698,6 +9703,125 @@ mod tests {
         assert_eq!(frame(&r), 1);
         assert_eq!(r.app.next_deadline(), Some(late + Duration::from_millis(300)));
         assert!(matches!(r.app.preview.as_ref().unwrap().content, Content::Image { .. }));
+    }
+
+    /// A viewer showing `text` as plain text or Markdown, painted once so it's laid out. The
+    /// rig's own text has no fonts, so the document gets real ones, or none if there are none.
+    fn doc_rig(tag: &str, text: &str, markdown: bool) -> Option<Rig> {
+        use crate::preview::{Event, Found, Info};
+        let (path, index) = crate::text::fc_match("sans")?;
+        let mut ui = Text::new(14.0, true);
+        ui.add_font(&path, index);
+        let mut r = viewer_rig(tag, "a");
+        r.app.doc_fonts = Some(crate::docview::Fonts::new(&ui, 1.0, false, None));
+        let generation = r.app.preview_gen;
+        let info = Info { mime: "text/plain".into(), description: String::new(), icon: crate::icons::Icon::Document, size: None, modified: None, thumbnail: None, folder: None };
+        let doc = if markdown { crate::doc::markdown(text, false) } else { crate::doc::plain(text.to_string(), false) };
+        r.app.on_msg(Msg::Preview(Event { generation, found: Found::Doc { doc, info } }));
+        paint_all(&mut r);
+        Some(r)
+    }
+
+    fn paint_all(r: &mut Rig) {
+        let (w, h) = (r.app.w, r.app.h);
+        let mut pixels = vec![0u32; (w * h) as usize];
+        let mut canvas = crate::canvas::Canvas::new(&mut pixels, w, h);
+        canvas.set_clip(Rect::new(0, 0, w, h));
+        r.app.paint(&mut canvas);
+    }
+
+    /// Where the `col`th character of the document's `line`th line is, in the window, from the
+    /// left of a monospaced character.
+    fn doc_point(r: &mut Rig, line: usize, col: f32) -> (f64, f64) {
+        let area = r.app.doc_area();
+        let p = r.app.preview.as_ref().unwrap();
+        let l = &p.doc_layout.as_ref().unwrap().lines[line];
+        let x = l.pieces[0].x;
+        let (y, scroll) = (l.y + l.h / 2, p.scroll as i32);
+        let advance = r.app.doc_fonts.as_mut().unwrap().get(crate::docview::Face::Mono).measure("0");
+        ((area.x as f32 + x + advance * col + 1.0) as f64, (area.y + y - scroll) as f64)
+    }
+
+    fn copied(r: &mut Rig) -> Option<String> {
+        r.app.cmds.clear();
+        r.ctrl(k::KEY_c);
+        r.app.cmds.iter().find_map(|c| match c {
+            Cmd::SetClipboard(offers) => Some(String::from_utf8(offers[0].1.clone()).unwrap()),
+            _ => None,
+        })
+    }
+
+    fn click_at(r: &mut Rig, (x, y): (f64, f64)) {
+        r.app.input(Input::Move { x, y });
+        r.app.input(Input::Button { button: BTN_LEFT, pressed: true });
+        r.app.input(Input::Button { button: BTN_LEFT, pressed: false });
+    }
+
+    #[test]
+    fn dragging_over_a_text_preview_selects_and_ctrl_c_copies_it() {
+        let Some(mut r) = doc_rig("doc-select", "DB_HOST=localhost\nDB_PASS=hunter2\n\tand a tab\n", false) else { return };
+        assert_eq!(copied(&mut r), None, "nothing selected, nothing copied");
+        // From the start of the first line to the middle of the second.
+        let (from, to) = (doc_point(&mut r, 0, 0.0), doc_point(&mut r, 1, 7.0));
+        r.app.input(Input::Move { x: from.0, y: from.1 });
+        assert_eq!(r.app.pointer_cursor, Cursor::Text, "the pointer shows the text can be selected");
+        r.app.input(Input::Button { button: BTN_LEFT, pressed: true });
+        r.app.input(Input::Move { x: to.0, y: to.1 });
+        r.app.input(Input::Button { button: BTN_LEFT, pressed: false });
+        assert_eq!(copied(&mut r).as_deref(), Some("DB_HOST=localhost\nDB_PASS"));
+        // Shift+click carries it on to the end of the tab's line.
+        r.app.input(Input::Mods(Mods { shift: true, ..Mods::default() }));
+        let at = doc_point(&mut r, 2, 40.0);
+        click_at(&mut r, at);
+        r.app.input(Input::Mods(Mods::default()));
+        assert_eq!(copied(&mut r).as_deref(), Some("DB_HOST=localhost\nDB_PASS=hunter2\n\tand a tab"), "the tab copies as a tab");
+        // A double click takes a word, and a third the line.
+        let on = doc_point(&mut r, 1, 10.0);
+        click_at(&mut r, on);
+        click_at(&mut r, on);
+        assert_eq!(copied(&mut r).as_deref(), Some("hunter2"));
+        click_at(&mut r, on);
+        assert_eq!(copied(&mut r).as_deref(), Some("DB_PASS=hunter2"));
+        // A single click elsewhere lets go of it.
+        std::thread::sleep(Duration::from_millis(450));
+        click_at(&mut r, on);
+        assert_eq!(copied(&mut r), None);
+        // Ctrl+A takes the lot.
+        r.ctrl(k::KEY_a);
+        assert_eq!(copied(&mut r).as_deref(), Some("DB_HOST=localhost\nDB_PASS=hunter2\n\tand a tab\n"));
+        // Shift+click after it takes less: from the start to the click.
+        r.app.input(Input::Mods(Mods { shift: true, ..Mods::default() }));
+        let at = doc_point(&mut r, 1, 7.0);
+        click_at(&mut r, at);
+        r.app.input(Input::Mods(Mods::default()));
+        assert_eq!(copied(&mut r).as_deref(), Some("DB_HOST=localhost\nDB_PASS"));
+        // Over the title, the pointer is the usual one.
+        r.app.input(Input::Move { x: 40.0, y: 4.0 });
+        assert_eq!(r.app.pointer_cursor, Cursor::Default);
+    }
+
+    #[test]
+    fn a_selection_is_kept_through_a_resize_and_dropped_for_a_new_file() {
+        use crate::preview::{Event, Found, Info};
+        let long = format!("{}\nnext\n", "word ".repeat(80));
+        let Some(mut r) = doc_rig("doc-select-resize", &long, false) else { return };
+        let at = doc_point(&mut r, 0, 0.0);
+        click_at(&mut r, at);
+        r.app.input(Input::Mods(Mods { shift: true, ..Mods::default() }));
+        let lines = r.app.preview.as_ref().unwrap().doc_layout.as_ref().unwrap().lines.len();
+        let at = doc_point(&mut r, lines - 1, 2.0);
+        click_at(&mut r, at);
+        r.app.input(Input::Mods(Mods::default()));
+        let want = format!("{}\nne", "word ".repeat(80));
+        assert_eq!(copied(&mut r).as_deref(), Some(want.as_str()), "a wrapped line copies as one");
+        let (w, h) = (r.app.w, r.app.h);
+        r.app.resized(w / 2, h, 1.0);
+        paint_all(&mut r);
+        assert_eq!(copied(&mut r).as_deref(), Some(want.as_str()), "the same text, laid out again");
+        let generation = r.app.preview_gen;
+        let info = Info { mime: "text/plain".into(), description: String::new(), icon: crate::icons::Icon::Document, size: None, modified: None, thumbnail: None, folder: None };
+        r.app.on_msg(Msg::Preview(Event { generation, found: Found::Doc { doc: crate::doc::plain("other".into(), false), info } }));
+        assert_eq!(copied(&mut r), None, "what was selected isn't in what's showing now");
     }
 
     #[test]

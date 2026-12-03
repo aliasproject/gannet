@@ -1056,7 +1056,7 @@ mod bench {
         };
         let doc = match (&p.content, &p.doc_layout) {
             (Content::Doc { doc, .. }, layout) => format!(
-                "{{\"blocks\":{},\"cut\":{},\"lines\":{},\"scroll\":{:.0},\"height\":{},\"width\":{},\"table_lines\":{},\"table_right\":{},\"text\":{}}}",
+                "{{\"blocks\":{},\"cut\":{},\"lines\":{},\"scroll\":{:.0},\"height\":{},\"width\":{},\"table_lines\":{},\"table_right\":{},\"text\":{},\"selected\":{},\"line_starts\":[{}]}}",
                 doc.blocks.len(),
                 doc.cut,
                 layout.as_ref().map_or(0, |l| l.lines.len()),
@@ -1066,6 +1066,12 @@ mod bench {
                 layout.as_ref().map_or(0, |l| l.lines.iter().filter(|l| matches!(l.mark, crate::docview::Mark::Table { .. })).count()),
                 layout.as_ref().and_then(|l| l.lines.iter().find_map(|l| match l.mark { crate::docview::Mark::Table { right, .. } => Some(right), _ => None })).unwrap_or(0),
                 esc(&doc.blocks.iter().take(3).flat_map(|b| b.spans.iter().map(|s| s.text.as_str())).collect::<String>().chars().take(200).collect::<String>()),
+                esc(&layout.as_ref().zip(p.text_sel).map(|(l, s)| l.text(s.range.0, s.range.1)).unwrap_or_default()),
+                // Where the first lines' text starts, in the window's pixels at their middle.
+                layout.as_ref().map_or(String::new(), |l| {
+                    let area = a.doc_text_area();
+                    l.lines.iter().take(8).map(|line| format!("[{:.0},{}]", area.x as f32 + line.pieces.first().map_or(0.0, |p| p.x), area.y + line.y + line.h / 2 - p.scroll as i32)).collect::<Vec<_>>().join(",")
+                }),
             ),
             _ => "null".to_string(),
         };
