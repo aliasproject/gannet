@@ -106,6 +106,11 @@ pub struct TrashRows {
 }
 
 impl Listing {
+    /// The folder itself, held open: it stays the same folder wherever it's moved to.
+    pub fn folder(&self) -> Option<Arc<File>> {
+        self.fd.clone()
+    }
+
     /// Every folder this listing holds open, both as it was named and where it really is, with
     /// symlinks resolved: its own, or for the Trash view, each Trash folder it reads from, which
     /// can be on another drive. Where one really is comes from the kernel's record of the open
@@ -489,7 +494,9 @@ pub struct Loaded {
 pub enum LoadEvent {
     /// A snapshot. More follow unless `settled`.
     Ready(Loaded),
-    Failed { generation: u64, dir: PathBuf, error: String },
+    /// `gone` is the nearest folder up the path that's still there, when the folder itself
+    /// isn't: nothing is at its path, or a file now is. Other failures leave it `None`.
+    Failed { generation: u64, dir: PathBuf, error: String, gone: Option<PathBuf> },
 }
 
 pub struct LoadHandle {
@@ -532,17 +539,17 @@ pub fn spawn_load_watching(req: LoadRequest, watch: Option<Arc<Watch>>, sink: im
             None if req.search.is_some() => load_search(req, watch.as_ref(), &c, &s2),
             None => {
                 if let Some(w) = &watch {
-                    w.set_dirs_unless(std::slice::from_ref(&dir), || c.load(atomic::Ordering::Relaxed));
+                    w.set_folder_unless(&dir, || c.load(atomic::Ordering::Relaxed));
                 }
-                load(req, &c, &s2)
+                load(req, watch.as_ref(), &c, &s2)
             }
         }));
         if done.is_err() {
-            s2(LoadEvent::Failed { generation, dir, error: "Reading this folder failed unexpectedly".into() });
+            s2(LoadEvent::Failed { generation, dir, error: "Reading this folder failed unexpectedly".into(), gone: None });
         }
     });
     if let Err(e) = spawned {
-        sink(LoadEvent::Failed { generation: r2.generation, dir: r2.dir, error: describe(&e) });
+        sink(LoadEvent::Failed { generation: r2.generation, dir: r2.dir, error: describe(&e), gone: None });
     }
     LoadHandle { cancel }
 }
@@ -552,11 +559,46 @@ fn open_dir(path: &std::path::Path) -> std::io::Result<File> {
     OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK).open(path)
 }
 
-fn load(req: LoadRequest, cancel: &Arc<AtomicBool>, sink: &LoadSink) {
-    let file = match open_dir(&req.dir) {
+/// Whether an error opening a folder means it isn't there any more: nothing is at its path,
+/// or something that isn't a folder is, at it or above it.
+fn is_missing(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR))
+}
+
+/// The nearest folder up from `dir` that's there.
+fn nearest_folder(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors().skip(1).find(|a| a.is_dir()).map(Path::to_path_buf)
+}
+
+/// Opens the folder. When it isn't there, the watch moves to the nearest folder above it, so
+/// it coming back is noticed, and the folder is tried once more, as it could have come back
+/// before that watch was in place.
+fn open_or_watch_above(dir: &Path, watch: Option<&Arc<Watch>>, stale: impl Fn() -> bool) -> Result<File, (std::io::Error, Option<PathBuf>)> {
+    let e = match open_dir(dir) {
+        Ok(f) => return Ok(f),
+        Err(e) if is_missing(&e) => e,
+        Err(e) => return Err((e, None)),
+    };
+    let above = nearest_folder(dir);
+    let Some(w) = watch else { return Err((e, above)) };
+    if let Some(up) = &above {
+        w.set_dirs_unless(std::slice::from_ref(up), &stale);
+    }
+    match open_dir(dir) {
+        Ok(f) => {
+            w.set_folder_unless(dir, &stale);
+            Ok(f)
+        }
+        Err(e) if is_missing(&e) => Err((e, above)),
+        Err(e) => Err((e, None)),
+    }
+}
+
+fn load(req: LoadRequest, watch: Option<&Arc<Watch>>, cancel: &Arc<AtomicBool>, sink: &LoadSink) {
+    let file = match open_or_watch_above(&req.dir, watch, || cancel.load(atomic::Ordering::Relaxed)) {
         Ok(f) => Arc::new(f),
-        Err(e) => {
-            sink(LoadEvent::Failed { generation: req.generation, dir: req.dir.clone(), error: describe(&e) });
+        Err((e, gone)) => {
+            sink(LoadEvent::Failed { generation: req.generation, dir: req.dir.clone(), error: describe(&e), gone });
             return;
         }
     };
@@ -880,7 +922,7 @@ fn load_search(req: LoadRequest, watch: Option<&Arc<Watch>>, cancel: &Arc<Atomic
     match result {
         Ok(Some(walked)) => emit(Arc::new(search_listing(&req, &query, &found, Some(walked))), req.sort, &req, cancel, true, sink),
         Ok(None) => {}
-        Err(e) if !stale() => sink(LoadEvent::Failed { generation: req.generation, dir: req.dir.clone(), error: describe(&e) }),
+        Err(e) if !stale() => sink(LoadEvent::Failed { generation: req.generation, dir: req.dir.clone(), error: describe(&e), gone: None }),
         Err(_) => {}
     }
 }
@@ -1186,6 +1228,44 @@ mod tests {
         let s = Scratch::new();
         let events = run(request(&s.path().join("gone")));
         assert!(matches!(&events[0], LoadEvent::Failed { error, .. } if error.contains("No such file")));
+    }
+
+    #[test]
+    fn a_missing_folder_says_which_folder_above_is_there_and_watches_it() {
+        let s = Scratch::new();
+        let dir = s.path().join("a/b/c");
+        fs::create_dir(s.path().join("a")).unwrap();
+        let w = Arc::new(Watch::new().unwrap());
+        let (tx, rx) = mpsc::channel();
+        spawn_load_watching(request(&dir), Some(w.clone()), move |e| {
+            let _ = tx.send(e);
+        });
+        match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            LoadEvent::Failed { gone, error, .. } => assert_eq!((gone, error.contains("No such file")), (Some(s.path().join("a")), true)),
+            LoadEvent::Ready(_) => panic!("listed a missing folder"),
+        }
+        w.drain();
+        // Its parent coming back, on the way to it, is noticed.
+        fs::create_dir(s.path().join("a/b")).unwrap();
+        assert!(w.drain(), "the folder above wasn't watched");
+    }
+
+    #[test]
+    fn a_folder_that_became_a_file_is_gone_and_other_failures_arent() {
+        let s = Scratch::new();
+        let f = s.file("x", b"");
+        match run(request(&f)).remove(0) {
+            LoadEvent::Failed { gone, .. } => assert_eq!(gone, Some(s.path().to_path_buf())),
+            LoadEvent::Ready(_) => panic!("listed a file"),
+        }
+        let locked = s.dir("locked");
+        fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+        let got = run(request(&locked)).remove(0);
+        fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        match got {
+            LoadEvent::Failed { gone, error, .. } => assert_eq!((gone, error.as_str()), (None, "Permission denied")),
+            LoadEvent::Ready(_) => panic!("listed a folder it can't read"),
+        }
     }
 
     #[test]

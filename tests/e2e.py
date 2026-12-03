@@ -868,6 +868,141 @@ def permission_denied_is_shown(h):
     (fs / "locked").chmod(0o755)
 
 
+def gone_buttons(s):
+    """A gone folder's buttons, each as its label, its place and whether it has the keyboard."""
+    return s["targets"]["gone"]
+
+
+def trash_by_hand(data, folder):
+    """Moves a folder to the scratch home's Trash as any program would: its info file first."""
+    trash = data / "Trash"
+    (trash / "files").mkdir(parents=True, exist_ok=True)
+    (trash / "info").mkdir(parents=True, exist_ok=True)
+    info = trash / "info" / f"{folder.name}.trashinfo"
+    info.write_text(f"[Trash Info]\nPath={quote(str(folder))}\nDeletionDate={time.strftime('%Y-%m-%dT%H:%M:%S')}\n")
+    os.rename(folder, trash / "files" / folder.name)
+    return info
+
+
+@check
+def the_open_folder_deleted_or_trashed_says_so_and_offers_a_way_out(h):
+    fs = fresh_fs()
+    tree(fs, {"work/Projects/plan.txt": "x", "work/Projects/sub/y": ""})
+    proj = fs / "work/Projects"
+    # The built-in themes, light then dark, whatever theme an earlier check left.
+    shutil.rmtree(SCRATCH / "client/home/.local/state/aliasos", ignore_errors=True)
+    a = App(h, proj)
+    s = a.wait(lambda s: s["names"] == ["sub", "plan.txt"], "listed")
+    assert s["base"] == 0xfafafa, "light"
+    data = Path(a.env["XDG_DATA_HOME"])
+    shutil.rmtree(data / "Trash", ignore_errors=True)
+
+    # Deleted from outside: the window stays, says so, and offers the folder above.
+    shutil.rmtree(proj)
+    s = a.wait(lambda s: s["message"] == "This folder was deleted or moved" and gone_buttons(s), "the message")
+    assert s["dir"] == str(proj) and s["count"] == 0 and s["error"], "it stays on the folder"
+    [(label, (x, y, w, bh), focused)] = gone_buttons(s)
+    assert label == "Go to “work”" and not focused, gone_buttons(s)
+    assert w >= 44 and bh >= 44, (w, bh)
+    a.shot("folder-gone-light")
+
+    # Made again: the list comes back by itself.
+    tree(fs, {"work/Projects/new.txt": ""})
+    a.wait(lambda s: s["names"] == ["new.txt"] and s["message"] is None and not gone_buttons(s), "back by itself")
+
+    # Moved to the Trash: Restore, reached with Tab, brings it back.
+    info = trash_by_hand(data, proj)
+    s = a.wait(lambda s: s["message"] == "This folder was moved to the Trash" and len(gone_buttons(s)) == 2, "the Trash message")
+    assert [b[0] for b in gone_buttons(s)] == ["Restore", "Go to “work”"], gone_buttons(s)
+    assert all(b[1][2] >= 44 and b[1][3] >= 44 for b in gone_buttons(s)), gone_buttons(s)
+    a.shot("folder-trashed-light")
+    a.key("Tab")
+    a.wait(lambda s: [b[2] for b in gone_buttons(s)] == [True, False], "Restore has the keyboard")
+    a.shot("folder-trashed-restore-focused-light")
+    a.key("Tab")
+    a.wait(lambda s: [b[2] for b in gone_buttons(s)] == [False, True], "then Go to")
+    a.shot("folder-trashed-go-to-focused-light")
+    a.key("ISO_Left_Tab", mods=["shift"])
+    a.wait(lambda s: [b[2] for b in gone_buttons(s)] == [True, False], "Shift+Tab back to Restore")
+    a.key("Return")
+    a.wait(lambda s: s["names"] == ["new.txt"] and s["message"] is None and s["jobs"] == 0, "restored, and listed again")
+    assert (proj / "new.txt").exists() and not info.exists(), "back where it was, and gone from the Trash"
+
+    # Go to, clicked, opens the folder above, and Back still works.
+    shutil.rmtree(proj)
+    s = a.wait(lambda s: s["message"] == "This folder was deleted or moved" and gone_buttons(s), "gone again")
+    x, y, w, bh = gone_buttons(s)[0][1]
+    a.move(x + w // 2, y + bh // 2)
+    a.shot("folder-gone-go-to-hover-light")
+    a.click(x + w // 2, y + bh // 2)
+    a.wait(lambda s: s["dir"] == str(fs / "work") and s["message"] == "This folder is empty" and s["can_back"], "went up")
+    a.close()
+
+    # The same in the dark theme.
+    gtk = SCRATCH / "client/config/gtk-4.0"
+    gtk.mkdir(parents=True, exist_ok=True)
+    try:
+        (gtk / "settings.ini").write_text("[Settings]\ngtk-application-prefer-dark-theme=1\n")
+        tree(fs, {"work/Projects/plan.txt": "x"})
+        a = App(h, proj)
+        s = a.wait(lambda s: s["names"] == ["plan.txt"], "listed")
+        assert s["base"] != 0xfafafa and s["base"] < 0x808080, f"dark: {s['base']:06x}"
+        trash_by_hand(data, proj)
+        a.wait(lambda s: len(gone_buttons(s)) == 2, "the Trash message")
+        a.shot("folder-trashed-dark")
+        a.key("Tab")
+        a.wait(lambda s: [b[2] for b in gone_buttons(s)] == [True, False], "Restore has the keyboard")
+        a.shot("folder-trashed-restore-focused-dark")
+        a.key("Tab")
+        s = a.wait(lambda s: [b[2] for b in gone_buttons(s)] == [False, True], "then Go to")
+        a.shot("folder-trashed-go-to-focused-dark")
+        x, y, w, bh = gone_buttons(s)[0][1]
+        a.move(x + w // 2, y + bh // 2)
+        a.shot("folder-trashed-restore-hover-dark")
+        a.close()
+    finally:
+        shutil.rmtree(gtk)
+
+
+@check
+def a_screen_reader_hears_once_that_the_open_folder_went_and_reaches_its_buttons(h):
+    assert REGISTRYD.exists(), "needs at-spi2-core"
+    fs = fresh_fs()
+    tree(fs, {"work/Projects/plan.txt": "x"})
+    proj = fs / "work/Projects"
+    sr = ScreenReader()
+    try:
+        a = App(h, proj, extra_env={"DBUS_SESSION_BUS_ADDRESS": sr.session.address})
+        a.wait(lambda s: s["names"] == ["plan.txt"], "listed")
+        data = Path(a.env["XDG_DATA_HOME"])
+        shutil.rmtree(data / "Trash", ignore_errors=True)
+        sr.screen_reader(True)
+        sr.until("apps", lambda x: x == ["Gannet"], "registered once a screen reader is on")
+        sr.ask("events")
+        trash_by_hand(data, proj)
+        a.wait(lambda s: len(gone_buttons(s)) == 2, "the Trash message")
+        heard = sr.until("events", lambda e: any(x["type"] == "object:announcement" for x in e), "the message announced")
+        # Anything else said about it would come with the change: wait a moment for it.
+        time.sleep(0.5)
+        heard += sr.ask("events")
+        assert announced(heard) == ["This folder was moved to the Trash"], heard
+        assert not any(x["type"] == "object:property-change:accessible-description" and x["source"] == "Projects" for x in heard), "said twice"
+        assert sr.until("tree", lambda t: t["files_description"] == "This folder was moved to the Trash", "the list says it too")
+        w = sr.until('dump ["Projects"]', lambda w: a11y_find(w, "Restore", "button"), "the buttons")
+        assert a11y_find(w, "Go to “work”", "button"), w
+        # Tab reaches them, and the screen reader hears which has the keyboard.
+        a.key("Tab")
+        sr.until('dump ["Projects"]', lambda w: a11y_focus(w) == ["Restore"], "Restore focused")
+        a.key("Tab")
+        sr.until('dump ["Projects"]', lambda w: a11y_focus(w) == ["Go to “work”"], "Go to focused")
+        # Pressing Restore with the screen reader brings it back.
+        assert sr.ask('do ["Projects", "Restore"]') is True
+        a.wait(lambda s: s["names"] == ["plan.txt"] and s["message"] is None and s["jobs"] == 0, "restored")
+        a.close()
+    finally:
+        sr.stop()
+
+
 def wl_tool(a, argv, **kw):
     return subprocess.run(argv, env=a.env, capture_output=True, timeout=10, **kw)
 

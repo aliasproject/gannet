@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use gannet_core::listing::{Kind, Listing, SortKey, Stat};
 use gannet_core::tokens::{size, spacing};
 
-use crate::app::{App, Edit, Layout};
+use crate::app::{App, Edit, GoneButton, Layout};
 use crate::canvas::Rect;
 use crate::field::Field;
 
@@ -35,6 +35,10 @@ pub const FILTER: u64 = 6;
 pub const NAME_FIELD: u64 = 7;
 /// The Trash strip's Empty Trash button.
 pub const EMPTY_TRASH: u64 = 8;
+/// The buttons in place of a folder that's gone: Restore it from the Trash, and Go to the
+/// nearest folder above it.
+pub const GONE_RESTORE: u64 = 9;
+pub const GONE_GO_TO: u64 = 10;
 pub const PLACE0: u64 = 100;
 // The Open and Save dialog's bar. Its file types are by their place among the request's.
 pub const CHOOSER_ACCEPT: u64 = 20;
@@ -534,6 +538,8 @@ pub struct News {
     pub ended: Vec<(u64, bool)>,
     /// How many names the rename or new folder field has refused, and why the last was.
     pub name_refused: (u64, String),
+    /// How many times the folder showing has gone, and what was said the last time.
+    pub gone_said: (u64, String),
 }
 
 /// A job as the panel shows it.
@@ -575,6 +581,11 @@ impl Snapshot {
         // A name refused on Enter. The field keeps the keyboard, so nothing else would say so.
         if is.name_refused.0 > was.name_refused.0 {
             out.push((is.name_refused.1.clone(), true));
+        }
+        // The folder showing has gone. The list's description says so too, but that's read only
+        // while the list has the keyboard, and isn't sent this time (see `a11y_atspi`).
+        if is.gone_said.0 > was.gone_said.0 {
+            out.push((is.gone_said.1.clone(), false));
         }
         out
     }
@@ -865,7 +876,18 @@ impl Link {
         frame_kids.extend(empty_trash.as_ref().map(|n| n.id));
         frame_kids.push(SIDEBAR);
         frame_kids.extend(headings.iter().map(|n| n.id));
-        frame_kids.extend([LIST, NOTICES]);
+        frame_kids.push(LIST);
+        // On the list, where its rows would be.
+        let gone: Vec<Node> = app
+            .gone_buttons()
+            .into_iter()
+            .map(|(b, label, r)| match b {
+                GoneButton::Restore => Node::new(GONE_RESTORE, Role::PushButton, label, r, FRAME).doing(click("Move the folder back from the Trash", "")),
+                GoneButton::GoTo => Node::new(GONE_GO_TO, Role::PushButton, label, r, FRAME).doing(click("Open the nearest folder above it", "")),
+            })
+            .collect();
+        frame_kids.extend(gone.iter().map(|n| n.id));
+        frame_kids.push(NOTICES);
         frame_kids.extend(field(NAME_FIELD));
         let mut fixed = vec![
             Node::new(FRAME, Role::Frame, format!("{title} - Gannet"), Rect::new(0, 0, app.w, app.h), 0).with_children(frame_kids),
@@ -878,6 +900,7 @@ impl Link {
             panel,
         ];
         fixed.extend(empty_trash);
+        fixed.extend(gone);
         fixed.extend(suggestions);
         fixed.extend(sidebar);
         fixed.extend(headings);
@@ -890,6 +913,7 @@ impl Link {
             // A field being typed in has the keyboard.
             (Some(id), ..) => Focus::Node(id),
             (None, Some(i), _) => Focus::Node(PLACE0 + i as u64),
+            (None, None, _) if let Some(b) = app.gone.as_ref().and_then(|g| g.focus) => Focus::Node(if b == GoneButton::Restore { GONE_RESTORE } else { GONE_GO_TO }),
             (None, None, Some(e)) if app.cursor_shown => Focus::Row(e),
             _ => Focus::Node(LIST),
         };
@@ -1281,7 +1305,7 @@ fn panel(app: &App, l: &Layout) -> (Node, Vec<Node>, News) {
         parts.push(Node::new(DISMISS0 + i as u64, Role::PushButton, "Dismiss", close(first + i), NOTICES).described(text.clone()).showing(shown).doing(click("Dismiss the notice", "")));
     }
     let panel = Node::new(NOTICES, Role::Panel, "Notices", l.notices, FRAME).showing(l.notices.h > 0).with_children(parts.iter().map(|n| n.id).collect());
-    let news = News { posted: app.notices_posted, notices: app.notices.clone(), info: app.info_notices.clone(), jobs, ended: app.jobs_ended.clone(), name_refused: app.name_refused.clone() };
+    let news = News { posted: app.notices_posted, notices: app.notices.clone(), info: app.info_notices.clone(), jobs, ended: app.jobs_ended.clone(), name_refused: app.name_refused.clone(), gone_said: app.gone_said.clone() };
     (panel, parts, news)
 }
 

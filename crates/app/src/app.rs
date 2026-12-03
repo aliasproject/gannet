@@ -82,6 +82,8 @@ impl Hub {
 
 pub enum Msg {
     Load(LoadEvent),
+    /// Where the folder that went is in a Trash, if it is: the answer to `App::folder_gone`.
+    GoneLooked { dir: PathBuf, trashed: Option<trash::Trashed> },
     Stats(u64),
     Derived { generation: u64, listing: Arc<Listing>, sorted: Arc<Vec<u32>>, rows: Vec<u32>, sort: SortSpec },
     Font(PathBuf, u32),
@@ -301,6 +303,7 @@ pub enum Hit {
     Forward,
     Up,
     EmptyTrash,
+    Gone(GoneButton),
     PathBar,
     Crumb(usize),
     FilterBox,
@@ -603,6 +606,10 @@ pub struct App {
     pub search_below: bool,
     pub loading: bool,
     pub load_error: Option<String>,
+    /// The folder showing was deleted or moved away while it showed.
+    pub gone: Option<Gone>,
+    /// How many times that's been said, and what was, so a screen reader hears it once each time.
+    pub gone_said: (u64, String),
     load: Option<LoadHandle>,
     load_gen: u64,
     derive_gen: u64,
@@ -807,6 +814,28 @@ struct Cached {
     sort: SortSpec,
 }
 
+/// The folder showing, gone: deleted, or moved away, perhaps to a Trash. The window stays on
+/// it, saying so, with a way on. The load that found it gone watches `above` instead, and the
+/// next load, here or anywhere else, replaces that watch.
+pub struct Gone {
+    pub dir: PathBuf,
+    /// The nearest folder up the path that's still there, which Go to opens.
+    pub above: PathBuf,
+    /// Where it is in a Trash, which Restore moves it back from.
+    pub trashed: Option<trash::Trashed>,
+    /// Whether the Trash has been looked in yet. Nothing shows until then, so the message is
+    /// the right one from the start, and is said once.
+    pub looked: bool,
+    /// The button with the keyboard, if one has it.
+    pub focus: Option<GoneButton>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GoneButton {
+    Restore,
+    GoTo,
+}
+
 const FULL: Rect = Rect::new(0, 0, i32::MAX / 2, i32::MAX / 2);
 
 impl App {
@@ -835,6 +864,8 @@ impl App {
             search_below: false,
             loading: false,
             load_error: None,
+            gone: None,
+            gone_said: (0, String::new()),
             load: None,
             load_gen: 0,
             derive_gen: 0,
@@ -1111,6 +1142,7 @@ impl App {
         self.landing = None;
         self.menu = None;
         self.load_error = None;
+        self.gone = None;
         self.clear_selection();
         self.cursor = 0;
         self.anchor = 0;
@@ -1261,6 +1293,10 @@ impl App {
     fn on_loaded(&mut self, l: Loaded) {
         if l.generation != self.load_gen {
             return;
+        }
+        // A search's results aren't the folder: it could still be gone.
+        if l.listing.search().is_none() {
+            self.gone = None;
         }
         self.hold_paint = None;
         self.first_load = false;
@@ -1514,7 +1550,15 @@ impl App {
                 }
             }
             Msg::Load(LoadEvent::Ready(l)) => self.on_loaded(l),
-            Msg::Load(LoadEvent::Failed { generation, error, dir }) => {
+            Msg::GoneLooked { dir, trashed } => {
+                if let Some(g) = self.gone.as_mut().filter(|g| g.dir == dir) {
+                    g.trashed = trashed;
+                    g.looked = true;
+                    self.say_gone();
+                    self.invalidate_all();
+                }
+            }
+            Msg::Load(LoadEvent::Failed { generation, error, dir, gone }) => {
                 if generation == self.load_gen {
                     // `gannet some/file`: show its folder with the file under the cursor.
                     if std::mem::take(&mut self.first_load) && error == "Not a directory" {
@@ -1527,6 +1571,9 @@ impl App {
                     self.hold_paint = None;
                     self.loading = false;
                     self.load_error = Some(error);
+                    if let Some(above) = gone {
+                        self.folder_gone(dir, above);
+                    }
                     self.rows_changing();
                     self.listing = None;
                     self.rows.clear();
@@ -1800,6 +1847,13 @@ impl App {
                     self.start_filter("");
                 }
             }
+            Act::Focus(id @ (crate::a11y::GONE_RESTORE | crate::a11y::GONE_GO_TO)) => {
+                let b = if id == crate::a11y::GONE_RESTORE { GoneButton::Restore } else { GoneButton::GoTo };
+                if self.gone_buttons().iter().any(|g| g.0 == b) {
+                    self.leave_sidebar();
+                    self.focus_gone(Some(b));
+                }
+            }
             // The other fields show only while they have the keyboard.
             Act::Focus(_) => {}
             Act::EditText(id, edit_gen, op) => {
@@ -1827,6 +1881,8 @@ impl App {
             }
             Act::Press(BACK) if !self.viewer => self.go_back(),
             Act::Press(crate::a11y::EMPTY_TRASH) if !self.viewer => self.action(Action::EmptyTrash),
+            Act::Press(crate::a11y::GONE_RESTORE) if !self.viewer => self.press_gone(GoneButton::Restore),
+            Act::Press(crate::a11y::GONE_GO_TO) if !self.viewer => self.press_gone(GoneButton::GoTo),
             Act::Press(crate::a11y::PREVIEW_PREVIOUS) if self.viewer => self.preview_move(-1),
             Act::Press(crate::a11y::PREVIEW_NEXT) if self.viewer => self.preview_move(1),
             Act::Press(crate::a11y::PREVIEW_CLOSE) if self.viewer => self.close_preview(),
@@ -2525,6 +2581,143 @@ impl App {
         let w = self.text.measure("Empty Trash") as i32 + self.px(spacing::SPACE_14 * 2.0);
         let h = self.target(size::CONTROL_HEIGHT).min(b.h);
         Some(Rect::new(b.right() - self.px(spacing::SPACE_12) - w, b.y + (b.h - h) / 2, w, h))
+    }
+
+    /// The folder showing has gone. The first time, the Trash is looked in on another thread,
+    /// as a disk's Trash can be slow to read; reloads while it's gone only follow where the
+    /// nearest folder above it is now. Only a folder that showed counts: a path typed that was
+    /// never there keeps the system's words for it.
+    fn folder_gone(&mut self, dir: PathBuf, above: PathBuf) {
+        if let Some(g) = self.gone.as_mut().filter(|g| g.dir == dir) {
+            g.above = above;
+            return;
+        }
+        let Some(folder) = self.listing.as_ref().filter(|l| l.dir == dir && !l.is_trash() && !l.is_recent() && l.search().is_none()).and_then(|l| l.folder()) else { return };
+        self.gone = Some(Gone { dir: dir.clone(), above: above.clone(), trashed: None, looked: false, focus: None });
+        let (hub, home, uid, mounts) = (self.hub.clone(), self.home_trash(), rustix::process::geteuid().as_raw(), self.trash_mounts.clone());
+        let spawned = std::thread::Builder::new().name("gannet-gone".into()).spawn(move || {
+            use std::os::unix::fs::MetadataExt;
+            let trashed = folder.metadata().ok().and_then(|m| {
+                let top = gannet_core::mounts::mount_point_of(&mounts.unwrap_or_else(gannet_core::mounts::read_mounts), &above);
+                // A Trash records where something was with links resolved, which the path shown
+                // may not have been.
+                let real = dir.parent().and_then(|p| std::fs::canonicalize(p).ok()).zip(dir.file_name()).map(|(p, n)| p.join(n));
+                trash::find_trashed(&home, uid, top.as_deref(), |p| p == dir || real.as_deref() == Some(p), m.dev(), m.ino())
+            });
+            hub.send(Msg::GoneLooked { dir, trashed });
+        });
+        if spawned.is_err()
+            && let Some(g) = self.gone.as_mut()
+        {
+            g.looked = true;
+            self.say_gone();
+        }
+    }
+
+    fn gone_message(g: &Gone) -> &'static str {
+        if g.trashed.is_some() { "This folder was moved to the Trash" } else { "This folder was deleted or moved" }
+    }
+
+    /// Has a screen reader say the folder's gone, once.
+    fn say_gone(&mut self) {
+        if let Some(g) = &self.gone {
+            self.gone_said = (self.gone_said.0 + 1, Self::gone_message(g).to_string());
+        }
+    }
+
+    /// What's offered in place of a folder that's gone, under its message: Restore while it's
+    /// in a Trash, outside a dialog for another program, and Go to the nearest folder above it. Each takes clicks across 44 px.
+    pub fn gone_buttons(&mut self) -> Vec<(GoneButton, String, Rect)> {
+        let Some(g) = self.gone.as_ref().filter(|g| g.looked && self.listing.is_none()) else { return Vec::new() };
+        let mut labels = Vec::new();
+        // A dialog for another program only picks, so it changes nothing on disk.
+        if g.trashed.is_some() && self.chooser.is_none() {
+            labels.push((GoneButton::Restore, "Restore".to_string()));
+        }
+        labels.push((GoneButton::GoTo, format!("Go to “{}”", self.crumb_label(&g.above))));
+        let area = self.layout().list;
+        let (margin, gap) = (self.px(spacing::SPACE_12), self.px(spacing::SPACE_8));
+        let h = self.px(size::TARGET).max(self.target(size::CONTROL_HEIGHT));
+        let most = (area.w - 2 * margin - gap * (labels.len() as i32 - 1)) / labels.len() as i32;
+        let widths: Vec<i32> = labels.iter().map(|(_, t)| (self.text.measure(t).ceil() as i32 + self.px(spacing::SPACE_14 * 2.0)).max(self.px(size::TARGET)).min(most.max(1))).collect();
+        let total = widths.iter().sum::<i32>() + gap * (widths.len() as i32 - 1);
+        let mut x = area.x + ((area.w - total) / 2).max(margin);
+        // Under the message, which sits a third of the way down.
+        let y = area.y + area.h / 3 + self.px(size::MESSAGE_LINE) + self.px(spacing::SPACE_12);
+        labels
+            .into_iter()
+            .zip(widths)
+            .map(|((b, t), w)| {
+                let r = Rect::new(x, y, w, h);
+                x += w + gap;
+                (b, t, r)
+            })
+            .collect()
+    }
+
+    fn press_gone(&mut self, b: GoneButton) {
+        let Some(g) = &self.gone else { return };
+        match b {
+            GoneButton::Restore if self.chooser.is_some() => {}
+            GoneButton::Restore => {
+                // It comes back where it was, which the watch on the folder above notices.
+                if let Some(t) = g.trashed.clone() {
+                    self.start_job(Request::Restore { items: vec![t] });
+                }
+            }
+            GoneButton::GoTo => {
+                let to = g.above.clone();
+                self.navigate(to, None);
+            }
+        }
+        self.invalidate_all();
+    }
+
+    fn focus_gone(&mut self, b: Option<GoneButton>) {
+        if let Some(g) = self.gone.as_mut()
+            && g.focus != b
+        {
+            g.focus = b;
+            self.invalidate(self.layout().list);
+        }
+    }
+
+    /// Keys while a folder's gone. Tab and Shift+Tab go round its buttons and the list; Left and
+    /// Right go between the buttons; Enter or Space presses the one with the keyboard; Escape
+    /// gives the keyboard back to the list. True if the key was used.
+    fn gone_key(&mut self, sym: u32, m: Mods) -> bool {
+        let buttons: Vec<GoneButton> = self.gone_buttons().into_iter().map(|b| b.0).collect();
+        if buttons.is_empty() || m.ctrl || m.alt || m.logo {
+            return false;
+        }
+        let at = self.gone.as_ref().and_then(|g| g.focus).and_then(|f| buttons.iter().position(|&b| b == f));
+        let n = buttons.len();
+        match sym {
+            k::KEY_Tab | k::KEY_ISO_Left_Tab => {
+                // The list is the stop before the first button and after the last.
+                let back = m.shift || sym == k::KEY_ISO_Left_Tab;
+                let next = match (at, back) {
+                    (None, false) => Some(0),
+                    (None, true) => Some(n - 1),
+                    (Some(i), false) => (i + 1 < n).then_some(i + 1),
+                    (Some(i), true) => i.checked_sub(1),
+                };
+                self.focus_gone(next.map(|i| buttons[i]));
+            }
+            k::KEY_Left | k::KEY_Right if at.is_some() => {
+                let i = at.unwrap_or(0);
+                let to = if sym == k::KEY_Right { (i + 1).min(n - 1) } else { i.saturating_sub(1) };
+                self.focus_gone(Some(buttons[to]));
+            }
+            k::KEY_Return | k::KEY_KP_Enter | k::KEY_space if at.is_some() => {
+                if !self.key_is_repeat {
+                    self.press_gone(buttons[at.unwrap_or(0)]);
+                }
+            }
+            k::KEY_Escape if at.is_some() => self.focus_gone(None),
+            _ => return false,
+        }
+        true
     }
 
     fn set_edit(&mut self, e: Edit) {
@@ -5103,6 +5296,9 @@ impl App {
     }
 
     fn list_key(&mut self, sym: u32, utf8: &str, m: Mods) {
+        if self.gone_key(sym, m) {
+            return;
+        }
         let page = self.page_rows() as isize;
         match (sym, m.ctrl, m.alt) {
             (k::KEY_Up, _, true) => self.go_up(),
@@ -5320,6 +5516,9 @@ impl App {
             }
             return Hit::None;
         }
+        if let Some((b, ..)) = self.gone_buttons().into_iter().find(|(.., r)| r.contains(x, y)) {
+            return Hit::Gone(b);
+        }
         if l.list.contains(x, y) {
             if self.scrollbar_visible(Pane::List) && x >= l.list.right() - self.px(size::SCROLLBAR_ROOM) {
                 return Hit::Scrollbar(Pane::List);
@@ -5450,6 +5649,9 @@ impl App {
     pub fn list_message(&self) -> Option<(String, bool)> {
         let searching = self.search_query().is_some();
         let Some(listing) = self.listing.as_deref() else {
+            if let Some(g) = &self.gone {
+                return g.looked.then(|| (Self::gone_message(g).to_string(), false));
+            }
             if let Some(e) = &self.load_error {
                 return Some((format!("Can't open this folder: {e}"), true));
             }
@@ -5508,6 +5710,7 @@ impl App {
             match hit {
                 Hit::Row(r) => self.invalidate_row(r),
                 Hit::None => {}
+                Hit::Gone(_) => self.invalidate(self.layout().list),
                 _ => self.invalidate_chrome(),
             }
         }
@@ -5749,6 +5952,7 @@ impl App {
             Hit::Forward => self.go_forward(),
             Hit::Up => self.go_up(),
             Hit::EmptyTrash => self.action(Action::EmptyTrash),
+            Hit::Gone(b) => self.press_gone(b),
             Hit::Crumb(i) => {
                 if let Some((_, _, path)) = self.crumbs().into_iter().nth(i) {
                     self.open_crumb(path);
@@ -6762,7 +6966,7 @@ fn verb_is_move(can_copy: bool, can_move: bool) -> bool {
 
 fn cursor_for(h: Hit) -> Cursor {
     match h {
-        Hit::Header(_) | Hit::Crumb(_) | Hit::Back | Hit::Forward | Hit::Up | Hit::EmptyTrash | Hit::Place(_) | Hit::Eject(_) | Hit::MenuItem(_) | Hit::NoticeClose(_) | Hit::JobCancel(_) | Hit::DialogButton(_) | Hit::DialogCheck | Hit::ChooserFilter | Hit::ChooserAccept | Hit::ChooserCancel => Cursor::Pointer,
+        Hit::Header(_) | Hit::Crumb(_) | Hit::Back | Hit::Forward | Hit::Up | Hit::EmptyTrash | Hit::Gone(_) | Hit::Place(_) | Hit::Eject(_) | Hit::MenuItem(_) | Hit::NoticeClose(_) | Hit::JobCancel(_) | Hit::DialogButton(_) | Hit::DialogCheck | Hit::ChooserFilter | Hit::ChooserAccept | Hit::ChooserCancel => Cursor::Pointer,
         Hit::PathBar | Hit::FilterBox | Hit::ChooserName | Hit::DialogField(_) => Cursor::Text,
         _ => Cursor::Default,
     }
@@ -8572,7 +8776,7 @@ mod tests {
         band_to(&mut r, 7);
         let generation = r.app.load_gen;
         let dir = r.root.join("work");
-        r.app.on_msg(Msg::Load(LoadEvent::Failed { generation, dir, error: "gone".into() }));
+        r.app.on_msg(Msg::Load(LoadEvent::Failed { generation, dir, error: "gone".into(), gone: None }));
         assert!(r.app.file_drag.is_none());
         assert!(r.app.rows.is_empty());
         band_to(&mut r, 1);
@@ -13540,5 +13744,166 @@ mod tests {
         r.app.dirty = Rect::default();
         r.app.set_large_targets(false);
         assert!(r.app.dirty.is_empty());
+    }
+
+    // ---- The folder showing deleted or moved ----
+
+    impl Rig {
+        /// Watches folders as the window does, reloading on a change.
+        fn watching(&mut self) {
+            self.app.watch = Some(Arc::new(Watch::new().unwrap()));
+        }
+
+        fn pump_watching(&mut self, what: &str, done: impl Fn(&App) -> bool) {
+            let end = Instant::now() + Duration::from_secs(10);
+            while !done(&self.app) {
+                assert!(Instant::now() < end, "timed out: {what}");
+                if let Ok(m) = self.rx.recv_timeout(Duration::from_millis(20)) {
+                    self.app.on_msg(m);
+                }
+                if self.app.watch.as_ref().is_some_and(|w| w.drain()) {
+                    self.app.folder_changed();
+                }
+                self.app.on_timer(Instant::now());
+            }
+        }
+
+        fn gone_labels(&mut self) -> Vec<String> {
+            self.app.gone_buttons().into_iter().map(|b| b.1).collect()
+        }
+    }
+
+    fn gone_looked(a: &App) -> bool {
+        !a.loading && a.gone.as_ref().is_some_and(|g| g.looked)
+    }
+
+    #[test]
+    fn a_folder_deleted_while_showing_says_so_once_and_offers_the_folder_above() {
+        let mut r = Rig::new("gone-deleted");
+        let dir = r.work().join("a/b");
+        fs::create_dir_all(dir.join("c")).unwrap();
+        fs::write(dir.join("x.txt"), "x").unwrap();
+        r.open(r.work());
+        r.app.navigate(dir.clone(), None);
+        r.pump_until("loaded", |a| !a.loading);
+        fs::remove_dir_all(r.work().join("a")).unwrap();
+        r.app.reload();
+        r.pump_until("found gone", gone_looked);
+        assert_eq!(r.app.list_message().unwrap().0, "This folder was deleted or moved");
+        assert_eq!(r.app.dir, dir, "it stays where it was");
+        assert_eq!(r.gone_labels(), ["Go to “work”"], "the nearest folder above that's there");
+        assert_eq!(r.app.gone_said, (1, "This folder was deleted or moved".to_string()));
+        // Reloading again, as a change above it does, isn't heard again.
+        r.app.reload();
+        r.pump_until("reloaded", |a| !a.loading);
+        assert_eq!(r.app.gone_said.0, 1);
+        // Go to is at least 44 px, and goes there.
+        let (b, _, rect) = r.app.gone_buttons().remove(0);
+        assert!(rect.h >= 44 && rect.w >= 44, "{rect:?}");
+        assert_eq!(r.app.hit(rect.x + rect.w / 2, rect.y + rect.h - 1), Hit::Gone(b));
+        r.app.pointer = (rect.x + rect.w / 2, rect.y + rect.h / 2);
+        r.app.button(BTN_LEFT, true);
+        r.app.button(BTN_LEFT, false);
+        r.pump_until("went", |a| !a.loading && a.dir == r_work(a));
+        assert!(r.app.gone.is_none() && r.app.gone_buttons().is_empty());
+        assert!(r.app.history.can_go_back(), "Back still goes to it");
+    }
+
+    fn r_work(a: &App) -> PathBuf {
+        a.trash_dir.parent().and_then(Path::parent).and_then(Path::parent).unwrap().join("work")
+    }
+
+    #[test]
+    fn a_folder_moved_to_the_trash_offers_restore_from_the_keyboard_and_comes_back_by_itself() {
+        use crate::a11y::{Focus as Has, GONE_GO_TO, GONE_RESTORE, Role};
+        let mut r = Rig::new("gone-trashed");
+        r.watching();
+        let dir = r.work().join("Projects");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("plan.txt"), "x").unwrap();
+        r.open(dir.clone());
+        let mut cfg = TrashConfig::new(&r.root.join("data"), 1000);
+        cfg.mount_of = Arc::new(|_| None);
+        gannet_core::trash::trash(&cfg, &dir).unwrap();
+        r.pump_watching("found in the Trash", gone_looked);
+        assert_eq!(r.app.list_message().unwrap().0, "This folder was moved to the Trash");
+        assert_eq!(r.gone_labels(), ["Restore", "Go to “work”"]);
+        assert_eq!(r.app.gone_said, (1, "This folder was moved to the Trash".to_string()), "said once, rightly");
+        // Both are labelled buttons a screen reader can reach.
+        let s = snapshot(&mut r);
+        let (restore, go) = (s.get(GONE_RESTORE).unwrap(), s.get(GONE_GO_TO).unwrap());
+        assert_eq!((restore.role, restore.name.as_str(), go.role, go.name.as_str()), (Role::PushButton, "Restore", Role::PushButton, "Go to “work”"));
+        assert!(s.news_since(&s).is_empty());
+        // Tab goes round the buttons and back to the list.
+        r.key(k::KEY_Tab, "");
+        assert_eq!(snapshot(&mut r).focus, Has::Node(GONE_RESTORE));
+        r.key(k::KEY_Tab, "");
+        assert_eq!(snapshot(&mut r).focus, Has::Node(GONE_GO_TO));
+        r.key(k::KEY_Tab, "");
+        assert_eq!(snapshot(&mut r).focus, Has::Node(crate::a11y::LIST));
+        r.app.key(k::KEY_ISO_Left_Tab, "", Mods { shift: true, ..Mods::default() });
+        assert_eq!(snapshot(&mut r).focus, Has::Node(GONE_GO_TO));
+        r.key(k::KEY_Left, "");
+        r.key(k::KEY_Return, "");
+        r.pump_watching("restored, and the list back by itself", |a| a.jobs.is_empty() && !a.loading && a.gone.is_none() && a.rows.len() == 1);
+        assert_eq!(fs::read(dir.join("plan.txt")).unwrap(), b"x");
+        assert_eq!(r.app.dir, dir);
+        assert!(r.app.notices.is_empty(), "{:?}", r.app.notices);
+    }
+
+    #[test]
+    fn a_folder_made_again_shows_by_itself() {
+        let mut r = Rig::new("gone-recreated");
+        r.watching();
+        let dir = r.work().join("a/b");
+        fs::create_dir_all(&dir).unwrap();
+        r.open(dir.clone());
+        fs::remove_dir_all(r.work().join("a")).unwrap();
+        r.pump_watching("found gone", gone_looked);
+        // One watch, on the nearest folder above, and nothing on a timer.
+        assert_eq!(r.app.watch.as_ref().unwrap().watched(), [r.work()]);
+        r.app.on_timer(Instant::now() + Duration::from_secs(10));
+        assert_eq!(r.app.next_deadline(), None);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("new.txt"), "x").unwrap();
+        r.pump_watching("back by itself", |a| !a.loading && a.gone.is_none() && a.rows.len() == 1);
+        assert_eq!(r.row_names(), ["new.txt"]);
+        assert_eq!(r.app.watch.as_ref().unwrap().watched(), [dir.clone(), r.work().join("a")], "the folder, and its parent for it going");
+        // Leaving a gone folder leaves nothing watching it or above it.
+        fs::remove_dir_all(r.work().join("a")).unwrap();
+        r.pump_watching("gone again", gone_looked);
+        let elsewhere = r.root.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        r.app.navigate(elsewhere.clone(), None);
+        r.pump_watching("left", |a| !a.loading && a.gone.is_none());
+        assert_eq!(r.app.watch.as_ref().unwrap().watched(), [elsewhere, r.root.clone()]);
+    }
+
+    #[test]
+    fn only_a_folder_that_showed_and_went_gets_the_message() {
+        let mut r = Rig::new("gone-only");
+        // A path that was never there keeps the system's words.
+        r.open(r.work().join("nope"));
+        assert!(r.app.gone.is_none());
+        assert_eq!(r.app.list_message().unwrap().0, "Can't open this folder: No such file or directory");
+        // A folder that became a file has gone.
+        let dir = r.work().join("d");
+        fs::create_dir(&dir).unwrap();
+        r.open(dir.clone());
+        fs::remove_dir(&dir).unwrap();
+        fs::write(&dir, "now a file").unwrap();
+        r.app.reload();
+        r.pump_until("found gone", gone_looked);
+        assert_eq!(r.app.list_message().unwrap().0, "This folder was deleted or moved");
+        // One that can't be read any more says why.
+        let locked = r.work().join("locked");
+        fs::create_dir(&locked).unwrap();
+        r.open(locked.clone());
+        fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+        r.app.reload();
+        r.pump_until("reloaded", |a| !a.loading);
+        fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        assert!(r.app.gone.is_none());
+        assert_eq!(r.app.list_message().unwrap().0, "Can't open this folder: Permission denied");
     }
 }

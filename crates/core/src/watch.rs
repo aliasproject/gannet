@@ -1,6 +1,8 @@
 //! A thin inotify wrapper. The fd goes in the app's poll set; nothing here blocks.
 
+use std::ffi::{OsStr, OsString};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -12,11 +14,13 @@ use rustix::io::Errno;
 pub struct Watch {
     fd: OwnedFd,
     current: Mutex<Vec<(PathBuf, i32)>>,
+    /// A folder's own parent, watched only for that folder going: its watch, and the name.
+    named: Mutex<Option<(i32, OsString)>>,
 }
 
 impl Watch {
     pub fn new() -> rustix::io::Result<Self> {
-        Ok(Self { fd: inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?, current: Mutex::new(Vec::new()) })
+        Ok(Self { fd: inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?, current: Mutex::new(Vec::new()), named: Mutex::new(None) })
     }
 
     /// Watches these folders for entries changing. Folders already watched keep their
@@ -30,6 +34,17 @@ impl Watch {
     /// As `set_dirs`, but does nothing further if `stale` says this request has been
     /// overtaken while the lookups ran.
     pub fn set_dirs_unless<P: AsRef<Path>>(&self, dirs: &[P], stale: impl Fn() -> bool) {
+        self.set(dirs, None, stale);
+    }
+
+    /// Watches one folder, as `set_dirs_unless` does, and also notices it going. A folder held
+    /// open, as a listing's is, hears nothing of being deleted until it's closed, so its parent
+    /// is watched too, for that one name being deleted or moved away, and nothing else there.
+    pub fn set_folder_unless(&self, dir: &Path, stale: impl Fn() -> bool) {
+        self.set(&[dir], dir.parent().zip(dir.file_name()), stale);
+    }
+
+    fn set<P: AsRef<Path>>(&self, dirs: &[P], parent: Option<(&Path, &OsStr)>, stale: impl Fn() -> bool) {
         let flags = WatchFlags::CREATE
             | WatchFlags::DELETE
             | WatchFlags::MOVED_FROM
@@ -41,14 +56,21 @@ impl Watch {
             | WatchFlags::ONLYDIR;
         // Adding is idempotent: the same inode gets the same watch back, and a replaced
         // folder gets a new one. Adds come before removes so nothing goes unwatched.
-        let mut next: Vec<(PathBuf, i32)> = Vec::with_capacity(dirs.len());
+        let mut next: Vec<(PathBuf, i32)> = Vec::with_capacity(dirs.len() + 1);
         for d in dirs {
             let d = d.as_ref();
             if let Ok(wd) = inotify::add_watch(&self.fd, d, flags) {
                 next.push((d.to_path_buf(), wd));
             }
         }
-        let Ok(mut current) = self.current.lock() else { return };
+        // Only the folder going, or another put in its place, wakes the window, not every change
+        // beside it.
+        let named = parent.and_then(|(p, name)| {
+            let wd = inotify::add_watch(&self.fd, p, WatchFlags::DELETE | WatchFlags::MOVED_FROM | WatchFlags::MOVED_TO | WatchFlags::ONLYDIR).ok()?;
+            next.push((p.to_path_buf(), wd));
+            Some((wd, name.to_os_string()))
+        });
+        let (Ok(mut current), Ok(mut was_named)) = (self.current.lock(), self.named.lock()) else { return };
         if stale() {
             // A newer request owns the list now. Anything only this one added has to go.
             for (_, wd) in &next {
@@ -59,6 +81,7 @@ impl Watch {
             return;
         }
         let old = std::mem::replace(&mut *current, next);
+        *was_named = named;
         for (_, wd) in old {
             if !current.iter().any(|(_, w)| *w == wd) {
                 let _ = inotify::remove_watch(&self.fd, wd);
@@ -66,18 +89,34 @@ impl Watch {
         }
     }
 
+    /// The folders being watched, a folder's parent watched for it going among them.
+    pub fn watched(&self) -> Vec<PathBuf> {
+        self.current.lock().map(|c| c.iter().map(|(p, _)| p.clone()).collect()).unwrap_or_default()
+    }
+
     /// Reads everything pending; true if anything changed. Removing a watch queues an
-    /// "ignored" event, which isn't a change and doesn't count.
+    /// "ignored" event, which isn't a change and doesn't count, and nor does anything in a
+    /// folder's parent but that folder going.
     pub fn drain(&self) -> bool {
+        let named = self.named.lock().ok().and_then(|n| n.clone());
+        let counts = |ev: &inotify::Event<'_>| {
+            if ev.events().contains(ReadFlags::IGNORED) {
+                return false;
+            }
+            match &named {
+                Some((wd, name)) if ev.wd() == *wd => ev.file_name().is_some_and(|n| n.to_bytes() == name.as_bytes()),
+                _ => true,
+            }
+        };
         let mut any = false;
         let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 4096];
         loop {
             let mut reader = inotify::Reader::new(&self.fd, &mut buf);
             match reader.next() {
                 Ok(ev) => {
-                    any |= !ev.events().contains(ReadFlags::IGNORED);
+                    any |= counts(&ev);
                     while let Ok(ev) = reader.next() {
-                        any |= !ev.events().contains(ReadFlags::IGNORED);
+                        any |= counts(&ev);
                     }
                 }
                 Err(Errno::INTR) => continue,
@@ -204,6 +243,29 @@ mod tests {
         a.file("x", b"");
         assert!(!w.drain());
         b.file("y", b"");
+        assert!(w.drain());
+    }
+
+    #[test]
+    fn a_folder_held_open_is_noticed_going_but_not_what_changes_beside_it() {
+        let s = Scratch::new();
+        let d = s.dir("shown");
+        let held = std::fs::File::open(&d).unwrap();
+        let w = Watch::new().unwrap();
+        w.set_folder_unless(&d, || false);
+        s.file("beside", b"");
+        std::fs::remove_file(s.path().join("beside")).unwrap();
+        s.dir("other");
+        std::fs::remove_dir(s.path().join("other")).unwrap();
+        assert!(!w.drain(), "a change beside it isn't one");
+        std::fs::remove_dir(&d).unwrap();
+        assert!(w.drain(), "deleted while held open, so the folder itself heard nothing");
+        drop(held);
+        // Moving it away is noticed too.
+        let d = s.dir("again");
+        w.set_folder_unless(&d, || false);
+        w.drain();
+        std::fs::rename(&d, s.path().join("moved")).unwrap();
         assert!(w.drain());
     }
 }

@@ -344,6 +344,10 @@ stays in the Trash and Gannet says why. Network shares' and automounted disks' T
 aren't shown. A disk that stops answering is left out
 after a few seconds, and the status bar says so.
 
+If the folder you're in is deleted or moved by another program, Gannet stays on it and says
+so, with a button to go to the nearest folder above it that's still there. If it went to the
+Trash, Restore puts it back. When the folder comes back, its list shows again by itself.
+
 When a paste or a drop meets a name that's taken, Replace moves the item already there to
 the Trash rather than overwriting it. If it can't go to the Trash, both are left as they
 were.

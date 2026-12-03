@@ -396,6 +396,41 @@ pub fn info_path(root: &Path, name: &OsStr) -> PathBuf {
     root.join("info").join(info)
 }
 
+/// The folder that was where `was_there` says, if it's now in the home Trash or the Trash on
+/// its own disk. It's found by what it is, its disk and inode, which a move into a Trash keeps,
+/// and then by its info file naming where it was, so an older item trashed from the same place,
+/// or a new folder made there since, isn't taken for it. Only the one disk's Trash folders are
+/// read, and only their `files` folders' names, which carry each inode without a stat.
+pub fn find_trashed(home_trash: &Path, uid: u32, top: Option<&Path>, was_there: impl Fn(&Path) -> bool, dev: u64, ino: u64) -> Option<Trashed> {
+    let mut roots = vec![Root { root: home_trash.to_path_buf(), relative_to: None }];
+    if let Some(top) = top {
+        let admin = top.join(".Trash");
+        if valid_admin_trash(&admin) {
+            roots.push(Root { root: admin.join(uid.to_string()), relative_to: Some(top.to_path_buf()) });
+        }
+        roots.push(Root { root: top.join(format!(".Trash-{uid}")), relative_to: Some(top.to_path_buf()) });
+    }
+    for root in roots {
+        let files = root.files();
+        if !fs::metadata(&files).is_ok_and(|m| m.dev() == dev) || (root.relative_to.is_some() && verify_ours(&root.root).is_err()) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&files) else { continue };
+        for e in entries.flatten() {
+            use std::os::unix::fs::DirEntryExt;
+            if e.ino() != ino {
+                continue;
+            }
+            let info = info_path(&root.root, &e.file_name());
+            let Some(parsed) = fs::read(&info).ok().and_then(|t| parse_info(&t, root.relative_to.as_deref())) else { continue };
+            if was_there(&parsed.original) {
+                return Some(Trashed { original: parsed.original, file: e.path(), info });
+            }
+        }
+    }
+    None
+}
+
 /// True for anything inside one of this user's Trash `files` folders, at any depth.
 pub fn is_inside_trash(home_trash: &Path, uid: u32, path: &Path) -> bool {
     if path.starts_with(home_trash.join("files")) {
@@ -752,5 +787,27 @@ mod tests {
         symlink(&disk, &again).unwrap();
         let got = roots(&s.path().join("data/Trash"), me(), &[mount(&disk, "ext4"), mount(&again, "ext4")]);
         assert_eq!(got.len(), 2, "{got:?}");
+    }
+
+    #[test]
+    fn a_trashed_folder_is_found_by_what_it_is_and_where_it_was() {
+        use std::os::unix::fs::MetadataExt;
+        let s = Scratch::new();
+        let c = cfg(&s);
+        let dir = s.dir("work/Projects");
+        let m = fs::metadata(&dir).unwrap();
+        // An older folder trashed from the same place isn't it.
+        let older = s.dir("old/Projects");
+        let old = trash(&c, &older).unwrap();
+        fs::write(&old.info, fs::read_to_string(&old.info).unwrap().replace(&older.display().to_string(), &dir.display().to_string())).unwrap();
+        let find = || find_trashed(&c.home_trash, 1000, None, |p| p == dir, m.dev(), m.ino());
+        assert_eq!(find(), None, "nothing of it in the Trash yet");
+        let t = trash(&c, &dir).unwrap();
+        assert_eq!(find(), Some(t.clone()));
+        // Nor is it, said to have come from somewhere else.
+        assert_eq!(find_trashed(&c.home_trash, 1000, None, |p| p == s.path().join("elsewhere"), m.dev(), m.ino()), None);
+        restore(&t).unwrap();
+        assert!(dir.is_dir());
+        assert_eq!(find(), None, "restored");
     }
 }
