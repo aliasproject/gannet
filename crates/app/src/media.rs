@@ -10,8 +10,11 @@
 //!
 //! The player, its jail and what the two sides say come from the shared `alias-playback` crate,
 //! with Alias View and Nitrate, so a colour fix or a test there reaches the preview too. It draws
-//! on the CPU, with no hardware decoding: the jail has no /dev/dri. What stays here is Gannet's own:
-//! the helper's argument, its seccomp filter and limits, and the checks' bench commands.
+//! on the CPU, with no hardware decoding: the jail has no /dev/dri. Its jail is
+//! `gannet_core::jail::RULES` plus two binds of more read-only system files, `/etc/alternatives`
+//! where there is one and `/lib64` as a link to `usr/lib64`; a test below allows only those. What
+//! stays here is Gannet's own: the helper's argument, its seccomp filter and limits, and the
+//! checks' bench commands.
 
 use std::fs::File;
 
