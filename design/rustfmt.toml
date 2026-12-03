@@ -1,0 +1,2 @@
+# The generator is copied unchanged from Nitrate, which formats it with rustfmt's
+# defaults. This file stops the repo's own rustfmt.toml applying here.
