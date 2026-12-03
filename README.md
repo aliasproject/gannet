@@ -486,7 +486,9 @@ kept in `$XDG_STATE_HOME/gannet/servers`, without passwords. There's no list of 
 on the network: that needs Avahi running all the time and never shows servers reached over a VPN.
 
 Shares you've connected to, such as an SFTP server or a NAS's SMB share, show in the sidebar
-under Network, after the drives. They're ordinary folders, so browsing, copying, previewing and
+under Network, after the drives. Each is called by its share's name, like `photos`, or by the
+server's for SFTP and FTP, like `nas.local`; two that would be called the same keep GVfs's longer
+names, like `mike on nas.local`. They're ordinary folders, so browsing, copying, previewing and
 searching work as they do anywhere else. Each has a disconnect button, which also takes the
 window home first if it's showing the share. Right-click a share for Open and Disconnect, or
 press F6, move to it and press the Menu key. If another program has files on the share open,
