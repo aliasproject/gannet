@@ -257,6 +257,9 @@ pub struct Engine {
     pub force_sync_error: bool,
     /// Test seam: copy with read and write, as on a kernel that refuses `sendfile`.
     pub force_no_sendfile: bool,
+    /// Test seam: wait this long between a file's chunks as it's copied, so a copy lasts long
+    /// enough to follow its progress without writing gigabytes.
+    pub slow_copy: Option<std::time::Duration>,
     /// The program that unpacks archives and makes zips. Test seam: one that isn't there.
     pub extractor: OsString,
     /// What unpacking lets bsdtar do. Test seam: limits a small archive reaches.
@@ -265,7 +268,7 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(trash: TrashConfig, sink: Sink) -> Self {
-        Self { trash, sink, next_id: Arc::new(AtomicU64::new(1)), force_exdev: false, force_sync_error: false, force_no_sendfile: false, extractor: crate::archive::BSDTAR.into(), extract_limits: crate::archive::Limits::default() }
+        Self { trash, sink, next_id: Arc::new(AtomicU64::new(1)), force_exdev: false, force_sync_error: false, force_no_sendfile: false, slow_copy: None, extractor: crate::archive::BSDTAR.into(), extract_limits: crate::archive::Limits::default() }
     }
 
     pub fn start(&self, request: Request) -> Job {
@@ -279,6 +282,7 @@ impl Engine {
             force_exdev: self.force_exdev,
             force_sync_error: self.force_sync_error,
             force_no_sendfile: self.force_no_sendfile,
+            slow_copy: self.slow_copy,
             extractor: self.extractor.clone(),
             extract_limits: self.extract_limits,
             asked_expands: false,
@@ -489,6 +493,7 @@ struct Run {
     force_exdev: bool,
     force_sync_error: bool,
     force_no_sendfile: bool,
+    slow_copy: Option<std::time::Duration>,
     extractor: OsString,
     extract_limits: crate::archive::Limits,
     /// Whether this job has asked about an archive unpacking far more than its size. It asks
@@ -1660,6 +1665,9 @@ impl Run {
                     copied += n as u64;
                     progress.done_bytes.fetch_add(n as u64, Ordering::Relaxed);
                     self.tick();
+                    if let Some(pause) = self.slow_copy.filter(|_| copied < smeta.len()) {
+                        std::thread::sleep(pause);
+                    }
                 }
                 Err(Errno::XDEV | Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP | Errno::BADF | Errno::PERM) => {
                     fallback = true;

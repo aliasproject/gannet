@@ -266,6 +266,7 @@ fn main() {
     {
         app.slow_read = std::env::var("GANNET_SLOW_READ_MS").ok().and_then(|v| v.parse().ok()).map(std::time::Duration::from_millis);
         app.slow_preview = std::env::var("GANNET_SLOW_PREVIEW_MS").ok().and_then(|v| v.parse().ok()).map(std::time::Duration::from_millis);
+        app.engine.slow_copy = std::env::var("GANNET_SLOW_COPY_MS").ok().and_then(|v| v.parse().ok()).map(std::time::Duration::from_millis);
         // So the end-to-end checks can ask about an archive of a few MiB.
         if let Some(bytes) = std::env::var("GANNET_EXTRACT_ASK_AFTER").ok().and_then(|v| v.parse().ok()) {
             app.engine.extract_limits.ask_after = bytes;

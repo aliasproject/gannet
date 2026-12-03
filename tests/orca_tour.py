@@ -176,7 +176,12 @@ def main_window(h, sr, tour, disks):
               "docs/old/README.md": "# Old\n", "other/b.txt": "other b", "dst/x": "", "ro/x": ""})
     (docs / "photo.png").write_bytes(png_bytes(40, 30))
     (fs / "ro").chmod(0o500)
-    env = {"DBUS_SESSION_BUS_ADDRESS": sr.session.address, "DBUS_SYSTEM_BUS_ADDRESS": disks.bus.address}
+    # A big file whose copy lasts long enough to follow: half a second between its 8 MiB chunks
+    # makes 256 MiB take 16 s, without writing gigabytes. Smaller files copy at full speed.
+    (fs / "slow").mkdir()
+    with open(fs / "slow/big.bin", "wb") as f:
+        f.truncate(256 << 20)
+    env = {"DBUS_SESSION_BUS_ADDRESS": sr.session.address, "DBUS_SYSTEM_BUS_ADDRESS": disks.bus.address, "GANNET_SLOW_COPY_MS": "500"}
     probe = App(h, docs, launch=False, extra_env=env)
     data = Path(probe.env["XDG_DATA_HOME"])
     data.mkdir(parents=True, exist_ok=True)
@@ -305,6 +310,16 @@ def main_window(h, sr, tour, disks):
     step("Escape (cancel): the job is stopped", lambda: (time.sleep(0.5), a.key("Escape"), a.wait(lambda s: s["dialog"] == "" and s["jobs"] == 0, "cancelled")), settle=1.5)
     step("Escape (dismiss the notice)", dismiss)
     step("Type “c”, Delete (to the Trash)", lambda: (go_to(a, "c.txt"), a.key("Delete"), a.wait(lambda s: "c.txt" not in s["names"], "trashed")))
+
+    tour.section("A long copy")
+    step("Ctrl+L, slow, Return; type “big”; Ctrl+C", lambda: (go(fs / "slow"), go_to(a, "big.bin"), a.key("c", mods=("ctrl",)), time.sleep(0.1)))
+    step("Ctrl+L, dst, Return", lambda: go(fs / "dst"))
+    step("Ctrl+V (big.bin, 16 s to copy)", lambda: (a.key("v", mods=("ctrl",)), a.wait(lambda s: s["visible_jobs"] == 1, "the job shows", timeout=10)), settle=1.5)
+    for _ in range(3):
+        step("Wait 3 s", lambda: time.sleep(3), settle=0.5)
+    tour.note("Ctrl+. stops the newest operation: Gannet's own key, so it works where Orca gets no keys of its own")
+    step("Ctrl+. (stop it)", lambda: (a.key("period", mods=("ctrl",)), a.wait(lambda s: s["jobs"] == 0, "stopped", timeout=10)), settle=1.5)
+    step("Escape (dismiss the notice)", dismiss)
 
     tour.section("Places: Recent, Trash, pins")
     places = [p.split("|")[0] for p in a.state()["places"]]
