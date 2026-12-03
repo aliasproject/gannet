@@ -299,6 +299,8 @@ pub struct Rows {
     pub index: Arc<HashMap<Box<[u8]>, u32>>,
     /// One bit for each listing entry, as the app keeps them.
     pub selected: Arc<Vec<u64>>,
+    /// The files cut to the clipboard, which a row's description says.
+    pub cut: Arc<Vec<PathBuf>>,
     /// The list's area, the height of a row and how far it's scrolled.
     pub area: Rect,
     pub row_h: i32,
@@ -357,7 +359,7 @@ impl PartialEq for Rows {
             (None, None) => true,
             _ => false,
         };
-        self.era == o.era && same_listing && Arc::ptr_eq(&self.order, &o.order) && Arc::ptr_eq(&self.selected, &o.selected) && self.area == o.area && self.row_h == o.row_h && self.scroll == o.scroll && self.columns == o.columns && self.sort == o.sort
+        self.era == o.era && same_listing && Arc::ptr_eq(&self.order, &o.order) && Arc::ptr_eq(&self.selected, &o.selected) && Arc::ptr_eq(&self.cut, &o.cut) && self.area == o.area && self.row_h == o.row_h && self.scroll == o.scroll && self.columns == o.columns && self.sort == o.sort
     }
 }
 
@@ -406,9 +408,12 @@ impl Rows {
     /// out as the cursor moves to it sounds as it looks.
     /// A folder's icon says it's a folder, and so does its description, first.
     pub fn summary(&self, entry: u32, now: i64) -> String {
-        let folder = self.listing.as_deref().filter(|l| (entry as usize) < l.len()).is_some_and(|l| matches!(l.kind(entry), Kind::Dir | Kind::LinkDir));
+        let listing = self.listing.as_deref().filter(|l| (entry as usize) < l.len());
+        let folder = listing.is_some_and(|l| matches!(l.kind(entry), Kind::Dir | Kind::LinkDir));
+        // A cut file says so, as its scissors badge does.
+        let cut = !self.cut.is_empty() && listing.is_some_and(|l| self.cut.contains(&l.path(entry)));
         let cells = self.columns.iter().filter(|c| c.column != Column::Name).map(|c| self.cell(entry, c.column, now)).filter(|t| !t.is_empty());
-        let cells: Vec<String> = folder.then(|| "folder".to_string()).into_iter().chain(cells).collect();
+        let cells: Vec<String> = folder.then(|| "folder".to_string()).into_iter().chain(cut.then(|| "cut".to_string())).chain(cells).collect();
         cells.join(", ")
     }
 
@@ -814,7 +819,7 @@ impl Link {
             SortKey::Size => Column::Size,
             SortKey::Modified => Column::Modified,
         };
-        let rows = Rows { era: self.era, listing: app.listing.clone(), order, index, selected, area: l.list, row_h: l.row_h.max(1), scroll: app.scroll, here: self.here.clone(), columns: columns(app, &l), sort: (column, sort.descending) };
+        let rows = Rows { era: self.era, listing: app.listing.clone(), order, index, selected, cut: app.cut_paths.clone(), area: l.list, row_h: l.row_h.max(1), scroll: app.scroll, here: self.here.clone(), columns: columns(app, &l), sort: (column, sort.descending) };
 
         let place_h = app.place_h();
         let places: Vec<Node> = app.places.iter().enumerate().map(|(i, p)| {

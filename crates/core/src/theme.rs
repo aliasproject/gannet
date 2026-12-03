@@ -84,6 +84,11 @@ pub struct Colors {
     pub on_selection: Rgb,
     /// Quieter text on a selected row, such as its size and date.
     pub on_selection_muted: Rgb,
+    /// The marks drawn on the selection so it isn't told by colour alone: the bar down a
+    /// selected row's edge, and the keyboard's outline on a selected row. Whichever of the
+    /// accent and the selected text stands out more from the selection, preferring one that also
+    /// stands out from the window, the sidebar and a hovered row, which the outline borders.
+    pub selection_mark: Rgb,
     /// The row or place a drag is over.
     pub drop_target: Rgb,
     pub danger: Rgb,
@@ -154,6 +159,12 @@ pub fn parse_colors(text: &str) -> Option<Colors> {
         selection,
         on_selection,
         on_selection_muted: toward(blend(on_selection, selection, 0.25), on_selection, |m| contrast(m, selection) >= TEXT_CONTRAST),
+        selection_mark: {
+            let mut marks = [accent_mark, on_selection];
+            marks.sort_by(|a, b| contrast(*b, selection).total_cmp(&contrast(*a, selection)));
+            // 3:1 on the selection first; a light selection on a dark window can leave none with both.
+            marks.into_iter().find(|&m| contrast(m, selection) >= GRAPHIC_CONTRAST && on_all(m, &[bg, surface, hover], GRAPHIC_CONTRAST)).unwrap_or(marks[0])
+        },
         // A drop target's row keeps its text, quieter text and folder icon readable.
         drop_target: toward(blend(accent, surface, 0.45), surface, |t| on_all(t, &[fg, muted], TEXT_CONTRAST) && contrast(t, accent_mark) >= GRAPHIC_CONTRAST),
         danger,
@@ -378,6 +389,7 @@ mod tests {
         check("text on a hovered button", c.foreground, blend(c.hover, c.foreground, 0.08), TEXT_CONTRAST);
         check("selected text", c.on_selection, c.selection, TEXT_CONTRAST);
         check("quieter selected text", c.on_selection_muted, c.selection, TEXT_CONTRAST);
+        check("a selected row's bar and the keyboard's outline on it", c.selection_mark, c.selection, GRAPHIC_CONTRAST);
         check("text on a drop target", c.foreground, c.drop_target, TEXT_CONTRAST);
         check("quieter text on a drop target", c.muted, c.drop_target, TEXT_CONTRAST);
         check("a folder's icon on a drop target", c.accent_mark, c.drop_target, GRAPHIC_CONTRAST);
@@ -435,6 +447,20 @@ mod tests {
             }
         }
         assert!(checked > 1000, "{checked}");
+    }
+
+    /// The keyboard's outline on a selected row also borders the window, so of two marks with 3:1
+    /// on the selection, the one that stands out from the window too is taken.
+    #[test]
+    fn the_selections_mark_stands_out_from_the_window_where_it_can() {
+        let t = "background = \"#ffffff\"\nforeground = \"#000000\"\naccent = \"#1e88e5\"\nselection_background = \"#203040\"\nselection_foreground = \"#ffffff\"\n";
+        let c = parse_colors(t).unwrap();
+        assert!(contrast(c.on_selection, c.selection) > contrast(c.accent, c.selection), "white would win on the selection alone");
+        assert_eq!(c.selection_mark, c.accent);
+        assert!(contrast(c.selection_mark, c.selection) >= GRAPHIC_CONTRAST && contrast(c.selection_mark, c.base) >= GRAPHIC_CONTRAST);
+        // Where none can do both, the selection comes first.
+        let c = parse_colors(ALIASOS_THEMES.iter().find(|(n, _)| *n == "osaka-jade").unwrap().1).unwrap();
+        assert!(contrast(c.selection_mark, c.selection) >= GRAPHIC_CONTRAST);
     }
 
     #[test]

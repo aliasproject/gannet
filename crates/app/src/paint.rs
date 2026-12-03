@@ -384,16 +384,29 @@ impl App {
             let y = tops[i];
             let r = Rect::new(l.sidebar.x + self.px(6.0), y, l.sidebar.w - self.px(13.0) - room, row);
             let here = self.is_here(p);
-            if self.is_drop_target(Hit::Place(i)) {
-                c.rrect(r, self.px(5.0), co.drop_target);
+            let target = self.is_drop_target(Hit::Place(i));
+            let bg = if target {
+                co.drop_target
             } else if here {
-                c.rrect(r, self.px(5.0), co.selection);
+                co.selection
             } else if self.hover == Hit::Place(i) {
-                c.rrect(r, self.px(5.0), co.hover);
-            }
-            // The place the keyboard is on is marked as the list's cursor is.
+                co.hover
+            } else {
+                co.surface
+            };
+            // The place the keyboard is on has an outline, as the list's cursor does: the mark's
+            // colour, with the place's own inside it.
+            let radius = self.px(5.0);
             if keyboard == Some(i) {
-                c.fill(Rect::new(r.x, r.y + self.px(5.0), self.px(3.0), r.h - self.px(10.0)), co.accent_mark);
+                let t = self.px(2.0);
+                c.rrect(r, radius, if here && !target { co.selection_mark } else { co.accent_mark });
+                c.rrect(Rect::new(r.x + t, r.y + t, r.w - t * 2, r.h - t * 2), radius - t, bg);
+            } else if bg != co.surface {
+                c.rrect(r, radius, bg);
+            }
+            // The place being shown has a bar, as selected rows do.
+            if here && !target {
+                c.fill(Rect::new(r.x, r.y + self.px(5.0), self.px(3.0), r.h - self.px(10.0)), co.selection_mark);
             }
             let ic = match p.kind {
                 PlaceKind::Disk if p.volume.as_ref().is_some_and(|v| v.locked) => Icon::Lock,
@@ -531,15 +544,25 @@ impl App {
                 // A drop target's tint replaces the selection, so its text takes the plain colours.
                 let target = self.is_drop_target(Hit::Row(row));
                 let selected = self.is_selected(id) && !target;
-                if target {
-                    c.fill(r, co.drop_target);
+                let row_bg = if target {
+                    co.drop_target
                 } else if selected {
-                    c.fill(r, co.selection);
+                    co.selection
                 } else if hover_row == Some(row) {
-                    c.fill(r, co.hover);
+                    co.hover
+                } else {
+                    co.base
+                };
+                if row_bg != co.base {
+                    c.fill(r, row_bg);
                 }
+                // Selected is told by a bar down the row's edge as well as by its colour.
+                if selected {
+                    c.fill(Rect::new(r.x, r.y, self.px(3.0), r.h), co.selection_mark);
+                }
+                // The keyboard's place is an outline round the whole row.
                 if cursor_shown && row == self.cursor {
-                    c.fill(Rect::new(r.x, r.y, self.px(3.0), r.h), co.accent_mark);
+                    c.frame(r, self.px(2.0), if selected { co.selection_mark } else { co.accent_mark });
                 }
                 let fg = if selected { co.on_selection } else { co.foreground };
                 let dim = if selected { co.on_selection_muted } else { co.muted };
@@ -561,6 +584,15 @@ impl App {
                     let here = listing.path(id);
                     self.cut_paths.contains(&here)
                 };
+                // A cut file's name is quieter, and its icon has scissors on it, so it isn't told by
+                // colour alone. They sit on a disc of the row's colour, at the icon's lower right.
+                if is_cut {
+                    let b = self.px(12.0);
+                    let (bx, by) = (area.x + self.px(14.0) + icon - b + self.px(4.0), y + (row_h - icon) / 2 + icon - b + self.px(3.0));
+                    let pad = self.px(1.0);
+                    c.rrect(Rect::new(bx - pad, by - pad, b + pad * 2, b + pad * 2), b / 2 + pad, row_bg);
+                    self.icons.draw(c, crate::icons::Icon::Scissors, bx, by, b, fg);
+                }
                 // Search results can have several rows of one name.
                 if let Edit::Rename { name: editing, field, path, .. } = &self.edit
                     && editing.as_slice() == name
@@ -877,7 +909,10 @@ impl App {
         for (i, item) in m.items.iter().enumerate() {
             let y = top + i as i32 * row;
             if i == m.at && item.enabled {
-                c.rrect(Rect::new(r.x + self.px(4.0), y, r.w - self.px(8.0), row), self.px(4.0), co.selection);
+                let hl = Rect::new(r.x + self.px(4.0), y, r.w - self.px(8.0), row);
+                c.rrect(hl, self.px(4.0), co.selection);
+                // The bar a selected row has, so the highlight isn't told by colour alone.
+                c.fill(Rect::new(hl.x, hl.y + self.px(5.0), self.px(3.0), hl.h - self.px(10.0)), co.selection_mark);
             }
             let fg = if !item.enabled {
                 co.border
