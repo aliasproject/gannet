@@ -611,7 +611,7 @@ it marks focus or a check box, only as far towards the text color as they need t
 
 Text is in your monospace font at 13 px, the one `aliasos-font-set` picks on aliasOS, so
 Gannet matches the terminal and the bar. Pick another and Gannet uses it from its next start.
-The chevrons, drive, server, lock and speaker icons are [Lucide](https://lucide.dev)'s (ISC, see
+The chevrons, drive, server, lock, speaker and scissors icons are [Lucide](https://lucide.dev)'s (ISC, see
 `LICENSES/lucide.txt`); the rest are Gannet's own.
 
 ## Larger targets

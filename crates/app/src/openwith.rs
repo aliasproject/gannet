@@ -720,6 +720,8 @@ impl Window {
                     let picked = self.picker.cursor == Some(i);
                     if picked {
                         c.rrect(r, self.px(5.0), co.selection);
+                        // The bar a selected row has, so the picked app isn't told by colour alone.
+                        c.fill(Rect::new(r.x, r.y + self.px(5.0), self.px(3.0), r.h - self.px(10.0)), co.selection_mark);
                     } else if self.hover == Hit::Row(i) {
                         c.rrect(r, self.px(5.0), co.hover);
                     }

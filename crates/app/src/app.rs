@@ -734,7 +734,8 @@ pub struct App {
     /// whatever was there before, so it doesn't answer the dialog.
     dialog_guard: Option<Instant>,
     /// What a pending cut will move, for dimming those rows.
-    pub cut_paths: Vec<PathBuf>,
+    /// Shared with the screen reader's snapshot, which says "cut" on these rows.
+    pub cut_paths: Arc<Vec<PathBuf>>,
     quit_when_idle: bool,
 
     type_ahead: String,
@@ -906,7 +907,7 @@ impl App {
             edit_gen: 0,
             paste_in_flight: false,
             dialog_guard: None,
-            cut_paths: Vec::new(),
+            cut_paths: Arc::default(),
             quit_when_idle: false,
             type_ahead: String::new(),
             type_ahead_at: Instant::now(),
@@ -2738,7 +2739,12 @@ impl App {
             return;
         }
         self.cmds.push(Cmd::SetClipboard(clipboard::encode(&paths, cut)));
-        self.cut_paths = if cut { paths } else { Vec::new() };
+        // A copy leaves an empty list as it was, so the screen reader's snapshot isn't redone.
+        if cut {
+            self.cut_paths = Arc::new(paths);
+        } else if !self.cut_paths.is_empty() {
+            self.cut_paths = Arc::default();
+        }
         self.invalidate_list();
     }
 
@@ -2750,7 +2756,9 @@ impl App {
         }
         if cut {
             // It only moves once: a second paste would look for files no longer there.
-            self.cut_paths.clear();
+            if !self.cut_paths.is_empty() {
+                self.cut_paths = Arc::default();
+            }
             self.cmds.push(Cmd::ClearClipboard);
             self.invalidate_list();
             self.start_job(Request::Move { sources: paths, dest });
@@ -4570,7 +4578,7 @@ impl App {
             // Another program has the clipboard now, so nothing's about to move.
             Input::ClipboardLost => {
                 if !self.cut_paths.is_empty() {
-                    self.cut_paths.clear();
+                    self.cut_paths = Arc::default();
                     self.invalidate_list();
                 }
             }
@@ -9613,6 +9621,82 @@ mod tests {
         assert_eq!(r.app.cut_paths.len(), 1);
         r.app.input(Input::ClipboardLost);
         assert!(r.app.cut_paths.is_empty());
+    }
+
+    fn painted(app: &mut App) -> Vec<u32> {
+        let mut px = vec![0u32; (app.w * app.h) as usize];
+        app.paint(&mut crate::canvas::Canvas::new(&mut px, app.w, app.h));
+        px
+    }
+
+    #[test]
+    fn selected_rows_and_the_keyboards_place_show_by_more_than_colour() {
+        let mut r = Rig::new("marks");
+        for n in ["a", "b", "c"] {
+            fs::write(r.work().join(n), "").unwrap();
+        }
+        r.open(r.work());
+        r.select("a");
+        // The keyboard on b, with only a selected.
+        r.app.cursor = 1;
+        r.app.cursor_shown = true;
+        let (l, co, w) = (r.app.layout(), r.app.colors, r.app.w);
+        let px = painted(&mut r.app);
+        let at = |x: i32, y: i32| px[(y * w + x) as usize] & 0xffffff;
+        let row = |i: i32| l.list.y + i * l.row_h;
+        let mid = |i: i32| row(i) + l.row_h / 2;
+        let right = l.list.right() - r.app.px(40.0);
+        // A selected row has a bar down its left edge, in a colour with 3:1 against the selection.
+        assert_eq!(at(l.list.x + 1, mid(0)), co.selection_mark & 0xffffff, "the selected row's bar");
+        assert_eq!(at(right, row(0)), co.selection & 0xffffff, "no outline on a row the keyboard isn't on");
+        assert!(gannet_core::theme::contrast(co.selection_mark, co.selection) >= 3.0);
+        // The keyboard's place is an outline round the whole row, not a bar.
+        assert_eq!(at(right, row(1)), co.accent_mark & 0xffffff, "the outline's top");
+        assert_eq!(at(right, row(1) + l.row_h - 1), co.accent_mark & 0xffffff, "the outline's bottom");
+        assert_eq!(at(l.list.right() - 1, mid(1)), co.accent_mark & 0xffffff, "the outline's right");
+        assert_eq!(at(right, mid(2)), co.base & 0xffffff, "an unmarked row");
+        assert_eq!(at(l.list.x + 1, mid(2)), co.base & 0xffffff, "no bar on an unselected row");
+        // On a selected row, the outline takes the selection's mark.
+        r.app.cursor = 0;
+        let px = painted(&mut r.app);
+        assert_eq!(px[(row(0) * w + right) as usize] & 0xffffff, co.selection_mark & 0xffffff);
+    }
+
+    #[test]
+    fn a_cut_file_has_scissors_on_its_icon_and_says_cut() {
+        let mut r = Rig::new("cut-badge");
+        fs::write(r.work().join("a"), "").unwrap();
+        fs::write(r.work().join("b"), "").unwrap();
+        r.open(r.work());
+        r.pump_until("sizes known", |a| a.listing.as_ref().is_some_and(|l| a.rows.iter().all(|&e| matches!(l.stat(e), Stat::Known { .. }))));
+        r.select("b");
+        let (l, w) = (r.app.layout(), r.app.w);
+        let icon = r.app.px(16.0);
+        // Where the badge goes: the icon's lower right, and a little past it.
+        let corner = Rect::new(l.list.x + r.app.px(14.0) + icon / 2, l.list.y + (l.row_h - icon) / 2 + icon / 2, icon, icon / 2 + r.app.px(3.0));
+        let region = |px: &[u32], row: i32| -> Vec<u32> {
+            let mut out = Vec::new();
+            for y in corner.y + row * l.row_h..corner.bottom() + row * l.row_h {
+                out.extend_from_slice(&px[(y * w + corner.x) as usize..(y * w + corner.right()) as usize]);
+            }
+            out
+        };
+        let before = painted(&mut r.app);
+        let s = a11y_snapshot(&mut r.app);
+        let now = gannet_core::time::now();
+        let (a, b) = (s.rows.entry(0).unwrap(), s.rows.entry(1).unwrap());
+        assert!(!s.rows.summary(b, now).contains("cut"));
+        r.ctrl(k::KEY_x);
+        let after = painted(&mut r.app);
+        assert_ne!(region(&before, 1), region(&after, 1), "the cut row's icon has a badge");
+        assert_eq!(region(&before, 0), region(&after, 0), "a row that isn't cut has none");
+        let s = a11y_snapshot(&mut r.app);
+        assert!(s.rows.summary(b, now).starts_with("cut, "), "{}", s.rows.summary(b, now));
+        assert!(!s.rows.summary(a, now).contains("cut"));
+        // Once nothing's cut, the row says so no more.
+        r.app.input(Input::ClipboardLost);
+        let s = a11y_snapshot(&mut r.app);
+        assert!(!s.rows.summary(b, now).contains("cut"));
     }
 
     /// A folder of plain files with the cursor on the first, ready to preview.

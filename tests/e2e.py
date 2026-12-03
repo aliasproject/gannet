@@ -943,6 +943,8 @@ def cut_paste_moves_and_undo_brings_it_back(h):
     a.key("x", mods=["ctrl"])
     time.sleep(0.1)
     assert (fs / "src/a.txt").exists(), "a cut does nothing until the paste"
+    # The cut file's name is quieter and its icon has scissors on it.
+    a.shot("cut")
     a.key("l", mods=["ctrl"])
     a.type(str(fs / "dst"))
     a.key("Return")
