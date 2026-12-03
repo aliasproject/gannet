@@ -239,6 +239,21 @@ pub fn wrap(text: &str, max: f32, mut measure: impl FnMut(&str) -> f32) -> Vec<S
     out
 }
 
+/// Keeps the first `room` of `lines`, at least one, the last kept one ending in "…" if any
+/// went, and shortened so it's still no wider than `max` with it.
+pub fn cut(lines: &mut Vec<String>, room: usize, max: f32, mut measure: impl FnMut(&str) -> f32) {
+    if lines.len() <= room.max(1) {
+        return;
+    }
+    lines.truncate(room.max(1));
+    if let Some(last) = lines.last_mut() {
+        while !last.is_empty() && measure(&format!("{last}…")) > max {
+            last.pop();
+        }
+        last.push('…');
+    }
+}
+
 /// The recent servers offered under the path bar while an address is typed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Suggest {
@@ -348,6 +363,20 @@ mod tests {
         assert_eq!(wrap("one two three four", 9.0, w), ["one two", "three", "four"]);
         assert_eq!(wrap("a\n\nb", 9.0, w), ["a", "", "b"], "its own breaks kept");
         assert_eq!(wrap("SHA256:abcdefghijklmnop x", 9.0, w), ["SHA256:abcdefghijklmnop", "x"], "a long word on its own");
+    }
+
+    #[test]
+    fn lines_that_dont_fit_go_and_the_last_kept_says_so() {
+        let w = |s: &str| s.chars().count() as f32;
+        let mut lines = wrap("one two three four", 7.0, w);
+        cut(&mut lines, 1, 7.0, w);
+        assert_eq!(lines, ["one tw…"], "shortened to fit the \"…\"");
+        let mut lines = wrap("one two three", 9.0, w);
+        cut(&mut lines, 5, 9.0, w);
+        assert_eq!(lines, ["one two", "three"], "all fit: none go");
+        let mut lines = vec!["a".to_string(), "b".to_string()];
+        cut(&mut lines, 0, 9.0, w);
+        assert_eq!(lines, ["a…"], "one is always kept");
     }
 
     #[test]
