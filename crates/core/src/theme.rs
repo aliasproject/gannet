@@ -87,7 +87,7 @@ pub struct Colors {
     /// The marks drawn on the selection so it isn't told by colour alone: the bar down a
     /// selected row's edge, and the keyboard's outline on a selected row. Whichever of the
     /// accent and the selected text stands out more from the selection, preferring one that also
-    /// stands out from the window and a hovered row, which the outline borders.
+    /// stands out from the window, the sidebar and a hovered row, which the outline borders.
     pub selection_mark: Rgb,
     /// The row or place a drag is over.
     pub drop_target: Rgb,
@@ -163,7 +163,7 @@ pub fn parse_colors(text: &str) -> Option<Colors> {
             let mut marks = [accent_mark, on_selection];
             marks.sort_by(|a, b| contrast(*b, selection).total_cmp(&contrast(*a, selection)));
             // 3:1 on the selection first; a light selection on a dark window can leave none with both.
-            marks.into_iter().find(|&m| contrast(m, selection) >= GRAPHIC_CONTRAST && on_all(m, &[bg, hover], GRAPHIC_CONTRAST)).unwrap_or(marks[0])
+            marks.into_iter().find(|&m| contrast(m, selection) >= GRAPHIC_CONTRAST && on_all(m, &[bg, surface, hover], GRAPHIC_CONTRAST)).unwrap_or(marks[0])
         },
         // A drop target's row keeps its text, quieter text and folder icon readable.
         drop_target: toward(blend(accent, surface, 0.45), surface, |t| on_all(t, &[fg, muted], TEXT_CONTRAST) && contrast(t, accent_mark) >= GRAPHIC_CONTRAST),

@@ -2633,7 +2633,9 @@ impl App {
         }
         if cut {
             // It only moves once: a second paste would look for files no longer there.
-            self.cut_paths = Arc::default();
+            if !self.cut_paths.is_empty() {
+                self.cut_paths = Arc::default();
+            }
             self.cmds.push(Cmd::ClearClipboard);
             self.invalidate_list();
             self.start_job(Request::Move { sources: paths, dest });
