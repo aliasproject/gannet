@@ -844,7 +844,12 @@ impl App {
             }
             let picked = s.at == Some(i);
             if picked || self.hover == Hit::Suggestion(i) {
-                c.rrect(Rect::new(r.x + self.px(4.0), y, r.w - self.px(8.0), row), self.px(4.0), if picked { co.selection } else { co.hover });
+                let hl = Rect::new(r.x + self.px(4.0), y, r.w - self.px(8.0), row);
+                c.rrect(hl, self.px(4.0), if picked { co.selection } else { co.hover });
+                // The bar a menu's highlight has, so the one picked isn't told by colour alone.
+                if picked {
+                    c.fill(Rect::new(hl.x, hl.y + self.px(5.0), self.px(3.0), hl.h - self.px(10.0)), co.selection_mark);
+                }
             }
             let fg = if picked { co.on_selection } else { co.foreground };
             self.icons.draw(c, Icon::Server, r.x + self.px(12.0), y + (row - icon) / 2, icon, fg);
