@@ -14,8 +14,6 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::media;
-
 /// Where a program has to be to run in the jail, which has only `/usr`.
 pub const PROGRAMS: &str = "/usr/bin";
 const SHELL: &str = "/usr/bin/sh";
@@ -43,7 +41,7 @@ pub fn jailed(argv: &[OsString], input: File, bind: Option<&str>) -> std::io::Re
     let mut rule = |option: &str, values: &[&str]| {
         command.arg(option).args(values);
     };
-    for (option, values) in media::JAIL_RULES.iter().chain(FONT_RULES) {
+    for (option, values) in gannet_core::jail::RULES.iter().chain(FONT_RULES) {
         rule(option, values);
     }
     let input_fd = match bind {

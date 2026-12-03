@@ -10202,7 +10202,7 @@ mod tests {
         let generation = r.app.preview_gen;
         let (remote, frames) = parts_for_test();
         r.app.on_msg(Msg::Preview(Event { generation, found: Found::VideoStarted { remote, frames } }));
-        let playing = PlayState { position: 1.0, duration: 9.0, paused: false, volume: 100.0, muted: false };
+        let playing = PlayState { position: 1.0, duration: 9.0, paused: false, volume: 100.0, muted: false, ended: false };
         let report = |state| Msg::Preview(Event { generation, found: Found::VideoState(state) });
         let shown = |r: &Rig| match &r.app.preview.as_ref().unwrap().content {
             Content::Video(video) => video.state,
@@ -10221,6 +10221,75 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         r.app.on_msg(report(PlayState { paused: true, ..playing }));
         assert!(shown(&r).paused);
+    }
+
+    #[test]
+    fn a_report_held_back_by_a_key_press_is_shown_once_the_press_settles() {
+        use crate::media::{PlayState, parts_for_test};
+        use crate::preview::{Content, Event, Found};
+        let mut r = viewer_rig("held-report", "a");
+        let generation = r.app.preview_gen;
+        let (remote, frames) = parts_for_test();
+        r.app.on_msg(Msg::Preview(Event { generation, found: Found::VideoStarted { remote, frames } }));
+        let playing = PlayState { position: 1.0, duration: 9.0, paused: false, volume: 100.0, muted: false, ended: false };
+        let report = |state| Msg::Preview(Event { generation, found: Found::VideoState(state) });
+        let shown = |r: &Rig| match &r.app.preview.as_ref().unwrap().content {
+            Content::Video(video) => video.state,
+            _ => panic!("no video"),
+        };
+        r.app.on_msg(report(playing));
+        r.key(k::KEY_p, "p");
+        assert!(shown(&r).paused);
+        // The player answers inside the press's window that it's still playing, and, as nothing
+        // changes after that, never says so again.
+        r.app.on_msg(report(playing));
+        assert!(shown(&r).paused, "the press stands for now");
+        // Each wake the app asks for, in turn: one of them is for when the press settles.
+        let limit = Instant::now() + Duration::from_millis(300);
+        while shown(&r).paused {
+            let due = r.app.next_deadline().filter(|&t| t <= limit).expect("a wake for the held report, when the press settles");
+            r.app.on_timer(due);
+        }
+        assert!(!shown(&r).paused, "then the player's last word is shown");
+    }
+
+    #[test]
+    fn a_press_with_no_answer_wakes_once_when_it_settles_and_keeps_what_was_asked() {
+        use crate::media::{PlayState, parts_for_test};
+        use crate::preview::{Content, Event, Found};
+        let mut r = viewer_rig("quiet-press", "a");
+        let generation = r.app.preview_gen;
+        let (remote, frames) = parts_for_test();
+        r.app.on_msg(Msg::Preview(Event { generation, found: Found::VideoStarted { remote, frames } }));
+        let playing = PlayState { position: 1.0, duration: 9.0, paused: false, volume: 100.0, muted: false, ended: false };
+        r.app.on_msg(Msg::Preview(Event { generation, found: Found::VideoState(playing) }));
+        let shown = |r: &Rig| match &r.app.preview.as_ref().unwrap().content {
+            Content::Video(video) => video.state,
+            _ => panic!("no video"),
+        };
+        // Nothing else is due: the wake below is the press's.
+        let limit = Instant::now() + Duration::from_millis(300);
+        while let Some(due) = r.app.next_deadline().filter(|&t| t <= limit) {
+            r.app.on_timer(due.max(Instant::now()));
+        }
+        assert!(r.app.next_deadline().is_none_or(|t| t > Instant::now() + Duration::from_millis(300)), "settled before the press");
+        r.key(k::KEY_p, "p");
+        // No report comes. The app wakes when the press settles, says the pause again in case the
+        // first was lost, and then has no reason to wake for it again.
+        let limit = Instant::now() + Duration::from_millis(300);
+        let mut wakes = 0;
+        while let Some(due) = r.app.next_deadline().filter(|&t| t <= limit) {
+            r.app.on_timer(due.max(Instant::now()));
+            wakes += 1;
+            assert!(wakes < 10, "the settle wake doesn't repeat");
+        }
+        assert_eq!(wakes, 1, "one wake, when the press settles");
+        assert!(shown(&r).paused, "what was asked for still shows");
+        // A report that comes after a press has settled ends its wait, with no wake for it.
+        r.key(k::KEY_m, "m");
+        std::thread::sleep(Duration::from_millis(300));
+        r.app.on_msg(Msg::Preview(Event { generation, found: Found::VideoState(PlayState { paused: true, muted: true, ..playing }) }));
+        assert!(r.app.next_deadline().is_none_or(|t| t > Instant::now() + Duration::from_millis(300)), "no wake once the player has answered");
     }
 
     #[test]

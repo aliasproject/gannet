@@ -540,7 +540,8 @@ move. If another program has already made a thumbnail, it shows until the full i
 
 Videos and sound play using libmpv. P or Enter pauses, Shift+Left and Shift+Right seek,
 Shift+Up and Shift+Down set the volume, and M mutes. Clicking the picture pauses, and the
-footer has the same controls for the mouse. Sound shows what the file is while it plays.
+footer has the same controls for the mouse. Sound shows what the file is while it plays. At the
+end, a video stops on its last frame, and playing it again starts it from the beginning.
 
 Text shows the first 128 KiB of the file, cut at the end of a line, and Markdown is shown
 formatted. A file with a zero byte in its first 8,000 bytes isn't text. Page Up, Page Down,

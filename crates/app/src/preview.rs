@@ -740,10 +740,13 @@ fn play(path: &Path, size: (i32, i32), cancel: &OwnedFd, send: &dyn Fn(Found), o
     if !video.metadata().is_ok_and(|m| m.is_file()) {
         return message("This file has changed. Look at it again to see what it is now.");
     }
-    let started = match media::start_jailed(video, size, &[media::ARG], true) {
+    let started = match media::start(video, size) {
         Ok(started) => started,
-        Err(StartError::NoBubblewrap) => return message(NO_BUBBLEWRAP),
-        Err(StartError::Other) => return message(NO_JAIL),
+        Err(StartError::NotFound) => return message(NO_BUBBLEWRAP),
+        Err(StartError::Other(e)) => {
+            eprintln!("gannet: the video player couldn't start: {e}");
+            return message(NO_JAIL);
+        }
     };
     send(Found::VideoStarted { remote: started.remote, frames: started.frames });
     let mut hello = false;
@@ -927,6 +930,23 @@ pub struct Video {
     pub sound: Option<Info>,
     /// What was asked for stands until then, as reports on their way may be from before it.
     settled_at: Instant,
+    /// The last report that came while what was asked for stood, applied once it's settled. The
+    /// player sends a report only when something changes, so one that came in that time and was
+    /// right would otherwise never come again, and the footer could stay wrong while paused.
+    held: Option<PlayState>,
+    /// What a press that hasn't settled yet changed. If no report came in its time, which is so
+    /// only while paused (a playing video reports its position), that one thing is said once more
+    /// when it settles: the player doesn't wait for commands, so one sent while it was too busy to
+    /// read is lost, and with no change to report it would never say so.
+    settling: Option<Asked>,
+}
+
+/// What a key press asked the player to change.
+#[derive(Clone, Copy)]
+enum Asked {
+    Pause,
+    Mute,
+    Volume,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1261,12 +1281,35 @@ impl App {
         if self.preview.as_ref().is_some_and(|p| p.start_at.is_some_and(|t| t <= now)) {
             self.preview_start_job();
         }
+        if let Some(video) = self.video_mut()
+            && video.settled_at <= now
+            && let Some(asked) = video.settling.take()
+        {
+            if let Some(state) = video.held.take() {
+                video.state = state;
+                let r = self.preview_geometry();
+                self.invalidate(Rect::new(r.rect.x, r.area.bottom(), r.rect.w, r.rect.bottom() - r.area.bottom()));
+            } else {
+                // Only what was pressed, so nothing else the player has been told since is undone:
+                // a mute press doesn't say "play", which at the end would start the video again.
+                let state = video.state;
+                match asked {
+                    Asked::Pause => video.remote.set_paused(state.paused),
+                    Asked::Mute => video.remote.set_muted(state.muted),
+                    Asked::Volume => video.remote.set_volume(state.volume),
+                }
+            }
+        }
         self.preview_animate(now);
     }
 
     pub fn preview_deadline(&self) -> Option<Instant> {
         let p = self.preview.as_ref()?;
-        [p.start_at, p.loading_at, p.frame_at].into_iter().flatten().min()
+        let held = match &p.content {
+            Content::Video(v) if v.settling.is_some() => Some(v.settled_at),
+            _ => None,
+        };
+        [p.start_at, p.loading_at, p.frame_at, held].into_iter().flatten().min()
     }
 
     /// Moves an animation on to the frame that's due.
@@ -1364,10 +1407,10 @@ impl App {
                 let Some(p) = self.preview.as_mut() else { return };
                 let mut remote = remote;
                 // The window may have changed since the player was started.
-                remote.set_size(area.w.max(1), area.h.max(1));
+                remote.set_size(area.w.max(1) as u32, area.h.max(1) as u32);
                 // What it starts as, so a key pressed before it first reports does the right thing.
                 let state = PlayState { volume: 100.0, ..PlayState::default() };
-                p.content = Content::Video(Video { remote, frames, frame: None, state, frames_shown: 0, sound: None, settled_at: Instant::now() });
+                p.content = Content::Video(Video { remote, frames, frame: None, state, frames_shown: 0, sound: None, settled_at: Instant::now(), held: None, settling: None });
             }
             Found::VideoFrame { index, w, h } => {
                 if let Content::Video(video) = &mut p.content {
@@ -1393,8 +1436,12 @@ impl App {
                     if Instant::now() < video.settled_at {
                         video.state.position = state.position;
                         video.state.duration = state.duration;
+                        video.held = Some(state);
                     } else {
+                        // The player has spoken since the press settled, so there's nothing to say again.
                         video.state = state;
+                        video.held = None;
+                        video.settling = None;
                     }
                     let r = self.preview_geometry();
                     let foot = Rect::new(r.rect.x, r.area.bottom(), r.rect.w, r.rect.bottom() - r.area.bottom());
@@ -1470,7 +1517,7 @@ impl App {
         self.pdf_draw_next();
         let area = self.preview_geometry().area;
         if let Some(Preview { content: Content::Video(video), .. }) = self.preview.as_mut() {
-            video.remote.set_size(area.w.max(1), area.h.max(1));
+            video.remote.set_size(area.w.max(1) as u32, area.h.max(1) as u32);
         }
         let Some(view) = self.preview_view() else { return };
         let hub = self.hub.clone();
@@ -1574,6 +1621,8 @@ impl App {
         if let Some(video) = self.video_mut() {
             video.state.paused = !video.state.paused;
             video.settled_at = Instant::now() + REPORTS_CATCH_UP;
+            video.held = None;
+            video.settling = Some(Asked::Pause);
             let paused = video.state.paused;
             video.remote.set_paused(paused);
         }
@@ -1583,6 +1632,8 @@ impl App {
         if let Some(video) = self.video_mut() {
             video.state.muted = !video.state.muted;
             video.settled_at = Instant::now() + REPORTS_CATCH_UP;
+            video.held = None;
+            video.settling = Some(Asked::Mute);
             let muted = video.state.muted;
             video.remote.set_muted(muted);
         }
@@ -1592,6 +1643,8 @@ impl App {
         if let Some(video) = self.video_mut() {
             video.state.volume = (video.state.volume + by).clamp(0.0, 100.0);
             video.settled_at = Instant::now() + REPORTS_CATCH_UP;
+            video.held = None;
+            video.settling = Some(Asked::Volume);
             let volume = video.state.volume;
             video.remote.set_volume(volume);
         }
@@ -1830,7 +1883,7 @@ impl App {
         }
         let Some(video) = self.video_mut() else { return };
         match what {
-            Scrub::Seek => video.remote.seek_to(fraction_along(c.seek, x)),
+            Scrub::Seek => video.remote.seek_to_fraction(fraction_along(c.seek, x)),
             Scrub::Volume => video.remote.set_volume(fraction_along(c.volume, x) * 100.0),
         }
     }

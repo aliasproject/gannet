@@ -9,6 +9,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "alias-playback"
+version = "0.1.0"
+source = "git+https://github.com/aliasproject/alias-playback?rev=fef4a47593f34a24c7c0d7702a2581764cb3020c#fef4a47593f34a24c7c0d7702a2581764cb3020c"
+dependencies = [
+ "libc",
+ "rustix",
+]
+
+[[package]]
 name = "async-trait"
 version = "0.1.92"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -203,6 +212,7 @@ dependencies = [
 name = "gannet"
 version = "0.1.25"
 dependencies = [
+ "alias-playback",
  "gannet-core",
  "image",
  "libc",

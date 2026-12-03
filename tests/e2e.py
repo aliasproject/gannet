@@ -4450,7 +4450,7 @@ def mapped_video(pid):
     count = 0
     for p in hl_tree(pid):
         try:
-            count += Path(f"/proc/{p}/maps").read_text().count("memfd:gannet-video")
+            count += Path(f"/proc/{p}/maps").read_text().count("memfd:alias-playback-frames")
         except OSError:
             pass
     return count
@@ -4531,6 +4531,26 @@ def quick_key_presses_build_on_each_other(h):
     assert video_of(s)["volume"] == 70, "and the volume stayed"
     shown = video_of(s)["shown"]
     a.wait(lambda s: video_of(s)["shown"] > shown + 3, "really playing")
+    a.close()
+
+
+@check
+def a_video_stops_on_its_last_frame(h):
+    """It ends paused on its last frame, with the player still there, and play starts it again."""
+    fs = fresh_fs()
+    make_video(fs / "clip.mp4", seconds=2)
+    a = App(h, fs)
+    a.wait(lambda s: s["count"] == 1, "listing")
+    a.key("space")
+    s = a.wait(lambda s: video_of(s).get("ended") and video_of(s)["paused"], "paused at the end", timeout=10)
+    assert video_of(s)["position"] > 1.8, f"on the last frame: {s['preview']}"
+    assert preview_of(s)["state"] == "video" and players(a), "still showing it, with the player there"
+    time.sleep(0.3)
+    shown = video_of(a.state())["shown"]
+    time.sleep(0.5)
+    assert video_of(a.state())["shown"] == shown, "no frames once it has ended"
+    a.key("p")
+    a.wait(lambda s: not video_of(s)["ended"] and not video_of(s)["paused"] and video_of(s)["position"] < 1.5 and video_of(s)["shown"] > shown, "playing from the start again")
     a.close()
 
 
