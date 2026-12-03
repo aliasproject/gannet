@@ -92,6 +92,11 @@ To add it to your app launcher:
 
 `~/.local/bin` needs to be on your `PATH`. This doesn't make Gannet your default for folders.
 
+The icons in `packaging/icons/hicolor` come from two drawings. The 16, 24 and 32 px PNGs are
+rendered from `packaging/icons/com.aliasproject.Gannet-small.svg`, a simpler mark that stays
+clear at those sizes. The larger PNGs and the scalable icon use the full mark. Nothing installs
+the small SVG itself: keep it, and render the small PNGs from it again when the mark changes.
+
 ## Keys
 
 | Action | Keys |
