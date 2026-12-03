@@ -20,12 +20,13 @@ use std::time::{Duration, Instant};
 use gannet_core::apps::{self, Apps};
 use gannet_core::mime::MimeDb;
 use gannet_core::theme::{self, Colors, Source, ThemePaths};
+use gannet_core::tokens::{motion, radius, size, spacing};
 use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd, poll};
 use rustix::fd::OwnedFd;
 use xkbcommon::xkb::keysyms as k;
 
 use crate::a11y::{self, Act, Node, Role, TextEdit};
-use crate::app::{Hub, Msg};
+use crate::app::{HAIRLINE, Hub, Msg};
 use crate::canvas::{Canvas, Rect};
 use crate::field::Field;
 use crate::text::Text;
@@ -34,12 +35,12 @@ use crate::wl::{Input, Mods, Wl};
 pub const ARG: &str = "--open-with";
 pub const USAGE: &str = "gannet --open-with [--what TEXT] [--type MIME]... [--choices [--choice ID]...] [--last ID] [--offer-always] [--parent wayland:HANDLE] [--modal]";
 /// The window's size before the compositor says otherwise, in logical pixels.
-const SIZE: (i32, i32) = (520, 560);
+const SIZE: (i32, i32) = (size::OPEN_WITH_WIDTH as i32, size::OPEN_WITH_HEIGHT as i32);
 /// Apps run in a terminal through this, which starts the user's own terminal.
 const TERMINAL: &str = "xdg-terminal-exec";
 /// More output than a window could mean is a broken one.
 const MAX_OUTPUT: u64 = 64 * 1024;
-const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+const DOUBLE_CLICK: Duration = motion::DOUBLE_CLICK;
 /// Opening a pile of files by accident is hard to undo, as with Open.
 pub const MANY: usize = 20;
 
@@ -388,13 +389,14 @@ struct Window {
 }
 
 impl Window {
-    fn px(&self, v: f64) -> i32 {
-        (v * self.scale).round() as i32
+    fn px(&self, v: impl Into<f64>) -> i32 {
+        (v.into() * self.scale).round() as i32
     }
 
     /// A target's size, as [`App::target`](crate::app::App::target) gives it.
-    fn target(&self, v: f64) -> i32 {
-        self.px(if self.large_targets { v.max(crate::app::TARGET) } else { v })
+    fn target(&self, v: impl Into<f64>) -> i32 {
+        let v = v.into();
+        self.px(if self.large_targets { v.max(crate::app::TARGET.into()) } else { v })
     }
 
     fn baseline(&self, top: i32, h: i32) -> i32 {
@@ -403,32 +405,32 @@ impl Window {
 
     fn row_h(&self, r: &Row) -> i32 {
         match r {
-            Row::Heading(_) => self.px(28.0),
-            Row::App(_) => self.target(30.0),
+            Row::Heading(_) => self.px(size::HEADING_ROW),
+            Row::App(_) => self.target(size::APP_ROW),
         }
     }
 
     fn layout(&mut self) -> Layout {
-        let pad = self.px(16.0);
-        let title = Rect::new(pad, self.px(12.0), self.w - 2 * pad, self.px(26.0));
-        let search = Rect::new(pad, title.bottom() + self.px(8.0), self.w - 2 * pad, self.target(32.0));
+        let pad = self.px(spacing::SPACE_16);
+        let title = Rect::new(pad, self.px(spacing::SPACE_12), self.w - 2 * pad, self.px(size::DIALOG_LINE));
+        let search = Rect::new(pad, title.bottom() + self.px(spacing::SPACE_8), self.w - 2 * pad, self.target(size::BAR_CONTROL));
         // "Always use it" has a line of its own above the buttons, as the type's name can be long.
         let offer = self.picker.can_always();
-        let (h, always_h) = (self.target(32.0), self.target(28.0));
-        let grow = h - self.px(32.0) + if offer { always_h - self.px(28.0) } else { 0 };
-        let bar_h = self.px(if offer { 96.0 } else { 60.0 }) + grow;
+        let (h, always_h) = (self.target(size::BAR_CONTROL), self.target(size::ALWAYS_ROW));
+        let grow = h - self.px(size::BAR_CONTROL) + if offer { always_h - self.px(size::ALWAYS_ROW) } else { 0 };
+        let bar_h = self.px(if offer { size::OPEN_WITH_BAR_ALWAYS } else { size::OPEN_WITH_BAR }) + grow;
         let bar = Rect::new(0, self.h - bar_h, self.w, bar_h);
-        let list_top = search.bottom() + self.px(10.0);
+        let list_top = search.bottom() + self.px(spacing::SPACE_10);
         let list = Rect::new(0, list_top, self.w, (bar.y - list_top).max(0));
-        let y = bar.bottom() - self.px(14.0) - h;
-        let button_w = |s: &mut Self, label: &str| (s.text.measure(label) as i32 + s.px(36.0)).max(s.px(92.0));
+        let y = bar.bottom() - self.px(spacing::SPACE_14) - h;
+        let button_w = |s: &mut Self, label: &str| (s.text.measure(label) as i32 + s.px(spacing::SPACE_18 * 2.0)).max(s.px(size::BUTTON_MIN_WIDTH));
         let w = button_w(self, "Open");
         let open = Rect::new(self.w - pad - w, y, w, h);
         let w = button_w(self, "Cancel");
-        let cancel = Rect::new(open.x - self.px(8.0) - w, y, w, h);
+        let cancel = Rect::new(open.x - self.px(spacing::SPACE_8) - w, y, w, h);
         // Only the box and its label take a click.
-        let label_w = self.text.measure(&self.picker.always_label()) as i32 + self.px(22.0);
-        let always = offer.then(|| Rect::new(pad, bar.y + self.px(10.0), label_w.min(self.w - 2 * pad), always_h));
+        let label_w = self.text.measure(&self.picker.always_label()) as i32 + self.px(spacing::SPACE_22);
+        let always = offer.then(|| Rect::new(pad, bar.y + self.px(spacing::SPACE_10), label_w.min(self.w - 2 * pad), always_h));
         Layout { title, search, list, bar, always, cancel, open }
     }
 
@@ -461,7 +463,7 @@ impl Window {
     }
 
     fn page(&mut self) -> usize {
-        (self.layout().list.h / self.target(30.0).max(1)).max(1) as usize
+        (self.layout().list.h / self.target(size::APP_ROW).max(1)).max(1) as usize
     }
 
     fn hit(&mut self, x: i32, y: i32) -> Hit {
@@ -530,7 +532,7 @@ impl Window {
                 self.dirty = true;
             }
             Input::Scroll { lines, pixels } => {
-                self.scroll += (lines * 3.0 * self.target(30.0) as f64 + pixels * self.scale) as i32;
+                self.scroll += (lines * 3.0 * self.target(size::APP_ROW) as f64 + pixels * self.scale) as i32;
                 let list = self.layout().list;
                 let (_, total) = self.row_tops();
                 self.scroll = self.scroll.clamp(0, (total - list.h).max(0));
@@ -607,8 +609,8 @@ impl Window {
         // Where the search's characters are, as `paint_search` places them.
         let f = &self.picker.search;
         let (r, line_h) = (l.search, self.text.line_height() as i32);
-        let shift = (self.text.measure(&f.text[..f.caret]) - (r.w - self.px(16.0)) as f32 + 2.0).max(0.0);
-        let x0 = (r.x + self.px(8.0)) as f32 - shift;
+        let shift = (self.text.measure(&f.text[..f.caret]) - (r.w - self.px(spacing::SPACE_16)) as f32 + 2.0).max(0.0);
+        let x0 = (r.x + self.px(spacing::SPACE_8)) as f32 - shift;
         let line = Rect::new(r.x, r.y + (r.h - line_h) / 2, r.w, line_h);
         let geometry = a11y::TextGeometry::measure(&mut self.text, f, x0, line, prev);
         a11y::Snapshot { fixed, rows, focus, window_focused: self.has_keyboard, dir: Arc::default(), text_geometry: vec![(a11y::OPEN_WITH_SEARCH, Arc::new(geometry))], edit_gen: 0, news: a11y::News::default(), modal: None }
@@ -666,14 +668,14 @@ impl Window {
         self.paint_list(c, l.list);
         self.paint_bar(c, &l);
         // An edge of its own, as it often floats over a window of the same colors.
-        c.frame(Rect::new(0, 0, self.w, self.h), 1, co.border);
+        c.frame(Rect::new(0, 0, self.w, self.h), HAIRLINE, co.border);
     }
 
     fn paint_search(&mut self, c: &mut Canvas, r: Rect) {
         let co = self.colors;
-        c.rrect(r, self.px(5.0), co.surface);
-        c.frame(r, 1, co.accent_mark);
-        let inner = Rect::new(r.x + self.px(8.0), r.y, r.w - self.px(16.0), r.h);
+        c.rrect(r, self.px(radius::CONTROL), co.surface);
+        c.frame(r, HAIRLINE, co.accent_mark);
+        let inner = Rect::new(r.x + self.px(spacing::SPACE_8), r.y, r.w - self.px(spacing::SPACE_16), r.h);
         let y = self.baseline(r.y, r.h);
         let f = self.picker.search.clone();
         let line = self.text.line_height() as i32;
@@ -702,7 +704,7 @@ impl Window {
         let old = c.clip();
         c.set_clip(old.intersect(list));
         let (tops, _) = self.row_tops();
-        let pad = self.px(16.0);
+        let pad = self.px(spacing::SPACE_16);
         let rows = self.picker.rows.clone();
         for (i, row) in rows.iter().enumerate() {
             let h = self.row_h(row);
@@ -712,22 +714,22 @@ impl Window {
             }
             match row {
                 Row::Heading(text) => {
-                    let by = self.baseline(y + self.px(4.0), h - self.px(4.0));
+                    let by = self.baseline(y + self.px(spacing::SPACE_4), h - self.px(spacing::SPACE_4));
                     self.text.draw_fitted(c, text, pad as f32, by, (list.w - 2 * pad) as f32, co.muted);
                 }
                 Row::App(choice) => {
-                    let r = Rect::new(self.px(8.0), y, list.w - self.px(16.0), h);
+                    let r = Rect::new(self.px(spacing::SPACE_8), y, list.w - self.px(spacing::SPACE_16), h);
                     let picked = self.picker.cursor == Some(i);
                     if picked {
-                        c.rrect(r, self.px(5.0), co.selection);
+                        c.rrect(r, self.px(radius::CONTROL), co.selection);
                         // The bar a selected row has, so the picked app isn't told by colour alone.
-                        c.fill(Rect::new(r.x, r.y + self.px(5.0), self.px(3.0), r.h - self.px(10.0)), co.selection_mark);
+                        c.fill(Rect::new(r.x, r.y + self.px(spacing::SPACE_5), self.px(size::SELECTION_BAR), r.h - self.px(spacing::SPACE_5 * 2.0)), co.selection_mark);
                     } else if self.hover == Hit::Row(i) {
-                        c.rrect(r, self.px(5.0), co.hover);
+                        c.rrect(r, self.px(radius::CONTROL), co.hover);
                     }
                     let fg = if picked { co.on_selection } else { co.foreground };
                     let by = self.baseline(y, h);
-                    let note_w = if choice.default { self.text.measure("Default") as i32 + self.px(12.0) } else { 0 };
+                    let note_w = if choice.default { self.text.measure("Default") as i32 + self.px(spacing::SPACE_12) } else { 0 };
                     self.text.draw_fitted(c, &choice.name, pad as f32, by, (list.w - 2 * pad - note_w) as f32, fg);
                     if choice.default {
                         let w = self.text.measure("Default");
@@ -746,7 +748,7 @@ impl Window {
                 "No apps are installed".to_string()
             };
             let w = self.text.measure(&msg).min((list.w - 2 * pad) as f32);
-            let by = self.baseline(list.y + self.px(24.0), self.px(30.0));
+            let by = self.baseline(list.y + self.px(spacing::SPACE_24), self.px(size::MESSAGE_LINE));
             self.text.draw_fitted(c, &msg, (list.w as f32 - w) / 2.0, by, w, co.muted);
         }
         c.set_clip(old);
@@ -755,19 +757,19 @@ impl Window {
     fn paint_bar(&mut self, c: &mut Canvas, l: &Layout) {
         let co = self.colors;
         c.fill(l.bar, co.surface);
-        c.fill(Rect::new(0, l.bar.y, l.bar.w, 1), co.border);
+        c.fill(Rect::new(0, l.bar.y, l.bar.w, HAIRLINE), co.border);
         if let Some(r) = l.always {
-            let s = self.px(14.0);
+            let s = self.px(size::CHECKBOX);
             let bx = Rect::new(r.x, r.y + (r.h - s) / 2, s, s);
             let on = self.picker.always;
             if on {
-                c.rrect(bx, self.px(3.0), co.accent_mark);
+                c.rrect(bx, self.px(radius::CHECK), co.accent_mark);
             }
-            c.frame(bx, 1, if on || self.hover == Hit::Always { co.accent_mark } else { co.muted });
+            c.frame(bx, HAIRLINE, if on || self.hover == Hit::Always { co.accent_mark } else { co.muted });
             let label = self.picker.always_label();
             let by = self.baseline(r.y, r.h);
-            let x = r.x + s + self.px(8.0);
-            self.text.draw_fitted(c, &label, x as f32, by, (l.bar.right() - self.px(16.0) - x) as f32, co.foreground);
+            let x = r.x + s + self.px(spacing::SPACE_8);
+            self.text.draw_fitted(c, &label, x as f32, by, (l.bar.right() - self.px(spacing::SPACE_16) - x) as f32, co.foreground);
         }
         let can = self.picker.picked().is_some();
         for (r, label, primary, hit) in [(l.cancel, "Cancel", false, Hit::Cancel), (l.open, "Open", true, Hit::Open)] {
@@ -775,9 +777,9 @@ impl Window {
             let (bg, fg) = match (primary, can) {
                 (true, true) => (if hovered { co.accent_hover } else { co.accent }, co.on_accent),
                 (true, false) => (co.hover, co.border),
-                (false, _) => (if hovered { theme::blend(co.hover, co.foreground, 0.08) } else { co.hover }, co.foreground),
+                (false, _) => (if hovered { co.button_hover() } else { co.hover }, co.foreground),
             };
-            c.rrect(r, self.px(5.0), bg);
+            c.rrect(r, self.px(radius::CONTROL), bg);
             let w = self.text.measure(label);
             let by = self.baseline(r.y, r.h);
             self.text.draw_str(c, label, r.x as f32 + (r.w as f32 - w) / 2.0, by, fg);

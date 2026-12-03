@@ -175,6 +175,13 @@ pub fn parse_colors(text: &str) -> Option<Colors> {
     })
 }
 
+impl Colors {
+    /// A plain button under the pointer: `hover` a little toward the text, which stays readable on it.
+    pub fn button_hover(&self) -> Rgb {
+        blend(self.hover, self.foreground, 0.08)
+    }
+}
+
 fn parse_hex(v: &str) -> Option<Rgb> {
     let h = v.strip_prefix('#')?;
     if h.len() != 6 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -347,6 +354,7 @@ impl ThemeWatch {
 mod tests {
     use super::*;
     use crate::testutil::Scratch;
+    use crate::tokens;
     use std::fs;
 
     const SAMPLE: &str = "# comment with = \"#000000\"\naccent = \"#5E92C6\"\nforeground = \"#C5CED6\"\nbackground = \"#0B111A\"\nselection_foreground = \"#E3EAF0\"\nselection_background = \"#1E3047\"\ncolor1 = \"#C25F54\"\ncolor3 = \"#D19A4E\"\n";
@@ -359,18 +367,17 @@ mod tests {
         s.file("state/aliasos/current/theme/colors.toml", text.as_bytes());
     }
 
-    /// The themes aliasOS ships in `/usr/share/aliasos/themes`, with only the keys read here.
-    const ALIASOS_THEMES: &[(&str, &str)] = &[
-        ("aliasos", "accent = \"#7F96A1\"\nforeground = \"#D8DDE0\"\nbackground = \"#131A1F\"\nselection_foreground = \"#D8DDE0\"\nselection_background = \"#1B2328\"\ncolor1 = \"#B9827B\"\ncolor4 = \"#7F96A1\""),
-        ("aliasos-amber", "accent = \"#E0B36A\"\nforeground = \"#E6DFD3\"\nbackground = \"#14100C\"\nselection_foreground = \"#E6DFD3\"\nselection_background = \"#261F17\"\ncolor1 = \"#C97B72\"\ncolor4 = \"#7FA3B8\""),
-        ("aliasos-azure", "accent = \"#5E9AC4\"\nforeground = \"#DCE2E6\"\nbackground = \"#06121A\"\nselection_foreground = \"#DCE2E6\"\nselection_background = \"#11222E\"\ncolor1 = \"#C97B72\"\ncolor4 = \"#5E9AC4\""),
-        ("aliasos-teal", "accent = \"#5EC4B6\"\nforeground = \"#DCE2E6\"\nbackground = \"#06161A\"\nselection_foreground = \"#DCE2E6\"\nselection_background = \"#11282E\"\ncolor1 = \"#C97B72\"\ncolor4 = \"#6FA8C9\""),
-        ("ayu-dark", "accent = \"#53bdfa\"\nforeground = \"#bfbdb6\"\nbackground = \"#0b0e14\"\ncolor1 = \"#ea6c73\"\ncolor4 = \"#53bdfa\""),
-        ("last-horizon", "accent = \"#b59790\"\nbackground = \"#0c0b0c\"\nforeground = \"#FAFCFB\"\nred = \"#c38b7b\"\nblue = \"#b59790\""),
-        ("matte-black", "accent = \"#e68e0d\"\nforeground = \"#bebebe\"\nbackground = \"#121212\"\nselection_foreground = \"#bebebe\"\nselection_background = \"#333333\"\ncolor1 = \"#D35F5F\"\ncolor4 = \"#e68e0d\""),
-        ("osaka-jade", "accent = \"#509475\"\nforeground = \"#C1C497\"\nbackground = \"#111c18\"\nselection_foreground = \"#111C18\"\nselection_background = \"#C1C497\"\ncolor1 = \"#FF5345\"\ncolor4 = \"#509475\""),
-        ("retro-82", "accent = \"#faa968\"\nbackground = \"#05182e\"\nforeground = \"#f6dcac\"\nred = \"#f85525\"\nblue = \"#3f8f8a\""),
-    ];
+    /// A shipped theme's `colors.toml`, with only the keys read here, from design/tokens.json's
+    /// `shipped-themes` table (aliasOS's themes/*/colors.toml).
+    fn shipped_toml(row: &tokens::shipped_themes::Row) -> String {
+        let keys = [("background", row.background), ("foreground", row.foreground), ("accent", row.accent), ("selection_background", row.selection), ("selection_foreground", row.selection_foreground), ("color1", row.danger), ("color3", row.warning), ("mode", row.mode)];
+        keys.iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| format!("{k} = \"{v}\"\n")).collect()
+    }
+
+    /// The themes aliasOS ships in `/usr/share/aliasos/themes`.
+    fn aliasos_themes() -> impl Iterator<Item = (&'static str, String)> {
+        tokens::shipped_themes::ALL.iter().map(|row| (row.name, shipped_toml(row)))
+    }
 
     /// Every pair of colors the window draws text or a control's outline with, against
     /// WCAG 2.2 AA. `accent` is the theme's own, so it's only checked where `check_accent`.
@@ -386,7 +393,7 @@ mod tests {
             check(&format!("a field's outline on the {on}"), c.control_border, bg, GRAPHIC_CONTRAST);
             check(&format!("a focused field's outline on the {on}"), c.accent_mark, bg, GRAPHIC_CONTRAST);
         }
-        check("text on a hovered button", c.foreground, blend(c.hover, c.foreground, 0.08), TEXT_CONTRAST);
+        check("text on a hovered button", c.foreground, c.button_hover(), TEXT_CONTRAST);
         check("selected text", c.on_selection, c.selection, TEXT_CONTRAST);
         check("quieter selected text", c.on_selection_muted, c.selection, TEXT_CONTRAST);
         check("a selected row's bar and the keyboard's outline on it", c.selection_mark, c.selection, GRAPHIC_CONTRAST);
@@ -394,6 +401,7 @@ mod tests {
         check("quieter text on a drop target", c.muted, c.drop_target, TEXT_CONTRAST);
         check("a folder's icon on a drop target", c.accent_mark, c.drop_target, GRAPHIC_CONTRAST);
         check("a hovered eject button on the current place", c.on_accent, c.accent, GRAPHIC_CONTRAST);
+        check("a drive's eject icon on its hover highlight", c.muted, c.border, GRAPHIC_CONTRAST);
         check("a default button's label", c.on_accent, c.accent, TEXT_CONTRAST);
         check("a hovered default button's label", c.on_accent, c.accent_hover, TEXT_CONTRAST);
         check("a focused Delete button's label", c.on_danger, c.danger, TEXT_CONTRAST);
@@ -413,11 +421,57 @@ mod tests {
 
     #[test]
     fn every_aliasos_theme_and_the_built_in_ones_meet_wcag_aa() {
-        for (name, text) in ALIASOS_THEMES {
-            assert_aa(name, &parse_colors(text).unwrap(), true);
+        for (name, text) in aliasos_themes() {
+            assert_aa(name, &parse_colors(&text).unwrap(), true);
         }
         assert_aa("built-in light", &builtin(false), true);
         assert_aa("built-in dark", &builtin(true), true);
+    }
+
+    /// The check above fails a theme whose pair falls under WCAG 2.2 AA, as design/build --check
+    /// does for the token file: quieter text pushed to 4.4:1 on the window.
+    #[test]
+    #[should_panic(expected = "quieter text on the window is 4.4")]
+    fn a_pair_under_aa_fails_the_check() {
+        let mut c = builtin(true);
+        c.muted = (0..=255u32).map(|g| g * 0x010101).find(|&m| contrast(m, c.base) >= 4.4).unwrap();
+        assert!((4.4..TEXT_CONTRAST).contains(&contrast(c.muted, c.base)), "{:.2}", contrast(c.muted, c.base));
+        assert_aa("a bad palette", &c, false);
+    }
+
+    /// design/tokens.json lists each theme's colours so its contrast check (design/build --check,
+    /// in CI) covers every theme aliasOS ships. They must be what this module really derives, or
+    /// the check would pass on colours nobody sees.
+    #[test]
+    fn the_token_file_holds_the_colours_each_theme_derives() {
+        use tokens::shipped_themes as shipped;
+        macro_rules! check {
+            ($name:expr, $c:expr, $m:ident) => {{
+                let c: Colors = $c;
+                let got = [c.base, c.surface, c.hover, c.border, c.control_border, c.foreground, c.muted, c.accent, c.on_accent, c.accent_mark, c.accent_hover, c.link, c.selection, c.on_selection, c.on_selection_muted, c.selection_mark, c.drop_target, c.danger, c.on_danger, c.danger_tint, c.info_tint, c.warning, c.button_hover()];
+                use crate::tokens::$m as t;
+                let want = [t::BASE, t::SURFACE, t::HOVER, t::BORDER, t::CONTROL_BORDER, t::FOREGROUND, t::MUTED, t::ACCENT, t::ON_ACCENT, t::ACCENT_MARK, t::ACCENT_HOVER, t::LINK, t::SELECTION, t::ON_SELECTION, t::ON_SELECTION_MUTED, t::SELECTION_MARK, t::DROP_TARGET, t::DANGER, t::ON_DANGER, t::DANGER_TINT, t::INFO_TINT, t::WARNING, t::BUTTON_HOVER];
+                assert_eq!(got.map(|v| format!("{v:06x}")), want.map(|v| format!("{v:06x}")), "{}: design/tokens.json differs from what Gannet derives", $name);
+            }};
+        }
+        check!("built-in light", builtin(false), light);
+        check!("built-in dark", builtin(true), dark);
+        type Check = fn(&str, Colors);
+        let themes: [(&shipped::Row, Check); 9] = [
+            (&shipped::ALIASOS, |n, c| check!(n, c, aliasos)),
+            (&shipped::ALIASOS_AMBER, |n, c| check!(n, c, aliasos_amber)),
+            (&shipped::ALIASOS_AZURE, |n, c| check!(n, c, aliasos_azure)),
+            (&shipped::ALIASOS_TEAL, |n, c| check!(n, c, aliasos_teal)),
+            (&shipped::AYU_DARK, |n, c| check!(n, c, ayu_dark)),
+            (&shipped::LAST_HORIZON, |n, c| check!(n, c, last_horizon)),
+            (&shipped::MATTE_BLACK, |n, c| check!(n, c, matte_black)),
+            (&shipped::OSAKA_JADE, |n, c| check!(n, c, osaka_jade)),
+            (&shipped::RETRO_82, |n, c| check!(n, c, retro_82)),
+        ];
+        assert_eq!(themes.len(), shipped::ALL.len(), "every shipped theme needs its colours checked here");
+        for (row, check) in themes {
+            check(row.name, parse_colors(&shipped_toml(row)).unwrap());
+        }
     }
 
     /// Any theme with readable text gets readable everything else, whatever its other colors.
@@ -459,7 +513,7 @@ mod tests {
         assert_eq!(c.selection_mark, c.accent);
         assert!(contrast(c.selection_mark, c.selection) >= GRAPHIC_CONTRAST && contrast(c.selection_mark, c.base) >= GRAPHIC_CONTRAST);
         // Where none can do both, the selection comes first.
-        let c = parse_colors(ALIASOS_THEMES.iter().find(|(n, _)| *n == "osaka-jade").unwrap().1).unwrap();
+        let c = parse_colors(&shipped_toml(&tokens::shipped_themes::OSAKA_JADE)).unwrap();
         assert!(contrast(c.selection_mark, c.selection) >= GRAPHIC_CONTRAST);
     }
 
@@ -478,8 +532,9 @@ mod tests {
 
     #[test]
     fn semantic_names_stand_in_for_numbered_colors() {
-        let c = parse_colors("background = \"#ffffff\"\nforeground = \"#000000\"\nred = \"#aa0000\"\nblue = \"#0000aa\"\nyellow = \"#aaaa00\"\n").unwrap();
+        let c = parse_colors("background = \"#ffffff\"\nforeground = \"#000000\"\nred = \"#aa0000\"\nblue = \"#0000aa\"\nyellow = \"#aaaa00\"\nselection = \"#c0d0e0\"\n").unwrap();
         assert_eq!(c.danger, 0xaa0000);
+        assert_eq!(c.selection, 0xc0d0e0);
         assert_eq!(c.accent, 0x0000aa);
         assert_eq!(c.warning, 0xaaaa00);
         assert!(!c.dark);

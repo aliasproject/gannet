@@ -27,7 +27,7 @@ use crate::canvas::{Canvas, Rect};
 
 /// The smallest the window can be dragged, in logical pixels: the sidebar, a usable list
 /// and a few rows. A tiling layout can still make it smaller, so the app has to cope.
-const MIN_SIZE: (i32, i32) = (480, 320);
+const MIN_SIZE: (i32, i32) = (gannet_core::tokens::size::MIN_WINDOW_WIDTH as i32, gannet_core::tokens::size::MIN_WINDOW_HEIGHT as i32);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Mods {

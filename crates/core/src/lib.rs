@@ -31,6 +31,7 @@ pub mod theme;
 pub mod thumbcache;
 pub mod thumbnailers;
 pub mod time;
+pub mod tokens;
 pub mod trash;
 pub mod uri;
 pub mod wallpaper;

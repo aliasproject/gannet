@@ -16,10 +16,11 @@ use rustix::fd::OwnedFd;
 use gannet_core::listing::Listing;
 use gannet_core::mime::{MimeDb, glob_match};
 use gannet_core::ops;
+use gannet_core::tokens::{radius, size, spacing};
 use xkbcommon::xkb::keysyms as k;
 
 use crate::a11y;
-use crate::app::{Action, App, Dialog, Hit, Menu, MenuItem};
+use crate::app::{Action, App, Dialog, HAIRLINE, Hit, Menu, MenuItem};
 use crate::canvas::{Canvas, Rect};
 use crate::field::Field;
 use crate::wl::Mods;
@@ -28,7 +29,7 @@ pub const ARG: &str = "--choose";
 pub const APP_ID: &str = "com.aliasproject.Gannet.Chooser";
 pub const USAGE: &str = "gannet --choose open|folder|save|save-files [--multiple] [--title TEXT] [--accept LABEL] [--folder DIR] [--name NAME] [--file PATH] [--save-name NAME]... [--filter LABEL [--glob PATTERN | --mime TYPE]...]... [--current N] [--parent wayland:HANDLE] [--modal]";
 /// The window's size before the compositor says otherwise, in logical pixels.
-pub const SIZE: (i32, i32) = (980, 640);
+pub const SIZE: (i32, i32) = (size::CHOOSER_WIDTH as i32, size::CHOOSER_HEIGHT as i32);
 
 /// What the chooser is for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -381,26 +382,26 @@ impl App {
         let bar = l.status;
         let Some(c) = self.chooser.as_ref() else { return Bar { accept: Rect::default(), cancel: Rect::default(), filter: None, name: None, info: Rect::default() } };
         let (accept_label, save, labels) = (c.spec.accept_label(), c.spec.mode == Mode::Save, c.labels.clone());
-        let h = self.target(32.0);
+        let h = self.target(size::BAR_CONTROL);
         let y = bar.y + (bar.h - h) / 2;
-        let button_w = |app: &mut App, s: &str| (app.text.measure(s) as i32 + app.px(36.0)).max(app.px(92.0));
+        let button_w = |app: &mut App, s: &str| (app.text.measure(s) as i32 + app.px(spacing::SPACE_18 * 2.0)).max(app.px(size::BUTTON_MIN_WIDTH));
         let w = button_w(self, &accept_label);
-        let accept = Rect::new(bar.right() - self.px(14.0) - w, y, w, h);
+        let accept = Rect::new(bar.right() - self.px(spacing::SPACE_14) - w, y, w, h);
         let w = button_w(self, "Cancel");
-        let cancel = Rect::new(accept.x - self.px(8.0) - w, y, w, h);
-        let mut left_end = cancel.x - self.px(16.0);
+        let cancel = Rect::new(accept.x - self.px(spacing::SPACE_8) - w, y, w, h);
+        let mut left_end = cancel.x - self.px(spacing::SPACE_16);
         let filter = (!labels.is_empty()).then(|| {
             let widest = labels.iter().map(|s| self.text.measure(s) as i32).max().unwrap_or(0);
-            let w = (widest + self.px(44.0)).clamp(self.px(120.0), self.px(260.0));
+            let w = (widest + self.px(size::CHOOSER_FILTER_ROOM)).clamp(self.px(size::CHOOSER_FILTER_MIN), self.px(size::CHOOSER_FILTER_MAX));
             let r = Rect::new(left_end - w, y, w, h);
-            left_end = r.x - self.px(16.0);
+            left_end = r.x - self.px(spacing::SPACE_16);
             r
         });
-        let x0 = self.px(16.0);
+        let x0 = self.px(spacing::SPACE_16);
         let name = save.then(|| {
             let label_w = self.text.measure("Name") as i32;
-            let fx = x0 + label_w + self.px(10.0);
-            (Rect::new(fx, y, (left_end - fx).clamp(self.px(80.0), self.px(520.0)).min((left_end - fx).max(0)), h), x0)
+            let fx = x0 + label_w + self.px(spacing::SPACE_10);
+            (Rect::new(fx, y, (left_end - fx).clamp(self.px(size::CHOOSER_NAME_MIN), self.px(size::CHOOSER_NAME_MAX)).min((left_end - fx).max(0)), h), x0)
         });
         Bar { accept, cancel, filter, name, info: Rect::new(x0, bar.y, (left_end - x0).max(0), bar.h) }
     }
@@ -718,9 +719,9 @@ impl App {
                 let Some((r, _)) = self.chooser_bar().name else { return };
                 let Some(c) = self.chooser.as_ref() else { return };
                 let (text, caret) = (c.name.text.clone(), c.name.caret);
-                let inner = r.w - self.px(16.0);
+                let inner = r.w - self.px(spacing::SPACE_16);
                 let shift = (self.text.measure(&text[..caret]) - inner as f32 + 2.0).max(0.0);
-                let at = self.text.offset_at(&text, (x - r.x - self.px(8.0)) as f32 + shift);
+                let at = self.text.offset_at(&text, (x - r.x - self.px(spacing::SPACE_8)) as f32 + shift);
                 if let Some(c) = self.chooser.as_mut() {
                     // The first click into it only gives it the keyboard, keeping its selection.
                     if c.name_focused {
@@ -758,9 +759,9 @@ impl App {
         let Some(c) = self.chooser.as_ref() else { return };
         let items: Vec<MenuItem> = c.labels.iter().enumerate().map(|(i, &label)| MenuItem { label, keys: "", action: Action::ChooseFilter(i), enabled: true }).collect();
         let at = c.filter.unwrap_or(usize::MAX);
-        let h = self.menu_row_h(items.len()) * items.len() as i32 + self.px(8.0);
+        let h = self.menu_row_h(items.len()) * items.len() as i32 + self.px(spacing::SPACE_8);
         // It opens upwards, over the list, from the right edge of the button.
-        self.menu = Some(Menu { items, x: r.right() - self.px(250.0), y: r.y - h - self.px(4.0), at });
+        self.menu = Some(Menu { items, x: r.right() - self.px(size::MENU_WIDTH), y: r.y - h - self.px(spacing::SPACE_4), at });
         self.invalidate_all();
     }
 
@@ -799,7 +800,7 @@ impl App {
         let l = self.layout();
         let co = self.colors;
         c.fill(l.status, co.surface);
-        c.fill(Rect::new(0, l.status.y, l.status.w, 1), co.border);
+        c.fill(Rect::new(0, l.status.y, l.status.w, HAIRLINE), co.border);
         let b = self.chooser_bar();
         if let Some(ch) = self.chooser.as_mut() {
             ch.drawn = (b.accept, b.cancel, b.filter);
@@ -823,18 +824,18 @@ impl App {
             let (x, max) = (b.info.x as f32, b.info.w as f32);
             let title_w = self.text.measure(&title).min(max * 0.6);
             self.text.draw_fitted(c, &title, x, by, title_w, co.foreground);
-            let gap = self.px(14.0) as f32;
+            let gap = self.px(spacing::SPACE_14) as f32;
             if x + title_w + gap < x + max {
                 self.text.draw_fitted(c, &msg, x + title_w + gap, by, max - title_w - gap, co.muted);
             }
         }
         if let (Some(r), Some(label)) = (b.filter, filter_label) {
-            c.rrect(r, self.px(5.0), if self.hover == Hit::ChooserFilter { co.hover } else { co.base });
-            c.frame(r, 1, co.control_border);
+            c.rrect(r, self.px(radius::CONTROL), if self.hover == Hit::ChooserFilter { co.hover } else { co.base });
+            c.frame(r, HAIRLINE, co.control_border);
             let by = self.baseline(r.y, r.h);
-            let arrow = self.px(12.0);
-            self.text.draw_fitted(c, label, (r.x + self.px(10.0)) as f32, by, (r.w - self.px(30.0) - arrow) as f32, co.foreground);
-            self.icons.draw(c, crate::icons::Icon::ArrowDown, r.right() - self.px(10.0) - arrow, r.y + (r.h - arrow) / 2, arrow, co.muted);
+            let arrow = self.px(size::ICON_SMALL);
+            self.text.draw_fitted(c, label, (r.x + self.px(spacing::SPACE_10)) as f32, by, (r.w - self.px(spacing::SPACE_10 * 3.0) - arrow) as f32, co.foreground);
+            self.icons.draw(c, crate::icons::Icon::ArrowDown, r.right() - self.px(spacing::SPACE_10) - arrow, r.y + (r.h - arrow) / 2, arrow, co.muted);
         }
         let can = self.chooser_can_accept();
         for (r, label, primary, hit) in [(b.cancel, "Cancel".to_string(), false, Hit::ChooserCancel), (b.accept, accept_label, true, Hit::ChooserAccept)] {
@@ -842,12 +843,12 @@ impl App {
             let (bg, fg) = match (primary, can) {
                 (true, true) => (if hovered { co.accent_hover } else { co.accent }, co.on_accent),
                 (true, false) => (co.hover, co.border),
-                (false, _) => (if hovered { gannet_core::theme::blend(co.hover, co.foreground, 0.08) } else { co.hover }, co.foreground),
+                (false, _) => (if hovered { co.button_hover() } else { co.hover }, co.foreground),
             };
-            c.rrect(r, self.px(5.0), bg);
+            c.rrect(r, self.px(radius::CONTROL), bg);
             let w = self.text.measure(&label);
             let by = self.baseline(r.y, r.h);
-            self.text.draw_fitted(c, &label, r.x as f32 + ((r.w as f32 - w) / 2.0).max(self.px(8.0) as f32), by, (r.w - self.px(16.0)) as f32, fg);
+            self.text.draw_fitted(c, &label, r.x as f32 + ((r.w as f32 - w) / 2.0).max(self.px(spacing::SPACE_8) as f32), by, (r.w - self.px(spacing::SPACE_16)) as f32, fg);
         }
     }
 

@@ -691,6 +691,24 @@ For the end-to-end checks:
 The drive checks run a stand-in for udisks2 (`crates/core/examples/udisks-standin.rs`) on a
 private bus, so no check ever reaches the real one or a real drive.
 
+### Design values
+
+`design/tokens.json` holds every design value: the colour roles, the fonts and text sizes,
+spacing, corner radii, sizes (the 44 px target, row and bar heights, icon sizes, the 2 px
+focus outline, the 3 px selection bar, the smallest window) and timings such as the 400 ms
+double-click. `design/build` writes them to `crates/core/src/tokens.rs`, which is generated
+and never edited by hand, and the drawing code takes every size, timing and font from it.
+Behaviour stays in the code: how far a key, the wheel or a drag's or menu's autoscroll
+moves, Quick View's pan, zoom, seek and volume steps, and timings that pace work rather than
+what's seen (a drag's grace period, how often the rubber band scrolls). So do nudges of a
+device pixel, such as a field's 1 px caret and inset, and the white of a PDF page. See `design/README.md`.
+
+Colours aren't fixed values here: Gannet takes them from the aliasOS theme at run time and
+derives the rest, held to WCAG AA (`crates/core/src/theme.rs`). The token file lists what it
+derives in every theme aliasOS ships and in the built-in light and dark, and CI checks every
+text and control pair in each of them (`design/build --check`), and that the list matches
+what Gannet derives (`scripts/test.sh`).
+
 The screen-reader checks run the real `at-spi2-registryd` on private buses with a scripted
 libatspi client (`tests/a11y_client.py`). To hear what Orca makes of Gannet, with the same
 builds and `orca` installed:

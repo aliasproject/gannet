@@ -859,7 +859,7 @@ mod bench {
         let closes = (0..a.panel_rows()).map(|k| a.panel_close_rect(k)).collect();
         let menu = a.menu.as_ref().map(|m| {
             let (r, row) = (a.menu_rect(m), a.menu_row_h(m.items.len()));
-            (0..m.items.len()).map(|i| crate::canvas::Rect::new(r.x, r.y + a.px(4.0) + i as i32 * row, r.w, row)).collect()
+            (0..m.items.len()).map(|i| crate::canvas::Rect::new(r.x, r.y + a.px(gannet_core::tokens::spacing::SPACE_4) + i as i32 * row, r.w, row)).collect()
         });
         format!(
             "{{\"large\":{},\"nav\":{},\"crumbs\":{},\"row_h\":{},\"header\":{},\"places\":{},\"ejects\":{},\"closes\":{},\"menu\":{}}}",

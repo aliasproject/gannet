@@ -70,3 +70,25 @@ jobs:
           docker run --rm
           -e CARGO_INCREMENTAL=0 -e CLIPPY_BASELINE
           -v "$PWD:$PWD" -w "$PWD" archlinux:latest scripts/ci.sh clippy
+
+  # design/tokens.json is the source of crates/core/src/tokens.rs (design/README.md). This
+  # checks that the generated file is current and that every contrast pair passes WCAG 2.2 AA
+  # in every theme listed, which is every theme aliasOS ships plus the built-in two. The unit
+  # tests check that those colours are what Gannet derives. The generator is a small crate with
+  # no dependencies, so this needs only Rust.
+  design:
+    name: Design tokens
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      # The generator builds into target/design-build (gitignored), apart from the app's builds.
+      - run: cargo fmt --manifest-path design/Cargo.toml --check
+      - run: cargo clippy --manifest-path design/Cargo.toml --target-dir target/design-build --all-targets --locked -- -D warnings
+      - run: cargo test --manifest-path design/Cargo.toml --target-dir target/design-build --locked
+      - run: design/build --check

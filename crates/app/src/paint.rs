@@ -3,11 +3,12 @@
 use gannet_core::listing::{Kind, SortKey, Stat};
 use gannet_core::places::PlaceKind;
 use gannet_core::time;
+use gannet_core::tokens::{radius, scale, size, spacing};
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
-use crate::app::{ActiveDrag, App, Dialog, DragGhost, Edit, FileDrag, Hit, Pane, icon_for};
+use crate::app::{ActiveDrag, App, Dialog, DragGhost, Edit, FileDrag, HAIRLINE, Hit, Pane, icon_for};
 use crate::canvas::{Canvas, Rect};
 use crate::field::Field;
 use crate::format;
@@ -47,8 +48,8 @@ impl App {
             && !b.rect.is_empty()
         {
             let co = self.colors;
-            c.tint(b.rect, co.accent, 48);
-            c.frame(b.rect, 1, co.accent_mark);
+            c.tint(b.rect, co.accent, scale::BAND_TINT as u32);
+            c.frame(b.rect, HAIRLINE, co.accent_mark);
         }
         if self.suggest.is_some() {
             self.paint_suggestions(c);
@@ -71,31 +72,31 @@ impl App {
     /// it's several.
     pub(crate) fn paint_ghost(&mut self, c: &mut Canvas, g: &DragGhost, r: Rect) {
         let co = self.colors;
-        let radius = self.px(5.0);
-        let stack = if g.count > 1 { self.px(4.0) } else { 0 };
+        let radius = self.px(radius::CONTROL);
+        let stack = if g.count > 1 { self.px(spacing::SPACE_4) } else { 0 };
         let row = Rect::new(r.x, r.y, r.w - stack, r.h - stack);
         if stack > 0 {
             let behind = Rect::new(r.x + stack, r.y + stack, row.w, row.h);
             c.rrect(behind, radius, co.border);
         }
         c.rrect(row, radius, co.accent);
-        let inset = self.px(1.0);
+        let inset = self.px(size::BORDER_WIDTH);
         c.rrect(Rect::new(row.x + inset, row.y + inset, row.w - inset * 2, row.h - inset * 2), radius, co.selection);
-        let icon = self.px(16.0);
+        let icon = self.px(size::ICON);
         let tint = if g.kind.is_dirlike() { co.on_selection } else { co.on_selection_muted };
-        self.icons.draw(c, icon_for(g.kind, &g.name), row.x + self.px(10.0), row.y + (row.h - icon) / 2, icon, tint);
+        self.icons.draw(c, icon_for(g.kind, &g.name), row.x + self.px(spacing::SPACE_10), row.y + (row.h - icon) / 2, icon, tint);
         let badge = g.count.to_string();
-        let badge_w = if g.count > 1 { self.text.measure(&badge).ceil() as i32 + self.px(12.0) } else { 0 };
-        let tx = (row.x + self.px(34.0)) as f32;
-        let right = row.right() - self.px(8.0) - if badge_w > 0 { badge_w + self.px(6.0) } else { 0 };
+        let badge_w = if g.count > 1 { self.text.measure(&badge).ceil() as i32 + self.px(spacing::SPACE_12) } else { 0 };
+        let tx = (row.x + self.px(size::GHOST_NAME_INSET)) as f32;
+        let right = row.right() - self.px(spacing::SPACE_8) - if badge_w > 0 { badge_w + self.px(spacing::SPACE_6) } else { 0 };
         let by = self.baseline(row.y, row.h);
         let name = String::from_utf8_lossy(&g.name).into_owned();
         self.text.draw_fitted(c, &name, tx, by, right as f32 - tx, co.on_selection);
         if badge_w > 0 {
-            let h = self.px(18.0);
-            let pill = Rect::new(row.right() - self.px(6.0) - badge_w, row.y + (row.h - h) / 2, badge_w, h);
+            let h = self.px(size::BADGE_HEIGHT);
+            let pill = Rect::new(row.right() - self.px(spacing::SPACE_6) - badge_w, row.y + (row.h - h) / 2, badge_w, h);
             c.rrect(pill, h / 2, co.accent);
-            self.text.draw_str(c, &badge, (pill.x + self.px(6.0)) as f32, self.baseline(pill.y, pill.h), co.on_accent);
+            self.text.draw_str(c, &badge, (pill.x + self.px(spacing::SPACE_6)) as f32, self.baseline(pill.y, pill.h), co.on_accent);
         }
     }
 
@@ -119,9 +120,9 @@ impl App {
             return;
         }
         let co = self.colors;
-        let radius = self.px(5.0);
+        let radius = self.px(radius::CONTROL);
         c.rrect(r, radius, co.accent);
-        let (x, by, max) = ((r.x + self.px(8.0)) as f32, self.baseline(r.y, r.h), (r.w - self.px(16.0)) as f32);
+        let (x, by, max) = ((r.x + self.px(spacing::SPACE_8)) as f32, self.baseline(r.y, r.h), (r.w - self.px(spacing::SPACE_16)) as f32);
         self.text.draw_fitted(c, &label, x, by, max, co.on_accent);
     }
 
@@ -147,17 +148,17 @@ impl App {
         let co = self.colors;
         let b = l.trash_bar;
         c.fill(b, co.surface);
-        c.fill(Rect::new(b.x, b.bottom() - 1, b.w, 1), co.border);
+        c.fill(Rect::new(b.x, b.bottom() - HAIRLINE, b.w, HAIRLINE), co.border);
         let total = self.listing.as_ref().map_or(0, |l| l.len());
         let line = format!("{} in the Trash", format::count(total, "item", "items"));
         let by = self.baseline(b.y, b.h);
-        self.text.draw_fitted(c, &line, (b.x + self.px(14.0)) as f32, by, (r.x - b.x - self.px(28.0)) as f32, co.muted);
+        self.text.draw_fitted(c, &line, (b.x + self.px(spacing::SPACE_14)) as f32, by, (r.x - b.x - self.px(spacing::SPACE_14 * 2.0)) as f32, co.muted);
         let on = self.can_empty_trash();
-        let bg = if on && self.hover == Hit::EmptyTrash { gannet_core::theme::blend(co.hover, co.foreground, 0.08) } else { co.hover };
+        let bg = if on && self.hover == Hit::EmptyTrash { co.button_hover() } else { co.hover };
         // Drawn inside the space that takes its clicks, so with larger targets, which make that
         // space the strip's full height, the strip's edges still show around it.
-        let pill = Rect::new(r.x, r.y + self.px(3.0), r.w, r.h - self.px(6.0));
-        c.rrect(if r.h >= l.trash_bar.h { pill } else { r }, self.px(5.0), bg);
+        let pill = Rect::new(r.x, r.y + self.px(spacing::SPACE_3), r.w, r.h - self.px(spacing::SPACE_6));
+        c.rrect(if r.h >= l.trash_bar.h { pill } else { r }, self.px(radius::CONTROL), bg);
         let w = self.text.measure("Empty Trash");
         self.text.draw_str(c, "Empty Trash", r.x as f32 + (r.w as f32 - w) / 2.0, self.baseline(r.y, r.h), if on { co.foreground } else { co.muted });
     }
@@ -166,15 +167,15 @@ impl App {
         let l = self.layout();
         let co = self.colors;
         c.fill(l.toolbar, co.surface);
-        c.fill(Rect::new(0, l.toolbar.bottom() - 1, l.toolbar.w, 1), co.border);
-        let icon = self.px(16.0);
+        c.fill(Rect::new(0, l.toolbar.bottom() - HAIRLINE, l.toolbar.w, HAIRLINE), co.border);
+        let icon = self.px(size::ICON);
         let buttons = [(Hit::Back, Icon::Back, self.history.can_go_back()), (Hit::Forward, Icon::Forward, self.history.can_go_forward()), (Hit::Up, Icon::Up, self.up_target().is_some())];
         for (i, (hit, ic, on)) in buttons.into_iter().enumerate() {
             // The highlight shows all the button takes clicks across.
             let b = self.nav_rect(i);
             if on && self.hover == hit {
-                let inset = if self.large_targets { self.px(2.0) } else { self.px(6.0) };
-                c.rrect(Rect::new(b.x, b.y + inset, b.w, b.h - 2 * inset), self.px(5.0), co.hover);
+                let inset = if self.large_targets { self.px(spacing::SPACE_2) } else { self.px(spacing::SPACE_6) };
+                c.rrect(Rect::new(b.x, b.y + inset, b.w, b.h - 2 * inset), self.px(radius::CONTROL), co.hover);
             }
             self.icons.draw(c, ic, b.x + (b.w - icon) / 2, b.y + (b.h - icon) / 2, icon, if on { co.foreground } else { co.border });
         }
@@ -186,19 +187,19 @@ impl App {
         } else {
             let crumbs = self.crumbs();
             let last = crumbs.len().saturating_sub(1);
-            let gap = self.px(14.0);
+            let gap = self.px(spacing::SPACE_14);
             // With larger targets, the highlight shows all of the crumb's height that takes clicks.
-            let inset = if self.large_targets { self.px(2.0) } else { self.px(8.0) };
+            let inset = if self.large_targets { self.px(spacing::SPACE_2) } else { self.px(spacing::SPACE_8) };
             for (i, (x, w, path)) in crumbs.into_iter().enumerate() {
                 if self.hover == Hit::Crumb(i) {
-                    c.rrect(Rect::new(x, inset, w, l.toolbar.h - 2 * inset), self.px(5.0), co.hover);
+                    c.rrect(Rect::new(x, inset, w, l.toolbar.h - 2 * inset), self.px(radius::CONTROL), co.hover);
                 }
                 let label = self.crumb_label(&path);
                 // In the middle, for a crumb made wider than its name.
                 let tx = x as f32 + (w as f32 - self.text.measure(&label)) / 2.0;
-                self.text.draw_str(c, &label, tx.max((x + self.px(6.0)) as f32), y, if i == last { co.foreground } else { co.muted });
+                self.text.draw_str(c, &label, tx.max((x + self.px(spacing::SPACE_6)) as f32), y, if i == last { co.foreground } else { co.muted });
                 if i != last {
-                    self.icons.draw(c, Icon::Crumb, x + w + (gap - self.px(10.0)) / 2, (l.toolbar.h - self.px(10.0)) / 2, self.px(10.0), co.muted);
+                    self.icons.draw(c, Icon::Crumb, x + w + (gap - self.px(size::CRUMB_ARROW)) / 2, (l.toolbar.h - self.px(size::CRUMB_ARROW)) / 2, self.px(size::CRUMB_ARROW), co.muted);
                 }
             }
         }
@@ -213,17 +214,17 @@ impl App {
             if f.text.is_empty() {
                 let hint = if self.search_below { "Search here and below" } else { "Filter this folder" };
                 let by = self.baseline(r.y, r.h);
-                self.text.draw_fitted(c, hint, (r.x + self.px(10.0)) as f32, by, (r.w - self.px(18.0)) as f32, co.muted);
+                self.text.draw_fitted(c, hint, (r.x + self.px(spacing::SPACE_10)) as f32, by, (r.w - self.px(spacing::SPACE_18)) as f32, co.muted);
             }
         }
     }
 
     pub(crate) fn paint_field(&mut self, c: &mut Canvas, r: Rect, f: &Field, focused: bool) {
         let co = self.colors;
-        c.rrect(r, self.px(5.0), co.base);
+        c.rrect(r, self.px(radius::CONTROL), co.base);
         // Red while what's typed can't be used, as the error under it is.
-        c.frame(r, 1, if f.error.is_some() { co.danger } else if focused { co.accent_mark } else { co.control_border });
-        let inner = Rect::new(r.x + self.px(8.0), r.y, r.w - self.px(16.0), r.h);
+        c.frame(r, HAIRLINE, if f.error.is_some() { co.danger } else if focused { co.accent_mark } else { co.control_border });
+        let inner = Rect::new(r.x + self.px(spacing::SPACE_8), r.y, r.w - self.px(spacing::SPACE_16), r.h);
         let y = self.baseline(r.y, r.h);
         let caret_x = self.text.measure(&f.text[..f.caret]);
         let x0 = self.field_text_x(r, f);
@@ -245,9 +246,9 @@ impl App {
     /// Where a field's text starts: scrolled left to keep the caret in view when the text is
     /// longer than the box.
     pub(crate) fn field_text_x(&mut self, r: Rect, f: &Field) -> f32 {
-        let inner_w = r.w - self.px(16.0);
+        let inner_w = r.w - self.px(spacing::SPACE_16);
         let shift = (self.text.measure(&f.text[..f.caret]) - inner_w as f32 + 2.0).max(0.0);
-        (r.x + self.px(8.0)) as f32 - shift
+        (r.x + self.px(spacing::SPACE_8)) as f32 - shift
     }
 
     /// The line a field's text is drawn on.
@@ -260,25 +261,25 @@ impl App {
     pub(crate) fn name_field_rect(&self) -> Option<Rect> {
         let l = self.layout();
         let area = l.list;
-        let name_x = area.x + self.px(38.0);
+        let name_x = area.x + self.px(size::NAME_INSET);
         let name_max = |app: &Self| {
-            let date_x = area.right() - app.px(14.0) - l.col_date;
+            let date_x = area.right() - app.px(spacing::SPACE_14) - l.col_date;
             let size_x = date_x - l.col_size;
             let many = app.listing.as_ref().is_some_and(|li| li.is_trash() || li.is_recent() || li.search().is_some());
             let origin = app.origin_column(area, size_x).filter(|_| many);
-            origin.map_or(size_x, |(ox, _)| ox) - app.px(10.0) - name_x
+            origin.map_or(size_x, |(ox, _)| ox) - app.px(spacing::SPACE_10) - name_x
         };
-        let box_h = (l.row_h - self.px(2.0)).max(1);
+        let box_h = (l.row_h - self.px(spacing::SPACE_2)).max(1);
         match &self.edit {
-            Edit::NewFolder(_) if self.rows.is_empty() => Some(Rect::new(name_x - self.px(4.0), area.y + 1, self.px(300.0), l.row_h - self.px(2.0))),
-            Edit::NewFolder(_) => Some(Rect::new(name_x - self.px(4.0), self.new_folder_row_y() + 1, name_max(self) + self.px(8.0), l.row_h - self.px(2.0))),
+            Edit::NewFolder(_) if self.rows.is_empty() => Some(Rect::new(name_x - self.px(spacing::SPACE_4), area.y + 1, self.px(size::NEW_FOLDER_FIELD), l.row_h - self.px(spacing::SPACE_2))),
+            Edit::NewFolder(_) => Some(Rect::new(name_x - self.px(spacing::SPACE_4), self.new_folder_row_y() + 1, name_max(self) + self.px(spacing::SPACE_8), l.row_h - self.px(spacing::SPACE_2))),
             Edit::Rename { name, path, .. } => {
                 let li = self.listing.as_ref()?;
                 let row = self.rows.iter().position(|&id| li.name(id) == name.as_slice() && (li.search().is_none() || li.path(id) == *path))?;
                 let first = (self.scroll / l.row_h.max(1) as f64) as usize;
                 let offset = (self.scroll - first as f64 * l.row_h as f64) as i32;
                 let y = area.y + (row as i32 - first as i32) * l.row_h - offset;
-                Some(Rect::new(name_x - self.px(4.0), y + 1, name_max(self) + self.px(8.0), box_h))
+                Some(Rect::new(name_x - self.px(spacing::SPACE_4), y + 1, name_max(self) + self.px(spacing::SPACE_8), box_h))
             }
             _ => None,
         }
@@ -312,7 +313,7 @@ impl App {
     /// field is narrow, as when the window is.
     pub(crate) fn name_error_box(&self) -> Option<Rect> {
         let (row, field) = (self.name_error_rect()?, self.name_field_rect()?);
-        let w = field.w.max(self.px(360.0)).min(row.right() - self.px(8.0) - field.x).max(field.w);
+        let w = field.w.max(self.px(size::NAME_FIELD_MIN)).min(row.right() - self.px(spacing::SPACE_8) - field.x).max(field.w);
         Some(Rect::new(field.x, row.y + 1, w, field.h))
     }
 
@@ -332,35 +333,35 @@ impl App {
         let (Some(cover), Some(r), Some(why)) = (self.name_error_cover(), self.name_error_box(), self.name_field().and_then(|f| f.error.clone())) else { return };
         let co = self.colors;
         c.fill(cover, co.base);
-        c.rrect(r, self.px(5.0), co.base);
-        c.frame(r, 1, co.danger);
-        let icon = self.px(16.0);
-        let x = r.x + self.px(8.0);
+        c.rrect(r, self.px(radius::CONTROL), co.base);
+        c.frame(r, HAIRLINE, co.danger);
+        let icon = self.px(size::ICON);
+        let x = r.x + self.px(spacing::SPACE_8);
         self.icons.draw(c, Icon::Alert, x, r.y + (r.h - icon) / 2, icon, co.danger);
-        let tx = x + icon + self.px(6.0);
+        let tx = x + icon + self.px(spacing::SPACE_6);
         let by = self.baseline(r.y, r.h);
-        self.text.draw_fitted(c, &why, tx as f32, by, (r.right() - self.px(8.0) - tx) as f32, co.danger);
+        self.text.draw_fitted(c, &why, tx as f32, by, (r.right() - self.px(spacing::SPACE_8) - tx) as f32, co.danger);
     }
 
     /// A pane's scroll bar thumb, with its right edge at `right`.
     fn paint_scrollbar(&mut self, c: &mut Canvas, pane: Pane, right: i32) {
         let area = self.pane_rect(pane);
         let (ty, th) = self.scrollbar_thumb(pane);
-        let w = self.px(5.0);
+        let w = self.px(size::SCROLLBAR);
         let co = self.colors;
         let color = if self.hover == Hit::Scrollbar(pane) { co.muted } else { co.control_border };
-        c.rrect(Rect::new(right - w - self.px(3.0), area.y + ty, w, th), w / 2, color);
+        c.rrect(Rect::new(right - w - self.px(spacing::SPACE_3), area.y + ty, w, th), w / 2, color);
     }
 
     fn paint_sidebar(&mut self, c: &mut Canvas) {
         let l = self.layout();
         let co = self.colors;
         c.fill(l.sidebar, co.surface);
-        c.fill(Rect::new(l.sidebar.right() - 1, l.sidebar.y, 1, l.sidebar.h), co.border);
+        c.fill(Rect::new(l.sidebar.right() - HAIRLINE, l.sidebar.y, HAIRLINE, l.sidebar.h), co.border);
         // Places scrolled out of view mustn't spill over the toolbar or the status bar.
         Self::with_clip(c, l.sidebar, |c| self.paint_places(c));
         if self.scrollbar_visible(Pane::Sidebar) {
-            self.paint_scrollbar(c, Pane::Sidebar, l.sidebar.right() - 1);
+            self.paint_scrollbar(c, Pane::Sidebar, l.sidebar.right() - HAIRLINE);
         }
     }
 
@@ -370,14 +371,14 @@ impl App {
         // The scroll bar's room, when there is one, comes off the rows' right.
         let room = self.side_bar_room();
         let row = self.place_h();
-        let icon = self.px(16.0);
+        let icon = self.px(size::ICON);
         // Worked out while the places are still here: they're moved out while they're drawn.
         let ejects: Vec<Option<Rect>> = (0..self.places.len()).map(|i| self.eject_rect(i)).collect();
         let tops: Vec<i32> = (0..self.places.len()).map(|i| self.place_top(i)).collect();
         let heading = self.px(crate::app::SIDEBAR_HEADING);
         for (h, label) in self.sidebar_headings() {
             let by = self.baseline(tops[h] - heading, heading);
-            self.text.draw_fitted(c, label, (l.sidebar.x + self.px(14.0)) as f32, by, (l.sidebar.w - self.px(28.0) - room) as f32, co.muted);
+            self.text.draw_fitted(c, label, (l.sidebar.x + self.px(spacing::SPACE_14)) as f32, by, (l.sidebar.w - self.px(spacing::SPACE_14 * 2.0) - room) as f32, co.muted);
         }
         // A drag that can't go to the Trash shows it dimmed, like a button that can't be pressed.
         let trash_off = self.trash_unavailable();
@@ -386,7 +387,7 @@ impl App {
         let places = std::mem::take(&mut self.places);
         for (i, p) in places.iter().enumerate() {
             let y = tops[i];
-            let r = Rect::new(l.sidebar.x + self.px(6.0), y, l.sidebar.w - self.px(13.0) - room, row);
+            let r = Rect::new(l.sidebar.x + self.px(spacing::SPACE_6), y, l.sidebar.w - self.px(spacing::SPACE_6 + spacing::SPACE_7) - room, row);
             let here = self.is_here(p);
             let target = self.is_drop_target(Hit::Place(i));
             let bg = if target {
@@ -400,9 +401,9 @@ impl App {
             };
             // The place the keyboard is on has an outline, as the list's cursor does: the mark's
             // colour, with the place's own inside it.
-            let radius = self.px(5.0);
+            let radius = self.px(radius::CONTROL);
             if keyboard == Some(i) {
-                let t = self.px(2.0);
+                let t = self.px(size::FOCUS_OUTLINE);
                 c.rrect(r, radius, if here && !target { co.selection_mark } else { co.accent_mark });
                 c.rrect(Rect::new(r.x + t, r.y + t, r.w - t * 2, r.h - t * 2), radius - t, bg);
             } else if bg != co.surface {
@@ -410,7 +411,7 @@ impl App {
             }
             // The place being shown has a bar, as selected rows do.
             if here && !target {
-                c.fill(Rect::new(r.x, r.y + self.px(5.0), self.px(3.0), r.h - self.px(10.0)), co.selection_mark);
+                c.fill(Rect::new(r.x, r.y + self.px(spacing::SPACE_5), self.px(size::SELECTION_BAR), r.h - self.px(spacing::SPACE_5 * 2.0)), co.selection_mark);
             }
             let ic = match p.kind {
                 PlaceKind::Disk if p.volume.as_ref().is_some_and(|v| v.locked) => Icon::Lock,
@@ -429,14 +430,14 @@ impl App {
             };
             // A pin being carried elsewhere is dimmed where it was, like the Trash a drag can't use.
             let off = (trash_off && p.kind == PlaceKind::Trash) || (p.kind == PlaceKind::Pinned && carried.as_ref() == Some(&p.path));
-            self.icons.draw(c, ic, r.x + self.px(8.0), y + (row - icon) / 2, icon, if here { co.on_selection } else if off { co.border } else { co.muted });
-            let tx = (r.x + self.px(32.0)) as f32;
+            self.icons.draw(c, ic, r.x + self.px(spacing::SPACE_8), y + (row - icon) / 2, icon, if here { co.on_selection } else if off { co.border } else { co.muted });
+            let tx = (r.x + self.px(size::PLACE_NAME_INSET)) as f32;
             // A drive that's busy, or not mounted yet, is quieter than the rest, as is a share
             // being disconnected.
             let waiting = p.volume.as_ref().is_some_and(|v| v.mount.is_none() || self.drives_busy.contains(&v.block)) || (p.kind == PlaceKind::Network && self.shares_busy.contains(&p.path));
             let color = if here { co.on_selection } else if off { co.border } else if waiting { co.muted } else { co.foreground };
             let eject = ejects[i];
-            let right = eject.map_or(r.right() - self.px(6.0), |e| e.x);
+            let right = eject.map_or(r.right() - self.px(spacing::SPACE_6), |e| e.x);
             let max = right as f32 - tx;
             let by = self.baseline(y, row);
             self.text.draw_fitted(c, &p.label, tx, by, max, color);
@@ -444,10 +445,10 @@ impl App {
                 // The highlight covers all of the space that takes the button's clicks, so what
                 // lights up is what a click there does. The icon stays where it was.
                 if self.hover == Hit::Eject(i) {
-                    c.rrect(Rect::new(area.x + self.px(2.0), area.y + self.px(3.0), area.w - self.px(4.0), area.h - self.px(6.0)), self.px(4.0), if here { co.accent } else { co.border });
+                    c.rrect(Rect::new(area.x + self.px(spacing::SPACE_2), area.y + self.px(spacing::SPACE_3), area.w - self.px(spacing::SPACE_4), area.h - self.px(spacing::SPACE_6)), self.px(radius::HIGHLIGHT), if here { co.accent } else { co.border });
                 }
                 let e = self.eject_face(area);
-                let s = self.px(16.0);
+                let s = self.px(size::ICON);
                 let ink = match (here, self.hover == Hit::Eject(i)) {
                     (true, true) => co.on_accent,
                     (true, false) => co.on_selection,
@@ -459,8 +460,8 @@ impl App {
         self.places = places;
         // Where a pin or a dragged folder would land among the pins.
         if let Some(y) = self.pin_bar() {
-            let h = self.px(2.0).max(2);
-            c.rrect(Rect::new(l.sidebar.x + self.px(8.0), y - h / 2, l.sidebar.w - self.px(17.0) - room, h), h / 2, co.accent_mark);
+            let h = self.px(size::DROP_LINE).max(2);
+            c.rrect(Rect::new(l.sidebar.x + self.px(spacing::SPACE_8), y - h / 2, l.sidebar.w - self.px(size::PIN_LINE_TRIM) - room, h), h / 2, co.accent_mark);
         }
     }
 
@@ -468,12 +469,12 @@ impl App {
         let l = self.layout();
         let co = self.colors;
         c.fill(l.header, co.base);
-        c.fill(Rect::new(l.header.x, l.header.bottom() - 1, l.header.w, 1), co.border);
-        let date_x = l.header.right() - self.px(14.0) - l.col_date;
+        c.fill(Rect::new(l.header.x, l.header.bottom() - HAIRLINE, l.header.w, HAIRLINE), co.border);
+        let date_x = l.header.right() - self.px(spacing::SPACE_14) - l.col_date;
         let size_x = date_x - l.col_size;
-        let name_x = l.header.x + self.px(14.0);
+        let name_x = l.header.x + self.px(spacing::SPACE_14);
         let y = self.baseline(l.header.y, l.header.h);
-        let arrow = self.px(14.0);
+        let arrow = self.px(size::SORT_ARROW);
         let trash = self.listing.as_ref().is_some_and(|l| l.is_trash());
         let recent = self.listing.as_ref().is_some_and(|l| l.is_recent());
         let search = self.listing.as_ref().is_some_and(|l| l.search().is_some());
@@ -494,11 +495,11 @@ impl App {
             let color = if on || self.hover == Hit::Header(key) { co.foreground } else { co.muted };
             // Size figures sit to the right of their column, so its label does too.
             let w = self.text.measure(label) as i32;
-            let x = if key == SortKey::Size { date_x - self.px(16.0) - w - if on { arrow } else { 0 } } else { x };
+            let x = if key == SortKey::Size { date_x - self.px(spacing::SPACE_16) - w - if on { arrow } else { 0 } } else { x };
             self.text.draw_str(c, label, x as f32, y, color);
             if on {
                 let ic = if sort.descending { Icon::ArrowDown } else { Icon::ArrowUp };
-                self.icons.draw(c, ic, x + w + self.px(3.0), l.header.y + (l.header.h - arrow) / 2, arrow, co.muted);
+                self.icons.draw(c, ic, x + w + self.px(spacing::SPACE_3), l.header.y + (l.header.h - arrow) / 2, arrow, co.muted);
             }
         }
     }
@@ -510,8 +511,8 @@ impl App {
         c.fill(area.intersect(c.clip()), co.base);
         if let (Edit::NewFolder(f), true) = (&self.edit, self.rows.is_empty()) {
             let f = f.clone();
-            let name_x = area.x + self.px(38.0);
-            let r = Rect::new(name_x - self.px(4.0), area.y + 1, self.px(300.0), l.row_h - self.px(2.0));
+            let name_x = area.x + self.px(size::NAME_INSET);
+            let r = Rect::new(name_x - self.px(spacing::SPACE_4), area.y + 1, self.px(size::NEW_FOLDER_FIELD), l.row_h - self.px(spacing::SPACE_2));
             self.paint_field(c, r, &f, true);
             Self::with_clip(c, area, |c| self.paint_name_error(c));
             return;
@@ -524,18 +525,18 @@ impl App {
         let first = (self.scroll / row_h as f64) as usize;
         let offset = (self.scroll - first as f64 * row_h as f64) as i32;
         let clip = c.clip().intersect(area);
-        let date_x = area.right() - self.px(14.0) - l.col_date;
+        let date_x = area.right() - self.px(spacing::SPACE_14) - l.col_date;
         let size_x = date_x - l.col_size;
-        let name_x = area.x + self.px(38.0);
+        let name_x = area.x + self.px(size::NAME_INSET);
         let origin = self.origin_column(area, size_x).filter(|_| listing.is_trash() || listing.is_recent() || listing.search().is_some());
-        let name_max = (origin.map_or(size_x, |(ox, _)| ox) - self.px(10.0) - name_x) as f32;
+        let name_max = (origin.map_or(size_x, |(ox, _)| ox) - self.px(spacing::SPACE_10) - name_x) as f32;
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        let icon = self.px(16.0);
+        let icon = self.px(size::ICON);
         let now = time::now();
         let hover_row = if let Hit::Row(r) = self.hover { Some(r) } else { None };
         // While the sidebar has the keyboard, its place shows that instead of the list's cursor.
         let cursor_shown = self.cursor_shown && self.side_focus().is_none();
-        let thumb_room = if self.scrollbar_visible(Pane::List) { self.px(12.0) } else { 0 };
+        let thumb_room = if self.scrollbar_visible(Pane::List) { self.px(size::SCROLLBAR_ROOM) } else { 0 };
         Self::with_clip(c, area, |c| {
             let visible = (area.h + offset) / row_h.max(1) + 1;
             for vis in 0..visible as usize {
@@ -563,11 +564,11 @@ impl App {
                 }
                 // Selected is told by a bar down the row's edge as well as by its colour.
                 if selected {
-                    c.fill(Rect::new(r.x, r.y, self.px(3.0), r.h), co.selection_mark);
+                    c.fill(Rect::new(r.x, r.y, self.px(size::SELECTION_BAR), r.h), co.selection_mark);
                 }
                 // The keyboard's place is an outline round the whole row.
                 if cursor_shown && row == self.cursor {
-                    c.frame(r, self.px(2.0), if selected { co.selection_mark } else { co.accent_mark });
+                    c.frame(r, self.px(size::FOCUS_OUTLINE), if selected { co.selection_mark } else { co.accent_mark });
                 }
                 let fg = if selected { co.on_selection } else { co.foreground };
                 let dim = if selected { co.on_selection_muted } else { co.muted };
@@ -576,11 +577,11 @@ impl App {
                 let tint = if kind.is_dirlike() { if selected { co.on_selection } else { co.accent_mark } } else { dim };
                 // A thumbnail in the icon's place, centred where the icon would be.
                 if let Some(pic) = self.thumbnail(&listing, id) {
-                    let (cx, cy) = (area.x + self.px(14.0) + icon / 2, y + row_h / 2);
+                    let (cx, cy) = (area.x + self.px(spacing::SPACE_14) + icon / 2, y + row_h / 2);
                     let (w, h) = (pic.w as i32, pic.h as i32);
                     c.image(&pic.rgba, w, h, Rect::new(cx - w / 2, cy - h / 2, w, h));
                 } else {
-                    self.icons.draw(c, icon_for(kind, name), area.x + self.px(14.0), y + (row_h - icon) / 2, icon, tint);
+                    self.icons.draw(c, icon_for(kind, name), area.x + self.px(spacing::SPACE_14), y + (row_h - icon) / 2, icon, tint);
                 }
                 let shown = String::from_utf8_lossy(name);
                 let by = y + ((row_h as f32 + self.text.ascent - self.text.descent) / 2.0).round() as i32;
@@ -592,9 +593,9 @@ impl App {
                 // A cut file's name is quieter, and its icon has scissors on it, so it isn't told by
                 // colour alone. They sit on a disc of the row's colour, at the icon's lower right.
                 if is_cut {
-                    let b = self.px(12.0);
-                    let (bx, by) = (area.x + self.px(14.0) + icon - b + self.px(4.0), y + (row_h - icon) / 2 + icon - b + self.px(3.0));
-                    let pad = self.px(1.0);
+                    let b = self.px(size::EMBLEM);
+                    let (bx, by) = (area.x + self.px(spacing::SPACE_14) + icon - b + self.px(spacing::SPACE_4), y + (row_h - icon) / 2 + icon - b + self.px(spacing::SPACE_3));
+                    let pad = self.px(size::BORDER_WIDTH);
                     c.rrect(Rect::new(bx - pad, by - pad, b + pad * 2, b + pad * 2), b / 2 + pad, row_bg);
                     self.icons.draw(c, crate::icons::Icon::Scissors, bx, by, b, fg);
                 }
@@ -604,8 +605,8 @@ impl App {
                     && (listing.search().is_none() || *path == listing.path(id))
                 {
                     let f = field.clone();
-                    let box_h = (row_h - self.px(2.0)).max(1);
-                    self.paint_field(c, Rect::new(name_x - self.px(4.0), y + 1, name_max as i32 + self.px(8.0), box_h), &f, true);
+                    let box_h = (row_h - self.px(spacing::SPACE_2)).max(1);
+                    self.paint_field(c, Rect::new(name_x - self.px(spacing::SPACE_4), y + 1, name_max as i32 + self.px(spacing::SPACE_8), box_h), &f, true);
                 } else {
                     self.text.draw_fitted(c, &shown, name_x as f32, by, name_max, if is_cut { dim } else { fg });
                 }
@@ -620,7 +621,7 @@ impl App {
                         if !matches!(kind, Kind::Dir | Kind::LinkDir) {
                             let s = format::size(size);
                             let w = self.text.measure(&s);
-                            self.text.draw_str(c, &s, (date_x - self.px(16.0)) as f32 - w, by, dim);
+                            self.text.draw_str(c, &s, (date_x - self.px(spacing::SPACE_16)) as f32 - w, by, dim);
                         }
                         let d = format::date(mtime, now);
                         self.text.draw_str(c, &d, date_x as f32, by, dim);
@@ -634,14 +635,14 @@ impl App {
                 let y = self.new_folder_row_y();
                 let r = Rect::new(area.x, y, area.w, row_h);
                 c.fill(r, co.hover);
-                self.icons.draw(c, crate::icons::Icon::Folder, area.x + self.px(14.0), y + (row_h - icon) / 2, icon, co.accent_mark);
-                self.paint_field(c, Rect::new(name_x - self.px(4.0), y + 1, name_max as i32 + self.px(8.0), row_h - self.px(2.0)), &f, true);
+                self.icons.draw(c, crate::icons::Icon::Folder, area.x + self.px(spacing::SPACE_14), y + (row_h - icon) / 2, icon, co.accent_mark);
+                self.paint_field(c, Rect::new(name_x - self.px(spacing::SPACE_4), y + 1, name_max as i32 + self.px(spacing::SPACE_8), row_h - self.px(spacing::SPACE_2)), &f, true);
             }
             // Made, and on its way into the list: its name stays where it was typed.
             if let (Some((name, _)), false) = (self.landing.clone(), matches!(self.edit, Edit::NewFolder(_))) {
                 let y = self.new_folder_row_y();
                 c.fill(Rect::new(area.x, y, area.w, row_h), co.hover);
-                self.icons.draw(c, crate::icons::Icon::Folder, area.x + self.px(14.0), y + (row_h - icon) / 2, icon, co.accent_mark);
+                self.icons.draw(c, crate::icons::Icon::Folder, area.x + self.px(spacing::SPACE_14), y + (row_h - icon) / 2, icon, co.accent_mark);
                 self.text.draw_fitted(c, &name, name_x as f32, self.baseline(y, row_h), name_max, co.foreground);
             }
             self.paint_name_error(c);
@@ -653,17 +654,17 @@ impl App {
 
     /// Where the Trash view's "Original location" column goes, between the names and sizes.
     pub(crate) fn origin_column(&self, area: Rect, size_x: i32) -> Option<(i32, i32)> {
-        let name_x = area.x + self.px(38.0);
-        let room = size_x - self.px(10.0) - name_x;
-        let w = (room * 2 / 5).min(self.px(320.0));
-        (w >= self.px(60.0)).then(|| (size_x - self.px(10.0) - w, w))
+        let name_x = area.x + self.px(size::NAME_INSET);
+        let room = size_x - self.px(spacing::SPACE_10) - name_x;
+        let w = (room * 2 / 5).min(self.px(size::ORIGIN_MAX));
+        (w >= self.px(size::ORIGIN_MIN)).then(|| (size_x - self.px(spacing::SPACE_10) - w, w))
     }
 
     pub(crate) fn paint_center(&mut self, c: &mut Canvas, area: Rect, msg: &str, color: u32) {
         let w = self.text.measure(msg);
-        let x = area.x as f32 + ((area.w as f32 - w) / 2.0).max(self.px(12.0) as f32);
-        let y = self.baseline(area.y + area.h / 3, self.px(30.0));
-        self.text.draw_fitted(c, msg, x, y, (area.w - self.px(24.0)) as f32, color);
+        let x = area.x as f32 + ((area.w as f32 - w) / 2.0).max(self.px(spacing::SPACE_12) as f32);
+        let y = self.baseline(area.y + area.h / 3, self.px(size::MESSAGE_LINE));
+        self.text.draw_fitted(c, msg, x, y, (area.w - self.px(spacing::SPACE_12 * 2.0)) as f32, color);
     }
 
     fn paint_notices(&mut self, c: &mut Canvas) {
@@ -676,13 +677,13 @@ impl App {
             let y = l.notices.y + i as i32 * row;
             let r = Rect::new(l.notices.x, y, l.notices.w, row);
             c.fill(r, co.surface);
-            c.fill(Rect::new(r.x, r.y, r.w, 1), co.border);
+            c.fill(Rect::new(r.x, r.y, r.w, HAIRLINE), co.border);
             let (total, done) = (p.total_bytes.load(Ordering::Relaxed), p.done_bytes.load(Ordering::Relaxed));
             let (items, done_items) = (p.total_items.load(Ordering::Relaxed), p.done_items.load(Ordering::Relaxed));
             let scanning = p.scanning.load(Ordering::Relaxed);
             let fraction = if total > 0 { done as f32 / total as f32 } else if items > 0 { done_items as f32 / items as f32 } else { 0.0 };
             let bar = self.job_bar_rect(i);
-            let text_max = (bar.x - self.px(12.0) - r.x - self.px(14.0)) as f32;
+            let text_max = (bar.x - self.px(spacing::SPACE_12) - r.x - self.px(spacing::SPACE_14)) as f32;
             let detail = if stopping {
                 format!("{label}: stopping…")
             } else if scanning {
@@ -693,14 +694,14 @@ impl App {
                 label
             };
             let by = self.baseline(y, row);
-            self.text.draw_fitted(c, &detail, (r.x + self.px(14.0)) as f32, by, text_max, co.foreground);
+            self.text.draw_fitted(c, &detail, (r.x + self.px(spacing::SPACE_14)) as f32, by, text_max, co.foreground);
             c.rrect(bar, bar.h / 2, co.hover);
             let fill = ((bar.w as f32 * fraction.clamp(0.0, 1.0)) as i32).max(if scanning { 0 } else { bar.h });
             c.rrect(Rect::new(bar.x, bar.y, fill, bar.h), bar.h / 2, co.accent_mark);
-            let s = self.px(12.0);
+            let s = self.px(size::ICON_SMALL);
             let color = if self.hover == Hit::JobCancel(i) { co.foreground } else { co.muted };
             let stop = self.panel_close_rect(i);
-            self.icons.draw(c, Icon::Close, stop.right() - self.px(22.0), stop.y + (stop.h - s) / 2, s, color);
+            self.icons.draw(c, Icon::Close, stop.right() - self.px(spacing::SPACE_22), stop.y + (stop.h - s) / 2, s, color);
         }
         let count = self.notices.len().min(4);
         let shown: Vec<String> = self.notices.iter().take(count).cloned().collect();
@@ -710,16 +711,16 @@ impl App {
             // Red is for what went wrong. A notice that only tells takes the accent, as a job does.
             let (tint, bar) = if self.info_notices.contains(msg) { (co.info_tint, co.accent) } else { (co.danger_tint, co.danger) };
             c.fill(r, tint);
-            c.fill(Rect::new(r.x, r.y, self.px(3.0), r.h), bar);
+            c.fill(Rect::new(r.x, r.y, self.px(size::NOTICE_BAR), r.h), bar);
             let by = self.baseline(y, row);
             let more = self.notices.len() - count;
             let line = if more > 0 && i + 1 == count { format!("{msg} (and {more} more)") } else { msg.clone() };
             // The text stops short of the close button, so none of it is under the button's clicks.
             let close = self.panel_close_rect(job_rows + i);
-            self.text.draw_fitted(c, &line, (r.x + self.px(14.0)) as f32, by, (close.x - r.x - self.px(14.0)) as f32, co.foreground);
-            let s = self.px(12.0);
+            self.text.draw_fitted(c, &line, (r.x + self.px(spacing::SPACE_14)) as f32, by, (close.x - r.x - self.px(spacing::SPACE_14)) as f32, co.foreground);
+            let s = self.px(size::ICON_SMALL);
             let color = if self.hover == Hit::NoticeClose(i) { co.foreground } else { co.muted };
-            self.icons.draw(c, Icon::Close, close.right() - self.px(22.0), close.y + (close.h - s) / 2, s, color);
+            self.icons.draw(c, Icon::Close, close.right() - self.px(spacing::SPACE_22), close.y + (close.h - s) / 2, s, color);
         }
     }
 
@@ -727,8 +728,8 @@ impl App {
         let Some(d) = self.dialog.take() else { return };
         let co = self.colors;
         let r = self.dialog_rect_for(&d);
-        c.rrect(r, self.px(8.0), co.surface);
-        c.frame(r, 1, co.border);
+        c.rrect(r, self.px(radius::DIALOG), co.surface);
+        c.frame(r, HAIRLINE, co.border);
         if let Dialog::RenameMany(rm) = &d {
             self.paint_rename_many(c, rm);
             // Enter renames from the fields, so Rename shows as the default there, unless
@@ -746,10 +747,10 @@ impl App {
         }
         let (title, line2) = self.dialog_text(&d);
         let at = App::dialog_default(&d);
-        let x = (r.x + self.px(16.0)) as f32;
-        let max = (r.w - self.px(32.0)) as f32;
-        let row = self.px(26.0);
-        let top = r.y + self.px(12.0);
+        let x = (r.x + self.px(spacing::SPACE_16)) as f32;
+        let max = (r.w - self.px(spacing::SPACE_16 * 2.0)) as f32;
+        let row = self.px(size::DIALOG_LINE);
+        let top = r.y + self.px(spacing::SPACE_12);
         self.text.draw_fitted(c, &title, x, self.baseline(top, row), max, co.foreground);
         let line2_color = if matches!(&d, Dialog::Unlock { error: Some(_), waiting: false, .. }) { co.danger } else { co.muted };
         for (i, line) in line2.split('\n').enumerate() {
@@ -758,29 +759,29 @@ impl App {
         if let Dialog::Unlock { field, .. } = &d {
             // The passphrase shows as a dot for each character, never as itself.
             let fr = self.dialog_check_rect();
-            c.rrect(fr, self.px(5.0), co.base);
-            c.frame(fr, 1, co.accent_mark);
+            c.rrect(fr, self.px(radius::CONTROL), co.base);
+            c.frame(fr, HAIRLINE, co.accent_mark);
             let n = field.text.chars().count();
             let before = field.text[..field.caret].chars().count();
             let dot = self.text.measure("•");
-            let fx = (fr.x + self.px(8.0)) as f32;
+            let fx = (fr.x + self.px(spacing::SPACE_8)) as f32;
             let by = self.baseline(fr.y, fr.h);
-            self.text.draw_fitted(c, &"•".repeat(n), fx, by, (fr.w - self.px(16.0)) as f32, co.foreground);
-            let caret_x = (fx + dot * before as f32).min((fr.right() - self.px(8.0)) as f32) as i32;
+            self.text.draw_fitted(c, &"•".repeat(n), fx, by, (fr.w - self.px(spacing::SPACE_16)) as f32, co.foreground);
+            let caret_x = (fx + dot * before as f32).min((fr.right() - self.px(spacing::SPACE_8)) as f32) as i32;
             // A line of text tall, in the middle, however tall larger targets make the field.
-            let caret_h = (fr.h - self.px(10.0)).min(self.text.line_height() as i32);
-            c.fill(Rect::new(caret_x, fr.y + (fr.h - caret_h) / 2, self.px(1.0).max(1), caret_h), co.foreground);
+            let caret_h = (fr.h - self.px(spacing::SPACE_10)).min(self.text.line_height() as i32);
+            c.fill(Rect::new(caret_x, fr.y + (fr.h - caret_h) / 2, self.px(size::CARET).max(1), caret_h), co.foreground);
         }
         if let Dialog::Conflict { apply_to_all, .. } = &d {
             let cr = self.dialog_check_rect();
-            let s = self.px(14.0);
+            let s = self.px(size::CHECKBOX);
             let bx = Rect::new(cr.x, cr.y + (cr.h - s) / 2, s, s);
             if *apply_to_all {
-                c.rrect(bx, self.px(3.0), co.accent_mark);
+                c.rrect(bx, self.px(radius::CHECK), co.accent_mark);
             }
-            c.frame(bx, 1, if *apply_to_all { co.accent_mark } else { co.muted });
+            c.frame(bx, HAIRLINE, if *apply_to_all { co.accent_mark } else { co.muted });
             let by = self.baseline(cr.y, cr.h);
-            self.text.draw_str(c, "Do the same for the rest (A)", (cr.x + s + self.px(8.0)) as f32, by, co.foreground);
+            self.text.draw_str(c, "Do the same for the rest (A)", (cr.x + s + self.px(spacing::SPACE_8)) as f32, by, co.foreground);
         }
         self.paint_dialog_buttons(c, &d, at, false);
         self.dialog = Some(d);
@@ -793,36 +794,36 @@ impl App {
         let co = self.colors;
         let l = self.server_layout(a);
         let r = l.rect;
-        let x = (r.x + self.px(16.0)) as f32;
-        let max = (r.w - self.px(32.0)) as f32;
-        let row = self.px(26.0);
-        let top = r.y + self.px(12.0);
+        let x = (r.x + self.px(spacing::SPACE_16)) as f32;
+        let max = (r.w - self.px(spacing::SPACE_16 * 2.0)) as f32;
+        let row = self.px(size::DIALOG_LINE);
+        let top = r.y + self.px(spacing::SPACE_12);
         self.text.draw_fitted(c, &a.title(), x, self.baseline(top, row), max, co.foreground);
         let color = if matches!(a.kind, AskKind::Login { again: true, .. }) { co.danger } else { co.muted };
         for (i, line) in l.lines.iter().enumerate() {
             self.text.draw_fitted(c, line, x, self.baseline(top + row * (i as i32 + 1), row), max, color);
         }
         for (stop, label, fr) in &l.fields {
-            self.text.draw_fitted(c, label, x, self.baseline(fr.y, fr.h), (fr.x - r.x) as f32 - self.px(24.0) as f32, co.muted);
+            self.text.draw_fitted(c, label, x, self.baseline(fr.y, fr.h), (fr.x - r.x) as f32 - self.px(spacing::SPACE_24) as f32, co.muted);
             let Some(f) = a.field(*stop) else { continue };
             let shown = if *stop == ServerStop::Password { dotted(f) } else { f.clone() };
             self.paint_field(c, *fr, &shown, a.focus == *stop);
         }
         if let Some(cr) = l.check {
-            let s = self.px(14.0);
+            let s = self.px(size::CHECKBOX);
             let bx = Rect::new(cr.x, cr.y + (cr.h - s) / 2, s, s);
             let on = a.saving();
             // Filled when it's ticked, as the conflict dialog's box is.
             if on {
-                c.rrect(bx, self.px(3.0), co.accent_mark);
+                c.rrect(bx, self.px(radius::CHECK), co.accent_mark);
             }
-            c.frame(bx, 1, if on { co.accent_mark } else { co.control_border });
+            c.frame(bx, HAIRLINE, if on { co.accent_mark } else { co.control_border });
             let label = "Remember password";
             let lw = self.text.measure(label) as i32;
-            self.text.draw_str(c, label, (cr.x + s + self.px(8.0)) as f32, self.baseline(cr.y, cr.h), co.foreground);
+            self.text.draw_str(c, label, (cr.x + s + self.px(spacing::SPACE_8)) as f32, self.baseline(cr.y, cr.h), co.foreground);
             if a.focus == ServerStop::Remember {
-                let ring = Rect::new(cr.x - self.px(4.0), cr.y, s + self.px(16.0) + lw, cr.h);
-                c.frame(ring, self.px(2.0).max(1), co.accent_mark);
+                let ring = Rect::new(cr.x - self.px(spacing::SPACE_4), cr.y, s + self.px(spacing::SPACE_16) + lw, cr.h);
+                c.frame(ring, self.px(size::FOCUS_OUTLINE).max(1), co.accent_mark);
             }
         }
     }
@@ -833,10 +834,10 @@ impl App {
         let Some((r, row)) = self.suggestions_rect() else { return };
         let Some(s) = &self.suggest else { return };
         let co = self.colors;
-        c.rrect(r, self.px(6.0), co.surface);
-        c.frame(r, 1, co.border);
-        let icon = self.px(16.0);
-        let top = r.y + self.px(4.0);
+        c.rrect(r, self.px(radius::MENU), co.surface);
+        c.frame(r, HAIRLINE, co.border);
+        let icon = self.px(size::ICON);
+        let top = r.y + self.px(spacing::SPACE_4);
         for (i, item) in s.items.iter().enumerate() {
             let y = top + i as i32 * row;
             if y + row > r.bottom() {
@@ -844,17 +845,17 @@ impl App {
             }
             let picked = s.at == Some(i);
             if picked || self.hover == Hit::Suggestion(i) {
-                let hl = Rect::new(r.x + self.px(4.0), y, r.w - self.px(8.0), row);
-                c.rrect(hl, self.px(4.0), if picked { co.selection } else { co.hover });
+                let hl = Rect::new(r.x + self.px(spacing::SPACE_4), y, r.w - self.px(spacing::SPACE_8), row);
+                c.rrect(hl, self.px(radius::HIGHLIGHT), if picked { co.selection } else { co.hover });
                 // The bar a menu's highlight has, so the one picked isn't told by colour alone.
                 if picked {
-                    c.fill(Rect::new(hl.x, hl.y + self.px(5.0), self.px(3.0), hl.h - self.px(10.0)), co.selection_mark);
+                    c.fill(Rect::new(hl.x, hl.y + self.px(spacing::SPACE_5), self.px(size::SELECTION_BAR), hl.h - self.px(spacing::SPACE_5 * 2.0)), co.selection_mark);
                 }
             }
             let fg = if picked { co.on_selection } else { co.foreground };
-            self.icons.draw(c, Icon::Server, r.x + self.px(12.0), y + (row - icon) / 2, icon, fg);
-            let tx = (r.x + self.px(12.0) + icon + self.px(8.0)) as f32;
-            self.text.draw_fitted(c, item, tx, self.baseline(y, row), (r.right() - self.px(12.0)) as f32 - tx, fg);
+            self.icons.draw(c, Icon::Server, r.x + self.px(spacing::SPACE_12), y + (row - icon) / 2, icon, fg);
+            let tx = (r.x + self.px(spacing::SPACE_12) + icon + self.px(spacing::SPACE_8)) as f32;
+            self.text.draw_fitted(c, item, tx, self.baseline(y, row), (r.right() - self.px(spacing::SPACE_12)) as f32 - tx, fg);
         }
     }
 
@@ -868,7 +869,7 @@ impl App {
             let off = first_off && i == 0;
             let focused = i == at && !off;
             let bg = if focused { if b.danger { co.danger } else { co.accent } } else { co.hover };
-            c.rrect(*br, self.px(5.0), bg);
+            c.rrect(*br, self.px(radius::CONTROL), bg);
             let fg = if off { co.muted } else if focused { if b.danger { co.on_danger } else { co.on_accent } } else if b.danger { co.danger } else { co.foreground };
             let w = self.text.measure(&b.label);
             let by = self.baseline(br.y, br.h);
@@ -882,24 +883,24 @@ impl App {
         let co = self.colors;
         let r = self.rename_rect(d.names.len());
         let l = self.rename_layout(d.names.len());
-        let x = (r.x + self.px(16.0)) as f32;
-        let max = (r.w - self.px(32.0)) as f32;
-        self.text.draw_fitted(c, &d.title(), x, self.baseline(r.y + self.px(12.0), self.px(26.0)), max, co.foreground);
+        let x = (r.x + self.px(spacing::SPACE_16)) as f32;
+        let max = (r.w - self.px(spacing::SPACE_16 * 2.0)) as f32;
+        self.text.draw_fitted(c, &d.title(), x, self.baseline(r.y + self.px(spacing::SPACE_12), self.px(size::DIALOG_LINE)), max, co.foreground);
         for (label, field, focus) in [("Find", &l.find, Focus::Find), ("Replace with", &l.replace, Focus::Replace)] {
-            self.text.draw_fitted(c, label, x, self.baseline(field.y, field.h), (field.x - r.x) as f32 - self.px(24.0) as f32, co.muted);
+            self.text.draw_fitted(c, label, x, self.baseline(field.y, field.h), (field.x - r.x) as f32 - self.px(spacing::SPACE_24) as f32, co.muted);
             let f = if focus == Focus::Find { &d.find } else { &d.replace };
             self.paint_field(c, *field, f, d.focus == focus);
         }
         // The names in two columns, old on the left, new on the right after an arrow.
         let half = l.headings.w / 2;
-        let new_x = l.headings.x + half + self.px(12.0);
-        let col_w = (half - self.px(20.0)) as f32;
+        let new_x = l.headings.x + half + self.px(spacing::SPACE_12);
+        let col_w = (half - self.px(spacing::SPACE_20)) as f32;
         let hy = self.baseline(l.headings.y, l.headings.h);
         self.text.draw_fitted(c, "Old name", l.headings.x as f32, hy, col_w, co.muted);
         self.text.draw_fitted(c, "New name", new_x as f32, hy, col_w, co.muted);
-        c.fill(Rect::new(l.headings.x, l.headings.bottom() - 1, l.headings.w, 1), co.border);
+        c.fill(Rect::new(l.headings.x, l.headings.bottom() - HAIRLINE, l.headings.w, HAIRLINE), co.border);
         let shown = (l.list.h / l.row_h).max(1) as usize;
-        let arrow_x = (l.headings.x + half - self.px(4.0)) as f32;
+        let arrow_x = (l.headings.x + half - self.px(spacing::SPACE_4)) as f32;
         for (k, i) in (d.scroll..d.names.len().min(d.scroll + shown)).enumerate() {
             let top = l.list.y + k as i32 * l.row_h;
             let by = self.baseline(top, l.row_h);
@@ -914,10 +915,10 @@ impl App {
         }
         if d.names.len() > shown {
             // Where the rows shown are in the whole list.
-            let track = Rect::new(l.list.right() - self.px(3.0), l.list.y, self.px(3.0), l.list.h);
-            let thumb_h = ((track.h as usize * shown / d.names.len()) as i32).max(self.px(16.0)).min(track.h);
+            let track = Rect::new(l.list.right() - self.px(size::THIN_SCROLLBAR), l.list.y, self.px(size::THIN_SCROLLBAR), l.list.h);
+            let thumb_h = ((track.h as usize * shown / d.names.len()) as i32).max(self.px(size::THIN_SCROLL_THUMB_MIN)).min(track.h);
             let thumb_y = track.y + ((track.h - thumb_h).max(0) as usize * d.scroll / (d.names.len() - shown).max(1)) as i32;
-            c.rrect(Rect::new(track.x, thumb_y, track.w, thumb_h), self.px(1.5), co.muted);
+            c.rrect(Rect::new(track.x, thumb_y, track.w, thumb_h), self.px(radius::SCROLL_THUMB), co.muted);
         }
         let (line, problem) = d.summary();
         self.text.draw_fitted(c, &line, l.summary.x as f32, self.baseline(l.summary.y, l.summary.h), l.summary.w as f32, if problem { co.danger } else { co.muted });
@@ -930,10 +931,10 @@ impl App {
         let l = self.layout();
         let co = self.colors;
         c.fill(l.status, co.surface);
-        c.fill(Rect::new(0, l.status.y, l.status.w, 1), co.border);
+        c.fill(Rect::new(0, l.status.y, l.status.w, HAIRLINE), co.border);
         let msg = self.status_text();
         let y = self.baseline(l.status.y, l.status.h);
-        self.text.draw_fitted(c, &msg, self.px(12.0) as f32, y, (l.status.w - self.px(24.0)) as f32, co.muted);
+        self.text.draw_fitted(c, &msg, self.px(spacing::SPACE_12) as f32, y, (l.status.w - self.px(spacing::SPACE_12 * 2.0)) as f32, co.muted);
     }
 
     pub(crate) fn status_text(&self) -> String {
@@ -985,17 +986,17 @@ impl App {
         let Some(m) = self.menu.take() else { return };
         let co = self.colors;
         let r = self.menu_rect(&m);
-        c.rrect(r, self.px(6.0), co.surface);
-        c.frame(r, 1, co.border);
+        c.rrect(r, self.px(radius::MENU), co.surface);
+        c.frame(r, HAIRLINE, co.border);
         let row = self.menu_row_h(m.items.len());
-        let top = r.y + self.px(4.0);
+        let top = r.y + self.px(spacing::SPACE_4);
         for (i, item) in m.items.iter().enumerate() {
             let y = top + i as i32 * row;
             if i == m.at && item.enabled {
-                let hl = Rect::new(r.x + self.px(4.0), y, r.w - self.px(8.0), row);
-                c.rrect(hl, self.px(4.0), co.selection);
+                let hl = Rect::new(r.x + self.px(spacing::SPACE_4), y, r.w - self.px(spacing::SPACE_8), row);
+                c.rrect(hl, self.px(radius::HIGHLIGHT), co.selection);
                 // The bar a selected row has, so the highlight isn't told by colour alone.
-                c.fill(Rect::new(hl.x, hl.y + self.px(5.0), self.px(3.0), hl.h - self.px(10.0)), co.selection_mark);
+                c.fill(Rect::new(hl.x, hl.y + self.px(spacing::SPACE_5), self.px(size::SELECTION_BAR), hl.h - self.px(spacing::SPACE_5 * 2.0)), co.selection_mark);
             }
             let fg = if !item.enabled {
                 co.border
@@ -1005,10 +1006,10 @@ impl App {
                 co.foreground
             };
             let by = self.baseline(y, row);
-            self.text.draw_str(c, item.label, (r.x + self.px(12.0)) as f32, by, fg);
+            self.text.draw_str(c, item.label, (r.x + self.px(spacing::SPACE_12)) as f32, by, fg);
             let w = self.text.measure(item.keys);
             let keys = if !item.enabled { co.border } else if i == m.at { co.on_selection_muted } else { co.muted };
-            self.text.draw_str(c, item.keys, (r.right() - self.px(12.0)) as f32 - w, by, keys);
+            self.text.draw_str(c, item.keys, (r.right() - self.px(spacing::SPACE_12)) as f32 - w, by, keys);
         }
         self.menu = Some(m);
     }

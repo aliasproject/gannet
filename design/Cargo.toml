@@ -1,0 +1,18 @@
+# design/build: generates the themes from design/tokens.json and checks
+# them (design/README.md). Its own workspace, with no dependencies, so the
+# design/ folder can be copied unchanged into any gpui-kit app (Alias Notes,
+# Daybreak, bosun): everything app-specific is in tokens.json.
+[package]
+name = "design-build"
+version = "2.2.0"
+edition = "2021"
+license = "UNLICENSED"
+publish = false
+
+[[bin]]
+name = "design-build"
+path = "src/main.rs"
+
+[dependencies]
+
+[workspace]
