@@ -653,9 +653,10 @@ A copy's progress is a progress bar that Orca reads as it changes, every 10 seco
 default (Orca's own setting). Ctrl+. stops the newest operation, and the end is announced.
 
 Typing echo and Orca's own key commands depend on the desktop passing keys to Orca, which not
-every Wayland compositor does. Gannet's own keys, such as Ctrl+., still work. F6 moves the keyboard to the sidebar and back, and the
-sidebar's place with the keyboard is read as it moves. A pin or a drive has a second action,
-Show menu, which opens its menu as the Menu key does.
+every Wayland compositor does. Gannet's own keys, such as Ctrl+., still work. F6 moves the
+keyboard to the sidebar and back, and the sidebar's place with the keyboard is read as it
+moves. A pin or a drive has a second action, Show menu, which opens its menu as the Menu key
+does.
 
 ## Known gaps
 
@@ -696,12 +697,12 @@ builds and `orca` installed:
 
     python3 -B tests/orca_tour.py
 
-It walks through the window, a long copy, the preview, the Save dialog and Open With with Orca listening,
-and writes what Orca said after each step to `.bench/orca-tour.txt`, with Orca's debug log
-beside it. Orca runs in bubblewrap on the private buses, with no sound devices, no
+It walks through the window, a long copy, the preview, the Save dialog and Open With with Orca
+listening, and writes what Orca said after each step to `.bench/orca-tour.txt`, with Orca's
+debug log beside it. Orca runs in bubblewrap on the private buses, with no sound devices, no
 speech-dispatcher and its settings in memory, so nothing is spoken aloud and your own Orca
 settings aren't touched. It fails if the passphrase typed at the unlock prompt appears
-anywhere in Orca's log.
+anywhere in Orca's log, or if Orca doesn't read the long copy's progress twice and its stop.
 
 ### Keeping tests off the desktop's buses
 

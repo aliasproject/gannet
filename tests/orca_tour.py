@@ -13,7 +13,7 @@ and that's what the transcript is.
 Needs orca, at-spi2-core and the e2e builds (see the README's Development section). The
 transcript goes to .bench/orca-tour.txt unless another file is named, with Orca's own debug
 log beside it as orca-debug.out. It fails if the passphrase typed at the drive-unlock prompt
-appears anywhere in Orca's log.
+appears anywhere in Orca's log, or if Orca doesn't read the long copy's progress twice and its stop.
 """
 import os, re, shutil, subprocess, sys, time
 from pathlib import Path
@@ -177,10 +177,10 @@ def main_window(h, sr, tour, disks):
     (docs / "photo.png").write_bytes(png_bytes(40, 30))
     (fs / "ro").chmod(0o500)
     # A big file whose copy lasts long enough to follow: half a second between its 8 MiB chunks
-    # makes 256 MiB take 16 s, without writing gigabytes. Smaller files copy at full speed.
+    # makes 384 MiB take 24 s, without writing gigabytes. Smaller files copy at full speed.
     (fs / "slow").mkdir()
     with open(fs / "slow/big.bin", "wb") as f:
-        f.truncate(256 << 20)
+        f.truncate(384 << 20)
     env = {"DBUS_SESSION_BUS_ADDRESS": sr.session.address, "DBUS_SYSTEM_BUS_ADDRESS": disks.bus.address, "GANNET_SLOW_COPY_MS": "500"}
     probe = App(h, docs, launch=False, extra_env=env)
     data = Path(probe.env["XDG_DATA_HOME"])
@@ -311,16 +311,6 @@ def main_window(h, sr, tour, disks):
     step("Escape (dismiss the notice)", dismiss)
     step("Type “c”, Delete (to the Trash)", lambda: (go_to(a, "c.txt"), a.key("Delete"), a.wait(lambda s: "c.txt" not in s["names"], "trashed")))
 
-    tour.section("A long copy")
-    step("Ctrl+L, slow, Return; type “big”; Ctrl+C", lambda: (go(fs / "slow"), go_to(a, "big.bin"), a.key("c", mods=("ctrl",)), time.sleep(0.1)))
-    step("Ctrl+L, dst, Return", lambda: go(fs / "dst"))
-    step("Ctrl+V (big.bin, 16 s to copy)", lambda: (a.key("v", mods=("ctrl",)), a.wait(lambda s: s["visible_jobs"] == 1, "the job shows", timeout=10)), settle=1.5)
-    for _ in range(3):
-        step("Wait 3 s", lambda: time.sleep(3), settle=0.5)
-    tour.note("Ctrl+. stops the newest operation: Gannet's own key, so it works where Orca gets no keys of its own")
-    step("Ctrl+. (stop it)", lambda: (a.key("period", mods=("ctrl",)), a.wait(lambda s: s["jobs"] == 0, "stopped", timeout=10)), settle=1.5)
-    step("Escape (dismiss the notice)", dismiss)
-
     tour.section("Places: Recent, Trash, pins")
     places = [p.split("|")[0] for p in a.state()["places"]]
     tour.note(f"the sidebar: {', '.join(places)}")
@@ -349,6 +339,22 @@ def main_window(h, sr, tour, disks):
     step("Ctrl+L, ro (can't be written to), Return", lambda: go(fs / "ro"))
     step("Ctrl+V (refused)", lambda: (a.key("v", mods=("ctrl",)), a.wait(lambda s: s["notices"], "the notice", timeout=10)), settle=2)
     step("Escape (dismiss it)", dismiss)
+
+    tour.section("A long copy")
+    step("Ctrl+L, slow, Return; type “big”; Ctrl+C", lambda: (go(fs / "slow"), go_to(a, "big.bin"), a.key("c", mods=("ctrl",)), time.sleep(0.1)))
+    step("Ctrl+L, dst, Return", lambda: go(fs / "dst"))
+    heard = step("Ctrl+V (big.bin, 24 s to copy)", lambda: (a.key("v", mods=("ctrl",)), a.wait(lambda s: s["visible_jobs"] == 1, "the job shows", timeout=10)), settle=1.5)
+    for _ in range(4):
+        heard += step("Wait 3 s", lambda: time.sleep(3), settle=0.5)
+    # Orca reads the bar as it shows, then again at its own interval (10 s by default).
+    assert sum("percent" in x for x in heard) >= 2, heard
+    tour.note("Ctrl+. stops the newest operation: Gannet's own key, so it works where Orca gets no keys of its own")
+    def stop():
+        a.wait(lambda s: s["jobs"] == 1, "still copying")
+        a.key("period", mods=("ctrl",))
+        a.wait(lambda s: s["jobs"] == 0, "stopped", timeout=10)
+    assert any(x.startswith("Stopped: ") for x in step("Ctrl+. (stop it)", stop, settle=1.5))
+    step("Escape (dismiss the notice)", dismiss)
 
     tour.section("The preview")
     step("Ctrl+L, docs, Return; type “photo”", lambda: (go(docs), go_to(a, "photo.png")))

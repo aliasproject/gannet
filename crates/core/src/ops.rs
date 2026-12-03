@@ -257,8 +257,9 @@ pub struct Engine {
     pub force_sync_error: bool,
     /// Test seam: copy with read and write, as on a kernel that refuses `sendfile`.
     pub force_no_sendfile: bool,
-    /// Test seam: wait this long between a file's chunks as it's copied, so a copy lasts long
-    /// enough to follow its progress without writing gigabytes.
+    /// Test seam: wait this long between a file's chunks as `copy_file_range` copies it, so a
+    /// copy lasts long enough to follow its progress without writing gigabytes. The `sendfile`
+    /// and read-and-write fallbacks don't wait.
     pub slow_copy: Option<std::time::Duration>,
     /// The program that unpacks archives and makes zips. Test seam: one that isn't there.
     pub extractor: OsString,
