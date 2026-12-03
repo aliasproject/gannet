@@ -1483,7 +1483,13 @@ impl App {
         let play = Rect::new(frame.rect.x + pad, y, button, h);
         let time_x = play.right() + self.px(spacing::SPACE_6);
         let volume_w = self.px(size::VOLUME_WIDTH);
-        let volume = Rect::new(frame.rect.right() - pad - volume_w, y, volume_w, h);
+        // The same margin on the right as the play icon has on the left: the knob, which overhangs
+        // the track's end by half its width at full volume, stops as far from the edge as the
+        // icon starts.
+        let margin = pad + (button - self.px(size::ICON)) / 2;
+        // paint_track draws the knob from knob / 2 before the track's end, so this much is past it.
+        let knob = self.px(size::SEEK_KNOB);
+        let volume = Rect::new(frame.rect.right() - margin - (knob - knob / 2) - volume_w, y, volume_w, h);
         let mute = Rect::new(volume.x - button - self.px(spacing::SPACE_2), y, button, h);
         let seek_x = time_x + self.px(size::TIME_WIDTH);
         let seek = Rect::new(seek_x, y, (mute.x - self.px(spacing::SPACE_10) - seek_x).max(0), h);
@@ -2439,6 +2445,23 @@ mod tests {
         trash.mount_of = Arc::new(|_| None);
         let engine = gannet_core::ops::Engine::new(trash, Arc::new(|_| {}));
         App::new(hub, engine, root.join("data/Trash/files"), gannet_core::theme::builtin(false), gannet_core::theme::Source::Default, crate::text::Text::new(14.0, true), Vec::new(), root, w, h, 1.0)
+    }
+
+    #[test]
+    fn the_volume_knob_stops_as_far_from_the_right_edge_as_play_starts_from_the_left() {
+        // 1.5 makes the knob an odd 15 px, which rounds the other way.
+        for scale in [1.0, 1.5, 2.0] {
+            let mut app = bare_app(960, 720);
+            app.scale = scale;
+            let frame = app.preview_geometry();
+            let c = app.video_controls(frame);
+            let icon = app.px(size::ICON);
+            let play_left = c.play.x + (c.play.w - icon) / 2 - frame.rect.x;
+            // At full volume paint_track draws the knob from knob / 2 before the track's end.
+            let knob = app.px(size::SEEK_KNOB);
+            let knob_right = frame.rect.right() - (c.volume.right() - knob / 2 + knob);
+            assert_eq!(knob_right, play_left, "scale {scale}: {:?}", c.volume);
+        }
     }
 
     #[test]
