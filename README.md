@@ -700,7 +700,8 @@ double-click. `design/build` writes them to `crates/core/src/tokens.rs`, which i
 and never edited by hand, and the drawing code takes every size, timing and font from it.
 Behaviour stays in the code: how far a key, the wheel or a drag's or menu's autoscroll
 moves, Quick View's pan, zoom, seek and volume steps, and timings that pace work rather than
-what's seen (a drag's grace period, how often the rubber band scrolls). See `design/README.md`.
+what's seen (a drag's grace period, how often the rubber band scrolls). So do nudges of a
+device pixel, such as a field's 1 px caret and inset, and the white of a PDF page. See `design/README.md`.
 
 Colours aren't fixed values here: Gannet takes them from the aliasOS theme at run time and
 derives the rest, held to WCAG AA (`crates/core/src/theme.rs`). The token file lists what it

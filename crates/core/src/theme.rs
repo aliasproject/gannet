@@ -401,6 +401,7 @@ mod tests {
         check("quieter text on a drop target", c.muted, c.drop_target, TEXT_CONTRAST);
         check("a folder's icon on a drop target", c.accent_mark, c.drop_target, GRAPHIC_CONTRAST);
         check("a hovered eject button on the current place", c.on_accent, c.accent, GRAPHIC_CONTRAST);
+        check("a drive's eject icon on its hover highlight", c.muted, c.border, GRAPHIC_CONTRAST);
         check("a default button's label", c.on_accent, c.accent, TEXT_CONTRAST);
         check("a hovered default button's label", c.on_accent, c.accent_hover, TEXT_CONTRAST);
         check("a focused Delete button's label", c.on_danger, c.danger, TEXT_CONTRAST);
