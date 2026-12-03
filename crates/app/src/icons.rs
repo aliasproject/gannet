@@ -44,6 +44,8 @@ pub enum Icon {
     Pause,
     Speaker,
     Muted,
+    /// On a cut file's icon, so being cut isn't told by its quieter name alone.
+    Scissors,
 }
 
 // Each drawn pixel by pixel on a 16x16 grid: every pixel is fully on or off, so they're sharp
@@ -67,6 +69,7 @@ fn path_of(i: Icon) -> &'static str {
         // Lucide's volume-2.
         Icon::Speaker => "M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298ZM16 9a5 5 0 0 1 0 6M19.364 18.364a9 9 0 0 0 0-12.728",
         // Lucide's volume-x: muted crosses the waves out, so it isn't told by its colour alone.
+        Icon::Scissors => "M9 6a3 3 0 1 1-6 0a3 3 0 1 1 6 0ZM9 18a3 3 0 1 1-6 0a3 3 0 1 1 6 0ZM8.12 8.12 12 12M20 4 8.12 15.88M14.8 14.8 20 20",
         Icon::Muted => "M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298ZM22 9 16 15M16 9 22 15",
         Icon::Archive => "M1 2h14v1h-14ZM1 3h14v1h-14ZM1 4h14v1h-14ZM2 6h12v1h-12ZM2 7h12v1h-12ZM2 8h4v1h-4ZM10 8h4v1h-4ZM2 9h12v1h-12ZM2 10h12v1h-12ZM2 11h12v1h-12ZM2 12h12v1h-12ZM2 13h12v1h-12Z",
         Icon::Code => "M3 1h6v1h-6ZM10 1h1v1h-1ZM3 2h6v1h-6ZM10 2h2v1h-2ZM3 3h6v1h-6ZM10 3h3v1h-3ZM3 4h6v1h-6ZM3 5h10v1h-10ZM3 6h10v1h-10ZM3 7h10v1h-10ZM3 8h3v1h-3ZM7 8h2v1h-2ZM10 8h3v1h-3ZM3 9h2v1h-2ZM6 9h4v1h-4ZM11 9h2v1h-2ZM3 10h1v1h-1ZM5 10h6v1h-6ZM12 10h1v1h-1ZM3 11h2v1h-2ZM6 11h4v1h-4ZM11 11h2v1h-2ZM3 12h3v1h-3ZM7 12h2v1h-2ZM10 12h3v1h-3ZM3 13h10v1h-10ZM3 14h10v1h-10Z",
@@ -106,7 +109,7 @@ fn path_of(i: Icon) -> &'static str {
 /// The chevrons, the drive, the server, the lock, the alert and the speakers are Lucide's (https://lucide.dev, ISC; see LICENSES/lucide.txt): outlines on a
 /// 24-unit grid, stroked 2 units wide with round ends, as Lucide draws them. The rest are solid.
 fn stroked(i: Icon) -> bool {
-    matches!(i, Icon::Back | Icon::Forward | Icon::Up | Icon::Crumb | Icon::ArrowUp | Icon::ArrowDown | Icon::Disk | Icon::Server | Icon::Lock | Icon::Alert | Icon::Speaker | Icon::Muted)
+    matches!(i, Icon::Back | Icon::Forward | Icon::Up | Icon::Crumb | Icon::ArrowUp | Icon::ArrowDown | Icon::Disk | Icon::Server | Icon::Lock | Icon::Alert | Icon::Speaker | Icon::Muted | Icon::Scissors)
 }
 /// Lucide's grid and stroke, in its units.
 const LUCIDE_GRID: f32 = 24.0;
@@ -193,7 +196,7 @@ mod tests {
     #[test]
     fn every_icon_draws_something() {
         use Icon::*;
-        for i in [Folder, FolderLink, File, FileLink, Image, Video, Archive, Code, Document, Back, Forward, Up, Home, Trash, Disk, ArrowUp, ArrowDown, Close, Download, Recent, Crumb, Alert, Audio, Play, Pause, Speaker, Muted] {
+        for i in [Folder, FolderLink, File, FileLink, Image, Video, Archive, Code, Document, Back, Forward, Up, Home, Trash, Disk, ArrowUp, ArrowDown, Close, Download, Recent, Crumb, Alert, Audio, Play, Pause, Speaker, Muted, Scissors] {
             let mut px = vec![0u32; 32 * 32];
             let mut c = Canvas::new(&mut px, 32, 32);
             Icons::default().draw(&mut c, i, 0, 0, 32, 0xffffff);

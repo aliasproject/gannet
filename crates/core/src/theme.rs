@@ -84,6 +84,10 @@ pub struct Colors {
     pub on_selection: Rgb,
     /// Quieter text on a selected row, such as its size and date.
     pub on_selection_muted: Rgb,
+    /// The marks drawn on the selection so it isn't told by colour alone: the bar down a
+    /// selected row's edge, and the keyboard's outline on a selected row. Whichever of the
+    /// accent and the selected text stands out more from the selection.
+    pub selection_mark: Rgb,
     /// The row or place a drag is over.
     pub drop_target: Rgb,
     pub danger: Rgb,
@@ -154,6 +158,7 @@ pub fn parse_colors(text: &str) -> Option<Colors> {
         selection,
         on_selection,
         on_selection_muted: toward(blend(on_selection, selection, 0.25), on_selection, |m| contrast(m, selection) >= TEXT_CONTRAST),
+        selection_mark: if contrast(accent, selection) >= contrast(on_selection, selection) { accent } else { on_selection },
         // A drop target's row keeps its text, quieter text and folder icon readable.
         drop_target: toward(blend(accent, surface, 0.45), surface, |t| on_all(t, &[fg, muted], TEXT_CONTRAST) && contrast(t, accent_mark) >= GRAPHIC_CONTRAST),
         danger,
@@ -378,6 +383,7 @@ mod tests {
         check("text on a hovered button", c.foreground, blend(c.hover, c.foreground, 0.08), TEXT_CONTRAST);
         check("selected text", c.on_selection, c.selection, TEXT_CONTRAST);
         check("quieter selected text", c.on_selection_muted, c.selection, TEXT_CONTRAST);
+        check("a selected row's bar and the keyboard's outline on it", c.selection_mark, c.selection, GRAPHIC_CONTRAST);
         check("text on a drop target", c.foreground, c.drop_target, TEXT_CONTRAST);
         check("quieter text on a drop target", c.muted, c.drop_target, TEXT_CONTRAST);
         check("a folder's icon on a drop target", c.accent_mark, c.drop_target, GRAPHIC_CONTRAST);
