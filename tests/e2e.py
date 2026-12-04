@@ -798,6 +798,24 @@ def a_folders_size_says_how_many_items_it_holds(h):
                 (fs / "one/y.txt").unlink()
                 (fs / "eight/0.txt").write_text("")
             else:
+                # 480 px wide at twice the scale: no room beside the count, so the rename field
+                # covers it rather than vanish.
+                try:
+                    a.sway("output * mode 960x800")
+                    a.sway("output * scale 2")
+                    a.wait(lambda s: s["targets"]["row_h"] >= 2 * ROW, "at twice the scale")
+                    a.type("Every")
+                    a.key("F2")
+                    s = a.wait(lambda s: s["edit"].startswith("rename:") and s["targets"]["name_field"], "renaming, narrow")
+                    x, y, w, fh = s["targets"]["name_field"]
+                    assert w >= 2 * 44, s["targets"]["name_field"]
+                    a.shot("folder-counts-rename-narrow-dark")
+                    a.key("Escape")
+                    a.wait(lambda s: s["edit"] == "none", "rename put away")
+                finally:
+                    a.sway("output * scale 1")
+                    a.sway("output * mode 1280x800")
+                a.wait(lambda s: s["targets"]["row_h"] == ROW, "back to one")
                 # Opened sorted by size, every folder was counted for the sort, and each on
                 # screen is still watched.
                 assert s["sort"] == "Size", s["sort"]

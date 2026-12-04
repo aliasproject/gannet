@@ -64,15 +64,18 @@ pub enum Opened {
     Kept,
 }
 
-/// What a folder was when it was counted: its disk, inode and modified time, which changes with
-/// any entry added, removed or renamed in it. A folder whose stamp is the same needn't be read
-/// again.
+/// What a folder was when it was counted: its disk, inode, and modified and changed times, which
+/// move with any entry added, removed or renamed in it. The changed time (ctime) is there as a
+/// program can set the modified time back (`rsync -t`, `tar -p`, `touch -r`), but not that. A
+/// folder whose stamp is the same needn't be read again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stamp {
     pub dev: u64,
     pub ino: u64,
     pub sec: i64,
     pub nsec: u32,
+    pub ctime_sec: i64,
+    pub ctime_nsec: u32,
 }
 
 /// How much older than now a folder's modified time must be for its stamp to be trusted. Some
@@ -81,15 +84,18 @@ pub struct Stamp {
 pub const STAMP_SETTLE_SECS: i64 = 2;
 
 impl Stamp {
-    /// The stamp of an open folder, if it can be trusted now.
-    pub fn of(fd: BorrowedFd<'_>) -> Option<Self> {
+    /// The stamp of an open folder, if it can be trusted now: both its times at least `settle`
+    /// seconds old, normally `STAMP_SETTLE_SECS`.
+    pub fn of(fd: BorrowedFd<'_>, settle: i64) -> Option<Self> {
         let st = rustix::fs::fstat(fd).ok()?;
-        Self::taken(Self { dev: st.st_dev as u64, ino: st.st_ino as u64, sec: st.st_mtime as i64, nsec: st.st_mtime_nsec as u32 }, crate::time::now())
+        let stamp = Self { dev: st.st_dev as u64, ino: st.st_ino as u64, sec: st.st_mtime as i64, nsec: st.st_mtime_nsec as u32, ctime_sec: st.st_ctime as i64, ctime_nsec: st.st_ctime_nsec as u32 };
+        stamp.taken(crate::time::now(), settle)
     }
 
-    /// The stamp, if its time is old enough at `now` (seconds) to be sure a later change moves it.
-    pub fn taken(self, now: i64) -> Option<Self> {
-        (now - self.sec >= STAMP_SETTLE_SECS).then_some(self)
+    /// The stamp, if both its times are at least `settle` seconds old at `now`, to be sure a
+    /// later change moves them.
+    pub fn taken(self, now: i64, settle: i64) -> Option<Self> {
+        (now - self.sec.max(self.ctime_sec) >= settle).then_some(self)
     }
 }
 
@@ -97,25 +103,36 @@ impl Stamp {
 /// handed to `opened`, to be watched before it's read, so a change during the count isn't
 /// missed; it returns false when the folder needn't be read after all. Reading stops once more
 /// than `CAP` items that aren't hidden are found, or `READ_CEILING` entries are read.
-pub fn count_in(dir: BorrowedFd<'_>, name: &CStr, buf: &mut [MaybeUninit<u8>], opened: impl FnOnce(BorrowedFd<'_>) -> bool) -> Option<Opened> {
+pub fn count_in(dir: BorrowedFd<'_>, name: &CStr, buf: &mut [MaybeUninit<u8>], opened: impl FnOnce(BorrowedFd<'_>) -> bool) -> Result<Opened, Errno> {
     // O_NONBLOCK and O_DIRECTORY: anything that isn't a folder fails at once, and nothing hangs
     // opening it. NOFOLLOW isn't set, as a link to a folder is counted as the folder.
-    let fd = rustix::fs::openat(dir, name, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()).ok()?;
+    let fd = rustix::fs::openat(dir, name, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty())?;
     if !opened(fd.as_fd()) {
-        return Some(Opened::Kept);
+        return Ok(Opened::Kept);
     }
     count_open(&fd, buf, READ_CEILING).map(Opened::Counted)
 }
 
-fn count_open(fd: &OwnedFd, buf: &mut [MaybeUninit<u8>], ceiling: u32) -> Option<Count> {
+/// Whether a count that failed this way could work if tried again: out of file descriptors, or
+/// interrupted. Anything else, as no permission or nothing there, stays failed.
+pub fn transient(e: Errno) -> bool {
+    matches!(e, Errno::MFILE | Errno::NFILE | Errno::AGAIN | Errno::INTR | Errno::NOMEM)
+}
+
+fn count_open(fd: &OwnedFd, buf: &mut [MaybeUninit<u8>], ceiling: u32) -> Result<Count, Errno> {
     let mut c = Count::new(0, 0);
     let mut read = 0;
     let mut iter = RawDir::new(fd, buf);
     while let Some(e) = iter.next() {
-        let e = e.ok()?;
+        let e = e?;
         let n = e.file_name().to_bytes();
         if n == b"." || n == b".." {
             continue;
+        }
+        // So many entries, mostly hidden, that how many show can't be told without reading on,
+        // and here's one more: at least what's been seen.
+        if read >= ceiling {
+            return Ok(Count { all: CAP + 1, shown: c.shown, more: true });
         }
         read += 1;
         c.all = c.all.saturating_add(1);
@@ -125,14 +142,9 @@ fn count_open(fd: &OwnedFd, buf: &mut [MaybeUninit<u8>], ceiling: u32) -> Option
                 break;
             }
         }
-        // So many entries, mostly hidden, that how many show can't be told without reading on:
-        // at least what's been seen.
-        if read >= ceiling {
-            return Some(Count { all: CAP + 1, shown: c.shown, more: true });
-        }
     }
     c.all = c.all.min(CAP + 1);
-    Some(c)
+    Ok(c)
 }
 
 /// Whether folders on this kind of filesystem go uncounted: network shares, where each count
@@ -298,10 +310,14 @@ impl Watches {
         if inner.fail_adds {
             return Added::Failed;
         }
-        if inner.rows.len() >= MAX_WATCHES {
+        let full = inner.rows.len() >= MAX_WATCHES;
+        let Ok(wd) = inotify::add_watch(&self.fd, format!("/proc/self/fd/{}", folder.as_raw_fd()), MASK) else { return Added::Failed };
+        // A folder already watched, as through a link to it, takes no more room: only a new
+        // watch counts against the limit.
+        if full && !inner.rows.contains_key(&wd) {
+            let _ = inotify::remove_watch(&self.fd, wd);
             return Added::Failed;
         }
-        let Ok(wd) = inotify::add_watch(&self.fd, format!("/proc/self/fd/{}", folder.as_raw_fd()), MASK) else { return Added::Failed };
         let rows = inner.rows.entry(wd).or_default();
         if !rows.contains(&row) {
             rows.push(row);
@@ -398,7 +414,7 @@ mod tests {
     fn count(dir: &Path, name: &str) -> Option<Count> {
         let d = fs::File::open(dir).unwrap();
         let mut buf = vec![MaybeUninit::uninit(); 32 * 1024];
-        match count_in(d.as_fd(), &std::ffi::CString::new(name).unwrap(), &mut buf, |_| true)? {
+        match count_in(d.as_fd(), &std::ffi::CString::new(name).unwrap(), &mut buf, |_| true).ok()? {
             Opened::Counted(c) => Some(c),
             Opened::Kept => None,
         }
@@ -516,11 +532,14 @@ mod tests {
         let mut buf = vec![MaybeUninit::uninit(); 4096];
         let fd: OwnedFd = fs::File::open(&d).unwrap().into();
         let c = count_open(&fd, &mut buf, 10).unwrap();
+        // Exactly as many as the ceiling: all read, nothing more to guess.
+        let fd30: OwnedFd = fs::File::open(&d).unwrap().into();
+        assert_eq!(count_open(&fd30, &mut buf, 30), Ok(Count::new(30, 0)), "exactly the ceiling isn't \"0+\"");
         assert_eq!(c, Count { all: CAP + 1, shown: 0, more: true }, "past the ceiling: what showed so far, and maybe more");
         assert!((c.items(false), c.more(false)) == (0, true) && (c.items(true), c.more(true)) == (CAP + 1, false), "with hidden ones showing, over the cap");
         fs::File::create(d.join("shown")).unwrap();
         let fd: OwnedFd = fs::File::open(&d).unwrap().into();
-        assert_eq!(count_open(&fd, &mut buf, 100), Some(Count::new(31, 1)));
+        assert_eq!(count_open(&fd, &mut buf, 100), Ok(Count::new(31, 1)));
     }
 
     #[test]
@@ -588,11 +607,51 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_already_watched_takes_no_more_room_at_the_limit() {
+        let s = Scratch::new();
+        let w = Watches::new().unwrap();
+        let g = w.begin();
+        let d = fs::File::open(s.path()).unwrap();
+        let mut buf = vec![MaybeUninit::uninit(); 4096];
+        for n in 0..MAX_WATCHES as u32 {
+            let name = std::ffi::CString::new(format!("d{n}")).unwrap();
+            fs::create_dir(s.path().join(format!("d{n}"))).unwrap();
+            count_in(d.as_fd(), &name, &mut buf, |f| w.add(g, f, n) == Added::Watched).unwrap();
+        }
+        assert_eq!(w.len(), MAX_WATCHES);
+        // A link to a folder already watched is the same watch.
+        symlink("d0", s.path().join("link")).unwrap();
+        count_in(d.as_fd(), c"link", &mut buf, |f| {
+            assert_eq!(w.add(g, f, 5000), Added::Watched);
+            true
+        })
+        .unwrap();
+        // A new folder isn't.
+        fs::create_dir(s.path().join("new")).unwrap();
+        count_in(d.as_fd(), c"new", &mut buf, |f| {
+            assert_eq!(w.add(g, f, 5001), Added::Failed);
+            true
+        })
+        .unwrap();
+        assert_eq!(w.len(), MAX_WATCHES, "and its watch was taken off again");
+    }
+
+    #[test]
+    fn transient_failures_are_told_apart() {
+        assert!(transient(Errno::MFILE) && transient(Errno::NFILE) && transient(Errno::AGAIN) && transient(Errno::INTR));
+        assert!(!transient(Errno::ACCESS) && !transient(Errno::NOENT) && !transient(Errno::NOTDIR));
+    }
+
+    #[test]
     fn a_stamp_is_trusted_only_once_its_time_has_settled() {
-        let st = Stamp { dev: 1, ino: 2, sec: 1000, nsec: 0 };
-        assert_eq!(st.taken(1000), None, "just changed: a disk with coarse times could miss the next change");
-        assert_eq!(st.taken(1001), None);
-        assert_eq!(st.taken(1000 + STAMP_SETTLE_SECS), Some(st));
+        let st = Stamp { dev: 1, ino: 2, sec: 1000, nsec: 0, ctime_sec: 1000, ctime_nsec: 0 };
+        assert_eq!(st.taken(1000, STAMP_SETTLE_SECS), None, "just changed: a disk with coarse times could miss the next change");
+        assert_eq!(st.taken(1001, STAMP_SETTLE_SECS), None);
+        assert_eq!(st.taken(1000 + STAMP_SETTLE_SECS, STAMP_SETTLE_SECS), Some(st));
+        // Its modified time set back, as rsync -t does: its changed time still says it's new.
+        let set_back = Stamp { sec: 10, ..st };
+        assert_eq!(set_back.taken(1001, STAMP_SETTLE_SECS), None);
+        assert_ne!(set_back, Stamp { ctime_sec: 1005, ..set_back }, "and a later change differs, whatever the modified time says");
     }
 
     #[test]

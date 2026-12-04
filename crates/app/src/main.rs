@@ -890,7 +890,8 @@ mod bench {
             (0..m.items.len()).map(|i| crate::canvas::Rect::new(r.x, r.y + a.px(gannet_core::tokens::spacing::SPACE_4) + i as i32 * row, r.w, row)).collect()
         });
         format!(
-            "{{\"large\":{},\"nav\":{},\"crumbs\":{},\"row_h\":{},\"header\":{},\"places\":{},\"ejects\":{},\"closes\":{},\"menu\":{},\"gone\":{}}}",
+            "{{\"name_field\":{},\"large\":{},\"nav\":{},\"crumbs\":{},\"row_h\":{},\"header\":{},\"places\":{},\"ejects\":{},\"closes\":{},\"menu\":{},\"gone\":{}}}",
+            a.name_field_rect().map_or_else(|| "null".to_string(), rect),
             a.large_targets,
             rects((0..3).map(|i| a.nav_rect(i)).collect()),
             rects(crumbs),

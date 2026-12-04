@@ -161,11 +161,15 @@ the rows show, so opening a folder is no slower. Each folder on screen is watche
 so a change in it counts it again, a moment later; one that keeps changing is counted at most
 every 2 seconds. Sorting by size counts every folder, fullest first, without watching them; each
 is watched when it comes on screen, and read again then only if it changed. Reading a folder
-again keeps the counts it had and reads again only the folders that changed. A folder of more
+again keeps the counts it had and reads again only the folders that changed. A folder counts as
+unchanged when its disk, inode, and modified and changed times (mtime and ctime) are as they
+were, and both times were at least 2 seconds old when it was counted, for disks that keep times
+only to the second; a program can set the modified time back, but not the changed time. A folder of more
 than 1,024 folders watches the first 1,024 it shows; past that, or past the system's limit on
 watches, a count isn't kept up to date until there's room for a watch when it's on screen again,
 or the folder is read again. A count wider than the Size column, as "10,000+ items" is, reaches
-to its left, and the name beside it is cut short of it. Folders on network places (SMB, SFTP, FTP,
+to its left, and the name beside it is cut short of it; a rename field there keeps room to type,
+covering the count if it must. Folders on network places (SMB, SFTP, FTP,
 NFS, WebDAV and other FUSE mounts), and links that lead into one, aren't counted, as each count
 would be a round trip, and their Size stays blank.
 

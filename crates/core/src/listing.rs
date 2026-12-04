@@ -114,10 +114,17 @@ struct Counted {
 #[cfg(test)]
 type CountHook = Box<dyn Fn(&Listing, u32)>;
 
+/// Test seam: folders whose stamps are trusted however new their times are, as a test can't
+/// set a folder's changed time back.
+#[cfg(test)]
+static TRUSTED_AT_ONCE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
 #[cfg(test)]
 thread_local! {
     /// Test seam: runs between a folder being opened and being read, on the thread counting.
     static DURING_COUNT: std::cell::RefCell<Option<CountHook>> = const { std::cell::RefCell::new(None) };
+    /// Test seam: how many folders this thread has read to count.
+    static READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// What a search found: each row's path, and what was asked.
@@ -301,12 +308,12 @@ impl Listing {
         // In the Trash, the date column is when the item was trashed.
         let deleted = self.trash.as_ref().and_then(|t| t.info[i as usize].as_ref()).and_then(|inf| inf.deleted);
         let flags = AtFlags::SYMLINK_NOFOLLOW | AtFlags::NO_AUTOMOUNT;
-        let got = std::ffi::CString::new(name).ok().and_then(|n| statx(fd.as_fd(), n.as_c_str(), flags, StatxFlags::SIZE | StatxFlags::MTIME | StatxFlags::INO).ok());
+        let got = std::ffi::CString::new(name).ok().and_then(|n| statx(fd.as_fd(), n.as_c_str(), flags, StatxFlags::SIZE | StatxFlags::MTIME | StatxFlags::CTIME | StatxFlags::INO).ok());
         match got {
             Some(st) => {
                 // A folder's count taken from the last listing stands if the folder is as it was.
                 if self.kind(i) == Kind::Dir && self.trash.is_none() {
-                    self.check_seeded(i, Stamp { dev: libc::makedev(st.stx_dev_major, st.stx_dev_minor), ino: st.stx_ino, sec: st.stx_mtime.tv_sec, nsec: st.stx_mtime.tv_nsec });
+                    self.check_seeded(i, Stamp { dev: libc::makedev(st.stx_dev_major, st.stx_dev_minor), ino: st.stx_ino, sec: st.stx_mtime.tv_sec, nsec: st.stx_mtime.tv_nsec, ctime_sec: st.stx_ctime.tv_sec, ctime_nsec: st.stx_ctime.tv_nsec });
                 }
                 // Release pairs with the Acquire in stat(): a reader that sees the size sees the time.
                 m.mtime.store(deleted.unwrap_or(st.stx_mtime.tv_sec), atomic::Ordering::Relaxed);
@@ -393,6 +400,15 @@ impl Listing {
         })
     }
 
+    /// How old a folder's times must be for its stamp to be trusted.
+    fn stamp_settle(&self) -> i64 {
+        #[cfg(test)]
+        if TRUSTED_AT_ONCE.lock().is_ok_and(|d| d.iter().any(|d| self.dir.starts_with(d))) {
+            return 0;
+        }
+        counts::STAMP_SETTLE_SECS
+    }
+
     /// Counts a folder's row if it needs it, or watches it if it needs only that; true if it
     /// did either. A count is watched for changes with `watch`, for the listing of its
     /// generation, before the folder is read. A folder only being watched, or with a count from
@@ -412,7 +428,7 @@ impl Listing {
             if buf.is_empty() {
                 buf.resize(READ_BUFFER, MaybeUninit::uninit());
             }
-            CString::new(name).ok().and_then(|n| {
+            CString::new(name).map_err(|_| rustix::io::Errno::INVAL).and_then(|n| {
                 counts::count_in(fd.as_fd(), n.as_c_str(), buf, |f| {
                     if let Some((w, generation)) = watch {
                         match w.add(generation, f, i) {
@@ -421,7 +437,7 @@ impl Listing {
                             counts::Added::Old => {}
                         }
                     }
-                    stamp = Stamp::of(f);
+                    stamp = Stamp::of(f, self.stamp_settle());
                     #[cfg(test)]
                     DURING_COUNT.with(|h| if let Some(h) = h.borrow().as_ref() { h(self, i) });
                     // Only watching, or counted for the last listing: the count stands if the
@@ -430,18 +446,26 @@ impl Listing {
                 })
             })
         } else {
-            None
+            Err(rustix::io::Errno::PERM)
         };
         let Ok(mut counts) = self.counts.lock() else { return true };
         let e = counts.entry(i).or_default();
         // Marked to count again while this was reading: the count may have missed that change.
         let missed = e.dirty != dirty;
+        // Out of file descriptors, or interrupted: what it showed stays, and it's tried again on
+        // the next pass. No permission, or nothing there, leaves it blank.
+        let retry = matches!(got, Err(err) if counts::transient(err));
         match got {
-            Some(counts::Opened::Kept) => {}
-            Some(counts::Opened::Counted(c)) => e.count = Some(c),
-            None => e.count = None,
+            Ok(counts::Opened::Kept) => {}
+            Ok(counts::Opened::Counted(c)) => {
+                #[cfg(test)]
+                READS.with(|r| r.set(r.get() + 1));
+                e.count = Some(c);
+            }
+            Err(_) if retry => {}
+            Err(_) => e.count = None,
         }
-        e.stale = missed;
+        e.stale = missed || retry;
         e.watched = watched;
         e.watch_failed = failed;
         e.seeded = false;
@@ -1739,9 +1763,11 @@ mod tests {
         last(run(r))
     }
 
-    /// Sets a folder's modified time well back, so its stamp is trusted at once. Always the same
-    /// time, so a folder changed and settled again looks unchanged to its stamp.
+    /// Makes a folder's stamp trusted at once: the listing of its parent takes it as settled,
+    /// and its modified time goes back, always to the same time, so a folder changed and settled
+    /// again looks unchanged by that.
     fn settle(dir: &Path) {
+        TRUSTED_AT_ONCE.lock().unwrap().push(dir.parent().unwrap().to_path_buf());
         let t = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
         fs::File::open(dir).unwrap().set_modified(t).unwrap();
     }
@@ -1875,14 +1901,22 @@ mod tests {
         r.row_count = 0;
         let l = last(run(r)).listing;
         l.stat_all(&AtomicBool::new(false));
-        // A file added with the folder's time put back: a read would see it, and the count
-        // taken on trust from its stamp doesn't.
+        let mut buf = Vec::new();
+        let reads = READS.with(|r| r.get());
+        assert!(l.count_entries(&[0], &mut buf, None));
+        assert_eq!(READS.with(|r| r.get()), reads, "opened to check its target's stamp, not read");
+        assert_eq!(l.items(0, false), Some(1));
+        assert!(!l.wants_count(0));
+        // A file added with the folder's modified time put back, as rsync -t would: its changed
+        // time still moves, so it's read again.
+        let mut r = request(&here);
+        r.prior = Some(Prior(l));
+        r.row_count = 0;
+        let l = last(run(r)).listing;
         s.file("real/b", b"");
         settle(&s.path().join("real"));
-        let mut buf = Vec::new();
         assert!(l.count_entries(&[0], &mut buf, None));
-        assert_eq!(l.items(0, false), Some(1), "opened to check its stamp, not read");
-        assert!(!l.wants_count(0));
+        assert_eq!(l.items(0, false), Some(2), "its changed time gave it away");
     }
 
     #[test]
