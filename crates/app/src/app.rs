@@ -11489,8 +11489,38 @@ mod tests {
         press(&mut r, k::KEY_Right, false, false);
         r.ctrl(k::KEY_a);
         assert_eq!(caret_at(&r), Some(14));
+        assert_eq!(r.app.preview.as_ref().unwrap().scroll, 0.0);
         press(&mut r, k::KEY_Left, false, true);
         assert_eq!(copied(&mut r).as_deref(), Some("one two\nthree"), "Shift+Left gives back the last break");
+    }
+
+    #[test]
+    fn ctrl_a_in_caret_mode_leaves_the_view_where_it_is() {
+        let text: String = (0..300).map(|i| format!("line {i}\n")).collect();
+        let Some(mut r) = doc_rig("caret-ctrl-a-view", &text, false) else { return };
+        press(&mut r, k::KEY_F7, false, false);
+        r.ctrl(k::KEY_a);
+        let p = r.app.preview.as_ref().unwrap();
+        assert_eq!((caret_at(&r), p.scroll), (Some(p.doc_layout.as_ref().unwrap().total), 0.0), "the caret at the end, the view at the top");
+        press(&mut r, k::KEY_Left, false, true);
+        assert!(r.app.preview.as_ref().unwrap().scroll > 0.0, "the next arrow goes to the caret");
+    }
+
+    #[test]
+    fn a_resize_leaves_a_caret_scrolled_away_where_it_is() {
+        let text: String = (0..300).map(|i| format!("line {i}\n")).collect();
+        let Some(mut r) = doc_rig("caret-relayout-away", &text, false) else { return };
+        press(&mut r, k::KEY_F7, false, false);
+        // The wheel takes the view well past the caret, on the first line.
+        r.app.preview_scroll(60.0, 0.0);
+        let scrolled = r.app.preview.as_ref().unwrap().scroll;
+        assert!(scrolled > 1000.0);
+        let (w, h) = (r.app.w, r.app.h);
+        r.app.resized(w - 40, h, 1.0);
+        paint_all(&mut r);
+        let p = r.app.preview.as_ref().unwrap();
+        assert_eq!(p.caret.unwrap().caret.at, 0);
+        assert!(p.scroll > 1000.0, "not snapped back to the caret: {}", p.scroll);
     }
 
     #[test]

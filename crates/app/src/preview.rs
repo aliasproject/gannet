@@ -1851,6 +1851,8 @@ impl App {
             if let Some(cm) = self.preview.as_mut().and_then(|p| p.caret.as_mut()) {
                 cm.anchor = Some(anchor.0);
             }
+            // A line that wraps on below the window brings its end into view.
+            self.scroll_to_caret();
         }
         self.invalidate(self.preview_rect());
         true
@@ -1907,13 +1909,13 @@ impl App {
             k::KEY_a | k::KEY_A => {
                 // Anchored at the start, so a Shift+click after it can take less.
                 p.text_sel = Some(TextSel { anchor: (0, 0), unit: Unit::Char, range: (0, layout.total), held: false });
-                // In caret mode the caret goes to the end, and Shift grows it from the start.
+                // In caret mode the caret goes to the end, and Shift grows it from the start. The
+                // view stays where it is, as Page Down leaves it; the next arrow goes to the caret.
                 let end = docview::Caret { at: layout.total, line: layout.caret_line(layout.total, None) };
                 if let Some(cm) = p.caret.as_mut() {
                     *cm = CaretMode { caret: end, goal_x: None, anchor: Some(0) };
                 }
                 self.invalidate(self.preview_rect());
-                self.scroll_to_caret();
             }
             k::KEY_c | k::KEY_C | k::KEY_Insert => {
                 let text = p.text_sel.map(|s| layout.text(s.range.0, s.range.1)).unwrap_or_default();
@@ -2185,19 +2187,21 @@ impl App {
             // Keeps the same part of it in view, as near as can be.
             // A scroll from before the first layout stands, and is cut to fit below.
             let along = p.doc_layout.as_ref().map(|l| p.scroll / l.height.max(1) as f64);
+            // Whether the caret was in view, so it's kept there; one scrolled away stays away.
+            let caret_shown = p.doc_layout.as_ref().zip(p.caret).is_some_and(|(l, cm)| l.lines.get(cm.caret.line).is_some_and(|line| line.y + line.h > p.scroll as i32 && (line.y as f64) < p.scroll + area.h as f64));
             let layout = docview::lay_out(doc, area.w, fonts);
             if let Some(along) = along {
                 p.scroll = along * layout.height as f64;
             }
             // The caret keeps its place in the text, on whichever line that is now: at the end
-            // of a wrapped line still, if it was, and in view.
+            // of a wrapped line still, if it was, and in view if it was.
             if let Some(cm) = p.caret.as_mut() {
                 let at = cm.caret.at.min(layout.total);
                 let was_wrap_end = p.doc_layout.as_ref().and_then(|l| l.lines.get(cm.caret.line)).is_some_and(|l| l.end == docview::End::Wrap && l.at + l.len() == at);
                 let wrap_end = layout.lines.iter().position(|l| l.end == docview::End::Wrap && l.at + l.len() == at && l.mark != docview::Mark::Rule).filter(|_| was_wrap_end);
                 let caret = docview::Caret { at, line: layout.caret_line(at, wrap_end) };
                 *cm = CaretMode { caret, goal_x: None, anchor: cm.anchor };
-                if let Some(by) = caret_scroll(&layout, caret, p.scroll, area.h) {
+                if caret_shown && let Some(by) = caret_scroll(&layout, caret, p.scroll, area.h) {
                     p.scroll += by;
                 }
             }
