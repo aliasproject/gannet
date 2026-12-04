@@ -64,7 +64,10 @@ pub fn inodes_may_change(fs_type: &str) -> bool {
 /// which is for telling a folder apart and so also takes in any FUSE: a local FUSE drive, as
 /// ntfs-3g (`fuseblk`) or exFAT, keeps its numbers.
 pub fn inodes_renumbered(fs_type: &str) -> bool {
-    const NETWORK: [&str; 15] = ["nfs", "nfs4", "cifs", "smb3", "smbfs", "9p", "ceph", "glusterfs", "davfs", "sshfs", "fuse.sshfs", "fuse.gvfsd-fuse", "fuse.rclone", "fuse.s3fs", "fuse.curlftpfs"];
+    // Plain `fuse` says nothing about what's behind it, so it's left out, and taken as stable.
+    const NETWORK: [&str; 24] = [
+        "nfs", "nfs4", "cifs", "smb3", "smbfs", "9p", "ceph", "glusterfs", "davfs", "afs", "lustre", "vboxsf", "sshfs", "fuse.sshfs", "fuse.gvfsd-fuse", "fuse.rclone", "fuse.s3fs", "fuse.curlftpfs", "fuse.glusterfs", "fuse.ceph-fuse", "fuse.davfs", "fuse.mtpfs", "fuse.jmtpfs", "fuse.simple-mtpfs",
+    ];
     NETWORK.contains(&fs_type)
 }
 

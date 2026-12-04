@@ -334,7 +334,8 @@ impl Engine {
             inside_new: false,
             to_delete: Vec::new(),
             renamed: 0,
-            loose_inodes: None,
+            care: None,
+            looked_at: std::time::SystemTime::now(),
             moving_top: None,
             started: std::time::SystemTime::now(),
             mount_table: None,
@@ -718,43 +719,68 @@ struct Seen {
     ctime: (i64, i64),
 }
 
-/// How close to a moment a file's time can be and still be taken as from before it. Coarse
-/// clocks on shares (FAT and SMB keep 2 s) can't tell apart changes nearer than that.
-const TICK: i64 = 2;
+/// How a filesystem's files can be told apart over time. See [`Seen::unchanged`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Care {
+    /// A local disk with fine times: the inode, size and time say.
+    Strict,
+    /// A local disk with coarse times (vfat, exFAT and msdos keep 2 s, ext3 1 s), where a
+    /// change soon after a look can leave the time the same.
+    Coarse,
+    /// A share whose inode numbers change between looks, and whose times come from another
+    /// machine's clock.
+    Loose,
+}
+
+/// How far around the reference time a file's time is taken as too close to tell. Wide
+/// enough for coarse clocks and for a server's clock a little off from this one's.
+const WINDOW: i64 = 10;
 
 impl Seen {
     fn of(m: &Metadata) -> Seen {
         Seen { ino: m.ino(), len: m.len(), mtime: (m.mtime(), m.mtime_nsec()), ctime: (m.ctime(), m.ctime_nsec()) }
     }
 
-    /// Whether `now` is still the file as it was when it was seen at `seen_at`, in a job that
-    /// started at `started` (seconds since the epoch). On a share whose inode numbers change
-    /// between looks (`loose`), the number can't say, so the size, the times, and the change
-    /// time where the filesystem keeps one have to. A change within one tick of the time could
-    /// leave them all the same, so a file changed that recently is taken as changed, which
-    /// keeps the original.
-    fn unchanged(&self, now: &Seen, loose: bool, seen_at: i64, started: i64) -> bool {
-        if !loose {
-            return self.ino == now.ino && self.len == now.len && self.mtime == now.mtime;
+    /// Whether `now` is still the file as it was. `reference` is when it was looked at before
+    /// copying, or the job's start if earlier, in seconds since the epoch.
+    ///
+    /// On a local disk with fine times the inode, size and time say. Where the times are coarse,
+    /// or on a share, a change soon after the look can leave the times as they were, so the
+    /// change time is compared too where the filesystem keeps one, and a file whose time is
+    /// at or after 10 s before the reference is taken as changed, which keeps the original.
+    /// That also covers a server whose clock runs ahead of this one. A share's inode numbers
+    /// can change between looks, so there they aren't compared.
+    ///
+    /// The limit: a server whose clock is more than 10 s behind can stamp a change made during
+    /// the job with a time before the window, and then only the size and change time can tell.
+    fn unchanged(&self, now: &Seen, care: Care, reference: i64) -> bool {
+        let same_times = self.len == now.len && self.mtime == now.mtime;
+        if care == Care::Strict {
+            return self.ino == now.ino && same_times;
         }
-        let near = |t: i64| (now.mtime.0 - t).abs() < TICK;
         let ctime_same = self.ctime == (0, 0) || now.ctime == (0, 0) || self.ctime == now.ctime;
-        self.len == now.len && self.mtime == now.mtime && ctime_same && !near(seen_at) && !near(started)
+        let recent = now.mtime.0 >= reference - WINDOW;
+        let ino_same = care == Care::Loose || self.ino == now.ino;
+        ino_same && same_times && ctime_same && !recent
     }
 }
 
-/// Whether the filesystem `path` is on, as the mount table has it, gives a file another inode
-/// number from one look to the next. See [`crate::mounts::inodes_renumbered`].
-fn inodes_may_change_in(all: &[crate::mounts::Mount], path: &Path) -> bool {
+/// How the files on the filesystem `path` is on, as the mount table has it, can be told apart.
+/// See [`crate::mounts::inodes_renumbered`].
+fn care_in(all: &[crate::mounts::Mount], path: &Path) -> Care {
     let point = crate::mounts::mount_point_of(all, path);
-    all.iter().rev().find(|m| Some(&m.point) == point.as_ref()).is_some_and(|m| crate::mounts::inodes_renumbered(&m.fs_type))
+    match all.iter().rev().find(|m| Some(&m.point) == point.as_ref()).map(|m| m.fs_type.as_str()) {
+        Some(t) if crate::mounts::inodes_renumbered(t) => Care::Loose,
+        Some("vfat" | "exfat" | "msdos" | "ext3") => Care::Coarse,
+        _ => Care::Strict,
+    }
 }
 
 /// A source a move across disks has copied, removed once everything has been.
 enum Moved {
-    /// With what it was when it was copied, and when, so a file changed since is kept. `loose`
-    /// if it's on a share whose inode numbers can change from one look to the next.
-    File { src: PathBuf, was: Seen, seen_at: i64, loose: bool },
+    /// With what it was before it was copied, and the reference time for that (see
+    /// [`Seen::unchanged`]), so a file changed since is kept.
+    File { src: PathBuf, was: Seen, reference: i64, care: Care },
     /// Removed once empty. `clean` if nothing in it failed or was left on purpose.
     Folder { src: PathBuf, clean: bool },
 }
@@ -809,7 +835,9 @@ struct Run {
     renamed: usize,
     /// Whether the top-level item being moved, `moving_top`, is on a share whose inode numbers
     /// can change. See [`Seen::unchanged`].
-    loose_inodes: Option<bool>,
+    care: Option<Care>,
+    /// When the item being placed was last looked at, before it's copied.
+    looked_at: std::time::SystemTime,
     moving_top: Option<PathBuf>,
     /// When the job started, as the clock has it, for telling a source changed during it.
     started: std::time::SystemTime,
@@ -1699,12 +1727,12 @@ impl Run {
         self.settle(tops, sources, dest, mode);
     }
 
-    /// Whether `src` is on a share whose inode numbers can change. Its folder is
-    /// resolved for the mount table; the item itself isn't followed.
-    fn inodes_may_change_at(&mut self, src: &Path) -> bool {
+    /// How files where `src` is can be told apart. Its folder is resolved for the mount table;
+    /// the item itself isn't followed.
+    fn care_at(&mut self, src: &Path) -> Care {
         let real = src.parent().and_then(|d| fs::canonicalize(d).ok()).map(|d| src.file_name().map_or(d.clone(), |n| d.join(n)));
         let table = self.mount_table.get_or_insert_with(crate::mounts::read_mounts);
-        real.is_some_and(|r| inodes_may_change_in(table, &r))
+        real.map_or(Care::Strict, |r| care_in(table, &r))
     }
 
     /// What `place` noted about the top-level item it just placed.
@@ -1785,7 +1813,6 @@ impl Run {
     /// folders holding them.
     fn delete_moved(&mut self) {
         let mut kept: Vec<PathBuf> = Vec::new();
-        let started = epoch_secs(self.started);
         let pending = std::mem::take(&mut self.to_delete);
         // Removing them is part of the move, so the bar goes on until they're gone.
         let progress = self.job.progress.clone();
@@ -1794,8 +1821,8 @@ impl Run {
             progress.done_items.fetch_add(1, Ordering::Relaxed);
             self.tick();
             match m {
-                Moved::File { src, was, seen_at, loose } => match fs::symlink_metadata(&src) {
-                    Ok(now) if was.unchanged(&Seen::of(&now), loose, seen_at, started) => {
+                Moved::File { src, was, reference, care } => match fs::symlink_metadata(&src) {
+                    Ok(now) if was.unchanged(&Seen::of(&now), care, reference) => {
                         if let Err(e) = fs::remove_file(&src) {
                             self.fail(&src, &e);
                             kept.push(src);
@@ -1857,6 +1884,8 @@ impl Run {
             return Flow::Stop;
         }
         self.set_current(src);
+        // Taken before the look, so a change right after it falls inside the window.
+        self.looked_at = std::time::SystemTime::now();
         let smeta = match fs::symlink_metadata(src) {
             Ok(m) => m,
             Err(e) => {
@@ -1868,7 +1897,7 @@ impl Run {
             self.top_dev = smeta.dev();
             if mode == Mode::Move {
                 // Worked out only once something of it is copied: a rename doesn't need it.
-                self.loose_inodes = None;
+                self.care = None;
                 self.moving_top = Some(src.to_path_buf());
             }
         } else if mode == Mode::Move && smeta.is_dir() && is_mount_boundary(src, &smeta, self.top_dev) {
@@ -2186,15 +2215,16 @@ impl Run {
                 self.report(src, format!("Copied, but couldn't confirm it reached the disk, so the original stays: {}", describe(&e)));
                 return Flow::Go;
             }
-            let loose = match self.loose_inodes {
-                Some(l) => l,
+            let care = match self.care {
+                Some(c) => c,
                 None => {
-                    let l = self.moving_top.clone().is_some_and(|top| self.inodes_may_change_at(&top));
-                    self.loose_inodes = Some(l);
-                    l
+                    let c = self.moving_top.clone().map_or(Care::Strict, |top| self.care_at(&top));
+                    self.care = Some(c);
+                    c
                 }
             };
-            self.to_delete.push(Moved::File { src: src.to_path_buf(), was: Seen::of(smeta), seen_at: epoch_secs(std::time::SystemTime::now()), loose });
+            let reference = reference_time(self.looked_at, self.started);
+            self.to_delete.push(Moved::File { src: src.to_path_buf(), was: Seen::of(smeta), reference, care });
         } else {
             self.job.progress.done_items.fetch_add(1, Ordering::Relaxed);
         }
@@ -2373,6 +2403,12 @@ impl Run {
         self.job.progress.done_items.fetch_add(1, Ordering::Relaxed);
         self.tick();
     }
+}
+
+/// The time a source's later look is compared against: when it was looked at before being
+/// copied, or the job's start if that's earlier. See [`Seen::unchanged`].
+fn reference_time(looked_at: std::time::SystemTime, started: std::time::SystemTime) -> i64 {
+    epoch_secs(looked_at.min(started))
 }
 
 /// Seconds since the epoch, as file times are kept.
@@ -5249,24 +5285,48 @@ mod tests {
 
     #[test]
     fn a_file_on_a_share_is_known_by_its_size_and_times_not_its_inode() {
-        let (start, seen) = (1_000_000, 1_000_100);
+        let reference = 1_000_000;
         let was = Seen { ino: 10, len: 5, mtime: (900_000, 7), ctime: (900_000, 9) };
-        let same = |now: Seen, loose| was.unchanged(&now, loose, seen, start);
+        let same = |now: Seen, care| was.unchanged(&now, care, reference);
         let renumbered = Seen { ino: 99, ..was };
-        assert!(!same(renumbered, false), "on a local disk a new inode is another file");
-        assert!(same(renumbered, true), "on a share the number can change by itself");
-        assert!(!same(Seen { len: 6, ..renumbered }, true));
-        assert!(!same(Seen { mtime: (900_001, 7), ..was }, true));
-        // A rewrite of the same size within one tick of the time shows in the change time.
-        assert!(!same(Seen { ctime: (1_000_050, 0), ..renumbered }, true));
-        // Where the share doesn't keep a change time, it isn't compared.
-        assert!(Seen { ctime: (0, 0), ..was }.unchanged(&Seen { ctime: (5, 0), ..renumbered }, true, seen, start));
-        // Changed within 2 s of being seen or of the job starting: it's kept, to be safe.
-        for recent in [seen - 1, seen + 1, start, start + 1] {
-            let w = Seen { mtime: (recent, 0), ..was };
-            assert!(!w.unchanged(&Seen { ino: 99, ..w }, true, seen, start), "{recent}");
-            assert!(w.unchanged(&w, false, seen, start), "a local disk has the inode to go by");
+        assert!(!same(renumbered, Care::Strict), "on a local disk a new inode is another file");
+        assert!(!same(renumbered, Care::Coarse));
+        assert!(same(renumbered, Care::Loose), "on a share the number can change by itself");
+        assert!(!same(Seen { len: 6, ..renumbered }, Care::Loose));
+        assert!(!same(Seen { mtime: (900_001, 7), ..was }, Care::Loose));
+        // A rewrite of the same size that kept the time shows in the change time.
+        assert!(!same(Seen { ctime: (900_050, 0), ..renumbered }, Care::Loose));
+        assert!(!same(Seen { ctime: (900_050, 0), ..was }, Care::Coarse));
+        assert!(same(Seen { ctime: (900_050, 0), ..was }, Care::Strict), "fine times need no change time");
+        // Where the filesystem doesn't keep a change time, it isn't compared.
+        assert!(Seen { ctime: (0, 0), ..was }.unchanged(&Seen { ctime: (5, 0), ..renumbered }, Care::Loose, reference));
+    }
+
+    #[test]
+    fn a_file_with_a_time_near_the_copy_is_kept_where_times_are_coarse_or_from_a_server() {
+        let reference = 1_000_000;
+        // Within 10 s either side of the reference, or after it, as a server running ahead stamps.
+        for t in [reference - 10, reference - 3, reference, reference + 3, reference + 10, reference + 3600] {
+            let w = Seen { ino: 1, len: 5, mtime: (t, 0), ctime: (t, 0) };
+            assert!(!w.unchanged(&w, Care::Loose, reference), "{t}");
+            assert!(!w.unchanged(&w, Care::Coarse, reference), "{t}");
+            assert!(w.unchanged(&w, Care::Strict, reference), "a disk with fine times needs no window: {t}");
         }
+        let old = Seen { ino: 1, len: 5, mtime: (reference - 11, 0), ctime: (reference - 11, 0) };
+        assert!(old.unchanged(&old, Care::Loose, reference));
+        assert!(old.unchanged(&old, Care::Coarse, reference));
+    }
+
+    #[test]
+    fn the_reference_is_the_look_before_the_copy_or_the_job_start_if_earlier() {
+        let t = |secs| std::time::UNIX_EPOCH + Duration::from_secs(secs);
+        assert_eq!(reference_time(t(1_000_100), t(1_000_000)), 1_000_000, "the job started first");
+        assert_eq!(reference_time(t(999_000), t(1_000_000)), 999_000, "the clock went back since the start");
+        // A file changed just after its look, but stamped before the copy ended, is still kept.
+        let looked: i64 = 1_000_100;
+        let r = reference_time(t(looked as u64), t(1_000_090));
+        let w = Seen { ino: 1, len: 5, mtime: (looked + 1, 0), ctime: (looked + 1, 0) };
+        assert!(!w.unchanged(&w, Care::Loose, r));
     }
 
     #[test]
@@ -5285,10 +5345,14 @@ mod tests {
             m("/home/me/vault", "fuse.gocryptfs"),
         ];
         for loose in ["/mnt/nas/a", "/mnt/smb/a", "/srv/d", "/home/me/remote/b", "/run/user/1000/gvfs/x", "/mnt/vm/y"] {
-            assert!(inodes_may_change_in(&all, Path::new(loose)), "{loose}");
+            assert_eq!(care_in(&all, Path::new(loose)), Care::Loose, "{loose}");
         }
         for stable in ["/home/me/e", "/run/media/me/USB/c", "/mnt/exfat/f", "/home/me/vault/g"] {
-            assert!(!inodes_may_change_in(&all, Path::new(stable)), "{stable}");
+            assert_eq!(care_in(&all, Path::new(stable)), Care::Strict, "{stable}");
+        }
+        let coarse = [m("/", "ext4"), m("/a", "vfat"), m("/b", "exfat"), m("/c", "msdos"), m("/d", "ext3")];
+        for c in ["/a/x", "/b/x", "/c/x", "/d/x"] {
+            assert_eq!(care_in(&coarse, Path::new(c)), Care::Coarse, "{c}");
         }
     }
 
