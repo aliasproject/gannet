@@ -1123,7 +1123,7 @@ mod bench {
         };
         let doc = match (&p.content, &p.doc_layout) {
             (Content::Doc { doc, .. }, layout) => format!(
-                "{{\"blocks\":{},\"cut\":{},\"lines\":{},\"scroll\":{:.0},\"height\":{},\"width\":{},\"table_lines\":{},\"table_right\":{},\"text\":{},\"selected\":{},\"line_starts\":[{}]}}",
+                "{{\"blocks\":{},\"cut\":{},\"lines\":{},\"scroll\":{:.0},\"height\":{},\"width\":{},\"table_lines\":{},\"table_right\":{},\"text\":{},\"selected\":{},\"caret\":{},\"line_starts\":[{}]}}",
                 doc.blocks.len(),
                 doc.cut,
                 layout.as_ref().map_or(0, |l| l.lines.len()),
@@ -1134,6 +1134,8 @@ mod bench {
                 layout.as_ref().and_then(|l| l.lines.iter().find_map(|l| match l.mark { crate::docview::Mark::Table { right, .. } => Some(right), _ => None })).unwrap_or(0),
                 esc(&doc.blocks.iter().take(3).flat_map(|b| b.spans.iter().map(|s| s.text.as_str())).collect::<String>().chars().take(200).collect::<String>()),
                 esc(&layout.as_ref().zip(p.text_sel).map(|(l, s)| l.text(s.range.0, s.range.1)).unwrap_or_default()),
+                // Caret mode's caret, as its offset and line.
+                p.caret.map_or("null".to_string(), |c| format!("[{},{}]", c.caret.at, c.caret.line)),
                 // Where the first lines' text starts, in the window's pixels at their middle.
                 layout.as_ref().map_or(String::new(), |l| {
                     let area = a.doc_text_area();

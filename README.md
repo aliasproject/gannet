@@ -584,6 +584,15 @@ Text shows the first 128 KiB of the file, cut at the end of a line, and Markdown
 formatted. A file with a zero byte in its first 8,000 bytes isn't text. Page Up, Page Down,
 Home, End, Shift+Up, Shift+Down and the mouse wheel scroll it.
 
+Dragging over text selects it, a double click takes a word and a third the line, Ctrl+A takes
+all of it, and Ctrl+C copies. To select from the keyboard, F7 turns on caret mode, with a caret
+at the start of the text in view. The arrows move it by a character or a line, Ctrl+Left and
+Ctrl+Right by a word, Home and End to the ends of the line, and Ctrl+Home and Ctrl+End to the
+ends of the text; Shift with any of them selects, and a click moves the caret. F7 or Escape
+turns caret mode off, leaving the window open. The caret doesn't blink, so nothing runs while
+it's on. A screen reader hears caret mode go on and off, and the line the caret is on as it
+moves.
+
 PDFs show their pages one under another, each drawn by poppler's `pdftoppm` as it scrolls into
 view, and scroll like text. A locked or damaged PDF says so.
 

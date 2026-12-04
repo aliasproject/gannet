@@ -34,6 +34,7 @@ each with a line of JSON, and keeps the events it hears for the "events" command
   caret NAME AT        moves the caret through the Text interface
   select_text NAME A B selects from A to B
   word NAME AT         the word at a character's place, as Orca reads one: [text, start, end]
+  caret_line WINDOW    the line a preview's caret is on in caret mode, as for a field, or null
   at X Y               the name of the window's part at a point, as pointing at it finds
   events               the events heard since last asked, an announcement with what it said
 A field is found by its name, or the start of its name.
@@ -343,6 +344,13 @@ def run(cmd, arg):
         name, at = arg.split(" ")
         r = Atspi.Text.get_string_at_offset(field(name), int(at), Atspi.TextGranularity.WORD)
         return [r.content, r.start_offset, r.end_offset]
+    if cmd == "caret_line":
+        def find(o):
+            if o.get_role_name() == "paragraph":
+                return o
+            return next((f for f in map(find, children(o)) if f is not None), None)
+        f = find(window(arg))
+        return None if f is None else describe(f)
     if cmd == "events":
         out = list(events)
         events.clear()

@@ -11327,6 +11327,141 @@ mod tests {
         assert_eq!(copied(&mut r), None, "what was selected isn't in what's showing now");
     }
 
+    fn press(r: &mut Rig, sym: u32, ctrl: bool, shift: bool) {
+        r.app.key(sym, "", Mods { ctrl, shift, ..Mods::default() });
+    }
+
+    fn caret_at(r: &Rig) -> Option<usize> {
+        r.app.preview.as_ref().and_then(|p| p.caret).map(|c| c.caret.at)
+    }
+
+    #[test]
+    fn caret_mode_selects_part_of_a_line_from_the_keyboard() {
+        let Some(mut r) = doc_rig("caret-keys", "DB_HOST=localhost\nDB_PASS=hunter2\n", false) else { return };
+        assert_eq!(caret_at(&r), None, "off until F7");
+        press(&mut r, k::KEY_F7, false, false);
+        assert_eq!(caret_at(&r), Some(0), "at the start of the visible text");
+        press(&mut r, k::KEY_Right, true, false);
+        assert_eq!(caret_at(&r), Some(7), "past DB_HOST");
+        press(&mut r, k::KEY_End, false, true);
+        assert_eq!(copied(&mut r).as_deref(), Some("=localhost"), "Shift+End selects to the line's end");
+        // Down without Shift lets the selection go, and keeps to the column over a shorter line.
+        press(&mut r, k::KEY_Down, false, false);
+        assert_eq!(copied(&mut r), None);
+        assert_eq!(caret_at(&r), Some(18 + 15), "the end of the shorter line");
+        press(&mut r, k::KEY_Left, true, true);
+        assert_eq!(copied(&mut r).as_deref(), Some("hunter2"), "Ctrl+Shift+Left takes the word before");
+        press(&mut r, k::KEY_Left, false, true);
+        assert_eq!(copied(&mut r).as_deref(), Some("=hunter2"), "and Shift+Left grows it from where it started");
+        press(&mut r, k::KEY_Home, false, true);
+        assert_eq!(copied(&mut r).as_deref(), Some("DB_PASS=hunter2"));
+        press(&mut r, k::KEY_Up, false, true);
+        assert_eq!(copied(&mut r).as_deref(), Some("DB_HOST=localhost\nDB_PASS=hunter2"), "a line up, from the same start");
+        press(&mut r, k::KEY_End, true, false);
+        assert_eq!(caret_at(&r), Some(34), "Ctrl+End: the end, past the last break");
+        press(&mut r, k::KEY_Home, true, true);
+        assert_eq!(copied(&mut r).as_deref(), Some("DB_HOST=localhost\nDB_PASS=hunter2\n"), "Ctrl+Shift+Home: all of it");
+        // Escape turns caret mode off and leaves the window open; the next one closes it.
+        r.app.cmds.clear();
+        r.key(k::KEY_Escape, "");
+        assert!(caret_at(&r).is_none() && !r.app.cmds.iter().any(|c| matches!(c, Cmd::Quit)));
+        assert_eq!(copied(&mut r).as_deref(), Some("DB_HOST=localhost\nDB_PASS=hunter2\n"), "what's selected stays selected");
+        press(&mut r, k::KEY_F7, false, false);
+        press(&mut r, k::KEY_F7, false, false);
+        assert!(caret_at(&r).is_none(), "F7 turns it off too");
+        assert!(!r.app.cmds.iter().any(|c| matches!(c, Cmd::Quit)));
+        r.key(k::KEY_Escape, "");
+        assert!(matches!(r.app.cmds.last(), Some(Cmd::Quit)), "closed");
+    }
+
+    #[test]
+    fn caret_mode_repaints_only_the_caret_lines_and_only_on_a_change() {
+        let text: String = (0..200).map(|i| format!("line {i}\n")).collect();
+        let Some(mut r) = doc_rig("caret-paint", &text, false) else { return };
+        let area = r.app.doc_area();
+        press(&mut r, k::KEY_F7, false, false);
+        paint_all(&mut r);
+        r.app.dirty = Rect::default();
+        press(&mut r, k::KEY_Left, false, false);
+        press(&mut r, k::KEY_Up, false, false);
+        press(&mut r, k::KEY_Home, false, false);
+        assert!(r.app.dirty.is_empty(), "nothing moved, nothing painted: {:?}", r.app.dirty);
+        press(&mut r, k::KEY_Down, false, false);
+        let h = r.app.preview.as_ref().unwrap().doc_layout.as_ref().unwrap().lines[0].h;
+        assert!(!r.app.dirty.is_empty() && r.app.dirty.h <= h * 2, "the two lines: {:?}", r.app.dirty);
+        // Off the bottom, the view scrolls to keep it in sight.
+        press(&mut r, k::KEY_End, true, false);
+        let p = r.app.preview.as_ref().unwrap();
+        let (layout, line) = (p.doc_layout.as_ref().unwrap(), p.caret.unwrap().caret.line);
+        let l = &layout.lines[line];
+        assert!(p.scroll > 0.0 && l.y as f64 >= p.scroll && (l.y + l.h) as f64 <= p.scroll + area.h as f64, "in view: {} at {}", l.y, p.scroll);
+        // Back to the top with Ctrl+Home.
+        press(&mut r, k::KEY_Home, true, false);
+        assert_eq!((caret_at(&r), r.app.preview.as_ref().unwrap().scroll), (Some(0), 0.0));
+    }
+
+    /// The colour painted at a point of the window.
+    fn pixel_at(r: &mut Rig, x: i32, y: i32) -> u32 {
+        let (w, h) = (r.app.w, r.app.h);
+        let mut pixels = vec![0u32; (w * h) as usize];
+        let mut canvas = crate::canvas::Canvas::new(&mut pixels, w, h);
+        canvas.set_clip(Rect::new(0, 0, w, h));
+        r.app.paint(&mut canvas);
+        pixels[(y * w + x) as usize] & 0xffffff
+    }
+
+    #[test]
+    fn the_caret_is_drawn_only_in_caret_mode_and_a_click_moves_it() {
+        let Some(mut r) = doc_rig("caret-draw", "    spaced\nnext\n", false) else { return };
+        let (x, y) = doc_point(&mut r, 0, 0.0);
+        let (x, y) = (x as i32 - 1, y as i32);
+        let (base, text) = (r.app.colors.base, r.app.colors.foreground);
+        assert_eq!(pixel_at(&mut r, x, y), base, "no caret while it's off");
+        press(&mut r, k::KEY_F7, false, false);
+        assert_eq!(pixel_at(&mut r, x, y), text, "the caret, in the text's colour");
+        // At the start of a selection, the half over it is in the selection's text colour.
+        press(&mut r, k::KEY_Right, false, false);
+        press(&mut r, k::KEY_Left, false, true);
+        assert_eq!(caret_at(&r), Some(0));
+        let (selection, on_selection) = (r.app.colors.selection, r.app.colors.on_selection);
+        assert_eq!(pixel_at(&mut r, x, y), on_selection, "over the selection, in its text colour");
+        assert_eq!(pixel_at(&mut r, x - 1, y), text, "beside it, in the text's colour");
+        assert_eq!(pixel_at(&mut r, x + 3, y), selection);
+        // A click puts the caret where it was.
+        let at = doc_point(&mut r, 1, 2.0);
+        click_at(&mut r, at);
+        let p = r.app.preview.as_ref().unwrap();
+        assert_eq!(p.caret.map(|c| (c.caret.at, c.caret.line)), Some((11 + 2, 1)));
+        press(&mut r, k::KEY_End, false, true);
+        assert_eq!(copied(&mut r).as_deref(), Some("xt"));
+    }
+
+    #[test]
+    fn a_screen_reader_hears_caret_mode_and_the_line_the_caret_is_on() {
+        use crate::a11y::{Focus, PREVIEW, PREVIEW_CARET_LINE};
+        let Some(mut r) = doc_rig("caret-a11y", "first line\n\n| A | B |\n|---|---|\n| x | y |\n", true) else { return };
+        let off = a11y_snapshot(&mut r.app);
+        assert!(off.get(PREVIEW_CARET_LINE).is_none() && off.focus == Focus::Node(PREVIEW));
+        press(&mut r, k::KEY_F7, false, false);
+        let on = a11y_snapshot(&mut r.app);
+        let line = on.get(PREVIEW_CARET_LINE).expect("the caret's line");
+        assert_eq!(on.focus, Focus::Node(PREVIEW_CARET_LINE), "it has the keyboard");
+        assert_eq!((line.field.as_ref().unwrap().text.as_str(), line.field.as_ref().unwrap().caret), ("first line", 0));
+        assert!(on.get(PREVIEW).unwrap().children.contains(&PREVIEW_CARET_LINE));
+        assert_eq!(on.news_since(&off), [("Caret mode on".to_string(), false)]);
+        // Down to the table's header, then Shift+Right: the line, its caret and selection.
+        press(&mut r, k::KEY_Down, false, false);
+        press(&mut r, k::KEY_Right, false, true);
+        let moved = a11y_snapshot(&mut r.app);
+        let f = moved.get(PREVIEW_CARET_LINE).unwrap().field.clone().unwrap();
+        assert_eq!((f.text.as_str(), f.caret, f.anchor), ("A B", 1, 0));
+        assert_ne!(moved.edit_gen, on.edit_gen, "another line, not an edit of the first");
+        press(&mut r, k::KEY_F7, false, false);
+        let back = a11y_snapshot(&mut r.app);
+        assert!(back.get(PREVIEW_CARET_LINE).is_none() && back.focus == Focus::Node(PREVIEW));
+        assert_eq!(back.news_since(&moved), [("Caret mode off".to_string(), false)]);
+    }
+
     #[test]
     fn a_scroll_before_the_first_layout_isnt_lost() {
         use crate::preview::{Event, Found, Info};
