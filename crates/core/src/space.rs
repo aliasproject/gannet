@@ -2,7 +2,7 @@
 
 use std::fs::File;
 use std::os::fd::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::{complete, mounts};
 
@@ -34,9 +34,20 @@ fn quota_left(f: &File) -> Option<u64> {
 /// Whether `folder` is on, or inside, a network share, autofs or FUSE mount, where asking for
 /// free space is a round trip that can hang. The same mounts the path bar's completion keeps
 /// out of ([`complete::avoided_fs`]): a FUSE drive on a local disk (`fuseblk`, as ntfs-3g) is
-/// asked, and so is `/`, even as a container's fuse-overlayfs root.
+/// asked, and so is `/`, even as a container's fuse-overlayfs root. The path is followed one
+/// part at a time against the mount table first ([`complete::resolve`]), so a link to a share
+/// counts as the share, and nothing on a share is looked up to find out. A folder that can't be
+/// followed there counts as remote: it's left alone.
 pub fn is_remote(folder: &Path) -> bool {
-    remote_in(&mounts::read_mounts(), folder)
+    real_place(&mounts::read_mounts(), folder, &complete::Disk).is_none()
+}
+
+/// Where `folder` really is, if it's a folder that can be reached without going into a share.
+fn real_place(all: &[mounts::Mount], folder: &Path, look: &impl complete::Look) -> Option<PathBuf> {
+    match complete::resolve(folder, all, look)? {
+        (real, complete::Kind::Folder) if !remote_in(all, &real) => Some(real),
+        _ => None,
+    }
 }
 
 fn remote_in(all: &[mounts::Mount], folder: &Path) -> bool {
@@ -48,14 +59,12 @@ fn remote_in(all: &[mounts::Mount], folder: &Path) -> bool {
 /// share blocks between subvolumes of one pool, or dedupe, so the source's size says little
 /// about what the copy will take.
 pub fn worth_checking(folder: &Path) -> bool {
-    worth_checking_in(&mounts::read_mounts(), folder)
+    worth_checking_in(&mounts::read_mounts(), folder, &complete::Disk)
 }
 
-fn worth_checking_in(all: &[mounts::Mount], folder: &Path) -> bool {
-    if remote_in(all, folder) {
-        return false;
-    }
-    let point = mounts::mount_point_of(all, folder);
+fn worth_checking_in(all: &[mounts::Mount], folder: &Path, look: &impl complete::Look) -> bool {
+    let Some(real) = real_place(all, folder, look) else { return false };
+    let point = mounts::mount_point_of(all, &real);
     let fs_type = all.iter().rev().find(|m| Some(&m.point) == point.as_ref()).map(|m| m.fs_type.as_str());
     !matches!(fs_type, Some("btrfs" | "zfs" | "bcachefs"))
 }
@@ -80,6 +89,34 @@ mod tests {
         assert!(!is_remote(Path::new(SMALL)) && worth_checking(Path::new(SMALL)));
     }
 
+    /// A disk of folders, with these links, that says if anything inside a share is looked up.
+    struct Fake(Vec<(&'static str, &'static str)>, &'static [&'static str]);
+
+    impl complete::Look for Fake {
+        fn kind(&self, p: &Path) -> Option<complete::Kind> {
+            assert!(!self.1.iter().any(|s| p.starts_with(s)), "looked inside a share: {p:?}");
+            Some(if self.0.iter().any(|(l, _)| p == Path::new(l)) { complete::Kind::Link } else { complete::Kind::Folder })
+        }
+        fn read_link(&self, p: &Path) -> Option<PathBuf> {
+            self.0.iter().find(|(l, _)| p == Path::new(l)).map(|(_, t)| PathBuf::from(t))
+        }
+        fn entries(&self, _: &Path, _: &dyn Fn(&Path) -> bool) -> Option<Vec<(std::ffi::OsString, Option<complete::Kind>)>> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_link_to_a_share_counts_as_the_share() {
+        let m = |point: &str, fs_type: &str| mounts::Mount { point: point.into(), fs_type: fs_type.into(), source: String::new() };
+        let all = [m("/", "ext4"), m("/mnt/nas", "cifs"), m("/home", "btrfs"), m("/srv", "ext4")];
+        let look = Fake(vec![("/srv/nas", "/mnt/nas"), ("/srv/backups", "/mnt/nas/backups"), ("/srv/home", "/home/me")], &["/mnt/nas"]);
+        assert!(real_place(&all, Path::new("/srv/nas/photos"), &look).is_none());
+        assert!(!worth_checking_in(&all, Path::new("/srv/backups"), &look));
+        assert!(!worth_checking_in(&all, Path::new("/srv/home/x"), &look), "a link onto btrfs is btrfs");
+        assert!(worth_checking_in(&all, Path::new("/srv/data"), &look));
+        assert_eq!(real_place(&all, Path::new("/srv/data"), &look), Some(PathBuf::from("/srv/data")));
+    }
+
     #[test]
     fn shares_and_fuse_are_never_asked_but_local_disks_are() {
         let m = |point: &str, fs_type: &str| mounts::Mount { point: point.into(), fs_type: fs_type.into(), source: String::new() };
@@ -96,10 +133,12 @@ mod tests {
     fn copy_on_write_disks_are_never_checked() {
         let m = |point: &str, fs_type: &str| mounts::Mount { point: point.into(), fs_type: fs_type.into(), source: String::new() };
         let all = [m("/", "ext4"), m("/home", "btrfs"), m("/tank", "zfs"), m("/pool", "bcachefs"), m("/tmp", "tmpfs"), m("/mnt/nas", "nfs4")];
-        assert!(worth_checking_in(&all, Path::new("/srv")));
-        assert!(worth_checking_in(&all, Path::new("/tmp/x")));
+        let ok = Fake(vec![], &[]);
+        assert!(worth_checking_in(&all, Path::new("/srv"), &ok));
+        assert!(worth_checking_in(&all, Path::new("/tmp/x"), &ok));
+        let look = Fake(vec![], &["/mnt/nas"]);
         for no in ["/home/me", "/tank/a", "/pool", "/mnt/nas/a"] {
-            assert!(!worth_checking_in(&all, Path::new(no)), "{no}");
+            assert!(!worth_checking_in(&all, Path::new(no), &look), "{no}");
         }
     }
 

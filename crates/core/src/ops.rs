@@ -333,6 +333,10 @@ impl Engine {
             made: Vec::new(),
             inside_new: false,
             to_delete: Vec::new(),
+            renamed: 0,
+            loose_inodes: false,
+            mount_table: None,
+            finished_anyway: false,
             steps: Vec::new(),
             trashed: Vec::new(),
             mounts: MountCache::default(),
@@ -353,7 +357,7 @@ impl Engine {
                 let steps = std::mem::take(&mut run.steps);
                 let outcome = Outcome {
                     job: run.job.id,
-                    cancelled: run.job.is_cancelled(),
+                    cancelled: run.job.is_cancelled() && !run.finished_anyway,
                     errors: run.errors,
                     skipped: run.noted_leftovers,
                     undo: (!steps.is_empty()).then_some(Undo(steps)),
@@ -702,10 +706,38 @@ enum Made {
     Replaced(Trashed),
 }
 
+/// What a source was when it was copied, to tell whether it has changed since.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Seen {
+    ino: u64,
+    len: u64,
+    mtime: (i64, i64),
+}
+
+impl Seen {
+    fn of(m: &Metadata) -> Seen {
+        Seen { ino: m.ino(), len: m.len(), mtime: (m.mtime(), m.mtime_nsec()) }
+    }
+
+    /// Whether `now` is still the file as it was. On a share or FUSE (`loose`) the inode number
+    /// can change between looks, so only the size and time say.
+    fn unchanged(&self, now: &Seen, loose: bool) -> bool {
+        (loose || self.ino == now.ino) && self.len == now.len && self.mtime == now.mtime
+    }
+}
+
+/// Whether the filesystem `path` is on, as the mount table has it, can give a file another
+/// inode number from one look to the next.
+fn inodes_may_change_in(all: &[crate::mounts::Mount], path: &Path) -> bool {
+    let point = crate::mounts::mount_point_of(all, path);
+    all.iter().rev().find(|m| Some(&m.point) == point.as_ref()).is_some_and(|m| crate::mounts::inodes_may_change(&m.fs_type))
+}
+
 /// A source a move across disks has copied, removed once everything has been.
 enum Moved {
-    /// With what it was when it was copied, so a file changed since is kept.
-    File { src: PathBuf, ino: u64, len: u64, mtime: (i64, i64) },
+    /// With what it was when it was copied, so a file changed since is kept. `loose` if it's
+    /// on a share or FUSE, whose inode numbers can change from one look to the next.
+    File { src: PathBuf, was: Seen, loose: bool },
     /// Removed once empty. `clean` if nothing in it failed or was left on purpose.
     Folder { src: PathBuf, clean: bool },
 }
@@ -755,6 +787,14 @@ struct Run {
     inside_new: bool,
     /// What a move across disks has copied, for removing once it all has.
     to_delete: Vec<Moved>,
+    /// Items this move renamed on their own disk, which a full disk or a stop doesn't take back.
+    renamed: usize,
+    /// Whether the top-level item being moved is on a share or FUSE. See [`Seen::unchanged`].
+    loose_inodes: bool,
+    /// The mount table, read once a move needs it.
+    mount_table: Option<Vec<crate::mounts::Mount>>,
+    /// A stop came once every copy had arrived, so the move was finished.
+    finished_anyway: bool,
     skip_space_check: bool,
     /// What this job changed, for its undo.
     steps: Vec<Step>,
@@ -775,7 +815,7 @@ impl Run {
     fn execute(&mut self, request: Request) {
         match request {
             Request::Copy { sources, dest } => {
-                let (need, away) = self.measure(&sources, &dest);
+                let (need, away) = self.measure(&sources, &dest, Mode::Copy);
                 if self.room_for(&away, &dest, need) {
                     self.place_all(&sources, &dest, Mode::Copy);
                 }
@@ -785,7 +825,7 @@ impl Run {
                 // What goes to another disk is copied, so it's measured first, as a copy is.
                 let dest_dev = fs::metadata(&dest).map(|m| m.dev()).ok();
                 let copied: Vec<PathBuf> = sources.iter().filter(|s| self.force_exdev || fs::symlink_metadata(s).is_ok_and(|m| Some(m.dev()) != dest_dev)).cloned().collect();
-                let (need, away) = self.measure(&copied, &dest);
+                let (need, away) = self.measure(&copied, &dest, Mode::Move);
                 self.measured = copied.into_iter().collect();
                 if self.room_for(&away, &dest, need) {
                     self.place_all(&sources, &dest, Mode::Move);
@@ -797,7 +837,7 @@ impl Run {
             }
             Request::Trash { paths } => self.trash_all(paths),
             Request::Delete { paths } => {
-                self.scan(&paths);
+                self.scan(&paths, true);
                 for p in &paths {
                     if self.job.is_cancelled() {
                         break;
@@ -997,7 +1037,7 @@ impl Run {
         let Some(place) = zip_place(&items).map(|p| through_links(p, &items)) else { return };
         self.touched.push(place.folder.clone());
         let full: Vec<PathBuf> = place.names.iter().map(|n| place.folder.join(n)).collect();
-        self.scan(&full);
+        self.scan(&full, false);
         if self.job.is_cancelled() {
             return;
         }
@@ -1464,13 +1504,14 @@ impl Run {
     /// only what it holds. Sources on the same device as `dest` aren't counted. A copy there
     /// shares blocks only on a filesystem with reflinks, but a disk that fills is caught as the
     /// copy goes, and the copy is taken back.
-    fn measure(&mut self, sources: &[PathBuf], dest: &Path) -> (u64, Vec<PathBuf>) {
+    fn measure(&mut self, sources: &[PathBuf], dest: &Path, mode: Mode) -> (u64, Vec<PathBuf>) {
         let dest_dev = fs::metadata(dest).map(|m| m.dev()).ok();
         let mut need = 0;
         let mut away = Vec::new();
         for src in sources {
             let before = self.need;
-            self.scan(std::slice::from_ref(src));
+            // A move leaves a disk mounted inside a folder where it is, so it isn't counted.
+            self.scan(std::slice::from_ref(src), mode == Mode::Move);
             if fs::symlink_metadata(src).is_ok_and(|m| Some(m.dev()) != dest_dev) {
                 need += self.need - before;
                 away.push(src.clone());
@@ -1490,7 +1531,8 @@ impl Run {
         if need == 0 || self.skip_space_check || self.job.is_cancelled() {
             return true;
         }
-        if away.iter().any(|s| s.file_name().is_some_and(|n| fs::symlink_metadata(dest.join(n)).is_ok())) || !space::worth_checking(dest) {
+        // In this order, so nothing on a share is looked up.
+        if !space::worth_checking(dest) || away.iter().any(|s| s.file_name().is_some_and(|n| fs::symlink_metadata(dest.join(n)).is_ok())) {
             return true;
         }
         let Some(free) = space::free(dest) else { return true };
@@ -1506,22 +1548,29 @@ impl Run {
     }
 
     /// Adds up the bytes and items so progress has totals.
-    fn scan(&mut self, paths: &[PathBuf]) {
+    /// With `stop_at_mounts`, as for a move or a delete, which leave another disk mounted inside
+    /// a folder alone, what's on it isn't counted either.
+    fn scan(&mut self, paths: &[PathBuf], stop_at_mounts: bool) {
         let progress = self.job.progress.clone();
         progress.scanning.store(true, Ordering::Relaxed);
-        let mut stack: Vec<PathBuf> = paths.to_vec();
-        while let Some(p) = stack.pop() {
+        // Each with the device of the item it's inside, given, or None for one given.
+        let mut stack: Vec<(PathBuf, Option<u64>)> = paths.iter().map(|p| (p.clone(), None)).collect();
+        while let Some((p, top)) = stack.pop() {
             if self.job.is_cancelled() {
                 break;
             }
             let Ok(m) = fs::symlink_metadata(&p) else { continue };
+            let top = top.unwrap_or(m.dev());
+            if stop_at_mounts && m.is_dir() && is_mount_boundary(&p, &m, top) {
+                continue;
+            }
             progress.total_items.fetch_add(1, Ordering::Relaxed);
             // A folder others can see into but not enter keeps what's in it from them too.
             let open_to_others = if m.is_dir() { 0o005 } else { 0o004 };
             self.private_seen |= !m.is_symlink() && m.mode() & open_to_others != open_to_others;
             if m.is_dir() {
                 if let Ok(rd) = fs::read_dir(&p) {
-                    stack.extend(rd.flatten().map(|e| e.path()));
+                    stack.extend(rd.flatten().map(|e| (e.path(), Some(top))));
                 }
             } else {
                 progress.total_bytes.fetch_add(m.len(), Ordering::Relaxed);
@@ -1626,6 +1675,14 @@ impl Run {
         self.settle(tops, sources, dest, mode);
     }
 
+    /// Whether `src` is on a share or FUSE, whose inode numbers can change. Its folder is
+    /// resolved for the mount table; the item itself isn't followed.
+    fn inodes_may_change_at(&mut self, src: &Path) -> bool {
+        let real = src.parent().and_then(|d| fs::canonicalize(d).ok()).map(|d| src.file_name().map_or(d.clone(), |n| d.join(n)));
+        let table = self.mount_table.get_or_insert_with(crate::mounts::read_mounts);
+        real.is_some_and(|r| inodes_may_change_in(table, &r))
+    }
+
     /// What `place` noted about the top-level item it just placed.
     fn top(&mut self, src: &Path) -> Top {
         Top { src: src.to_path_buf(), target: self.last_target.take(), merged: std::mem::take(&mut self.last_merged), replaced: self.last_replaced.take() }
@@ -1638,10 +1695,17 @@ impl Run {
         let full = std::mem::take(&mut self.full);
         // A move stopped partway across disks is taken back too, so nothing is half moved:
         // no original goes until all of it has arrived.
-        let stopped = mode == Mode::Move && self.job.is_cancelled() && !(self.made.is_empty() && self.to_delete.is_empty());
+        // Only copies are taken back: what was renamed on its own disk is where it was asked to go.
+        let copied = !self.made.is_empty() || self.to_delete.iter().any(|m| matches!(m, Moved::File { .. }));
+        let stopped = mode == Mode::Move && self.job.is_cancelled() && copied;
         if !full && !stopped {
             self.made.clear();
+            let cancelled_before = self.job.is_cancelled();
             self.delete_moved();
+            // A stop that came while the originals were being removed is too late: every copy
+            // had arrived, so the move is finished rather than left half done.
+            self.finished_anyway = !cancelled_before && self.job.is_cancelled();
+            self.renamed = 0;
             for top in tops {
                 self.record_top_level(top, mode);
             }
@@ -1649,14 +1713,13 @@ impl Run {
         }
         self.undo_made();
         self.to_delete.clear();
-        // Renamed on the same disk, so they took no room and have gone where they were asked to.
-        let mut moved = 0;
+        // Renamed on the same disk, so they took no room. They keep their undo and are selected.
         for top in tops {
-            if mode == Mode::Move && is_gone(&top.src) {
+            if mode == Mode::Move && (is_gone(&top.src) || top.merged) {
                 self.record_top_level(top, mode);
-                moved += 1;
             }
         }
+        let moved = std::mem::take(&mut self.renamed);
         let what = match sources {
             [one] => quoted(one),
             many => format!("{} items", thousands(many.len())),
@@ -1700,8 +1763,8 @@ impl Run {
         let mut kept: Vec<PathBuf> = Vec::new();
         for m in std::mem::take(&mut self.to_delete) {
             match m {
-                Moved::File { src, ino, len, mtime } => match fs::symlink_metadata(&src) {
-                    Ok(now) if now.ino() == ino && now.len() == len && (now.mtime(), now.mtime_nsec()) == mtime => {
+                Moved::File { src, was, loose } => match fs::symlink_metadata(&src) {
+                    Ok(now) if was.unchanged(&Seen::of(&now), loose) => {
                         if let Err(e) = fs::remove_file(&src) {
                             self.fail(&src, &e);
                             kept.push(src);
@@ -1772,6 +1835,9 @@ impl Run {
         };
         if self.depth == 0 {
             self.top_dev = smeta.dev();
+            if mode == Mode::Move {
+                self.loose_inodes = self.inodes_may_change_at(src);
+            }
         } else if mode == Mode::Move && smeta.is_dir() && is_mount_boundary(src, &smeta, self.top_dev) {
             self.report(src, "This is a mount point, so it was left where it is".into());
             return Flow::Go;
@@ -1836,6 +1902,7 @@ impl Run {
                     if let Some(t) = old {
                         self.kept_replaced(t);
                     }
+                    self.renamed += 1;
                     self.job.progress.done_bytes.fetch_add(if smeta.is_dir() { 0 } else { smeta.len() }, Ordering::Relaxed);
                     return Flow::Go;
                 }
@@ -1847,7 +1914,7 @@ impl Run {
                     // Across disks: copy then remove, measuring what's about to move. The
                     // top item's scan covers everything below it.
                     if self.depth == 0 && !self.measured.contains(src) {
-                        self.scan(&[src.to_path_buf()]);
+                        self.scan(&[src.to_path_buf()], true);
                     }
                 }
                 Err(e) => {
@@ -1866,7 +1933,7 @@ impl Run {
                 }
             }
         } else if mode == Mode::Move && !merge && self.depth == 0 && !self.measured.contains(src) {
-            self.scan(&[src.to_path_buf()]);
+            self.scan(&[src.to_path_buf()], true);
         }
         let ft = smeta.file_type();
         if ft.is_dir() {
@@ -2086,7 +2153,7 @@ impl Run {
                 self.report(src, format!("Copied, but couldn't confirm it reached the disk, so the original stays: {}", describe(&e)));
                 return Flow::Go;
             }
-            self.to_delete.push(Moved::File { src: src.to_path_buf(), ino: smeta.ino(), len: smeta.len(), mtime: (smeta.mtime(), smeta.mtime_nsec()) });
+            self.to_delete.push(Moved::File { src: src.to_path_buf(), was: Seen::of(smeta), loose: self.loose_inodes });
         } else {
             self.job.progress.done_items.fetch_add(1, Ordering::Relaxed);
         }
@@ -5132,6 +5199,62 @@ mod tests {
         assert_eq!(done.errors, [(f.clone(), "You don't have permission to read it".to_string())]);
         assert_eq!(fs::read(&f).unwrap().len(), CHUNK_FOR_TESTS);
         assert_eq!(done.outcome.undo, None, "not moved, as the original is still there");
+    }
+
+    #[test]
+    fn a_file_on_a_share_is_known_by_its_size_and_time_not_its_inode() {
+        let was = Seen { ino: 10, len: 5, mtime: (100, 7) };
+        let renumbered = Seen { ino: 99, ..was };
+        assert!(!was.unchanged(&renumbered, false), "on a local disk a new inode is another file");
+        assert!(was.unchanged(&renumbered, true), "on a share the number can change by itself");
+        assert!(!was.unchanged(&Seen { len: 6, ..renumbered }, true));
+        assert!(!was.unchanged(&Seen { mtime: (101, 7), ..was }, true));
+        let m = |point: &str, fs_type: &str| crate::mounts::Mount { point: point.into(), fs_type: fs_type.into(), source: String::new() };
+        let all = [m("/", "ext4"), m("/mnt/nas", "cifs"), m("/home/me/remote", "fuse.sshfs"), m("/run/media/me/USB", "fuseblk"), m("/srv", "nfs4")];
+        for loose in ["/mnt/nas/a", "/home/me/remote/b", "/run/media/me/USB/c", "/srv/d"] {
+            assert!(inodes_may_change_in(&all, Path::new(loose)), "{loose}");
+        }
+        assert!(!inodes_may_change_in(&all, Path::new("/home/me/e")));
+    }
+
+    #[test]
+    fn stopping_a_merge_on_one_disk_keeps_what_it_renamed() {
+        let s = Scratch::new();
+        let (e, rx) = engine(&s);
+        // Made in this order, which the scratch disk lists them in, so sub is merged before c asks.
+        s.file("src/d/sub/b", b"b");
+        s.file("src/d/c", b"new c");
+        let names: Vec<_> = fs::read_dir(s.path().join("src/d")).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(names, ["sub", "c"], "this test needs a disk that lists names in the order they were made");
+        s.file("dest/d/sub/old", b"old");
+        s.file("dest/d/c", b"old c");
+        e.start(Request::Move { sources: vec![s.path().join("src/d")], dest: s.path().join("dest") });
+        // Merge d, merge sub, then stop at c.
+        let done = finish(&rx, vec![answer(Choice::Replace), answer(Choice::Replace), answer(Choice::Cancel)]);
+        assert!(done.outcome.cancelled);
+        assert_eq!(done.outcome.stopped, None, "something was moved, so it isn't \"Nothing was moved\"");
+        assert_eq!(fs::read(s.path().join("dest/d/sub/b")).unwrap(), b"b");
+        assert!(!s.path().join("src/d/sub").exists(), "the emptied folder went");
+        assert_eq!(fs::read(s.path().join("src/d/c")).unwrap(), b"new c");
+        assert_eq!(fs::read(s.path().join("dest/d/c")).unwrap(), b"old c");
+        assert_eq!(done.outcome.created, [s.path().join("dest/d")], "the folder merged into is selected");
+    }
+
+    #[test]
+    fn a_move_doesnt_count_a_disk_mounted_inside_it() {
+        let s = Scratch::new();
+        let (e, rx) = engine(&s);
+        // scripts/sandbox-run.sh mounts an 8 MiB disk at tree/mnt, inside a 4 MiB one.
+        let tree = Path::new("/run/gannet-small/nest/tree");
+        fs::write(tree.join("a.bin"), patterned(1 << 20)).unwrap();
+        fs::write(tree.join("mnt/big.bin"), patterned(5 << 20)).unwrap();
+        let dest = small_disk("nestdest");
+        e.start(Request::Move { sources: vec![tree.to_path_buf()], dest: dest.clone() });
+        let done = finish(&rx, vec![]);
+        // Counting the 5 MiB on the other disk would refuse it; that disk stays where it is.
+        assert_eq!(done.errors, [(tree.join("mnt"), "This is a mount point, so it was left where it is".to_string())]);
+        assert_eq!(fs::read(dest.join("tree/a.bin")).unwrap().len(), 1 << 20);
+        assert_eq!(fs::metadata(tree.join("mnt/big.bin")).unwrap().len(), 5 << 20);
     }
 
     const CHUNK_FOR_TESTS: usize = 8 * 1024 * 1024 + 1;
