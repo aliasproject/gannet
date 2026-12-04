@@ -418,6 +418,42 @@ pub fn trashed_holding(home_trash: &Path, uid: u32, now_at: &Path) -> Option<(Tr
     Some((Trashed { original: parsed.original, file: files.join(&item), info }, rest.as_path().to_path_buf()))
 }
 
+/// The item in the home Trash, or the Trash at the top of the disk `top`, that `was_at` was
+/// in when it was trashed: `was_at` itself, or a folder above it, with the rest of the way
+/// down, which has to be in the item still. For a folder not held open, so known only by
+/// where it was. The newest such item wins. Each info file is read, but nothing is statted
+/// but the one found.
+pub fn trashed_from(home_trash: &Path, uid: u32, top: Option<&Path>, was_at: &Path) -> Option<(Trashed, PathBuf)> {
+    let mut roots = vec![(home_trash.to_path_buf(), None)];
+    if let Some(top) = top {
+        let admin = top.join(".Trash");
+        if valid_admin_trash(&admin) {
+            roots.push((admin.join(uid.to_string()), Some(top.to_path_buf())));
+        }
+        roots.push((top.join(format!(".Trash-{uid}")), Some(top.to_path_buf())));
+    }
+    let mut best: Option<(i64, Trashed, PathBuf)> = None;
+    for (root, relative_to) in roots {
+        if relative_to.is_some() && verify_ours(&root).is_err() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(root.join("info")) else { continue };
+        for e in entries.flatten() {
+            let file_name = e.file_name();
+            let Some(item) = file_name.as_bytes().strip_suffix(b".trashinfo") else { continue };
+            let Some(parsed) = fs::read(e.path()).ok().and_then(|t| parse_info(&t, relative_to.as_deref())) else { continue };
+            let Ok(rest) = was_at.strip_prefix(&parsed.original) else { continue };
+            let file = root.join("files").join(OsStr::from_bytes(item));
+            let deleted = parsed.deleted.unwrap_or(i64::MIN);
+            if best.as_ref().is_some_and(|b| b.0 >= deleted) || !file.join(rest).is_dir() {
+                continue;
+            }
+            best = Some((deleted, Trashed { original: parsed.original, file, info: e.path() }, rest.to_path_buf()));
+        }
+    }
+    best.map(|(_, t, rest)| (t, rest))
+}
+
 /// True for anything inside one of this user's Trash `files` folders, at any depth.
 pub fn is_inside_trash(home_trash: &Path, uid: u32, path: &Path) -> bool {
     if path.starts_with(home_trash.join("files")) {
@@ -794,6 +830,22 @@ mod tests {
         // An item with no record of where it came from can't be restored, so isn't offered.
         fs::remove_file(&t.info).unwrap();
         assert_eq!(trashed_holding(home, 1000, &t.file), None);
+    }
+
+    #[test]
+    fn a_folder_known_only_by_where_it_was_is_found_in_the_newest_item_that_holds_it() {
+        let s = Scratch::new();
+        let c = cfg(&s);
+        let dir = s.dir("work/Projects/2026");
+        let was_at = fs::canonicalize(&dir).unwrap();
+        let older = trash(&c, &s.dir("work/Projects")).unwrap();
+        s.dir("work/Projects/2026");
+        let newer = trash(&c, &s.path().join("work/Projects")).unwrap();
+        // Same second: the newer is told apart by its date only if it's later, so make it so.
+        let text = fs::read_to_string(&older.info).unwrap().replace("DeletionDate=20", "DeletionDate=19");
+        fs::write(&older.info, text).unwrap();
+        assert_eq!(trashed_from(&c.home_trash, 1000, None, &was_at), Some((newer, PathBuf::from("2026"))));
+        assert_eq!(trashed_from(&c.home_trash, 1000, None, &was_at.join("never")), None, "the rest of the way down isn't in it");
     }
 
     #[test]

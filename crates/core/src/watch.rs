@@ -43,8 +43,11 @@ impl Watch {
     /// nothing of being deleted until it's closed, and nothing at all of a folder above it
     /// being moved, so each folder above is watched too: for itself being deleted or moved, and
     /// for the next folder down being deleted, moved away, or replaced, and nothing else there.
+    /// The folders above are where the folder really is, with links resolved, so a real folder
+    /// renamed behind a link is noticed too.
     pub fn set_folder_unless(&self, dir: &Path, stale: impl Fn() -> bool) {
-        self.set(&[dir], &Self::above(dir), stale);
+        let real = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        self.set(&[dir], &Self::above(&real), stale);
     }
 
     /// Each folder above `dir` on the same disk, with the name of the next one down.
@@ -84,9 +87,12 @@ impl Watch {
                 next.push((d.to_path_buf(), wd));
             }
         }
-        // Only the way down going, or another folder put in its place, wakes the window, not
-        // every change beside it.
-        let way_down = WatchFlags::DELETE | WatchFlags::MOVED_FROM | WatchFlags::MOVED_TO | WatchFlags::DELETE_SELF | WatchFlags::MOVE_SELF | WatchFlags::ONLYDIR;
+        // Only the way down going, or another folder put in its place, counts, not every change
+        // beside it. Added to whatever the folder is already watched for, never in place of it:
+        // a load overtaken while it ran mustn't narrow the watch of the folder showing, which
+        // can be one of these. A folder whose watch is wider than this keeps it, and `drain`
+        // still counts only the way down there.
+        let way_down = WatchFlags::DELETE | WatchFlags::MOVED_FROM | WatchFlags::MOVED_TO | WatchFlags::DELETE_SELF | WatchFlags::MOVE_SELF | WatchFlags::ONLYDIR | WatchFlags::MASK_ADD;
         let mut named = Vec::with_capacity(above.len());
         for (p, name) in above {
             if let Ok(wd) = inotify::add_watch(&self.fd, *p, way_down) {
@@ -120,16 +126,22 @@ impl Watch {
 
     /// Reads everything pending; true if anything changed. Removing a watch queues an
     /// "ignored" event, which isn't a change and doesn't count, and nor does anything in a
-    /// folder above a folder but the way down to it going.
+    /// folder above a folder but the way down to it going, or anything a watch let go of had
+    /// queued.
     pub fn drain(&self) -> bool {
-        let Ok(named) = self.named.lock() else { return false };
+        let (Ok(current), Ok(named)) = (self.current.lock(), self.named.lock()) else { return false };
         let counts = |ev: &inotify::Event<'_>| {
             if ev.events().contains(ReadFlags::IGNORED) {
                 return false;
             }
+            // Events were lost: one reload for all of them, as this returns once.
+            if ev.events().contains(ReadFlags::QUEUE_OVERFLOW) {
+                return true;
+            }
             match named.iter().find(|(wd, _)| *wd == ev.wd()) {
                 Some((_, name)) => ev.events().intersects(ReadFlags::DELETE_SELF | ReadFlags::MOVE_SELF) || ev.file_name().is_some_and(|n| n.to_bytes() == name.as_bytes()),
-                None => true,
+                // Queued by a watch since let go of, which isn't about anything showing now.
+                None => current.iter().any(|(_, wd)| *wd == ev.wd()),
             }
         };
         let mut any = false;
@@ -318,6 +330,36 @@ mod tests {
         assert_eq!(w.watched(), [e]);
         std::fs::rename(s.path().join("moved"), s.path().join("a/b")).unwrap();
         assert!(!w.drain());
+    }
+
+    #[test]
+    fn an_overtaken_load_below_leaves_the_folder_showing_watched_for_everything() {
+        let s = Scratch::new();
+        let shown = s.dir("shown");
+        let below = s.dir("shown/below");
+        let w = Watch::new().unwrap();
+        w.set_folder_unless(&shown, || false);
+        // A load of the folder below, overtaken while it set its watches, which would have
+        // watched the folder showing only for the way down.
+        w.set_folder_unless(&below, || true);
+        w.drain();
+        s.file("shown/new.txt", b"");
+        assert!(w.drain(), "a new file in the folder showing went unnoticed");
+    }
+
+    #[test]
+    fn a_real_folder_renamed_behind_a_link_is_noticed() {
+        let s = Scratch::new();
+        s.dir("real/inside");
+        std::os::unix::fs::symlink(s.path().join("real"), s.path().join("link")).unwrap();
+        let shown = s.path().join("link/inside");
+        let held = std::fs::File::open(&shown).unwrap();
+        let w = Watch::new().unwrap();
+        w.set_folder_unless(&shown, || false);
+        w.drain();
+        std::fs::rename(s.path().join("real"), s.path().join("renamed")).unwrap();
+        assert!(w.drain());
+        drop(held);
     }
 
     fn dev(p: &Path) -> u64 {

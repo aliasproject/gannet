@@ -39,6 +39,10 @@ pub const EMPTY_TRASH: u64 = 8;
 /// nearest folder above it.
 pub const GONE_RESTORE: u64 = 9;
 pub const GONE_GO_TO: u64 = 10;
+
+fn gone_id(b: GoneButton) -> u64 {
+    if b == GoneButton::Restore { GONE_RESTORE } else { GONE_GO_TO }
+}
 pub const PLACE0: u64 = 100;
 // The Open and Save dialog's bar. Its file types are by their place among the request's.
 pub const CHOOSER_ACCEPT: u64 = 20;
@@ -913,7 +917,8 @@ impl Link {
             // A field being typed in has the keyboard.
             (Some(id), ..) => Focus::Node(id),
             (None, Some(i), _) => Focus::Node(PLACE0 + i as u64),
-            (None, None, _) if let Some(b) = app.gone.as_ref().and_then(|g| g.focus) => Focus::Node(if b == GoneButton::Restore { GONE_RESTORE } else { GONE_GO_TO }),
+            // Only a button that's there: a search's results, for one, take their place.
+            (None, None, _) if let Some(b) = app.gone.as_ref().and_then(|g| g.focus).filter(|b| fixed.iter().any(|n| n.id == gone_id(*b))) => Focus::Node(gone_id(b)),
             (None, None, Some(e)) if app.cursor_shown => Focus::Row(e),
             _ => Focus::Node(LIST),
         };
