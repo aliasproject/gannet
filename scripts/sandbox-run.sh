@@ -12,11 +12,11 @@ mkdir -p "$SCRATCH/home" "$SCRATCH/tmp"
 # folders, or of a network, FUSE or autofs filesystem) become empty tmpfs, so a path looked up
 # under them never reaches a real drive or an automounted share. /run, with /run/media, the
 # runtime folder's gvfs and the system bus's socket, is an empty tmpfs already. See
-# isolate.host_places() and cover(). The mounts holding the checkout, the scratch folder,
-# the program and the home stay, though not what's mounted inside them, and none of those
-# can be in a drive place or on a share: then this refuses to run. The real home is a tmpfs
-# here too, but the checkout, which may be inside it, is bound in again, so what's mounted
-# in the home is covered as well.
+# isolate.host_places() and cover(). The mounts holding the checkout, the scratch folder
+# and the program stay, though not what's mounted inside them, and none of those can be in
+# a drive place or on a share: then this refuses to run. The real home is a tmpfs here, so
+# it isn't kept: a home on a share is hidden, unless the checkout is in it. The checkout,
+# which may be inside the home, is bound in again, so what's mounted there is covered too.
 # Written to a file rather than read from a pipe, so that if it fails the tests don't run
 # with nothing hidden.
 if ! python3 -I -B -c '
@@ -24,12 +24,12 @@ import sys
 sys.path.insert(0, sys.argv[1])
 import isolate
 try:
-    hidden = isolate.host_places(keep=sys.argv[2:6], omit=["/run", "/tmp", "/proc", "/dev"])
+    hidden = isolate.host_places(keep=sys.argv[2:5], omit=["/run", "/tmp", "/proc", "/dev"])
 except isolate.HiddenKeepPath as e:
     sys.exit(str(e))
 args = [a for place, kind in hidden for a in isolate.cover(place, kind)]
 print(*args, sep="\0", end="\0" if args else "")
-' "$ROOT/bench/harness" "$ROOT" "$SCRATCH" "$BIN" "$HOME" > "$SCRATCH/hide"; then
+' "$ROOT/bench/harness" "$ROOT" "$SCRATCH" "$BIN" > "$SCRATCH/hide"; then
   echo "refusing to run the tests: couldn't work out which of the host's drives and shares to hide" >&2
   exit 1
 fi

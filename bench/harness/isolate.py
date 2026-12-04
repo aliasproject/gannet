@@ -148,9 +148,10 @@ class HiddenKeepPath(Exception):
 
 
 # The kernel's own mounts of a type `is_network` would catch, by type and, for the automount
-# point, by its exact place. Nothing else is let off: a share mounted under /dev or /sys is
+# point, by its exact place, and lxcfs's views of /proc and /sys files in a container, which
+# are FUSE but no share. Nothing else is let off: a share mounted under /dev or /sys is
 # still hidden.
-KERNEL_MOUNTS = {("fusectl", None), ("autofs", "/proc/sys/fs/binfmt_misc")}
+KERNEL_MOUNTS = {("fusectl", None), ("autofs", "/proc/sys/fs/binfmt_misc"), ("fuse.lxcfs", None)}
 
 
 def kernel_mount(point, kind):
@@ -164,7 +165,7 @@ def host_places(keep=(), omit=(), mounts=None, lexists=os.path.lexists, realpath
     so a share mounted somewhere unusual is left out too. Nothing under `omit`, which the
     caller replaces itself, is listed.
 
-    `keep` paths, like the checkout, the home and the program run, have to stay in the
+    `keep` paths, like the checkout, its target and the program run, have to stay in the
     sandbox, so a mount that holds one isn't hidden: a checkout that's a bind mount of its
     own, as in CI's docker, a home that's a filesystem of its own, a separate ~/Projects
     volume. Mounts inside it still are. A keep path in a drive place, or on a network, FUSE
@@ -193,7 +194,9 @@ def host_places(keep=(), omit=(), mounts=None, lexists=os.path.lexists, realpath
             if within(k, d):
                 raise HiddenKeepPath(f"{k} is under {d}, which the sandbox hides from the tests; move it elsewhere to run them")
         for point, kind, _ in mounts:
-            if within(k, point):
+            # / is never hidden, so it's no reason to refuse, whatever it is: fuse-overlayfs
+            # in rootless podman, 9p in a VM.
+            if within(k, point) and point != "/":
                 if is_network(kind):
                     raise HiddenKeepPath(f"{k} is on {point}, a {kind} mount, which the sandbox hides from the tests; move it elsewhere to run them")
                 kept.add(point)
@@ -297,9 +300,11 @@ def sandbox_command(argv):
     # this user, and Xwayland refuses a /tmp/.X11-unix it doesn't trust.
     x11 = ["--tmpfs", "/tmp/.X11-unix"] if os.path.isdir("/tmp/.X11-unix") else []
     # The tools need the real filesystem, but not the host's drives, shares or system bus. The
-    # harnesses run from the checkout, so it can't be in a place that's hidden. The folder the
+    # harnesses run from the checkout and the programs they run are built in its target, which
+    # may be a volume of its own, so neither can be in a place that's hidden. The folder the
     # run started in doesn't matter: they use absolute paths only.
-    root, _ = host_root_or_exit("--dev-bind", keep=[str(Path(__file__).resolve().parents[2])], omit=["/proc", f"/run/user/{uid}"])
+    checkout = Path(__file__).resolve().parents[2]
+    root, _ = host_root_or_exit("--dev-bind", keep=[str(checkout), str(checkout / "target")], omit=["/proc", f"/run/user/{uid}"])
     return [bwrap, "--die-with-parent", "--unshare-pid", "--unshare-net", *root, "--proc", "/proc",
             "--perms", "0700", "--tmpfs", f"/run/user/{uid}", *x11,
             "--setenv", MARK, "1", "--setenv", "XDG_RUNTIME_DIR", f"/run/user/{uid}",
@@ -454,9 +459,23 @@ def cover_self_test(scratch):
     home = visible_mounts(b"1 0 0:1 / / rw - btrfs /dev/vda3 rw\n2 1 8:2 / /home/u rw - ext4 /dev/vdb1 rw\n")
     got = host_places(keep=["/home/u/repo", "/home/u"], mounts=home, lexists=lambda q: False, realpath=lambda q: q)
     assert got == [], got
-    # The kernel's own fusectl and binfmt_misc automount aren't shares; a share under /dev is.
+    # A target that's a volume of its own inside the checkout stays, kept with it.
+    target = visible_mounts(b"1 0 0:1 / / rw - btrfs /dev/vda3 rw\n2 1 8:2 / /home/u/repo/target rw - ext4 /dev/vdb1 rw\n")
+    got = host_places(keep=["/home/u/repo", "/home/u/repo/target"], mounts=target, lexists=lambda q: False, realpath=lambda q: q)
+    assert got == [], got
+    # A root of a FUSE or 9p type, as in rootless podman or a VM, refuses nothing.
+    podman = visible_mounts(b"1 0 0:1 / / rw - fuse.fuse-overlayfs fuse-overlayfs rw\n")
+    got = host_places(keep=["/home/u/repo"], mounts=podman, lexists=lambda q: q == "/mnt", realpath=lambda q: q)
+    assert got == [("/mnt", "")], got
+    # A home on NFS isn't kept or refused for a checkout elsewhere; it's hidden.
+    nfs = visible_mounts(b"1 0 0:1 / / rw - btrfs /dev/vda3 rw\n2 1 0:2 / /home rw - nfs4 nas:/home rw\n")
+    got = host_places(keep=["/srv/c", "/srv/c/target"], mounts=nfs, lexists=lambda q: False, realpath=lambda q: q)
+    assert got == [("/home", "nfs4")], got
+    # The kernel's own fusectl and binfmt_misc automount, and lxcfs's files, aren't shares; a
+    # share under /dev is.
     kernel = visible_mounts(b"1 0 0:1 / / rw - btrfs /dev/vda3 rw\n2 1 0:2 / /sys/fs/fuse/connections rw - fusectl fusectl rw\n"
-                            b"3 1 0:3 / /proc/sys/fs/binfmt_misc rw - autofs systemd-1 rw\n4 1 0:4 / /dev/nas rw - cifs //nas/d rw\n")
+                            b"3 1 0:3 / /proc/sys/fs/binfmt_misc rw - autofs systemd-1 rw\n4 1 0:4 / /dev/nas rw - cifs //nas/d rw\n"
+                            b"5 1 0:5 /proc/cpuinfo /proc/cpuinfo rw - fuse.lxcfs lxcfs rw\n")
     got = host_places(mounts=kernel, lexists=lambda q: False, realpath=lambda q: q)
     assert got == [("/dev/nas", "cifs")], got
     # A /mnt that's a symlink, as on Fedora Atomic, is hidden where it leads, with the share
