@@ -1017,6 +1017,9 @@ impl Link {
     fn build_viewer(&mut self, app: &App) -> Snapshot {
         let mut s = app.a11y_preview();
         let (caret, area) = (s.caret.take(), s.area);
+        // In caret mode the arrows and Escape move the caret and leave the mode, so they aren't
+        // the buttons' keys then.
+        let keys = |k: &'static str| if caret.is_some() { "" } else { k };
         let r = Rect::new(0, 0, app.w, app.h);
         let mut fixed = vec![
             Node::new(FRAME, Role::Frame, if s.name.is_empty() { "Preview".to_string() } else { format!("{} - Preview", s.name) }, r, 0).with_children(vec![PREVIEW, PREVIEW_PREVIOUS, PREVIEW_NEXT, PREVIEW_CLOSE]),
@@ -1027,9 +1030,9 @@ impl Link {
             Node::new(PREVIEW_KIND, Role::Label, s.kind, s.area, PREVIEW),
             Node::new(PREVIEW_SHOWS, Role::Label, s.shows, s.foot, PREVIEW),
             // Placed as the keys that do the same: there are no buttons on screen.
-            Node::new(PREVIEW_PREVIOUS, Role::PushButton, "Previous file", Rect::default(), FRAME).enabled(s.can_step.0).doing(click("Show the previous file in the folder", "Left")),
-            Node::new(PREVIEW_NEXT, Role::PushButton, "Next file", Rect::default(), FRAME).enabled(s.can_step.1).doing(click("Show the next file in the folder", "Right")),
-            Node::new(PREVIEW_CLOSE, Role::PushButton, "Close", Rect::default(), FRAME).doing(click("Close the preview", "Escape")),
+            Node::new(PREVIEW_PREVIOUS, Role::PushButton, "Previous file", Rect::default(), FRAME).enabled(s.can_step.0).doing(click("Show the previous file in the folder", keys("Left"))),
+            Node::new(PREVIEW_NEXT, Role::PushButton, "Next file", Rect::default(), FRAME).enabled(s.can_step.1).doing(click("Show the next file in the folder", keys("Right"))),
+            Node::new(PREVIEW_CLOSE, Role::PushButton, "Close", Rect::default(), FRAME).doing(click("Close the preview", keys("Escape"))),
         ];
         // In caret mode the keyboard is on the caret's line, which a screen reader reads as the
         // caret moves. Each line is a new one, not an edit of the last (`edit_gen`): its caret is
@@ -1041,7 +1044,7 @@ impl Link {
             n.field = Some(c.field);
             fixed.push(n);
             focus = Focus::Node(PREVIEW_CARET_LINE);
-            edit_gen = c.line as u64 + 1;
+            edit_gen = c.line.wrapping_add(1);
         }
         let news = News { caret_mode: focus != Focus::Node(PREVIEW), ..News::default() };
         Snapshot { fixed, rows: self.no_rows(), focus, window_focused: app.has_keyboard, dir: self.dir.clone(), text_geometry: Vec::new(), edit_gen, news, modal: None }
@@ -1067,8 +1070,9 @@ pub struct PreviewText {
 /// The line of a document the caret is on, its caret and selection, as a field has them.
 pub struct CaretLine {
     pub field: Field,
-    /// Which line of the layout it is, so moving to another is a new line, not an edit.
-    pub line: usize,
+    /// Which line of which layout it is, so moving to another, or the same laid out again, is a
+    /// new line, not an edit.
+    pub line: u64,
     pub rect: Rect,
 }
 

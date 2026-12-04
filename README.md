@@ -588,10 +588,13 @@ Dragging over text selects it, a double click takes a word and a third the line,
 all of it, and Ctrl+C copies. To select from the keyboard, F7 turns on caret mode, with a caret
 at the start of the text in view. The arrows move it by a character or a line, Ctrl+Left and
 Ctrl+Right by a word, Home and End to the ends of the line, and Ctrl+Home and Ctrl+End to the
-ends of the text; Shift with any of them selects, and a click moves the caret. F7 or Escape
-turns caret mode off, leaving the window open. The caret doesn't blink, so nothing runs while
-it's on. A screen reader hears caret mode go on and off, and the line the caret is on as it
-moves.
+ends of the text. Shift with any of them selects, Shift+Up and Shift+Down by lines, and a click
+moves the caret. While caret mode is on, the arrows don't go to other files and Shift+Up and
+Shift+Down don't scroll. Page Up, Page Down and the wheel still scroll without moving the
+caret, as in a browser's caret browsing, and the next arrow brings it back into view. F7 or
+Escape turns caret mode off, leaving the window open. The caret doesn't blink, so nothing runs
+while it's on. A screen reader hears caret mode go on and off, and the line the caret is on as
+it moves.
 
 PDFs show their pages one under another, each drawn by poppler's `pdftoppm` as it scrolls into
 view, and scroll like text. A locked or damaged PDF says so.

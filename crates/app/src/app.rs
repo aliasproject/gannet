@@ -11437,6 +11437,109 @@ mod tests {
     }
 
     #[test]
+    fn a_word_or_line_clicked_in_caret_mode_grows_from_its_start_with_shift() {
+        let Some(mut r) = doc_rig("caret-click-word", "DB_PASS=hunter2 more\nnext line\n", false) else { return };
+        press(&mut r, k::KEY_F7, false, false);
+        // A double click in the middle of hunter2.
+        let on = doc_point(&mut r, 0, 11.0);
+        click_at(&mut r, on);
+        click_at(&mut r, on);
+        assert_eq!(copied(&mut r).as_deref(), Some("hunter2"));
+        assert_eq!(caret_at(&r), Some(15), "the caret at the word's end");
+        press(&mut r, k::KEY_Right, false, true);
+        assert_eq!(copied(&mut r).as_deref(), Some("hunter2 "), "Shift+Right takes one more");
+        let line = a11y_snapshot(&mut r.app).get(crate::a11y::PREVIEW_CARET_LINE).unwrap().field.clone().unwrap();
+        assert_eq!((line.caret, line.anchor), (16, 8), "a screen reader has the same ends");
+        // A third click takes the line, and Shift+Left gives back its last character.
+        std::thread::sleep(Duration::from_millis(450));
+        click_at(&mut r, on);
+        click_at(&mut r, on);
+        click_at(&mut r, on);
+        assert_eq!(caret_at(&r), Some(20));
+        press(&mut r, k::KEY_Left, false, true);
+        assert_eq!(copied(&mut r).as_deref(), Some("DB_PASS=hunter2 mor"));
+    }
+
+    #[test]
+    fn escape_held_in_caret_mode_leaves_it_without_closing_the_window() {
+        let Some(mut r) = doc_rig("caret-escape-repeat", "some text\n", false) else { return };
+        press(&mut r, k::KEY_F7, false, false);
+        r.app.cmds.clear();
+        r.key(k::KEY_Escape, "");
+        assert_eq!(caret_at(&r), None);
+        r.app.key_is_repeat = true;
+        for _ in 0..5 {
+            r.key(k::KEY_Escape, "");
+        }
+        r.app.key_is_repeat = false;
+        assert!(!r.app.cmds.iter().any(|c| matches!(c, Cmd::Quit)), "the repeats are swallowed");
+        r.key(k::KEY_Escape, "");
+        assert!(matches!(r.app.cmds.last(), Some(Cmd::Quit)), "a second press closes it");
+        // Escape repeating without having just left caret mode still closes, as it did.
+        let Some(mut r) = doc_rig("caret-escape-plain", "some text\n", false) else { return };
+        r.app.key_is_repeat = true;
+        r.key(k::KEY_Escape, "");
+        assert!(matches!(r.app.cmds.last(), Some(Cmd::Quit)));
+    }
+
+    #[test]
+    fn ctrl_a_in_caret_mode_puts_the_caret_at_the_end_to_grow_back_from() {
+        let Some(mut r) = doc_rig("caret-ctrl-a", "one two\nthree\n", false) else { return };
+        press(&mut r, k::KEY_F7, false, false);
+        press(&mut r, k::KEY_Right, false, false);
+        r.ctrl(k::KEY_a);
+        assert_eq!(caret_at(&r), Some(14));
+        press(&mut r, k::KEY_Left, false, true);
+        assert_eq!(copied(&mut r).as_deref(), Some("one two\nthree"), "Shift+Left gives back the last break");
+    }
+
+    #[test]
+    fn caret_mode_takes_the_arrows_and_escape_off_the_preview_buttons() {
+        use crate::a11y::{PREVIEW_CLOSE, PREVIEW_NEXT, PREVIEW_PREVIOUS};
+        let Some(mut r) = doc_rig("caret-hints", "text\n", false) else { return };
+        let keys = |s: &crate::a11y::Snapshot| [PREVIEW_PREVIOUS, PREVIEW_NEXT, PREVIEW_CLOSE].map(|id| s.get(id).unwrap().action.unwrap().keys);
+        assert_eq!(keys(&a11y_snapshot(&mut r.app)), ["Left", "Right", "Escape"]);
+        press(&mut r, k::KEY_F7, false, false);
+        assert_eq!(keys(&a11y_snapshot(&mut r.app)), ["", "", ""]);
+    }
+
+    #[test]
+    fn a_resize_keeps_the_caret_at_a_wrapped_lines_end_in_view_and_tells_a_new_line() {
+        let text = format!("{}\n{}", "word ".repeat(80), "line\n".repeat(300));
+        let Some(mut r) = doc_rig("caret-relayout", &text, false) else { return };
+        press(&mut r, k::KEY_F7, false, false);
+        press(&mut r, k::KEY_End, false, false);
+        let end = r.app.preview.as_ref().unwrap().caret.unwrap().caret;
+        assert_eq!(end.line, 0, "the end of the first wrapped line");
+        let before = a11y_snapshot(&mut r.app);
+        let (w, h) = (r.app.w, r.app.h);
+        // A pixel narrower: laid out again, with the same number of columns.
+        r.app.resized(w - 1, h, 1.0);
+        paint_all(&mut r);
+        let p = r.app.preview.as_ref().unwrap();
+        let (layout, c) = (p.doc_layout.as_ref().unwrap(), p.caret.unwrap().caret);
+        let l = &layout.lines[c.line];
+        assert_eq!(c.at, end.at, "the same place in the text");
+        assert!(l.end == crate::docview::End::Wrap && l.at + l.len() == c.at, "still drawn at a line's end");
+        // Down at the bottom, then a resize: still in view.
+        press(&mut r, k::KEY_End, true, false);
+        r.app.resized(w / 2, h, 1.0);
+        paint_all(&mut r);
+        let p = r.app.preview.as_ref().unwrap();
+        let (layout, c) = (p.doc_layout.as_ref().unwrap(), p.caret.unwrap().caret);
+        let l = &layout.lines[c.line];
+        let area = r.app.doc_area();
+        assert!(l.y as f64 >= p.scroll && (l.y + l.h) as f64 <= p.scroll + area.h as f64, "in view after the resize");
+        assert_ne!(a11y_snapshot(&mut r.app).edit_gen, before.edit_gen);
+        // The first: laid out again at the same index, still a new line to a screen reader.
+        press(&mut r, k::KEY_Home, true, false);
+        let s = a11y_snapshot(&mut r.app);
+        r.app.resized(w, h, 1.0);
+        paint_all(&mut r);
+        assert_ne!(a11y_snapshot(&mut r.app).edit_gen, s.edit_gen, "laid out again, so not an edit");
+    }
+
+    #[test]
     fn a_screen_reader_hears_caret_mode_and_the_line_the_caret_is_on() {
         use crate::a11y::{Focus, PREVIEW, PREVIEW_CARET_LINE};
         let Some(mut r) = doc_rig("caret-a11y", "first line\n\n| A | B |\n|---|---|\n| x | y |\n", true) else { return };

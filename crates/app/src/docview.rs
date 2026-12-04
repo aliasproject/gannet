@@ -453,12 +453,15 @@ impl Layout {
             }
             start = end;
         }
-        // A line with no text: an empty table row, or an item with nothing in it.
-        let x = match line.mark {
-            Mark::Table { left, .. } => left + fonts.px(spacing::SPACE_10),
-            _ => fonts.px(spacing::DOC_MARGIN),
+        // A line with no text: an empty table row, an item with nothing in it, or an empty line of
+        // a code block or quote. It's where its text would start.
+        let x = match (&line.mark, &line.marker) {
+            (Mark::Table { left, .. }, _) => (left + fonts.px(spacing::SPACE_10)) as f32,
+            (_, Some((x, marker))) => x + fonts.get(Face::Body).measure(marker) + fonts.px(spacing::SPACE_8) as f32,
+            (Mark::Code(left, _), _) => (left + fonts.px(spacing::SPACE_10)) as f32,
+            _ => (fonts.px(spacing::DOC_MARGIN) + line.quote as i32 * fonts.px(spacing::DOC_QUOTE)) as f32,
         };
-        (x as f32, Face::Body)
+        (x, Face::Body)
     }
 
     /// The caret moved one character left or right, over a line break as one.
@@ -514,9 +517,9 @@ impl Layout {
     }
 
     /// A line's text for a screen reader, with a space between table cells that have none, and
-    /// where a caret at `at` and the other end of `selected` fall in it, as bytes. An offset
-    /// before the line is its start, and one after it its end.
-    pub fn line_for_reading(&self, line: usize, at: usize, selected: Option<(usize, usize)>) -> (String, usize, usize) {
+    /// where a caret at `at` and the selection's other end (see `CaretMode::other_end`) fall in
+    /// it, as bytes. An offset before the line is its start, and one after it its end.
+    pub fn line_for_reading(&self, line: usize, at: usize, other: Option<usize>) -> (String, usize, usize) {
         let Some(l) = self.lines.get(line) else { return (String::new(), 0, 0) };
         let mut text = String::new();
         // Where each piece starts among the offsets and in the text, and how long it is.
@@ -544,10 +547,7 @@ impl Layout {
         };
         let caret = place(at);
         let caret = floor_char(&text, caret);
-        let anchor = match selected.filter(|(a, b)| a < b) {
-            Some((a, b)) => floor_char(&text, place(if at <= a { b } else { a })),
-            None => caret,
-        };
+        let anchor = other.map_or(caret, |o| floor_char(&text, place(o)));
         (text, caret, anchor)
     }
 
@@ -1581,8 +1581,24 @@ mod tests {
         assert_eq!(layout.caret_vertical(layout.line_start(header), true, x, &mut fonts), start);
         assert_eq!(layout.text(layout.line_start(header).at, end.at), "Key\tValue\na\t1");
         // A screen reader reads the row with its cells apart.
-        assert_eq!(layout.line_for_reading(row, start.at + 1, Some((start.at, start.at + 1))), ("a 1".to_string(), 1, 0));
+        assert_eq!(layout.line_for_reading(row, start.at + 1, Some(start.at)), ("a 1".to_string(), 1, 0));
         assert_eq!(layout.line_for_reading(row, end.at, None), ("a 1".to_string(), 3, 3));
+    }
+
+    #[test]
+    fn on_an_empty_item_or_quote_line_the_caret_is_where_its_text_would_be() {
+        let Some(mut fonts) = fonts() else { return };
+        let layout = lay_out(&doc::markdown("- one\n-\n\n> quoted\n", false), 800, &mut fonts);
+        let item = layout.lines.iter().position(|l| l.pieces.is_empty() && l.marker.is_some()).expect("the empty item");
+        let one = layout.caret_x(layout.line_start(0), &mut fonts).0;
+        assert!((layout.caret_x(layout.line_start(item), &mut fonts).0 - one).abs() < 1.0, "under the first item's text");
+        // An empty line in a quote, made as a quote's line with its words taken out.
+        let quoted = layout.lines.iter().position(|l| l.quote > 0).unwrap();
+        let q = &layout.lines[quoted];
+        let empty = Line { y: q.y, h: q.h, baseline: q.baseline, quote: q.quote, mark: Mark::None, marker: None, pieces: Vec::new(), at: 0, end: q.end };
+        let alone = Layout { width: 800, generation: 0, height: 100, lines: vec![empty], total: 0 };
+        let inside = layout.caret_x(layout.line_start(quoted), &mut fonts).0;
+        assert!((alone.caret_x(Caret { at: 0, line: 0 }, &mut fonts).0 - inside).abs() < 1.0, "inside the quote");
     }
 
     #[test]

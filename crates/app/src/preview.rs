@@ -986,6 +986,15 @@ pub struct CaretMode {
     anchor: Option<usize>,
 }
 
+impl CaretMode {
+    /// The end of a selection the caret isn't at, which Shift grows the selection from: where
+    /// one made with Shift started, or else the far end of what's selected.
+    pub fn other_end(&self, selected: Option<(usize, usize)>) -> Option<usize> {
+        let (a, b) = selected.filter(|(a, b)| a < b)?;
+        Some(self.anchor.filter(|&x| x == a || x == b).unwrap_or(if self.caret.at <= a { b } else { a }))
+    }
+}
+
 /// Clicks this close together, in time and place, count as one double or triple click.
 const CLICK_TIME: Duration = motion::DOUBLE_CLICK;
 const CLICK_NEAR: i32 = 4;
@@ -1048,6 +1057,11 @@ pub struct Preview {
     text_clicks: Option<(Instant, (i32, i32), u8)>,
     /// Caret mode, while it's on (F7).
     pub caret: Option<CaretMode>,
+    /// Escape just turned caret mode off, so that key repeating doesn't close the window.
+    caret_escaped: bool,
+    /// How many times the document has been laid out, so a screen reader is told a line laid
+    /// out again is a new one.
+    pub layouts: u64,
 }
 
 impl Drop for Preview {
@@ -1184,6 +1198,8 @@ impl App {
             text_sel: None,
             text_clicks: None,
             caret: None,
+            caret_escaped: false,
+            layouts: 0,
         });
         if !settle {
             self.preview_start_job();
@@ -1828,6 +1844,14 @@ impl App {
         if let Some(p) = self.preview.as_mut() {
             p.text_sel = Some(TextSel { anchor, unit, range: anchor, held: true });
         }
+        // A word or line taken in caret mode: the caret goes to its end, and Shift grows it from
+        // its start.
+        if unit != Unit::Char && self.preview.as_ref().is_some_and(|p| p.caret.is_some()) {
+            self.caret_to_point(anchor.1, y);
+            if let Some(cm) = self.preview.as_mut().and_then(|p| p.caret.as_mut()) {
+                cm.anchor = Some(anchor.0);
+            }
+        }
         self.invalidate(self.preview_rect());
         true
     }
@@ -1883,7 +1907,13 @@ impl App {
             k::KEY_a | k::KEY_A => {
                 // Anchored at the start, so a Shift+click after it can take less.
                 p.text_sel = Some(TextSel { anchor: (0, 0), unit: Unit::Char, range: (0, layout.total), held: false });
+                // In caret mode the caret goes to the end, and Shift grows it from the start.
+                let end = docview::Caret { at: layout.total, line: layout.caret_line(layout.total, None) };
+                if let Some(cm) = p.caret.as_mut() {
+                    *cm = CaretMode { caret: end, goal_x: None, anchor: Some(0) };
+                }
                 self.invalidate(self.preview_rect());
+                self.scroll_to_caret();
             }
             k::KEY_c | k::KEY_C | k::KEY_Insert => {
                 let text = p.text_sel.map(|s| layout.text(s.range.0, s.range.1)).unwrap_or_default();
@@ -1902,18 +1932,31 @@ impl App {
     /// document. Shift with any of them selects from where it started. Returns whether the key
     /// was one of those.
     fn preview_caret_key(&mut self, sym: u32, m: Mods) -> bool {
-        let Some(p) = self.preview.as_ref() else { return false };
+        let repeat = self.key_is_repeat;
+        let Some(p) = self.preview.as_mut() else { return false };
+        // Escape held after it turned caret mode off goes on turning it off, not closing the
+        // window. Any other key, or Escape pressed again, is itself.
+        let escaped = std::mem::take(&mut p.caret_escaped);
+        if sym == k::KEY_Escape && repeat && escaped {
+            p.caret_escaped = true;
+            return true;
+        }
         if !matches!(p.content, Content::Doc { .. }) || p.doc_layout.as_ref().is_none_or(|l| l.lines.is_empty()) {
             return false;
         }
         let on = p.caret.is_some();
         match sym {
             k::KEY_F7 if !m.ctrl && !m.shift => {
-                if !self.key_is_repeat {
+                if !repeat {
                     self.set_caret_mode(!on);
                 }
             }
-            k::KEY_Escape if on => self.set_caret_mode(false),
+            k::KEY_Escape if on => {
+                self.set_caret_mode(false);
+                if let Some(p) = self.preview.as_mut() {
+                    p.caret_escaped = true;
+                }
+            }
             k::KEY_Left | k::KEY_Right | k::KEY_Up | k::KEY_Down | k::KEY_Home | k::KEY_End if on => self.caret_key(sym, m),
             _ => return false,
         }
@@ -1969,7 +2012,7 @@ impl App {
         let anchor = if m.shift {
             // From where the selection started: the end of one already there that the caret
             // isn't at, or the caret.
-            let from = cm.anchor.or_else(|| old_sel.map(|(a, b)| if c.at <= a { b } else { a })).unwrap_or(c.at);
+            let from = cm.anchor.filter(|_| old_sel.is_none()).or_else(|| CaretMode { caret: c, ..cm }.other_end(old_sel)).unwrap_or(c.at);
             let range = (from.min(next.at), from.max(next.at));
             p.text_sel = Some(TextSel { anchor: (from, from), unit: Unit::Char, range, held: false });
             Some(from)
@@ -2003,22 +2046,9 @@ impl App {
         let area = self.preview_geometry().area;
         let Some(p) = self.preview.as_ref() else { return };
         let (Some(layout), Some(cm)) = (p.doc_layout.as_ref(), p.caret) else { return };
-        let Some(line) = layout.lines.get(cm.caret.line) else { return };
-        let (top, bottom) = (p.scroll, p.scroll + area.h as f64);
-        // On the first line or the last, all the way, margin and all.
-        let by = if cm.caret.line == 0 {
-            -top
-        } else if cm.caret.line + 1 == layout.lines.len() {
-            layout.height as f64 - bottom
-        } else if (line.y as f64) < top {
-            line.y as f64 - top
-        } else if (line.y + line.h) as f64 > bottom {
-            // A line taller than the window shows its top.
-            ((line.y + line.h) as f64 - bottom).min(line.y as f64 - top)
-        } else {
-            return;
-        };
-        self.doc_scroll_by(by);
+        if let Some(by) = caret_scroll(layout, cm.caret, p.scroll, area.h) {
+            self.doc_scroll_by(by);
+        }
     }
 
     /// Where a document is drawn, for tests to aim at.
@@ -2159,11 +2189,19 @@ impl App {
             if let Some(along) = along {
                 p.scroll = along * layout.height as f64;
             }
-            // The caret keeps its place in the text, on whichever line that is now.
+            // The caret keeps its place in the text, on whichever line that is now: at the end
+            // of a wrapped line still, if it was, and in view.
             if let Some(cm) = p.caret.as_mut() {
                 let at = cm.caret.at.min(layout.total);
-                *cm = CaretMode { caret: docview::Caret { at, line: layout.caret_line(at, None) }, goal_x: None, anchor: cm.anchor };
+                let was_wrap_end = p.doc_layout.as_ref().and_then(|l| l.lines.get(cm.caret.line)).is_some_and(|l| l.end == docview::End::Wrap && l.at + l.len() == at);
+                let wrap_end = layout.lines.iter().position(|l| l.end == docview::End::Wrap && l.at + l.len() == at && l.mark != docview::Mark::Rule).filter(|_| was_wrap_end);
+                let caret = docview::Caret { at, line: layout.caret_line(at, wrap_end) };
+                *cm = CaretMode { caret, goal_x: None, anchor: cm.anchor };
+                if let Some(by) = caret_scroll(&layout, caret, p.scroll, area.h) {
+                    p.scroll += by;
+                }
             }
+            p.layouts += 1;
             p.doc_layout = Some(layout);
         }
         let Some(layout) = &p.doc_layout else { return };
@@ -2311,6 +2349,25 @@ impl App {
     }
 }
 
+/// How far to scroll a document, `scroll` pixels down in a view `h` tall, to bring the caret's
+/// line into view: on the first line or the last all the way, margin and all, and a line taller
+/// than the view to its top. Nothing when it's in view.
+fn caret_scroll(layout: &docview::Layout, caret: docview::Caret, scroll: f64, h: i32) -> Option<f64> {
+    let line = layout.lines.get(caret.line)?;
+    let (top, bottom) = (scroll, scroll + h as f64);
+    if caret.line == 0 {
+        Some(-top).filter(|&by| by != 0.0)
+    } else if caret.line + 1 == layout.lines.len() {
+        Some(layout.height as f64 - bottom).filter(|&by| by != 0.0)
+    } else if (line.y as f64) < top {
+        Some(line.y as f64 - top)
+    } else if (line.y + line.h) as f64 > bottom {
+        Some(((line.y + line.h) as f64 - bottom).min(line.y as f64 - top))
+    } else {
+        None
+    }
+}
+
 /// What the footer says about what's shown, a part at a time.
 fn foot_parts(p: &Preview, view: Option<&View>, pdf_shown: Option<(usize, usize)>) -> Vec<String> {
     match (&p.content, view) {
@@ -2378,9 +2435,11 @@ impl App {
         // In caret mode, the line the caret is on, which is what a screen reader reads as it moves.
         let caret = p.caret.zip(p.doc_layout.as_ref()).and_then(|(cm, layout)| {
             let line = layout.lines.get(cm.caret.line)?;
-            let (text, caret, anchor) = layout.line_for_reading(cm.caret.line, cm.caret.at, p.text_sel.map(|s| s.range));
+            let (text, caret, anchor) = layout.line_for_reading(cm.caret.line, cm.caret.at, cm.other_end(p.text_sel.map(|s| s.range)));
             let rect = Rect::new(g.area.x, g.area.y + line.y - p.scroll as i32, g.area.w, line.h);
-            Some(crate::a11y::CaretLine { field: crate::field::Field { text, caret, anchor, error: None }, line: cm.caret.line, rect })
+            // A line laid out again, as the window is resized, is a new one too.
+            let line = (p.layouts << 32) | cm.caret.line as u64;
+            Some(crate::a11y::CaretLine { field: crate::field::Field { text, caret, anchor, error: None }, line, rect })
         });
         crate::a11y::PreviewText { name: display_name(&p.path), kind, shows: shows.join(", "), title, area: g.area, foot, can_step, caret }
     }
