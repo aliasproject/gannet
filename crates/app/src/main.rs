@@ -974,10 +974,11 @@ mod bench {
         )
     }
 
-    /// The recent servers offered under the path bar, and which is picked.
+    /// The recent servers or folders offered under the path bar, which is picked, and how many
+    /// more folders there are.
     fn suggest(a: &App) -> String {
         let Some(s) = &a.suggest else { return "null".to_string() };
-        format!("{{\"items\":{},\"at\":{}}}", list(s.items.iter().cloned()), s.at.map_or(-1, |i| i as i64))
+        format!("{{\"items\":{},\"at\":{},\"folders\":{},\"more\":{}}}", list(s.items.iter().cloned()), s.at.map_or(-1, |i| i as i64), s.folders, s.more)
     }
 
     /// The names of the rows, of the first 300, that are drawn with a thumbnail, and each one's
