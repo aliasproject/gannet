@@ -890,8 +890,7 @@ mod bench {
         let focus = a.gone.as_ref().and_then(|g| g.focus);
         let gone = format!("[{}]", a.gone_buttons().into_iter().map(|(b, label, r)| format!("[{},{},{}]", esc(&label), rect(r), focus == Some(b))).collect::<Vec<_>>().join(","));
         let menu = a.menu.as_ref().map(|m| {
-            let (r, row) = (a.menu_rect(m), a.menu_row_h(m.items.len()));
-            (0..m.items.len()).map(|i| crate::canvas::Rect::new(r.x, r.y + a.px(gannet_core::tokens::spacing::SPACE_4) + i as i32 * row, r.w, row)).collect()
+            (0..m.items.len()).map(|i| a.menu_item_rect(m, i)).collect()
         });
         format!(
             "{{\"name_field\":{},\"large\":{},\"nav\":{},\"crumbs\":{},\"row_h\":{},\"header\":{},\"places\":{},\"ejects\":{},\"closes\":{},\"menu\":{},\"gone\":{}}}",

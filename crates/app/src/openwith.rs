@@ -416,7 +416,8 @@ impl Window {
         let search = Rect::new(pad, title.bottom() + self.px(spacing::SPACE_8), self.w - 2 * pad, self.target(size::BAR_CONTROL));
         // "Always use it" has a line of its own above the buttons, as the type's name can be long.
         let offer = self.picker.can_always();
-        let (h, always_h) = (self.target(size::BAR_CONTROL), self.target(size::ALWAYS_ROW));
+        // Open and Cancel are 44 px targets.
+        let (h, always_h) = (self.target(size::BUTTON_HEIGHT), self.target(size::ALWAYS_ROW));
         let grow = h - self.px(size::BAR_CONTROL) + if offer { always_h - self.px(size::ALWAYS_ROW) } else { 0 };
         let bar_h = self.px(if offer { size::OPEN_WITH_BAR_ALWAYS } else { size::OPEN_WITH_BAR }) + grow;
         let bar = Rect::new(0, self.h - bar_h, self.w, bar_h);
@@ -1266,7 +1267,8 @@ mod tests {
 
     #[test]
     fn with_larger_targets_the_apps_buttons_and_box_are_44_tall() {
-        for (large, row, button, always) in [(false, 30, 32, 28), (true, 44, 44, 44)] {
+        // Open and Cancel are 44 either way (ALI-2665); the search box grows with larger targets.
+        for (large, row, button, search, always) in [(false, 30, 44, 32, 28), (true, 44, 44, 44, 44)] {
             let (dir, apps) = installed();
             let db = mime_db(&dir);
             let spec = Spec { types: vec!["text/markdown".into()], offer_always: true, ..Spec::default() };
@@ -1274,7 +1276,8 @@ mod tests {
             let mut w = Window { picker, apps, text: Text::new(crate::text::UI_PX, false), colors: theme::builtin(true), scale: 1.0, large_targets: large, w: 520, h: 560, scroll: 0, pointer: (0, 0), hover: Hit::None, last_click: None, dirty: false, finish: None, has_keyboard: true, a11y_ids: HashMap::new() };
             let l = w.layout();
             let tick = l.always.unwrap();
-            assert_eq!((l.open.h, l.cancel.h, l.search.h, tick.h), (button, button, button, always), "large: {large}");
+            assert_eq!((l.open.h, l.cancel.h, l.search.h, tick.h), (button, button, search, always), "large: {large}");
+            assert!(l.open.w >= 44 && l.cancel.w >= 44);
             assert!(l.bar.contains(tick.x, tick.y) && tick.bottom() < l.open.y && l.open.bottom() < l.bar.bottom(), "all in the bar, the box above the buttons");
             assert_eq!((w.hit(l.open.x, l.open.y), w.hit(tick.x, tick.bottom() - 1)), (Hit::Open, Hit::Always));
             // The first app, under its heading.

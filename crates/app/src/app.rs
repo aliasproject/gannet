@@ -373,6 +373,9 @@ pub enum Hit {
     FormatKind(usize),
     /// A recent server offered under the path bar.
     Suggestion(usize),
+    /// Inside a menu or the suggestions, off any item: the padding, a cue saying there's more,
+    /// or the line saying how many more folders. A click there does nothing, and closes nothing.
+    Popup,
     PreviewBody,
     /// A chooser's bar: its name field, file-type list and buttons.
     ChooserName,
@@ -597,6 +600,83 @@ pub struct Menu {
     pub x: i32,
     pub y: i32,
     pub at: usize,
+    /// How far a menu taller than the window is scrolled, in device pixels. It's held to what
+    /// the menu can scroll where it's used ([`App::menu_scroll`]), so a resize can't strand it.
+    pub scroll: i32,
+}
+
+/// A column of rows of one height in a view that can be shorter than all of them: a menu, or
+/// the path's suggestions. Taller than its view, it scrolls, with a cue at each edge it goes
+/// on past that covers the row under it there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Scroller {
+    /// Where the rows show.
+    pub view: Rect,
+    pub row: i32,
+    pub n: usize,
+    /// How far it's scrolled, in device pixels, held to how far it can be.
+    pub scroll: i32,
+    /// A cue's height.
+    pub cue: i32,
+}
+
+impl Scroller {
+    pub fn new(view: Rect, row: i32, n: usize, scroll: i32, cue: i32) -> Self {
+        let mut s = Scroller { view, row: row.max(1), n, scroll: 0, cue };
+        s.scroll = scroll.clamp(0, s.most());
+        s
+    }
+
+    /// How far it can scroll: none when every row shows.
+    pub fn most(&self) -> i32 {
+        (self.row * self.n as i32 - self.view.h).max(0)
+    }
+
+    /// Where row `i` is, across the view's width: above or below it when scrolled out of it.
+    pub fn item(&self, i: usize) -> Rect {
+        Rect::new(self.view.x, self.view.y + i as i32 * self.row - self.scroll, self.view.w, self.row)
+    }
+
+    /// The cues showing, above and below.
+    pub fn cues(&self) -> (Option<Rect>, Option<Rect>) {
+        let v = self.view;
+        ((self.scroll > 0).then(|| Rect::new(v.x, v.y, v.w, self.cue)), (self.scroll < self.most()).then(|| Rect::new(v.x, v.bottom() - self.cue, v.w, self.cue)))
+    }
+
+    /// Whether any of row `i` shows, clear of the cues.
+    pub fn shows(&self, i: usize) -> bool {
+        let (above, below) = self.cues();
+        let (top, bottom) = (above.map_or(self.view.y, |c| c.bottom()), below.map_or(self.view.bottom(), |c| c.y));
+        let r = self.item(i);
+        i < self.n && r.y < bottom && r.bottom() > top
+    }
+
+    /// The row at a point, if one shows there and isn't under a cue.
+    pub fn at(&self, x: i32, y: i32) -> Option<usize> {
+        let (above, below) = self.cues();
+        if !self.view.contains(x, y) || above.is_some_and(|c| c.contains(x, y)) || below.is_some_and(|c| c.contains(x, y)) {
+            return None;
+        }
+        let i = ((y - self.view.y + self.scroll) / self.row) as usize;
+        (i < self.n).then_some(i)
+    }
+
+    /// The scroll that shows row `i` whole, clear of the cues, moving as little as it can. The
+    /// first row shows with no cue above it, and the last with none below.
+    pub fn reveal(&self, i: usize) -> i32 {
+        if i >= self.n {
+            return self.scroll;
+        }
+        let (n, i) = (self.n as i32, i as i32);
+        let top = i * self.row - if i > 0 { self.cue } else { 0 };
+        let bottom = (i + 1) * self.row + if i < n - 1 { self.cue } else { 0 } - self.view.h;
+        (if self.scroll > top { top } else if self.scroll < bottom { bottom } else { self.scroll }).clamp(0, self.most())
+    }
+
+    /// The scroll after the wheel moves it: three rows a line, as the list scrolls.
+    pub fn wheel(&self, lines: f64, pixels: f64, scale: f64) -> i32 {
+        ((self.scroll as f64 + lines * 3.0 * self.row as f64 + pixels * scale).round() as i32).clamp(0, self.most())
+    }
 }
 
 /// Which text field has the keyboard, if any.
@@ -726,6 +806,9 @@ pub struct App {
     recent_servers: Vec<String>,
     /// The recent servers or folders offered under the path bar for what's typed in it.
     pub suggest: Option<Suggest>,
+    /// How far the suggestions are scrolled, in device pixels, when they're taller than the
+    /// window: back to the top whenever what's offered changes.
+    pub suggest_scroll: i32,
     /// The folders in the parent typed in the path bar, once listed. Only the last parent's are
     /// kept, and only while the path bar is open.
     path_folders: Option<Box<Folders>>,
@@ -1007,6 +1090,7 @@ impl App {
             servers_file: None,
             recent_servers: Vec::new(),
             suggest: None,
+            suggest_scroll: 0,
             path_folders: None,
             path_wanted: None,
             path_listing: false,
@@ -1144,6 +1228,11 @@ impl App {
         if rescale && self.scale > 0.0 {
             self.scroll *= scale / self.scale;
             self.side_scroll *= scale / self.scale;
+            let by = scale / self.scale;
+            if let Some(m) = self.menu.as_mut() {
+                m.scroll = (m.scroll as f64 * by).round() as i32;
+            }
+            self.suggest_scroll = (self.suggest_scroll as f64 * by).round() as i32;
         }
         self.scale = scale;
         self.text.set_size(crate::text::UI_PX * scale as f32, crate::text::UI_HINTED && scale < 1.5);
@@ -1152,6 +1241,9 @@ impl App {
         }
         self.clamp_scroll();
         self.clamp_side_scroll();
+        // A menu or the suggestions keep the item picked in view, at the new size.
+        self.menu_reveal();
+        self.suggest_reveal();
         self.stats_range = (0, 0);
         self.request_stats();
         self.preview_rescale();
@@ -1162,7 +1254,7 @@ impl App {
         let (w, h) = (self.w, self.h);
         let bar = self.px(size::TOOLBAR);
         // A chooser's bar holds a name field and buttons, with room around them.
-        let status = if self.chooser.is_some() { self.px(size::CHOOSER_BAR) - self.px(size::BAR_CONTROL) + self.target(size::BAR_CONTROL) } else { self.px(size::STATUS_BAR) };
+        let status = if self.chooser.is_some() { self.px(size::CHOOSER_BAR) - self.px(size::BAR_CONTROL) + self.target(size::BUTTON_HEIGHT) } else { self.px(size::STATUS_BAR) };
         let side = self.px(size::SIDEBAR).min(w / 3);
         let header = self.target(size::HEADER);
         let notice_h = self.panel_row_h() * self.panel_rows() as i32;
@@ -2282,6 +2374,8 @@ impl App {
             Act::Focus(id) => {
                 let Some(i) = item(id) else { return };
                 m.at = i;
+                // Scrolled to, as the keyboard would, so it's on screen where it's read.
+                self.menu_reveal();
                 self.invalidate_all();
             }
             _ => {}
@@ -3909,8 +4003,8 @@ impl App {
         let mut x = r.right() - self.px(spacing::SPACE_12);
         let mut out = vec![Rect::default(); buttons.len()];
         for (i, b) in buttons.iter().enumerate().rev() {
-            // A short label, like "No", makes a narrow button, so larger targets make it wider.
-            let w = (self.text.measure(&b.label) as i32 + self.px(spacing::SPACE_12 * 2.0)).max(self.target(0.0));
+            // A short label, like "No", makes a narrow button, so it's made a target's width.
+            let w = (self.text.measure(&b.label) as i32 + self.px(spacing::SPACE_12 * 2.0)).max(self.px(TARGET));
             x -= w;
             out[i] = Rect::new(x, y, w, h);
             x -= self.px(spacing::SPACE_8);
@@ -3918,9 +4012,9 @@ impl App {
         out
     }
 
-    /// How tall a dialog's buttons are.
+    /// How tall a dialog's buttons are: a 44 px target, with larger targets on or not.
     pub fn dialog_button_h(&self) -> i32 {
-        self.target(size::CONTROL_HEIGHT)
+        self.target(size::BUTTON_HEIGHT)
     }
 
     /// The line above a dialog's buttons: "Do the same for the rest", or the passphrase field.
@@ -4083,7 +4177,7 @@ impl App {
             items.push(MenuItem { label: "Format…", keys: "", action: Action::FormatDrive, enabled: !formatting });
         }
         self.drive_menu = Some(v);
-        self.menu = Some(Menu { items, x, y, at: usize::MAX });
+        self.menu = Some(Menu { items, x, y, at: usize::MAX, scroll: 0 });
         self.invalidate_all();
     }
 
@@ -4413,7 +4507,7 @@ impl App {
             MenuItem { label: "Disconnect", keys: "", action: Action::Disconnect, enabled: !busy },
         ];
         self.share_menu = Some(share);
-        self.menu = Some(Menu { items, x, y, at: usize::MAX });
+        self.menu = Some(Menu { items, x, y, at: usize::MAX, scroll: 0 });
         self.invalidate_all();
     }
 
@@ -4516,6 +4610,7 @@ impl App {
         };
         if new != self.suggest {
             self.suggest = new;
+            self.suggest_scroll = 0;
             self.invalidate_all();
         }
     }
@@ -4675,6 +4770,7 @@ impl App {
             }
             _ => return false,
         }
+        self.suggest_reveal();
         self.invalidate_all();
         true
     }
@@ -4863,19 +4959,58 @@ impl App {
         let n = s.items.len() + usize::from(s.more > 0);
         let bar = self.path_box();
         let row = self.target(size::MENU_ROW);
-        let l = self.layout();
-        let h = (row * n as i32 + self.px(spacing::SPACE_8)).min((self.h - bar.bottom() - self.px(spacing::SPACE_4)).max(0));
-        Some((Rect::new(bar.x, l.toolbar.bottom() + self.px(spacing::SPACE_2), bar.w.max(self.px(size::SUGGEST_MIN_WIDTH)).min(self.w - bar.x - self.px(spacing::SPACE_8)), h), row))
+        let top = self.layout().toolbar.bottom() + self.px(spacing::SPACE_2);
+        // Taller than the room under the toolbar, it scrolls, and ends a little above the
+        // window's bottom.
+        let h = (row * n as i32 + self.px(spacing::SPACE_8)).min((self.h - top - self.px(spacing::SPACE_4)).max(0));
+        Some((Rect::new(bar.x, top, bar.w.max(self.px(size::SUGGEST_MIN_WIDTH)).min(self.w - bar.x - self.px(spacing::SPACE_8)), h), row))
+    }
+
+    /// The suggestions' rows, the last saying how many more there are if any, in the box
+    /// inside its padding.
+    pub fn suggest_scroller(&mut self) -> Option<Scroller> {
+        let (r, row) = self.suggestions_rect()?;
+        let s = self.suggest.as_ref()?;
+        let pad = self.px(spacing::SPACE_4);
+        let view = Rect::new(r.x, r.y + pad, r.w, (r.h - 2 * pad).max(0));
+        Some(Scroller::new(view, row, s.items.len() + usize::from(s.more > 0), self.suggest_scroll, self.px(size::MENU_SCROLL_CUE)))
     }
 
     /// The recent server or folder offered at a point, if any.
     pub fn suggestion_at(&mut self, x: i32, y: i32) -> Option<usize> {
-        let (r, row) = self.suggestions_rect()?;
-        if !r.contains(x, y) {
-            return None;
-        }
-        let i = ((y - r.y - self.px(spacing::SPACE_4)).max(0) / row.max(1)) as usize;
+        let i = self.suggest_scroller()?.at(x, y)?;
         (i < self.suggest.as_ref()?.items.len()).then_some(i)
+    }
+
+    /// Scrolls the suggestions so the one picked shows whole, and holds their scroll to what it
+    /// can be, as after a resize.
+    fn suggest_reveal(&mut self) {
+        let Some(sc) = self.suggest_scroller() else { return };
+        let at = self.suggest.as_ref().and_then(|s| s.at).unwrap_or(usize::MAX);
+        self.suggest_scroll = sc.reveal(at);
+    }
+
+    /// The wheel over the suggestions scrolls them, if they're taller than the window.
+    fn suggest_wheel(&mut self, lines: f64, pixels: f64) {
+        let Some(sc) = self.suggest_scroller() else { return };
+        let to = sc.wheel(lines, pixels, self.scale);
+        if to != sc.scroll {
+            self.suggest_scroll = to;
+            let r = self.suggestions_rect().map(|(r, _)| r).unwrap_or_default();
+            self.invalidate(r);
+            // The rows moved under the pointer, so what it hovers changes with them. Inside the
+            // box, the repaint above already covers both, so only the box is drawn again.
+            if self.pointer.0 >= 0 {
+                let h = self.hit(self.pointer.0, self.pointer.1);
+                let in_box = |h: Hit| matches!(h, Hit::Suggestion(_) | Hit::Popup);
+                if in_box(h) && (in_box(self.hover) || self.hover == Hit::None) {
+                    self.hover = h;
+                    self.set_cursor(cursor_for(h));
+                } else {
+                    self.set_hover(h);
+                }
+            }
+        }
     }
 
     // ---- Pins ----
@@ -5086,7 +5221,7 @@ impl App {
     fn open_pin_menu(&mut self, path: PathBuf, x: i32, y: i32) {
         let items = vec![MenuItem { label: "Open", keys: "", action: Action::OpenPin, enabled: true }, MenuItem { label: "Unpin", keys: "", action: Action::Unpin, enabled: true }];
         self.pin_menu = Some(path);
-        self.menu = Some(Menu { items, x, y, at: usize::MAX });
+        self.menu = Some(Menu { items, x, y, at: usize::MAX, scroll: 0 });
         self.invalidate_all();
     }
 
@@ -5445,7 +5580,7 @@ impl App {
     }
 
     fn open_menu(&mut self, x: i32, y: i32) {
-        self.menu = Some(Menu { items: self.context_items(), x, y, at: usize::MAX });
+        self.menu = Some(Menu { items: self.context_items(), x, y, at: usize::MAX, scroll: 0 });
         self.invalidate_all();
     }
 
@@ -5454,17 +5589,71 @@ impl App {
         self.invalidate_all();
     }
 
-    /// How tall each of a menu's `items` is. With larger targets, a long menu in a short window
-    /// takes less, down to the default, so all of it shows and every item can be pressed.
-    pub fn menu_row_h(&self, items: usize) -> i32 {
-        let fits = (self.h - self.px(spacing::SPACE_8)) / items.max(1) as i32;
-        self.target(size::MENU_ROW).min(fits).max(self.px(size::MENU_ROW))
+    /// How tall a menu's items are: a 44 px target however long the menu, with larger targets
+    /// on or not. A menu taller than the window scrolls instead.
+    pub fn menu_row_h(&self) -> i32 {
+        self.target(size::MENU_ROW)
     }
 
+    /// The menu, at most as tall as the window.
     pub fn menu_rect(&self, m: &Menu) -> Rect {
-        let (w, row) = (self.px(size::MENU_WIDTH), self.menu_row_h(m.items.len()));
-        let h = row * m.items.len() as i32 + self.px(spacing::SPACE_8);
+        let (w, row) = (self.px(size::MENU_WIDTH), self.menu_row_h());
+        let h = (row * m.items.len() as i32 + self.px(spacing::SPACE_8)).min(self.h).max(0);
         Rect::new(m.x.min(self.w - w).max(0), m.y.min(self.h - h).max(0), w, h)
+    }
+
+    /// A menu's items, in its view inside its padding.
+    pub fn menu_scroller(&self, m: &Menu) -> Scroller {
+        let (r, pad) = (self.menu_rect(m), self.px(spacing::SPACE_4));
+        let view = Rect::new(r.x, r.y + pad, r.w, (r.h - 2 * pad).max(0));
+        Scroller::new(view, self.menu_row_h(), m.items.len(), m.scroll, self.px(size::MENU_SCROLL_CUE))
+    }
+
+    /// Where a menu's items show: inside its padding.
+    pub fn menu_view(&self, m: &Menu) -> Rect {
+        self.menu_scroller(m).view
+    }
+
+    /// Where item `i` is, across the menu's width: above or below the view when it's scrolled
+    /// out of it.
+    pub fn menu_item_rect(&self, m: &Menu, i: usize) -> Rect {
+        self.menu_scroller(m).item(i)
+    }
+
+    /// The item at a point, if one shows there and isn't under a cue.
+    pub fn menu_item_at(&self, m: &Menu, x: i32, y: i32) -> Option<usize> {
+        self.menu_scroller(m).at(x, y)
+    }
+
+    /// Scrolls the menu so the item picked shows whole, clear of the cues, and holds its scroll
+    /// to what it can be, as after a resize.
+    pub(crate) fn menu_reveal(&mut self) {
+        let Some(m) = self.menu.as_ref() else { return };
+        let to = self.menu_scroller(m).reveal(m.at);
+        if let Some(m) = self.menu.as_mut() {
+            m.scroll = to;
+        }
+    }
+
+    /// The wheel over an open menu scrolls it, if it's taller than the window, and picks the
+    /// item that comes under the pointer, as moving the pointer would.
+    fn menu_wheel(&mut self, lines: f64, pixels: f64) {
+        let Some(m) = self.menu.as_ref() else { return };
+        let sc = self.menu_scroller(m);
+        let to = sc.wheel(lines, pixels, self.scale);
+        if to == sc.scroll {
+            return;
+        }
+        let (r, (px, py)) = (self.menu_rect(m), self.pointer);
+        if let Some(m) = self.menu.as_mut() {
+            m.scroll = to;
+        }
+        if let Some(i) = self.menu.as_ref().and_then(|m| self.menu_item_at(m, px, py))
+            && let Some(m) = self.menu.as_mut()
+        {
+            m.at = i;
+        }
+        self.invalidate(r);
     }
 
     // ---- Input ----
@@ -5527,7 +5716,12 @@ impl App {
                     self.invalidate_all();
                 } else if self.preview.is_some() {
                     self.preview_scroll(lines, pixels);
-                } else if self.menu.is_none() && self.layout().sidebar.contains(self.pointer.0, self.pointer.1) && self.scrollbar_visible(Pane::Sidebar) {
+                } else if self.menu.is_some() {
+                    self.menu_wheel(lines, pixels);
+                } else if self.suggest_scroller().is_some_and(|sc| sc.most() > 0) && self.suggestions_rect().is_some_and(|(r, _)| r.contains(self.pointer.0, self.pointer.1)) {
+                    // Over suggestions taller than the window, the wheel scrolls them.
+                    self.suggest_wheel(lines, pixels);
+                } else if self.layout().sidebar.contains(self.pointer.0, self.pointer.1) && self.scrollbar_visible(Pane::Sidebar) {
                     // Over a sidebar that all fits, the wheel goes on scrolling the list.
                     let row = self.place_h() as f64;
                     self.side_scroll_to(self.side_scroll + lines * 3.0 * row + pixels * self.scale);
@@ -5791,12 +5985,28 @@ impl App {
     }
 
     fn menu_key(&mut self, sym: u32) {
+        let Some(m) = self.menu.as_ref() else { return };
+        let page = (self.menu_view(m).h / self.menu_row_h().max(1)).max(1) as usize;
         let Some(menu) = self.menu.as_mut() else { return };
         let n = menu.items.len();
         match sym {
             k::KEY_Escape | k::KEY_Menu | k::KEY_F10 => return self.close_menu(),
             k::KEY_Down => menu.at = next_enabled(&menu.items, menu.at, 1),
             k::KEY_Up => menu.at = next_enabled(&menu.items, if menu.at == usize::MAX { n } else { menu.at }, n - 1),
+            k::KEY_Home => menu.at = next_enabled(&menu.items, usize::MAX, 1),
+            k::KEY_End => menu.at = next_enabled(&menu.items, n, n - 1),
+            k::KEY_Page_Down | k::KEY_Page_Up => {
+                // A page is as many items as show, and lands on the nearest one that can be
+                // pressed, going on that way and then back. It stops at either end.
+                let from = if menu.at >= n { 0 } else { menu.at };
+                let down = sym == k::KEY_Page_Down;
+                let to = if down { (from + page).min(n - 1) } else { from.saturating_sub(page) };
+                let ahead = |i: &usize| menu.items[*i].enabled;
+                let found = if down { (to..n).find(ahead).or_else(|| (0..to).rev().find(ahead)) } else { (0..=to).rev().find(ahead).or_else(|| (to + 1..n).find(ahead)) };
+                if let Some(i) = found {
+                    menu.at = i;
+                }
+            }
             k::KEY_Return | k::KEY_KP_Enter => {
                 if let Some(item) = menu.items.get(menu.at).filter(|i| i.enabled) {
                     let a = item.action;
@@ -5807,6 +6017,7 @@ impl App {
             }
             _ => return,
         }
+        self.menu_reveal();
         self.invalidate_all();
     }
 
@@ -6177,15 +6388,14 @@ impl App {
         if let Some(i) = self.suggestion_at(x, y) {
             return Hit::Suggestion(i);
         }
+        if self.suggestions_rect().is_some_and(|(r, _)| r.contains(x, y)) {
+            return Hit::Popup;
+        }
         if let Some(m) = &self.menu {
-            let r = self.menu_rect(m);
-            if r.contains(x, y) {
-                let i = (y - r.y - self.px(spacing::SPACE_4)) / self.menu_row_h(m.items.len()).max(1);
-                if (i as usize) < m.items.len() && i >= 0 {
-                    return Hit::MenuItem(i as usize);
-                }
+            if let Some(i) = self.menu_item_at(m, x, y) {
+                return Hit::MenuItem(i);
             }
-            return Hit::Outside;
+            return if self.menu_rect(m).contains(x, y) { Hit::Popup } else { Hit::Outside };
         }
         if let Some(h) = self.chooser_hit(x, y) {
             return h;
@@ -6577,6 +6787,11 @@ impl App {
         self.cancel_file_drag();
         let (x, y) = self.pointer;
         let hit = self.hit(x, y);
+        // Any button on a menu's or the suggestions' padding or cues does nothing: it doesn't
+        // close them, leave the field or the sidebar, or open another menu.
+        if hit == Hit::Popup {
+            return;
+        }
         // A click anywhere but a gone folder's buttons takes the keyboard from them, so Enter
         // can't press one that's no longer in mind, or no longer there.
         if !matches!(hit, Hit::Gone(_)) {
@@ -6754,7 +6969,7 @@ impl App {
                     self.stop_job(id);
                 }
             }
-            Hit::DialogButton(_) | Hit::DialogCheck | Hit::DialogField(_) | Hit::ServerField(_) | Hit::FormatName | Hit::FormatKind(_) | Hit::Suggestion(_) | Hit::PreviewBody | Hit::PinGap(_) => {}
+            Hit::DialogButton(_) | Hit::DialogCheck | Hit::DialogField(_) | Hit::ServerField(_) | Hit::FormatName | Hit::FormatKind(_) | Hit::Suggestion(_) | Hit::Popup | Hit::PreviewBody | Hit::PinGap(_) => {}
             Hit::ChooserName | Hit::ChooserFilter | Hit::ChooserAccept | Hit::ChooserCancel => self.chooser_click(hit, x),
             Hit::Row(row) => {
                 self.chooser_clicked_list(Some(row));
@@ -9220,7 +9435,7 @@ mod tests {
         let m = r.app.menu.as_ref().unwrap();
         let rect = r.app.menu_rect(m);
         let target = if at == 1 { 0 } else { 1 };
-        let y = rect.y + r.app.px(4.0) + target as i32 * r.app.px(28.0) + r.app.px(14.0);
+        let y = rect.y + r.app.px(4.0) + target as i32 * r.app.px(44.0) + r.app.px(22.0);
         r.app.input(Input::Move { x: (rect.x + r.app.px(10.0)) as f64, y: y as f64 });
         assert_eq!(r.app.menu.as_ref().unwrap().at, target);
     }
@@ -14753,6 +14968,70 @@ mod tests {
     }
 
     #[test]
+    fn nine_suggestions_in_a_short_window_keep_44_px_rows_scroll_and_keep_the_pick_in_view() {
+        let mut r = folders_rig("folders-short");
+        for i in 0..20 {
+            fs::create_dir_all(r.root.join(format!("home/many/d{i}"))).unwrap();
+        }
+        r.app.resized(900, 400, 1.0);
+        r.type_text("~/many/");
+        r.pump_until("listed", |a| a.suggest.is_some());
+        let (rect, _) = r.app.suggestions_rect().unwrap();
+        let sc = r.app.suggest_scroller().unwrap();
+        assert_eq!((sc.row, sc.n), (44, 9), "eight and the count, 44 each");
+        assert!(sc.most() > 0 && rect.bottom() <= 400, "taller than the room, so it scrolls: {sc:?} {rect:?}");
+        assert!(sc.cues().0.is_none() && sc.cues().1.is_some(), "a cue below at first");
+        let in_view = |r: &mut Rig| {
+            let sc = r.app.suggest_scroller().unwrap();
+            let at = r.app.suggest.as_ref().unwrap().at.expect("one picked");
+            let i = sc.item(at);
+            let (above, below) = sc.cues();
+            let (top, bottom) = (above.map_or(sc.view.y, |c| c.bottom()), below.map_or(sc.view.bottom(), |c| c.y));
+            assert!(i.y >= top && i.bottom() <= bottom, "{at} at {i:?}, {sc:?}");
+            assert_eq!(r.app.hit(i.x + 40, i.y + i.h / 2), Hit::Suggestion(at), "and pressed where it shows");
+        };
+        // Down to the last folder, and back up to the first.
+        for _ in 0..SUGGESTIONS {
+            r.key(k::KEY_Down, "");
+            in_view(&mut r);
+        }
+        assert_eq!(r.app.suggest.as_ref().unwrap().at, Some(SUGGESTIONS - 1));
+        let s = snapshot(&mut r).fixed;
+        assert!(!s.iter().find(|n| n.id == crate::a11y::SUGGESTION0).unwrap().showing, "the first scrolled out of view, not showing");
+        for _ in 1..SUGGESTIONS {
+            r.key(k::KEY_Up, "");
+            in_view(&mut r);
+        }
+        assert_eq!(r.app.suggest_scroller().unwrap().scroll, 0);
+        // The wheel over them scrolls them to the end, repainting only their box.
+        r.app.pointer = (rect.x + 40, rect.y + 60);
+        r.app.dirty = Rect::default();
+        r.app.input(Input::Scroll { lines: 100.0, pixels: 0.0 });
+        let sc = r.app.suggest_scroller().unwrap();
+        assert_eq!(sc.scroll, sc.most());
+        assert_eq!(r.app.dirty, rect);
+        let (px, py) = r.app.pointer;
+        let under = r.app.hit(px, py);
+        assert_eq!(r.app.hover, under, "the hover follows the rows the wheel moved under the pointer");
+        assert!(matches!(r.app.hover, Hit::Suggestion(_)));
+        assert!(sc.cues().0.is_some() && sc.cues().1.is_none());
+        // The count, last, shows, and takes no clicks; nor does the cue.
+        let count = sc.item(SUGGESTIONS);
+        assert!(count.bottom() <= sc.view.bottom());
+        assert_eq!(r.app.hit(count.x + 40, count.y + 10), Hit::Popup);
+        let cue = sc.cues().0.unwrap();
+        assert_eq!(r.app.hit(cue.x + 40, cue.y + 5), Hit::Popup);
+        r.app.pointer = (cue.x + 40, cue.y + 5);
+        r.app.button(BTN_LEFT, true);
+        r.app.button(BTN_LEFT, false);
+        assert!(r.app.suggest.is_some() && matches!(r.app.edit, Edit::Path(_)), "the list and the field still open");
+        // Taller, it all fits, and isn't scrolled.
+        r.app.resized(900, 1000, 1.0);
+        let sc = r.app.suggest_scroller().unwrap();
+        assert_eq!((sc.most(), sc.scroll, sc.cues()), (0, 0, (None, None)));
+    }
+
+    #[test]
     fn a_recent_server_can_be_clicked() {
         let mut r = connect_rig("connect-suggest-click");
         servers::remember(&r.root.join("state/gannet/servers"), &address("sftp://web")).unwrap();
@@ -15031,16 +15310,18 @@ mod tests {
 
     #[test]
     fn each_kind_of_target_keeps_its_size_or_takes_44() {
-        for (large, row, header, place, menu, panel, button, check) in [(false, 26, 28, 30, 28, 30, 30, 24), (true, 44, 44, 44, 44, 44, 44, 44)] {
+        // Menu items and dialog buttons are 44 either way (ALI-2665), so larger targets don't
+        // grow them again.
+        for (large, row, header, place, menu, panel, button, field, check) in [(false, 26, 28, 30, 44, 30, 44, 30, 24), (true, 44, 44, 44, 44, 44, 44, 44, 44)] {
             let mut r = target_rig(if large { "targets-kinds-large" } else { "targets-kinds" }, 3, large);
             let l = r.app.layout();
-            assert_eq!((l.row_h, l.header.h, r.app.place_h(), r.app.menu_row_h(5), r.app.panel_row_h()), (row, header, place, menu, panel), "large: {large}");
+            assert_eq!((l.row_h, l.header.h, r.app.place_h(), r.app.menu_row_h(), r.app.panel_row_h()), (row, header, place, menu, panel), "large: {large}");
             assert_eq!(l.list.y, l.header.bottom(), "the list starts under the headings");
             // A dialog's buttons and the line above them, and it's tall enough for both.
             r.app.dialog = Some(Dialog::ConfirmQuit { at: 1 });
             let d = r.app.dialog.take().unwrap();
             let (rects, plain) = (r.app.dialog_button_rects(&d), r.app.dialog_rect_for(&d));
-            assert!(rects.iter().all(|b| b.h == button && b.w >= r.app.target(0.0) && plain.contains(b.x, b.y) && b.bottom() < plain.bottom()), "large: {large}: {rects:?}");
+            assert!(rects.iter().all(|b| b.h == button && b.w >= 44 && plain.contains(b.x, b.y) && b.bottom() < plain.bottom()), "large: {large}: {rects:?}");
             // One with a line above its buttons, a conflict's or the passphrase's.
             let (check_r, dialog) = (r.app.dialog_check_rect(), r.app.dialog_rect());
             let buttons_y = dialog.bottom() - r.app.px(12.0) - button;
@@ -15051,7 +15332,7 @@ mod tests {
             assert_eq!(plain.h, base_h + (button - 30), "and one with no line above its buttons doesn't grow for one");
             // The rename dialog's fields and buttons.
             let rl = r.app.rename_layout(5);
-            assert_eq!((rl.find.h, rl.replace.h), (button, button));
+            assert_eq!((rl.find.h, rl.replace.h), (field, field));
             assert!(rl.list.h >= rl.row_h * 4, "room for four names still: {}", rl.list.h);
             // The path: no crumb narrower than a target.
             let crumbs = r.app.crumbs();
@@ -15063,7 +15344,7 @@ mod tests {
 
     #[test]
     fn a_choosers_bar_grows_with_its_buttons() {
-        for (large, button, bar) in [(false, 32, 54), (true, 44, 66)] {
+        for (large, button, bar) in [(false, 44, 66), (true, 44, 66)] {
             let mut r = Rig::new(if large { "targets-chooser-large" } else { "targets-chooser" });
             r.app.set_large_targets(large);
             let spec = crate::chooser::Spec { mode: crate::chooser::Mode::Save, name: Some("new.txt".into()), ..crate::chooser::Spec::default() };
@@ -15160,23 +15441,225 @@ mod tests {
         assert_ne!(r.app.hit(f.x - 1, t.y), Hit::FilterBox, "not left of it");
     }
 
-    #[test]
-    fn with_larger_targets_a_long_menu_still_fits_a_short_window() {
-        let mut r = target_rig("targets-short-menu", 3, true);
-        r.app.resized(900, 700, 1.0);
+    /// The context menu, opened by the pointer on the first row, in a `w` × `h` window.
+    fn open_long_menu(r: &mut Rig, w: i32, h: i32) -> (Rect, usize) {
+        r.app.resized(w, h, 1.0);
         let l = r.app.layout();
         r.app.input(Input::Move { x: (l.list.x + 60) as f64, y: (l.list.y + 10) as f64 });
         r.app.input(Input::Button { button: BTN_RIGHT, pressed: true });
         r.app.input(Input::Button { button: BTN_RIGHT, pressed: false });
         let m = r.app.menu.as_ref().expect("a menu");
-        let (mr, n) = (r.app.menu_rect(m), m.items.len());
-        let row = r.app.menu_row_h(n);
-        assert!(n * 44 > 700 && (28..44).contains(&row), "{n} items, each {row} tall");
-        assert!(mr.y >= 0 && mr.bottom() <= 700, "all of it in the window: {mr:?}");
-        let last = mr.y + r.app.px(4.0) + (n as i32 - 1) * row;
-        assert_eq!(r.app.hit(mr.x + 20, last + row - 1), Hit::MenuItem(n - 1), "the last item can be pressed");
-        r.app.resized(900, 2000, 1.0);
-        assert_eq!(r.app.menu_row_h(n), 44, "and with room, they're 44 again");
+        (r.app.menu_rect(m), m.items.len())
+    }
+
+    #[test]
+    fn a_long_menu_in_a_short_window_keeps_44_px_items_and_scrolls() {
+        for large in [false, true] {
+            let mut r = target_rig(if large { "targets-short-menu-large" } else { "targets-short-menu" }, 3, large);
+            let (mr, n) = open_long_menu(&mut r, 900, 500);
+            assert!(n * 44 > 500, "{n} items");
+            assert_eq!(r.app.menu_row_h(), 44, "large: {large}");
+            assert!(mr.y >= 0 && mr.bottom() <= 500 && mr.h == 500, "as tall as the window, and in it: {mr:?}");
+            let m = r.app.menu.as_ref().unwrap();
+            let (above, below) = r.app.menu_scroller(m).cues();
+            assert!(above.is_none() && below.is_some(), "only the cue below, at the top");
+            let cue = below.unwrap();
+            assert_eq!((cue.h, cue.bottom()), (20, mr.bottom() - 4));
+            // Every item showing is 44 tall where it takes clicks.
+            let v = r.app.menu_view(m);
+            let first = r.app.menu_item_rect(m, 0);
+            assert_eq!(r.app.hit(cue.x + 20, cue.y + 2), Hit::Popup, "the cue takes no clicks, and doesn't close the menu");
+            assert_eq!((first.y, first.h), (v.y, 44));
+            assert_eq!((r.app.hit(mr.x + 20, first.y), r.app.hit(mr.x + 20, first.bottom() - 1)), (Hit::MenuItem(0), Hit::MenuItem(0)));
+            // The wheel scrolls it to the end, and no further.
+            r.app.dirty = Rect::default();
+            r.app.input(Input::Scroll { lines: 100.0, pixels: 0.0 });
+            let m = r.app.menu.as_ref().unwrap();
+            let most = n as i32 * 44 - v.h;
+            assert_eq!(r.app.menu_scroller(m).scroll, most);
+            assert!(r.app.dirty.intersects(mr), "repainted");
+            let (above, below) = r.app.menu_scroller(m).cues();
+            assert!(above.is_some() && below.is_none(), "only the cue above, at the end");
+            let last = r.app.menu_item_rect(m, n - 1);
+            assert_eq!(last.bottom(), v.bottom(), "the last item ends at the view's bottom");
+            assert_eq!((r.app.hit(mr.x + 20, last.y), r.app.hit(mr.x + 20, last.bottom() - 1)), (Hit::MenuItem(n - 1), Hit::MenuItem(n - 1)), "and is pressed across its 44 px");
+            // The wheel at the end does nothing, and repaints nothing.
+            r.app.dirty = Rect::default();
+            r.app.input(Input::Scroll { lines: 3.0, pixels: 0.0 });
+            assert_eq!(r.app.dirty, Rect::default());
+            // A screen reader finds each item where it is, those scrolled away not showing.
+            let s = crate::a11y::Link::new().build(&mut r.app);
+            let items: Vec<&crate::a11y::Node> = s.fixed.iter().filter(|n| n.role == crate::a11y::Role::MenuItem).collect();
+            assert_eq!(items.len(), n);
+            assert!(items.iter().all(|i| i.rect.h == 44));
+            assert!(!items[0].showing && items[n - 1].showing);
+            // Pressing the last item does what it says.
+            let action = r.app.menu.as_ref().unwrap().items[n - 1].action;
+            assert_eq!(action, Action::NewWindow);
+            r.app.input(Input::Move { x: (mr.x + 20) as f64, y: (last.y + 22) as f64 });
+            assert_eq!(r.app.menu.as_ref().unwrap().at, n - 1, "hovered");
+            // Taller, it all fits again, and isn't scrolled.
+            r.app.resized(900, 2000, 1.0);
+            let m = r.app.menu.as_ref().unwrap();
+            assert_eq!((r.app.menu_scroller(m).scroll, r.app.menu_scroller(m).cues()), (0, (None, None)));
+        }
+    }
+
+    #[test]
+    fn the_keyboard_keeps_a_long_menus_item_in_view() {
+        let mut r = target_rig("targets-menu-keys", 3, false);
+        let (_, n) = open_long_menu(&mut r, 900, 400);
+        let in_view = |r: &mut Rig| {
+            let m = r.app.menu.as_ref().unwrap();
+            let (v, i, at) = (r.app.menu_view(m), r.app.menu_item_rect(m, m.at), m.at);
+            let (above, below) = r.app.menu_scroller(m).cues();
+            // Whole, and clear of the cues.
+            let top = above.map_or(v.y, |c| c.bottom());
+            let bottom = below.map_or(v.bottom(), |c| c.y);
+            assert!(i.y >= top && i.bottom() <= bottom, "item {at} at {i:?}, view {v:?}, cues {above:?} {below:?}");
+            assert_eq!(r.app.hit(i.x + 20, i.y + 22), Hit::MenuItem(at), "and pressed where it shows");
+        };
+        // Down through every item, then wrapping to the top.
+        for _ in 0..n + 1 {
+            r.key(k::KEY_Down, "");
+            in_view(&mut r);
+        }
+        r.key(k::KEY_End, "");
+        assert_eq!(r.app.menu.as_ref().unwrap().at, n - 1);
+        in_view(&mut r);
+        assert!(r.app.menu_scroller(r.app.menu.as_ref().unwrap()).cues().1.is_none(), "no cue below the last");
+        r.key(k::KEY_Home, "");
+        let m = r.app.menu.as_ref().unwrap();
+        assert_eq!((m.at, r.app.menu_scroller(m).scroll), (0, 0), "the first, with no cue above it");
+        // Up from the top wraps to the last.
+        r.key(k::KEY_Up, "");
+        assert_eq!(r.app.menu.as_ref().unwrap().at, n - 1);
+        in_view(&mut r);
+        // A page at a time, down and up, stopping at either end on an item that can be pressed.
+        r.key(k::KEY_Home, "");
+        let page = (r.app.menu_view(r.app.menu.as_ref().unwrap()).h / 44) as usize;
+        r.key(k::KEY_Page_Down, "");
+        let m = r.app.menu.as_ref().unwrap();
+        assert!(m.at >= page.min(n - 1) || !m.items[page.min(n - 1)].enabled, "a page on: {} of {page}", m.at);
+        assert!(m.items[m.at].enabled);
+        in_view(&mut r);
+        for _ in 0..n {
+            r.key(k::KEY_Page_Down, "");
+            in_view(&mut r);
+        }
+        assert_eq!(r.app.menu.as_ref().unwrap().at, n - 1, "Page Down stops at the end");
+        for _ in 0..n {
+            r.key(k::KEY_Page_Up, "");
+            in_view(&mut r);
+        }
+        let m = r.app.menu.as_ref().unwrap();
+        assert_eq!(m.at, next_enabled(&m.items, usize::MAX, 1), "Page Up stops at the first");
+    }
+
+    /// The menu's item picked shows whole where it's drawn, clear of the cues, and is pressed
+    /// there.
+    fn assert_menu_pick_in_view(r: &mut Rig) {
+        let m = r.app.menu.as_ref().unwrap();
+        let (sc, at) = (r.app.menu_scroller(m), m.at);
+        let i = sc.item(at);
+        let (above, below) = sc.cues();
+        let (top, bottom) = (above.map_or(sc.view.y, |c| c.bottom()), below.map_or(sc.view.bottom(), |c| c.y));
+        assert!(i.y >= top && i.bottom() <= bottom, "item {at} at {i:?}, {sc:?}");
+        assert_eq!(r.app.hit(i.x + 20, i.y + i.h / 2), Hit::MenuItem(at));
+    }
+
+    #[test]
+    fn a_screen_reader_focusing_a_menu_item_scrolls_it_into_view() {
+        let mut r = target_rig("targets-menu-a11y", 3, false);
+        let (_, n) = open_long_menu(&mut r, 900, 400);
+        r.app.a11y_menu_act(crate::a11y::Act::Focus(crate::a11y::MENU_ITEM0 + (n - 1) as u64));
+        assert_eq!(r.app.menu.as_ref().unwrap().at, n - 1);
+        assert_menu_pick_in_view(&mut r);
+        let s = crate::a11y::Link::new().build(&mut r.app);
+        let last = s.fixed.iter().find(|x| x.id == crate::a11y::MENU_ITEM0 + (n - 1) as u64).unwrap();
+        assert!(last.showing && last.selected, "showing where it's read");
+        r.app.a11y_menu_act(crate::a11y::Act::Focus(crate::a11y::MENU_ITEM0));
+        assert_eq!(r.app.menu_scroller(r.app.menu.as_ref().unwrap()).scroll, 0, "and back to the first");
+    }
+
+    #[test]
+    fn a_menus_padding_and_cues_take_no_clicks_and_close_nothing() {
+        let mut r = target_rig("targets-menu-cue-clicks", 3, false);
+        let (mr, n) = open_long_menu(&mut r, 900, 400);
+        r.key(k::KEY_End, "");
+        let m = r.app.menu.as_ref().unwrap();
+        let (sc, at) = (r.app.menu_scroller(m), m.at);
+        let (above, below) = sc.cues();
+        let cue = above.expect("a cue above, scrolled to the end");
+        assert!(below.is_none());
+        // A right or left click on the cue, or on the padding, leaves the menu as it was.
+        for (x, y) in [(cue.x + 30, cue.y + 5), (mr.x + 30, mr.y + 1), (mr.x + 30, mr.bottom() - 2)] {
+            assert_eq!(r.app.hit(x, y), Hit::Popup, "at {x}, {y}");
+            for button in [BTN_RIGHT, BTN_LEFT] {
+                r.app.pointer = (x, y);
+                r.app.button(button, true);
+                r.app.button(button, false);
+                let m = r.app.menu.as_ref().expect("still open");
+                assert_eq!((m.items.len(), m.at, r.app.menu_scroller(m).scroll), (n, at, sc.scroll), "the same menu, as it was");
+            }
+        }
+        // Outside it, a click still closes it.
+        r.app.pointer = (mr.right() + 20, mr.y + 50);
+        r.app.button(BTN_LEFT, true);
+        r.app.button(BTN_LEFT, false);
+        assert!(r.app.menu.is_none());
+    }
+
+    #[test]
+    fn a_click_on_a_sidebar_menus_padding_keeps_the_sidebars_keyboard() {
+        let mut r = pin_rig("pins-menu-padding", &["Projects", "Notes"]);
+        r.key(k::KEY_F6, "");
+        r.key(k::KEY_Down, "");
+        r.key(k::KEY_Menu, "");
+        let m = r.app.menu.as_ref().expect("the pin's menu");
+        let mr = r.app.menu_rect(m);
+        let side = r.app.side_focus();
+        assert!(side.is_some());
+        r.app.pointer = (mr.x + 30, mr.y + 1);
+        r.app.button(BTN_LEFT, true);
+        r.app.button(BTN_LEFT, false);
+        assert!(r.app.menu.is_some() && r.app.side_focus() == side, "the menu open, and the sidebar still has the keyboard");
+    }
+
+    #[test]
+    fn a_resize_keeps_a_long_menus_pick_in_view() {
+        let mut r = target_rig("targets-menu-resize", 3, false);
+        let (_, n) = open_long_menu(&mut r, 900, 500);
+        r.key(k::KEY_End, "");
+        assert_menu_pick_in_view(&mut r);
+        for (w, h, scale) in [(900, 400, 1.0), (900, 800, 2.0), (900, 600, 1.5), (900, 2000, 1.0), (900, 400, 1.0)] {
+            r.app.resized(w, h, scale);
+            assert_eq!(r.app.menu.as_ref().unwrap().at, n - 1);
+            assert_menu_pick_in_view(&mut r);
+            let m = r.app.menu.as_ref().unwrap();
+            assert_eq!(m.scroll, r.app.menu_scroller(m).scroll, "held to what it can be at {w}x{h}@{scale}");
+        }
+    }
+
+    #[test]
+    fn dialog_buttons_menu_items_and_suggestions_are_44_by_default() {
+        // At 1x and 2x, larger targets off and on: never less than 44 logical px, and never
+        // grown past it twice.
+        for (scale, large) in [(1.0, false), (2.0, false), (1.0, true), (2.0, true)] {
+            let mut r = target_rig(&format!("targets-44-{scale}-{large}"), 3, large);
+            r.app.resized(1000, 800, scale);
+            let t = r.app.px(44.0);
+            for d in [Dialog::ConfirmQuit { at: 1 }, Dialog::ConfirmDelete { paths: vec![PathBuf::from("a")], at: 0, empty: false }] {
+                let rects = r.app.dialog_button_rects(&d);
+                assert!(!rects.is_empty() && rects.iter().all(|b| b.h == t && b.w >= t), "{scale} {large}: {rects:?}");
+            }
+            assert_eq!(r.app.menu_row_h(), t);
+            // The path suggestions, as typing a path offers them.
+            r.app.suggest = Some(crate::connect::Suggest { items: vec!["~/a/".into(), "~/b/".into()], at: None, typed: "~/".into(), folders: true, more: 0 });
+            let (_, row) = r.app.suggestions_rect().expect("offered");
+            assert_eq!(row, t);
+            // The chooser's and Open With's buttons are in their own tests; here, the bar.
+        }
     }
 
     #[test]

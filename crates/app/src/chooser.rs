@@ -382,7 +382,9 @@ impl App {
         let bar = l.status;
         let Some(c) = self.chooser.as_ref() else { return Bar { accept: Rect::default(), cancel: Rect::default(), filter: None, name: None, info: Rect::default() } };
         let (accept_label, save, labels) = (c.spec.accept_label(), c.spec.mode == Mode::Save, c.labels.clone());
-        let h = self.target(size::BAR_CONTROL);
+        // The buttons are 44 px targets, and the name field and file type button beside them
+        // as tall, so the bar's one row lines up.
+        let h = self.target(size::BUTTON_HEIGHT);
         let y = bar.y + (bar.h - h) / 2;
         let button_w = |app: &mut App, s: &str| (app.text.measure(s) as i32 + app.px(spacing::SPACE_18 * 2.0)).max(app.px(size::BUTTON_MIN_WIDTH));
         let w = button_w(self, &accept_label);
@@ -759,9 +761,11 @@ impl App {
         let Some(c) = self.chooser.as_ref() else { return };
         let items: Vec<MenuItem> = c.labels.iter().enumerate().map(|(i, &label)| MenuItem { label, keys: "", action: Action::ChooseFilter(i), enabled: true }).collect();
         let at = c.filter.unwrap_or(usize::MAX);
-        let h = self.menu_row_h(items.len()) * items.len() as i32 + self.px(spacing::SPACE_8);
-        // It opens upwards, over the list, from the right edge of the button.
-        self.menu = Some(Menu { items, x: r.right() - self.px(size::MENU_WIDTH), y: r.y - h - self.px(spacing::SPACE_4), at });
+        let h = self.menu_row_h() * items.len() as i32 + self.px(spacing::SPACE_8);
+        // It opens upwards, over the list, from the right edge of the button, scrolled to the
+        // type picked if it's that long.
+        self.menu = Some(Menu { items, x: r.right() - self.px(size::MENU_WIDTH), y: r.y - h - self.px(spacing::SPACE_4), at, scroll: 0 });
+        self.menu_reveal();
         self.invalidate_all();
     }
 

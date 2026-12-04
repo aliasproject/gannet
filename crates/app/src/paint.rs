@@ -945,23 +945,32 @@ impl App {
     /// The recent servers or folders offered under the path bar, with the one picked by Up, Down
     /// or Tab, or under the pointer, highlighted, and how many more there are under them.
     fn paint_suggestions(&mut self, c: &mut Canvas) {
-        let Some((r, row)) = self.suggestions_rect() else { return };
-        let Some(s) = &self.suggest else { return };
+        let Some((r, _)) = self.suggestions_rect() else { return };
+        let Some(sc) = self.suggest_scroller() else { return };
+        let Some(s) = self.suggest.take() else { return };
         let co = self.colors;
         c.rrect(r, self.px(radius::MENU), co.surface);
         c.frame(r, HAIRLINE, co.border);
         let icon = self.px(size::ICON);
-        let top = r.y + self.px(spacing::SPACE_4);
         let tx = (r.x + self.px(spacing::SPACE_12) + icon + self.px(spacing::SPACE_8)) as f32;
         let room = (r.right() - self.px(spacing::SPACE_12)) as f32 - tx;
-        for i in 0..s.items.len() {
-            let y = top + i as i32 * row;
-            if y + row > r.bottom() {
-                break;
+        let old = c.clip();
+        c.set_clip(old.intersect(sc.view));
+        for i in 0..sc.n {
+            let row = sc.item(i);
+            // Only the rows in view are drawn; one cut by the edge is clipped there.
+            if !row.intersects(sc.view) {
+                continue;
+            }
+            let (y, h) = (row.y, row.h);
+            // The last row, after the items, says how many more there are.
+            if i >= s.items.len() {
+                self.text.draw_fitted(c, &more_label(s.more), tx, self.baseline(y, h), room, co.muted);
+                continue;
             }
             let picked = s.at == Some(i);
             if picked || self.hover == Hit::Suggestion(i) {
-                let hl = Rect::new(r.x + self.px(spacing::SPACE_4), y, r.w - self.px(spacing::SPACE_8), row);
+                let hl = Rect::new(r.x + self.px(spacing::SPACE_4), y, r.w - self.px(spacing::SPACE_8), h);
                 c.rrect(hl, self.px(radius::HIGHLIGHT), if picked { co.selection } else { co.hover });
                 // The bar a menu's highlight has, so the one picked isn't told by colour alone.
                 if picked {
@@ -971,12 +980,27 @@ impl App {
             let fg = if picked { co.on_selection } else { co.foreground };
             // Folders' icons are coloured as they are in the list.
             let (shape, tint) = if s.folders { (Icon::Folder, if picked { fg } else { co.accent_mark }) } else { (Icon::Server, fg) };
-            self.icons.draw(c, shape, r.x + self.px(spacing::SPACE_12), y + (row - icon) / 2, icon, tint);
-            self.text.draw_fitted(c, s.label(i), tx, self.baseline(y, row), room, fg);
+            self.icons.draw(c, shape, r.x + self.px(spacing::SPACE_12), y + (h - icon) / 2, icon, tint);
+            self.text.draw_fitted(c, s.label(i), tx, self.baseline(y, h), room, fg);
         }
-        let y = top + s.items.len() as i32 * row;
-        if s.more > 0 && y + row <= r.bottom() {
-            self.text.draw_fitted(c, &more_label(s.more), tx, self.baseline(y, row), room, co.muted);
+        self.paint_scroll_cues(c, &sc);
+        c.set_clip(old);
+        self.suggest = Some(s);
+    }
+
+    /// A scrolled menu's or the suggestions' cues: an arrow at each edge there's more past, on
+    /// the box's own surface over the row it covers, with a line between it and the rows so the
+    /// row cut short reads as going on, and isn't told by a cut edge alone.
+    fn paint_scroll_cues(&mut self, c: &mut Canvas, sc: &crate::app::Scroller) {
+        let co = self.colors;
+        let (above, below) = sc.cues();
+        let arrow = self.px(size::ICON);
+        for (cue, icon, up) in [(above, Icon::ArrowUp, true), (below, Icon::ArrowDown, false)] {
+            if let Some(q) = cue {
+                c.fill(q, co.surface);
+                c.fill(Rect::new(q.x, if up { q.bottom() - HAIRLINE } else { q.y }, q.w, HAIRLINE), co.border);
+                self.icons.draw(c, icon, q.x + (q.w - arrow) / 2, q.y + (q.h - arrow) / 2, arrow, co.muted);
+            }
         }
     }
 
@@ -1113,12 +1137,18 @@ impl App {
         let r = self.menu_rect(&m);
         c.rrect(r, self.px(radius::MENU), co.surface);
         c.frame(r, HAIRLINE, co.border);
-        let row = self.menu_row_h(m.items.len());
-        let top = r.y + self.px(spacing::SPACE_4);
+        let view = self.menu_view(&m);
+        let old = c.clip();
+        c.set_clip(old.intersect(view));
         for (i, item) in m.items.iter().enumerate() {
-            let y = top + i as i32 * row;
+            let row = self.menu_item_rect(&m, i);
+            // Only the items in view are drawn; one cut by the edge is clipped there.
+            if !row.intersects(view) {
+                continue;
+            }
+            let y = row.y;
             if i == m.at && item.enabled {
-                let hl = Rect::new(r.x + self.px(spacing::SPACE_4), y, r.w - self.px(spacing::SPACE_8), row);
+                let hl = Rect::new(r.x + self.px(spacing::SPACE_4), y, r.w - self.px(spacing::SPACE_8), row.h);
                 c.rrect(hl, self.px(radius::HIGHLIGHT), co.selection);
                 // The bar a selected row has, so the highlight isn't told by colour alone.
                 c.fill(Rect::new(hl.x, hl.y + self.px(spacing::SPACE_5), self.px(size::SELECTION_BAR), hl.h - self.px(spacing::SPACE_5 * 2.0)), co.selection_mark);
@@ -1130,12 +1160,16 @@ impl App {
             } else {
                 co.foreground
             };
-            let by = self.baseline(y, row);
+            let by = self.baseline(y, row.h);
             self.text.draw_str(c, item.label, (r.x + self.px(spacing::SPACE_12)) as f32, by, fg);
             let w = self.text.measure(item.keys);
             let keys = if !item.enabled { co.border } else if i == m.at { co.on_selection_muted } else { co.muted };
             self.text.draw_str(c, item.keys, (r.right() - self.px(spacing::SPACE_12)) as f32 - w, by, keys);
         }
+        // A menu taller than the window says there's more above or below.
+        let sc = self.menu_scroller(&m);
+        self.paint_scroll_cues(c, &sc);
+        c.set_clip(old);
         self.menu = Some(m);
     }
 }

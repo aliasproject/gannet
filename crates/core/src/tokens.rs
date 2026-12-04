@@ -1050,7 +1050,7 @@ pub mod radius {
 
 /// Fixed sizes, in px.
 pub mod size {
-    /// The least a target measures each way: WCAG 2.2's enhanced target size. Back, Forward and Up always have it, panel rows' close buttons are this wide, and with larger targets on (settings: targets = "large") every row, button and field grows to it (crates/app/src/app.rs TARGET, App::target).
+    /// The least a target measures each way: WCAG 2.2's enhanced target size. Back, Forward and Up always have it, panel rows' close buttons are this wide, dialog buttons (button-height), menu items and path suggestions (menu-row) are this tall, and with larger targets on (settings: targets = "large") every row, button and field grows to it (crates/app/src/app.rs TARGET, App::target).
     pub const TARGET: f32 = 44.0;
 
     /// Lines between parts of the window and a field's or dialog's outline: one device pixel at any scale, so it's drawn unscaled (crates/app/src/app.rs HAIRLINE).
@@ -1086,10 +1086,10 @@ pub mod size {
     /// The status bar's height.
     pub const STATUS_BAR: f32 = 26.0;
 
-    /// A file chooser's bottom bar, with the name field and buttons, before larger targets grow them.
+    /// A file chooser's bottom bar as if its controls were bar-control tall. Its name field, file type button, Open and Cancel are button-height tall, which adds what they have over bar-control.
     pub const CHOOSER_BAR: f32 = 54.0;
 
-    /// A field or button in a bottom bar (the chooser's name, filter, Open and Cancel; Open With's search and buttons) and Quick View's Open button.
+    /// Open With's search field and Quick View's Open button. The bottom bars' buttons are button-height.
     pub const BAR_CONTROL: f32 = 32.0;
 
     /// The sidebar's width, at most a third of the window.
@@ -1107,14 +1107,20 @@ pub mod size {
     /// A row of the panel above the status bar: a job under way or a notice.
     pub const PANEL_ROW: f32 = 30.0;
 
-    /// A dialog's buttons and fields, and the Trash bar's Empty Trash.
+    /// A dialog's fields, and the Trash bar's Empty Trash. A dialog's buttons are button-height.
     pub const CONTROL_HEIGHT: f32 = 30.0;
+
+    /// A dialog's buttons (questions, conflicts, Format, Connect to Server, Rename many), and the buttons and name field in the chooser's and Open With's bottom bars: target's 44 px, so larger targets don't grow them (ALI-2665).
+    pub const BUTTON_HEIGHT: f32 = 44.0;
 
     /// A dialog's checkbox row (Do the same for the rest, Remember the password).
     pub const CHECK_ROW: f32 = 24.0;
 
-    /// A menu item and a path suggestion, at most what fits in the window.
-    pub const MENU_ROW: f32 = 28.0;
+    /// A menu item and a path suggestion: target's 44 px, so larger targets don't grow them. A menu or the suggestions taller than the window scroll (ALI-2665).
+    pub const MENU_ROW: f32 = 44.0;
+
+    /// The strip at a scrolled menu's or the path suggestions' top or bottom edge with an arrow (icon, in muted on surface) saying there's more that way, and a hairline (border) on its side towards the items. It covers the item under it, which takes no clicks there.
+    pub const MENU_SCROLL_CUE: f32 = 20.0;
 
     /// A heading row in Open With's list (Recommended, Other apps).
     pub const HEADING_ROW: f32 = 28.0;
@@ -1125,10 +1131,10 @@ pub mod size {
     /// Open With's "Always use this app" checkbox row.
     pub const ALWAYS_ROW: f32 = 28.0;
 
-    /// Open With's bottom bar with only its buttons, before it grows for large targets.
+    /// Open With's bottom bar with only its buttons, as if they were bar-control tall: button-height adds what it has over that.
     pub const OPEN_WITH_BAR: f32 = 60.0;
 
-    /// Open With's bottom bar with the "Always use this app" row above its buttons, before it grows for large targets.
+    /// Open With's bottom bar with the "Always use this app" row above its buttons, as if they were bar-control tall: button-height, and larger targets on the row, add to it.
     pub const OPEN_WITH_BAR_ALWAYS: f32 = 96.0;
 
     /// A sidebar heading's height, like Devices (crates/app/src/app.rs SIDEBAR_HEADING).
@@ -1257,7 +1263,7 @@ pub mod size {
     /// A question's dialog width (Delete, Empty Trash, Replace).
     pub const DIALOG_WIDTH: f32 = 520.0;
 
-    /// A question's dialog height before larger targets and a checkbox add to it.
+    /// A question's dialog height as if its buttons were control-height tall: button-height, and larger targets and a checkbox, add to it.
     pub const DIALOG_HEIGHT: f32 = 170.0;
 
     /// The Connect to Server dialog's and a share's password dialog's width.
@@ -1278,7 +1284,7 @@ pub mod size {
     /// The Rename many dialog's width.
     pub const RENAME_MANY_WIDTH: f32 = 680.0;
 
-    /// The Rename many dialog's height apart from its list of names.
+    /// The Rename many dialog's height apart from its list of names, with control-height fields and buttons: button-height, and larger targets on the fields, add to it.
     pub const RENAME_MANY_FIXED: f32 = 228.0;
 
     /// The tallest the Rename many dialog gets.

@@ -4364,6 +4364,110 @@ def all_44(rects):
 
 
 @check
+def dialog_buttons_menus_and_suggestions_are_44_by_default(h):
+    """With the default setting, a question's and a conflict's buttons, Open With's buttons, menu
+    items and path suggestions are 44 px tall, in light and dark and at twice the scale. A menu
+    taller than the window scrolls, with an arrow at the edge it goes on past."""
+    fs = fresh_fs()
+    tree(fs, {"src/a.txt": "A", "dst/a.txt": "B", "Projects/x": "", "Programs/p": "", "notes.md": "# hi", **{f"many/d{i}/f": "" for i in range(20)}})
+    share, _ = stand_in_apps()
+    shutil.rmtree(SCRATCH / "client/home/.local/state/aliasos", ignore_errors=True)
+    gtk = SCRATCH / "client/config/gtk-4.0"
+    try:
+        for theme in ("light", "dark"):
+            if theme == "dark":
+                gtk.mkdir(parents=True, exist_ok=True)
+                (gtk / "settings.ini").write_text("[Settings]\ngtk-application-prefer-dark-theme=1\n")
+            for scale in (1, 2):
+                tag = f"{theme}-{scale}x"
+                a = App(h, fs / "src", extra_env={"XDG_DATA_DIRS": str(share)})
+                try:
+                    if scale == 2:
+                        a.sway("output * scale 2")
+                    s = a.wait(lambda s: s["names"] == ["a.txt"] and s["targets"]["row_h"] == scale * ROW, "listed")
+                    assert (s["base"] == 0xfafafa) == (theme == "light"), f"{tag}: {s['base']:06x}"
+                    assert not s["targets"]["large"]
+                    # The list's menu, from the keyboard: 44 an item, scrolled at the end.
+                    a.key("Menu")
+                    s = a.wait(lambda s: s["menu"] and s["targets"]["menu"], "the menu")
+                    items = s["targets"]["menu"]
+                    assert all(h == scale * 44 for _, _, _, h in items), items
+                    a.shot(f"targets-44-menu-{tag}")
+                    a.key("End")
+                    # The window is 800 device pixels tall at either scale: the last item ends in it.
+                    a.wait(lambda s: s["menu"] and s["targets"]["menu"] and s["targets"]["menu"][-1][1] + s["targets"]["menu"][-1][3] <= 800, "scrolled to the end")
+                    a.shot(f"targets-44-menu-end-{tag}")
+                    a.key("Escape")
+                    a.wait(lambda s: not s["menu"], "the menu closed")
+                    # A question.
+                    a.key("Down")
+                    a.wait(lambda s: s["selected"] == ["a.txt"], "selected")
+                    a.key("Delete", mods=["shift"])
+                    a.wait(lambda s: s["dialog"] == "delete", "asks first")
+                    a.shot(f"targets-44-question-{tag}")
+                    a.key("Escape")
+                    a.wait(lambda s: s["dialog"] == "", "asked no more")
+                    # A conflict.
+                    a.key("c", mods=["ctrl"])
+                    time.sleep(0.1)
+                    a.key("l", mods=["ctrl"])
+                    a.wait(lambda s: s["edit"].startswith("path:"), "the path bar")
+                    a.key("a", mods=["ctrl"])
+                    a.type(str(fs / "dst"))
+                    a.key("Return")
+                    a.wait(lambda s: s["dir"] == str(fs / "dst") and s["edit"] == "none", "in dst")
+                    a.key("v", mods=["ctrl"])
+                    a.wait(lambda s: s["dialog"] == "conflict", "conflict question")
+                    a.shot(f"targets-44-conflict-{tag}")
+                    time.sleep(0.45)  # A new conflict ignores input for a moment.
+                    a.key("Escape")
+                    a.wait(lambda s: s["dialog"] == "" and s["jobs"] == 0, "the paste stopped")
+                    assert (fs / "dst/a.txt").read_text() == "B", "nothing replaced"
+                    # The path's suggestions.
+                    a.key("l", mods=["ctrl"])
+                    a.wait(lambda s: s["edit"].startswith("path:"), "the path bar")
+                    a.key("a", mods=["ctrl"])
+                    a.type(f"{fs}/Pro")
+                    a.wait(lambda s: suggested(s) == [f"{fs}/Programs/", f"{fs}/Projects/"], "suggested")
+                    a.key("Down")
+                    a.wait(lambda s: s["suggest"]["at"] == 0, "picked")
+                    a.shot(f"targets-44-suggest-{tag}")
+                    # Eight and the count: at twice the scale, taller than the room, so they
+                    # scroll to keep the one picked in view.
+                    a.key("a", mods=["ctrl"])
+                    a.type(f"{fs}/many/")
+                    a.wait(lambda s: len(suggested(s)) == 8 and s["suggest"]["more"] == 12, "eight, and 12 more")
+                    a.key(*["Down"] * 8)
+                    a.wait(lambda s: s["suggest"]["at"] == 7, "the last picked")
+                    a.shot(f"targets-44-suggest-many-{tag}")
+                    a.key("Escape")
+                    a.key("Escape")
+                    a.wait(lambda s: s["edit"] == "none", "the field put away")
+                    # Open With, from the menu.
+                    a.key("l", mods=["ctrl"])
+                    a.wait(lambda s: s["edit"].startswith("path:"), "the path bar")
+                    a.key("a", mods=["ctrl"])
+                    a.type(str(fs))
+                    a.key("Return")
+                    s = a.wait(lambda s: s["dir"] == str(fs) and "notes.md" in s["names"] and s["edit"] == "none", "in the top folder")
+                    (SCRATCH / "state.json.openwith").unlink(missing_ok=True)
+                    # The pointer's place is out of the output's 1280 x 800, whatever its scale.
+                    a.click(ROW_X * scale, row_y(s["names"].index("notes.md")) * scale, 0x111)
+                    menu_choose(a, "Open with…")
+                    h.wait_window(10)
+                    wait_open_with(lambda s: s["rows"], "the apps")
+                    a.shot(f"targets-44-open-with-{tag}")
+                    a.key("Escape")
+                    time.sleep(0.3)
+                finally:
+                    if scale == 2:
+                        a.sway("output * scale 1")
+                    a.close()
+    finally:
+        shutil.rmtree(gtk, ignore_errors=True)
+
+
+@check
 def larger_targets_from_the_settings_file_without_a_restart(h):
     fs = fresh_fs()
     tree(fs, {"docs/inner/" + n: "x" * i for i, n in enumerate(["a.txt", "b.txt", "c.txt", "d.txt"])})
@@ -4381,12 +4485,12 @@ def larger_targets_from_the_settings_file_without_a_restart(h):
         a.click(ROW_X, list_y + t["row_h"] + t["row_h"] - 3)
         a.wait(lambda s: s["selected"] == ["b.txt"], "the second row, 44 tall")
         a.shot("targets-large")
-        # The list's menu at 44 an item needs a taller screen than 800. In a shorter window its
-        # items take less, so it fits.
+        # The list's menu at 44 an item needs a taller screen than 800. In a shorter window it
+        # keeps its 44 px items and scrolls.
         a.click(ROW_X, list_y + 4, button=0x111)
         s = a.wait(lambda s: s["menu"] and s["targets"]["menu"], "the menu")
         items = s["targets"]["menu"]
-        assert items[-1][1] + items[-1][3] <= 800 and all(28 <= h < 44 for _, _, _, h in items), items
+        assert items[-1][1] + items[-1][3] > 800 and all(h == 44 for _, _, _, h in items), items
         a.key("Escape")
         a.wait(lambda s: not s["menu"])
         a.sway("output HEADLESS-1 resolution 1280x900")
@@ -6758,7 +6862,8 @@ def folders_pin_to_the_sidebar_by_dragging_and_reorder_there(h):
     a.click(60, y, button=BTN_LEFT + 1)
     assert a.wait(lambda s: s["menu"], "the pin's menu")["menu_items"] == ["Open", "Unpin"]
     a.shot("pin-menu")
-    a.click(80, y + 4 + 28 + 14)
+    # The second item, Unpin: menu items are 44 px tall.
+    a.click(80, y + 4 + 44 + 22)
     b.wait(lambda s: "Projects" not in s["places"], "unpinned in the other window too")
     assert (fs / "work/Projects/p").exists()
     assert conf.read_text().startswith("sftp://server/srv Server\n")
