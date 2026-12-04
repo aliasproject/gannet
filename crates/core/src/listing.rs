@@ -560,9 +560,10 @@ fn open_dir(path: &std::path::Path) -> std::io::Result<File> {
 }
 
 /// Whether an error opening a folder means it isn't there any more: nothing is at its path,
-/// or something that isn't a folder is, at it or above it.
+/// something that isn't a folder is, at it or above it, or, on NFS, another computer deleted
+/// it (ESTALE). A mount that's gone (ENOTCONN, ENODEV) isn't: the folder may well be there.
 fn is_missing(e: &std::io::Error) -> bool {
-    matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR))
+    matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR | libc::ESTALE))
 }
 
 /// The nearest folder up from `dir` that's there.
@@ -1269,6 +1270,14 @@ mod tests {
             LoadEvent::Failed { gone, error, .. } => assert_eq!((gone, error.as_str()), (None, "Permission denied")),
             LoadEvent::Ready(_) => panic!("listed a folder it can't read"),
         }
+    }
+
+    #[test]
+    fn a_folder_deleted_on_another_nfs_client_is_gone_and_a_lost_mount_isnt() {
+        let e = |n| std::io::Error::from_raw_os_error(n);
+        assert!(is_missing(&e(libc::ENOENT)) && is_missing(&e(libc::ENOTDIR)) && is_missing(&e(libc::ESTALE)));
+        assert!(!is_missing(&e(libc::ENOTCONN)) && !is_missing(&e(libc::ENODEV)) && !is_missing(&e(libc::EACCES)));
+        assert!(crate::mounts::inodes_may_change("fuseblk") && crate::mounts::inodes_may_change("fuse.sshfs") && !crate::mounts::inodes_may_change("ext4"));
     }
 
     #[test]

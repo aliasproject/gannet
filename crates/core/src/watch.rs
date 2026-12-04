@@ -17,6 +17,9 @@ pub struct Watch {
     current: Mutex<Vec<(PathBuf, i32, WatchFlags)>>,
     /// The watches that count only some events: a folder going, and a name in it, if one's given.
     named: Mutex<Vec<(i32, Option<OsString>)>>,
+    /// What the kernel holds for each watch, as far as this process has told it: a mask added
+    /// to is the union, one set again is the new one. `current` says what each should be.
+    applied: Mutex<std::collections::HashMap<i32, WatchFlags>>,
 }
 
 /// Everything that changes what a folder lists.
@@ -64,7 +67,7 @@ type Extra = (PathBuf, Role, Option<OsString>);
 
 impl Watch {
     pub fn new() -> rustix::io::Result<Self> {
-        Ok(Self { fd: inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?, current: Mutex::new(Vec::new()), named: Mutex::new(Vec::new()) })
+        Ok(Self { fd: inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?, current: Mutex::new(Vec::new()), named: Mutex::new(Vec::new()), applied: Mutex::new(std::collections::HashMap::new()) })
     }
 
     /// Watches these folders for entries changing. Folders already watched keep their
@@ -122,73 +125,88 @@ impl Watch {
         out
     }
 
+    /// Adds a watch, or adds to one, and notes what the kernel now holds for it.
+    fn add(&self, p: &Path, mask: WatchFlags, add_to: bool) -> Option<i32> {
+        let wd = inotify::add_watch(&self.fd, p, if add_to { mask | WatchFlags::MASK_ADD } else { mask }).ok()?;
+        if let Ok(mut applied) = self.applied.lock() {
+            let held = applied.entry(wd).or_insert(WatchFlags::empty());
+            *held = if add_to { *held | mask } else { mask };
+        }
+        Some(wd)
+    }
+
+    fn remove(&self, wd: i32) {
+        let _ = inotify::remove_watch(&self.fd, wd);
+        if let Ok(mut applied) = self.applied.lock() {
+            applied.remove(&wd);
+        }
+    }
+
     fn set<P: AsRef<Path>>(&self, dirs: &[P], extra: Vec<Extra>, stale: impl Fn() -> bool) {
         // Adding is idempotent: the same inode gets the same watch back, and a replaced
         // folder gets a new one. Adds come before removes so nothing goes unwatched.
         let mut next: Vec<(PathBuf, i32, WatchFlags)> = Vec::with_capacity(dirs.len() + extra.len());
-        let add = |next: &mut Vec<(PathBuf, i32, WatchFlags)>, p: &Path, wd: i32, mask: WatchFlags| match next.iter_mut().find(|e| e.1 == wd) {
+        let note = |next: &mut Vec<(PathBuf, i32, WatchFlags)>, p: &Path, wd: i32, mask: WatchFlags| match next.iter_mut().find(|e| e.1 == wd) {
             // One folder in two roles, as a link's folder can be a folder above too.
             Some(e) => e.2 |= mask,
             None => next.push((p.to_path_buf(), wd, mask)),
         };
         for d in dirs {
             let d = d.as_ref();
-            if let Ok(wd) = inotify::add_watch(&self.fd, d, FULL) {
-                add(&mut next, d, wd, FULL);
+            if let Some(wd) = self.add(d, FULL, false) {
+                note(&mut next, d, wd, FULL);
             }
         }
-        // Added to whatever a folder is already watched for, never in place of it: a load
-        // overtaken while it ran mustn't narrow the watch of the folder showing, which can be
-        // one of these. What this request finds watched for more is narrowed once it's the
-        // latest.
+        // Added to whatever a folder is already watched for, never in place of it, as the
+        // folder showing can be one of these and a load overtaken while it ran mustn't narrow
+        // it. Whatever ends up wider than the latest request wants is narrowed after.
         let mut named = Vec::with_capacity(extra.len());
         for (p, role, name) in extra {
-            if let Ok(wd) = inotify::add_watch(&self.fd, &p, role.mask() | WatchFlags::MASK_ADD) {
-                add(&mut next, &p, wd, role.mask());
+            if let Some(wd) = self.add(&p, role.mask(), true) {
+                note(&mut next, &p, wd, role.mask());
                 named.push((wd, name));
             }
         }
-        let narrow: Vec<(PathBuf, i32, WatchFlags)> = {
+        {
             let (Ok(mut current), Ok(mut was_named)) = (self.current.lock(), self.named.lock()) else { return };
             if stale() {
                 // A newer request owns the list now. Anything only this one added has to go.
                 for (_, wd, _) in &next {
                     if !current.iter().any(|(_, w, _)| w == wd) {
-                        let _ = inotify::remove_watch(&self.fd, *wd);
+                        self.remove(*wd);
                     }
                 }
-                return;
-            }
-            let narrow = next.iter().filter(|(_, wd, mask)| current.iter().any(|(_, w, was)| w == wd && !mask.contains(*was))).cloned().collect();
-            let old = std::mem::replace(&mut *current, next);
-            *was_named = named;
-            for (_, wd, _) in old {
-                if !current.iter().any(|(_, w, _)| *w == wd) {
-                    let _ = inotify::remove_watch(&self.fd, wd);
+            } else {
+                let old = std::mem::replace(&mut *current, next);
+                *was_named = named;
+                for (_, wd, _) in old {
+                    if !current.iter().any(|(_, w, _)| *w == wd) {
+                        self.remove(wd);
+                    }
                 }
             }
-            narrow
+        }
+        self.reconcile();
+    }
+
+    /// Sets each watch the kernel holds for more, or less, than the latest request wants for it,
+    /// as after a folder's role narrows, the parent becoming a folder above on going one level
+    /// deeper, or a request overtaken while it ran added to one, back to what's wanted. Run
+    /// after every request, overtaken or not, so the last change to any watch is followed by
+    /// this. It goes by path: a path that's another folder by now gets a watch of its own,
+    /// which is let go of at once unless it's one wanted anyway. The old one's folder moved,
+    /// which its own watch hears.
+    fn reconcile(&self) {
+        let off: Vec<(PathBuf, i32, WatchFlags)> = {
+            let (Ok(current), Ok(applied)) = (self.current.lock(), self.applied.lock()) else { return };
+            current.iter().filter(|(_, wd, want)| applied.get(wd) != Some(want)).cloned().collect()
         };
-        // A folder watched for more than it's wanted for now, as one that showed and is now
-        // above the one showing, or the parent once a folder in the folder is opened, needn't
-        // wake the window for changes in it any more. Narrowing goes by path, so a path that's
-        // another folder by now gets a watch of its own, which is let go of at once: the old
-        // one's folder moved, which its watch hears. If a newer request started meanwhile, it
-        // may want the folder for more, so it's widened back to be safe.
-        let again = |p: &Path, wd: i32, mask: WatchFlags| {
-            if let Ok(got) = inotify::add_watch(&self.fd, p, mask)
+        for (p, wd, want) in off {
+            if let Some(got) = self.add(&p, want, false)
                 && got != wd
+                && !self.current.lock().is_ok_and(|c| c.iter().any(|(_, w, _)| *w == got))
             {
-                let _ = inotify::remove_watch(&self.fd, got);
-            }
-        };
-        for (p, wd, mask) in narrow {
-            if stale() {
-                break;
-            }
-            again(&p, wd, mask);
-            if stale() {
-                again(&p, wd, FULL | WatchFlags::MASK_ADD);
+                self.remove(got);
             }
         }
     }
@@ -498,6 +516,25 @@ mod tests {
                 assert!(!queued(&w), "a change in {at:?}, above the parent, woke the window");
             }
         }
+    }
+
+    #[test]
+    fn a_load_overtaken_after_the_latest_set_its_watches_leaves_nothing_wider() {
+        let s = Scratch::new();
+        let w = Watch::new().unwrap();
+        let mut held = Vec::new();
+        for d in ["a", "a/b", "a/b/c"] {
+            held.push(std::fs::File::open(s.dir(d)).unwrap());
+        }
+        // The latest, a/b/c, has a as a folder above. Then one overtaken, for a/b, which adds
+        // a as its parent and a/b in full, after the latest is in place.
+        w.set_folder_unless(&s.path().join("a/b/c"), || false);
+        w.set_folder_unless(&s.path().join("a/b"), || true);
+        w.drain();
+        s.file("a/unrelated", b"x");
+        std::fs::remove_file(s.path().join("a/unrelated")).unwrap();
+        s.file("a/b/new", b"written");
+        assert!(!queued(&w), "the overtaken load left a folder above watched for more");
     }
 
     #[test]

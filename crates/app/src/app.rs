@@ -834,8 +834,8 @@ pub struct Gone {
     pub above: PathBuf,
     /// Where it is in a Trash, which Restore moves it back from.
     pub trashed: Option<trash::Trashed>,
-    /// Whether the Trash has been looked in yet. Nothing shows until then, so the message is
-    /// the right one from the start, and is said once.
+    /// Whether the Trash has answered yet. The message and Go to show, and are said, at once;
+    /// the answer can change the message to the Trash's and add Restore, said again then.
     pub looked: bool,
     /// The button with the keyboard, if one has it.
     pub focus: Option<GoneButton>,
@@ -844,6 +844,8 @@ pub struct Gone {
     folder: Option<Arc<std::fs::File>>,
     /// When it last showed, for one gone back to.
     since: Option<i64>,
+    /// The job moving it back from the Trash, while there is one.
+    restoring: Option<u64>,
     /// Which look in the Trash is the latest, so an older answer arriving late is dropped.
     looking: u64,
 }
@@ -1877,6 +1879,9 @@ impl App {
             _ => false,
         };
         if clicks {
+            if !matches!(act, Act::Press(crate::a11y::GONE_RESTORE | crate::a11y::GONE_GO_TO)) {
+                self.focus_gone(None);
+            }
             self.leave_field();
             // A place's menu goes back to the sidebar, if that's where it was opened from.
             if !matches!(act, Act::PlaceMenu(..)) {
@@ -2655,7 +2660,7 @@ impl App {
                     return;
                 }
                 // Said and shown at once; the Trash's answer changes it if it's there.
-                self.gone = Some(Gone { dir: dir.clone(), above: above.clone(), trashed: None, looked: false, focus: None, folder: held, since, looking });
+                self.gone = Some(Gone { dir: dir.clone(), above: above.clone(), trashed: None, looked: false, focus: None, folder: held, since, looking, restoring: None });
                 self.say_gone();
             }
         }
@@ -2684,14 +2689,18 @@ impl App {
         if self.loading || self.gone.is_some() || self.checking.load(Ordering::Acquire) {
             return;
         }
-        // The mount table is the kernel's, and the folder held open is on a local disk once
-        // that's known, so neither look here can hang.
+        // Where the folder held open really is, links resolved, and what's mounted there: both
+        // from the kernel's memory, touching no disk, so nothing here can hang on a dead mount.
+        let real = {
+            use std::os::fd::AsRawFd;
+            std::fs::read_link(format!("/proc/self/fd/{}", folder.as_raw_fd()))
+        };
+        let Ok(real) = real else { return };
         let mounts = gannet_core::mounts::read_mounts();
-        let fs_type = mounts.iter().filter(|m| self.dir.starts_with(&m.point)).max_by_key(|m| m.point.as_os_str().len()).map(|m| m.fs_type.clone());
+        let fs_type = mounts.iter().filter(|m| real.starts_with(&m.point)).max_by_key(|m| m.point.as_os_str().len()).map(|m| m.fs_type.clone());
         if fs_type.as_deref().is_none_or(gannet_core::mounts::inodes_may_change) {
             return;
         }
-        let Ok(held) = folder.metadata().map(|m| (m.dev(), m.ino())) else { return };
         self.checking.store(true, Ordering::Release);
         /// Says the look is over however the thread ends, a panic included.
         struct Done(Arc<AtomicBool>);
@@ -2702,9 +2711,13 @@ impl App {
         }
         let done = Done(self.checking.clone());
         let (hub, dir) = (self.hub.clone(), self.dir.clone());
+        // Both stats can touch the disk, so they're here, each one call.
         let _ = std::thread::Builder::new().name("gannet-check".into()).spawn(move || {
             let _done = done;
-            if std::fs::metadata(&dir).ok().map(|m| (m.dev(), m.ino())) != Some(held) {
+            let id = |m: std::fs::Metadata| (m.dev(), m.ino());
+            let held = folder.metadata().map(id);
+            drop(folder);
+            if held.is_ok() && std::fs::metadata(&dir).ok().map(id) != held.ok() {
                 hub.send(Msg::NotTheSame(dir));
             }
         });
@@ -2725,34 +2738,34 @@ impl App {
     /// in a Trash, outside a dialog for another program, and Go to the nearest folder above it. Each takes clicks across 44 px.
     pub fn gone_buttons(&mut self) -> Vec<(GoneButton, String, Rect)> {
         let Some(g) = self.gone.as_ref().filter(|_| self.listing.is_none()) else { return Vec::new() };
-        let mut labels = Vec::new();
+        // Go to first, where it shows at once; Restore, when the Trash answers, after it, so
+        // Go to doesn't move from under the pointer. Tab goes the same way.
+        let mut labels = vec![(GoneButton::GoTo, format!("Go to “{}”", self.crumb_label(&g.above)))];
         // A dialog for another program only picks, so it changes nothing on disk.
         if g.trashed.is_some() && self.chooser.is_none() {
             labels.push((GoneButton::Restore, "Restore".to_string()));
         }
-        labels.push((GoneButton::GoTo, format!("Go to “{}”", self.crumb_label(&g.above))));
         let area = self.layout().list;
         let (margin, gap) = (self.px(spacing::SPACE_12), self.px(spacing::SPACE_8));
         let (h, least) = (self.px(size::TARGET).max(self.target(size::CONTROL_HEIGHT)), self.px(size::TARGET));
         let room = (area.w - 2 * margin).max(least);
         let widths: Vec<i32> = labels.iter().map(|(_, t)| (self.text.measure(t).ceil() as i32 + self.px(spacing::SPACE_14 * 2.0)).clamp(least, room)).collect();
-        // Side by side if they fit, or else one above the other, each at least 44 px wide: a
-        // name too long for the window is cut short in its button rather than narrowing it.
-        let one_row = widths.iter().sum::<i32>() + gap * (widths.len() as i32 - 1) <= room;
-        let rows = if one_row { 1 } else { widths.len() as i32 };
+        // Go to is centred on its own. Restore goes beside it if that fits, or else under it,
+        // each at least 44 px wide: a name too long for the window is cut short in its button.
+        let go_x = area.x + ((area.w - widths[0]) / 2).max(margin);
+        let beside = widths.get(1).is_none_or(|w| go_x + widths[0] + gap + w <= area.right() - margin);
+        let rows = if beside { 1 } else { 2 };
         let block = rows * h + (rows - 1) * gap;
         // Under the message, which sits a third of the way down, and always inside the list.
         let y = (area.y + area.h / 3 + self.px(size::MESSAGE_LINE) + self.px(spacing::SPACE_12)).min(area.bottom() - block).max(area.y);
-        let total = widths.iter().sum::<i32>() + gap * (widths.len() as i32 - 1);
-        let mut x = area.x + ((area.w - total) / 2).max(margin);
         let mut out = Vec::with_capacity(labels.len());
-        for (i, ((b, t), w)) in labels.into_iter().zip(widths).enumerate() {
-            if one_row {
-                out.push((b, t, Rect::new(x, y, w, h)));
-                x += w + gap;
-            } else {
-                out.push((b, t, Rect::new(area.x + ((area.w - w) / 2).max(margin), y + i as i32 * (h + gap), w, h)));
-            }
+        for (i, ((b, t), w)) in labels.into_iter().zip(widths.iter().copied()).enumerate() {
+            let r = match i {
+                0 => Rect::new(go_x, y, w, h),
+                _ if beside => Rect::new(go_x + widths[0] + gap, y, w, h),
+                _ => Rect::new(area.x + ((area.w - w) / 2).max(margin), y + h + gap, w, h),
+            };
+            out.push((b, t, r));
         }
         out
     }
@@ -2762,9 +2775,15 @@ impl App {
         match b {
             GoneButton::Restore if self.chooser.is_some() => {}
             GoneButton::Restore => {
-                // It comes back where it was, which the watch on the folder above notices.
-                if let Some(t) = g.trashed.clone() {
+                // It comes back where it was, which the watch on the folder above notices. Once:
+                // a second press while it's moving back would only fail.
+                let busy = g.restoring.is_some_and(|id| self.jobs.iter().any(|j| j.job.id == id));
+                if let Some(t) = g.trashed.clone().filter(|_| !busy) {
                     self.start_job(Request::Restore { items: vec![t] });
+                    let id = self.jobs.last().map(|j| j.job.id);
+                    if let Some(g) = self.gone.as_mut() {
+                        g.restoring = id;
+                    }
                 }
             }
             GoneButton::GoTo => {
@@ -2834,6 +2853,9 @@ impl App {
             self.edit_gen += 1;
         }
         self.edit = e;
+        if !matches!(self.edit, Edit::None) {
+            self.focus_gone(None);
+        }
         if !matches!(self.edit, Edit::Path(_)) && self.suggest.take().is_some() {
             self.invalidate_all();
         }
@@ -5113,6 +5135,7 @@ impl App {
         if self.places.is_empty() {
             return;
         }
+        self.focus_gone(None);
         let i = self.places.iter().position(|p| self.is_here(p)).unwrap_or(0);
         self.set_side_cursor(i);
         self.reveal_place(i);
@@ -5958,6 +5981,11 @@ impl App {
         self.cancel_file_drag();
         let (x, y) = self.pointer;
         let hit = self.hit(x, y);
+        // A click anywhere but a gone folder's buttons takes the keyboard from them, so Enter
+        // can't press one that's no longer in mind, or no longer there.
+        if !matches!(hit, Hit::Gone(_)) {
+            self.focus_gone(None);
+        }
         // Where the click is among the files, for telling which it's on. The pointer's own place,
         // `y`, is still where menus open and drags start from.
         let mut list_hit_y = y;
@@ -13967,24 +13995,29 @@ mod tests {
         gannet_core::trash::trash(&cfg, &dir).unwrap();
         r.pump_watching("found in the Trash", gone_looked);
         assert_eq!(r.app.list_message().unwrap().0, "This folder was moved to the Trash");
-        assert_eq!(r.gone_labels(), ["Restore", "Go to “work”"]);
+        assert_eq!(r.gone_labels(), ["Go to “work”", "Restore"]);
         assert_eq!(r.app.gone_said, (2, "This folder was moved to the Trash".to_string()), "said at once, and again when the Trash answered");
         // Both are labelled buttons a screen reader can reach.
         let s = snapshot(&mut r);
         let (restore, go) = (s.get(GONE_RESTORE).unwrap(), s.get(GONE_GO_TO).unwrap());
         assert_eq!((restore.role, restore.name.as_str(), go.role, go.name.as_str()), (Role::PushButton, "Restore", Role::PushButton, "Go to “work”"));
         assert!(s.news_since(&s).is_empty());
-        // Tab goes round the buttons and back to the list.
+        // Tab goes round the buttons, in the order they're drawn, and back to the list.
+        r.key(k::KEY_Tab, "");
+        assert_eq!(snapshot(&mut r).focus, Has::Node(GONE_GO_TO));
         r.key(k::KEY_Tab, "");
         assert_eq!(snapshot(&mut r).focus, Has::Node(GONE_RESTORE));
         r.key(k::KEY_Tab, "");
-        assert_eq!(snapshot(&mut r).focus, Has::Node(GONE_GO_TO));
-        r.key(k::KEY_Tab, "");
         assert_eq!(snapshot(&mut r).focus, Has::Node(crate::a11y::LIST));
         r.app.key(k::KEY_ISO_Left_Tab, "", Mods { shift: true, ..Mods::default() });
-        assert_eq!(snapshot(&mut r).focus, Has::Node(GONE_GO_TO));
+        assert_eq!(snapshot(&mut r).focus, Has::Node(GONE_RESTORE));
         r.key(k::KEY_Left, "");
+        assert_eq!(snapshot(&mut r).focus, Has::Node(GONE_GO_TO));
+        r.key(k::KEY_Right, "");
+        // Pressed twice, as a double-press does: one job, as the second would only fail.
         r.key(k::KEY_Return, "");
+        r.key(k::KEY_Return, "");
+        assert_eq!(r.app.jobs.len(), 1, "one restore");
         r.pump_watching("restored, and the list back by itself", |a| a.jobs.is_empty() && !a.loading && a.gone.is_none() && a.rows.len() == 1);
         assert_eq!(fs::read(dir.join("plan.txt")).unwrap(), b"x");
         assert_eq!(r.app.dir, dir);
@@ -14043,7 +14076,8 @@ mod tests {
         r.pump_watching("found in the Trash", gone_looked);
         assert_eq!(r.app.list_message().unwrap().0, "This folder was moved to the Trash");
         assert_eq!(r.app.gone.as_ref().unwrap().trashed, Some(t), "the folder above is what's restored");
-        assert_eq!(r.gone_labels(), ["Restore", "Go to “New Folder”"]);
+        assert_eq!(r.gone_labels(), ["Go to “New Folder”", "Restore"]);
+        r.key(k::KEY_Tab, "");
         r.key(k::KEY_Tab, "");
         r.key(k::KEY_Return, "");
         r.pump_watching("restored, and back by itself", |a| a.jobs.is_empty() && !a.loading && a.gone.is_none() && a.listing.is_some());
@@ -14211,7 +14245,7 @@ mod tests {
         r.app.go_back();
         r.pump_until("found gone", gone_looked);
         assert_eq!(r.app.list_message().unwrap().0, "This folder was moved to the Trash");
-        assert_eq!(r.gone_labels(), ["Restore", "Go to “work”"]);
+        assert_eq!(r.gone_labels(), ["Go to “work”", "Restore"]);
         r.app.press_gone(GoneButton::Restore);
         r.pump_until("restored", |a| a.jobs.is_empty());
         assert!(dir.join("2026").is_dir());
@@ -14312,5 +14346,35 @@ mod tests {
         r.app.reload();
         r.pump_until("found gone", |a| a.gone.is_some());
         assert!(r.app.drop_held(&[r.root.join("drive")], false), "the gone folder is held on the drive");
+    }
+
+    #[test]
+    fn restore_arriving_leaves_go_to_where_it_was_and_a_click_elsewhere_takes_the_keyboard() {
+        let mut r = Rig::new("gone-stable");
+        let dir = r.work().join("d");
+        fs::create_dir(&dir).unwrap();
+        r.open(dir.clone());
+        let mut cfg = TrashConfig::new(&r.root.join("data"), 1000);
+        cfg.mount_of = Arc::new(|_| None);
+        let t = gannet_core::trash::trash(&cfg, &dir).unwrap();
+        r.app.reload();
+        r.pump_until("found gone", |a| a.gone.is_some());
+        let looking = r.app.gone.as_ref().unwrap().looking;
+        // As the window shows it before the Trash answers, then after.
+        r.app.gone.as_mut().unwrap().trashed = None;
+        let before = r.app.gone_buttons();
+        r.app.on_msg(Msg::GoneLooked { dir: dir.clone(), looking, trashed: Some(t) });
+        let after = r.app.gone_buttons();
+        assert_eq!((after[0].0, after[0].2), (GoneButton::GoTo, before[0].2), "Go to stays put");
+        assert_eq!(after[1].0, GoneButton::Restore);
+        assert!(after[1].2.x > after[0].2.right() || after[1].2.y > after[0].2.bottom(), "Restore after it");
+        // With a button holding the keyboard, a click on the path bar takes it away.
+        r.key(k::KEY_Tab, "");
+        assert!(r.app.gone.as_ref().unwrap().focus.is_some());
+        let bar = r.app.layout().toolbar;
+        r.app.pointer = (bar.x + bar.w / 2, bar.y + bar.h / 2);
+        r.app.button(BTN_LEFT, true);
+        r.app.button(BTN_LEFT, false);
+        assert!(r.app.gone.as_ref().is_none_or(|g| g.focus.is_none()));
     }
 }

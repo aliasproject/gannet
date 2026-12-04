@@ -913,17 +913,19 @@ def the_open_folder_deleted_or_trashed_says_so_and_offers_a_way_out(h):
     # Moved to the Trash: Restore, reached with Tab, brings it back.
     info = trash_by_hand(data, proj)
     s = a.wait(lambda s: s["message"] == "This folder was moved to the Trash" and len(gone_buttons(s)) == 2, "the Trash message")
-    assert [b[0] for b in gone_buttons(s)] == ["Restore", "Go to “work”"], gone_buttons(s)
+    assert [b[0] for b in gone_buttons(s)] == ["Go to “work”", "Restore"], gone_buttons(s)
     assert all(b[1][2] >= 44 and b[1][3] >= 44 for b in gone_buttons(s)), gone_buttons(s)
     a.shot("folder-trashed-light")
     a.key("Tab")
-    a.wait(lambda s: [b[2] for b in gone_buttons(s)] == [True, False], "Restore has the keyboard")
-    a.shot("folder-trashed-restore-focused-light")
-    a.key("Tab")
-    a.wait(lambda s: [b[2] for b in gone_buttons(s)] == [False, True], "then Go to")
+    a.wait(lambda s: [b[2] for b in gone_buttons(s)] == [True, False], "Go to has the keyboard")
     a.shot("folder-trashed-go-to-focused-light")
+    a.key("Tab")
+    a.wait(lambda s: [b[2] for b in gone_buttons(s)] == [False, True], "then Restore")
+    a.shot("folder-trashed-restore-focused-light")
     a.key("ISO_Left_Tab", mods=["shift"])
-    a.wait(lambda s: [b[2] for b in gone_buttons(s)] == [True, False], "Shift+Tab back to Restore")
+    a.wait(lambda s: [b[2] for b in gone_buttons(s)] == [True, False], "Shift+Tab back to Go to")
+    a.key("Tab")
+    a.wait(lambda s: [b[2] for b in gone_buttons(s)] == [False, True], "Restore again")
     a.key("Return")
     a.wait(lambda s: s["names"] == ["new.txt"] and s["message"] is None and s["jobs"] == 0, "restored, and listed again")
     assert (proj / "new.txt").exists() and not info.exists(), "back where it was, and gone from the Trash"
@@ -951,12 +953,12 @@ def the_open_folder_deleted_or_trashed_says_so_and_offers_a_way_out(h):
         a.wait(lambda s: len(gone_buttons(s)) == 2, "the Trash message")
         a.shot("folder-trashed-dark")
         a.key("Tab")
-        a.wait(lambda s: [b[2] for b in gone_buttons(s)] == [True, False], "Restore has the keyboard")
-        a.shot("folder-trashed-restore-focused-dark")
-        a.key("Tab")
-        s = a.wait(lambda s: [b[2] for b in gone_buttons(s)] == [False, True], "then Go to")
+        a.wait(lambda s: [b[2] for b in gone_buttons(s)] == [True, False], "Go to has the keyboard")
         a.shot("folder-trashed-go-to-focused-dark")
-        x, y, w, bh = gone_buttons(s)[0][1]
+        a.key("Tab")
+        s = a.wait(lambda s: [b[2] for b in gone_buttons(s)] == [False, True], "then Restore")
+        a.shot("folder-trashed-restore-focused-dark")
+        x, y, w, bh = gone_buttons(s)[1][1]
         a.move(x + w // 2, y + bh // 2)
         a.shot("folder-trashed-restore-hover-dark")
         a.close()
@@ -981,9 +983,9 @@ def a_folder_above_the_open_one_trashed_or_deleted_is_noticed(h):
     r = subprocess.run(sandboxed(["trash", str(middle)]), env=a.env, capture_output=True, timeout=20)
     assert r.returncode == 0, r.stderr
     s = a.wait(lambda s: s["message"] == "This folder was moved to the Trash" and len(gone_buttons(s)) == 2, "the Trash message")
-    assert [b[0] for b in gone_buttons(s)] == ["Restore", "Go to “New Folder”"], gone_buttons(s)
+    assert [b[0] for b in gone_buttons(s)] == ["Go to “New Folder”", "Restore"], gone_buttons(s)
     a.shot("folder-above-trashed")
-    x, y, w, bh = gone_buttons(s)[0][1]
+    x, y, w, bh = gone_buttons(s)[1][1]
     a.click(x + w // 2, y + bh // 2)
     a.wait(lambda s: s["message"] == "This folder is empty" and not gone_buttons(s) and s["jobs"] == 0, "the folder above restored, and this one back")
     assert deepest.is_dir() and not list((data / "Trash/files").iterdir()), "restored from the Trash"
@@ -1047,9 +1049,9 @@ def a_screen_reader_hears_once_that_the_open_folder_went_and_reaches_its_buttons
         assert a11y_find(w, "Go to “work”", "button"), w
         # Tab reaches them, and the screen reader hears which has the keyboard.
         a.key("Tab")
-        sr.until('dump ["Projects"]', lambda w: a11y_focus(w) == ["Restore"], "Restore focused")
-        a.key("Tab")
         sr.until('dump ["Projects"]', lambda w: a11y_focus(w) == ["Go to “work”"], "Go to focused")
+        a.key("Tab")
+        sr.until('dump ["Projects"]', lambda w: a11y_focus(w) == ["Restore"], "Restore focused")
         # Pressing Restore with the screen reader brings it back.
         assert sr.ask('do ["Projects", "Restore"]') is True
         a.wait(lambda s: s["names"] == ["plan.txt"] and s["message"] is None and s["jobs"] == 0, "restored")
