@@ -697,6 +697,9 @@ pub struct App {
     /// What was in the path bar when Escape closed its suggestions. They stay closed until it
     /// changes.
     suggest_closed: Option<String>,
+    /// What was in the path bar when Tab was pressed before its parent had been listed, to
+    /// complete once it has, if it's still what's there.
+    tab_pending: Option<String>,
     /// The connection under way, by its number, and the server.
     pub connecting: Option<(u64, Address)>,
     next_connect: u64,
@@ -948,6 +951,7 @@ impl App {
             path_wanted: None,
             path_listing: false,
             suggest_closed: None,
+            tab_pending: None,
             connecting: None,
             next_connect: 1,
             connect_cancelled: None,
@@ -4118,7 +4122,9 @@ impl App {
             self.suggest_closed = None;
             if at_end { self.folder_suggestions(parent, typed) } else { None }
         } else {
+            // Not a path: a parent being listed isn't wanted any more.
             self.suggest_closed = None;
+            self.path_wanted = None;
             let items: Vec<String> = servers::suggestions(&self.recent_servers, &text).into_iter().take(SUGGESTIONS).map(|i| self.recent_servers[i].clone()).collect();
             (!items.is_empty()).then(|| Suggest { items, at: None, typed: text.clone(), folders: false, more: 0 })
         };
@@ -4173,6 +4179,20 @@ impl App {
         if wanted == folders.parent {
             self.path_folders = Some(folders);
             self.update_suggestions();
+            // A Tab pressed before they were listed completes now, if nothing's been typed since.
+            let typed = match &self.edit {
+                Edit::Path(f) => Some(f.text.clone()),
+                _ => None,
+            };
+            if self.tab_pending.take().is_some_and(|t| Some(t) == typed)
+                && let Some(text) = self.tab_fill()
+            {
+                if let Edit::Path(f) = &mut self.edit {
+                    *f = Field::new(&text);
+                }
+                self.update_suggestions();
+                self.invalidate_all();
+            }
         } else {
             self.list_folders(wanted);
         }
@@ -4183,6 +4203,7 @@ impl App {
         self.path_folders = None;
         self.path_wanted = None;
         self.suggest_closed = None;
+        self.tab_pending = None;
     }
 
     /// Keys for what's offered under the path bar. Up and Down pick one. Tab completes a folder's
@@ -4191,6 +4212,20 @@ impl App {
     /// Shift+Delete forgets the recent server picked, and Escape closes the list. True if the key
     /// was for them.
     fn suggestion_key(&mut self, sym: u32, m: Mods) -> bool {
+        // Tab before the folder typed has been listed waits for it.
+        if self.suggest.is_none()
+            && sym == k::KEY_Tab
+            && !m.shift
+            && !m.ctrl
+            && !m.alt
+            && self.path_wanted.is_some()
+            && self.path_listing
+            && let Edit::Path(f) = &self.edit
+            && complete::split(&f.text).is_some()
+        {
+            self.tab_pending = Some(f.text.clone());
+            return true;
+        }
         let Some(s) = self.suggest.as_mut() else { return false };
         match sym {
             k::KEY_Up | k::KEY_Down if !m.ctrl && !m.alt => {
@@ -13686,6 +13721,37 @@ mod tests {
         r.key(k::KEY_Up, "");
         r.key(k::KEY_Return, "");
         assert_eq!(r.app.dir, r.root.join("home/Projects"), "Enter goes to what's in the field");
+    }
+
+    #[test]
+    fn a_tab_before_the_folder_is_listed_completes_once_it_is() {
+        let mut r = folders_rig("folders-tab-early");
+        r.type_text("~/mu");
+        assert!(r.app.path_listing && r.app.suggest.is_none(), "still being listed");
+        r.key(k::KEY_Tab, "");
+        assert_eq!(path_text(&r), "~/mu", "nothing yet");
+        r.pump_until("listed and completed", |a| matches!(&a.edit, Edit::Path(f) if f.text == "~/Music/"));
+        // Typed over meanwhile, it's dropped.
+        r.ctrl(k::KEY_a);
+        r.type_text(&format!("{}/home/Projects/g", r.root.display()));
+        assert!(r.app.path_listing && r.app.suggest.is_none(), "Projects still being listed");
+        r.key(k::KEY_Tab, "");
+        r.type_text("x");
+        r.pump_until("Projects listed", |a| !a.path_listing && a.path_folders.as_ref().is_some_and(|f| f.parent.ends_with("Projects")));
+        assert_eq!(path_text(&r), format!("{}/home/Projects/gx", r.root.display()), "the Tab was for what was there then");
+        assert!(r.app.tab_pending.is_none());
+    }
+
+    #[test]
+    fn a_path_typed_over_with_an_address_isnt_listed_again() {
+        let mut r = folders_rig("folders-stale");
+        r.type_text("~/P");
+        assert!(r.app.path_listing && r.app.path_wanted.is_some());
+        r.ctrl(k::KEY_a);
+        r.type_text("smb://nas/");
+        assert!(r.app.path_wanted.is_none(), "not wanted any more");
+        r.pump_until("the listing back", |a| !a.path_listing);
+        assert!(r.app.path_folders.is_none() && r.app.path_wanted.is_none() && r.app.suggest.is_none(), "dropped, and nothing listed again");
     }
 
     #[test]

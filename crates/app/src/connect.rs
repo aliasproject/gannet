@@ -282,7 +282,6 @@ impl Suggest {
         if self.folders { item.trim_end_matches('/').rsplit('/').next().unwrap_or(item) } else { item }
     }
 
-
     /// Steps the pick by `by`, past either end back to what was typed. Returns the text the
     /// field should show.
     pub fn step(&mut self, by: isize) -> String {

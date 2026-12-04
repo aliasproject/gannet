@@ -129,8 +129,10 @@ start with the name after the last `/` are offered under the path bar, ignoring 
 a time with a count of the rest. Hidden folders are offered once the name starts with `.`. Tab
 fills in the one that fits, with a `/` after it, or as much as they all share; Tab again steps
 through them, and Escape closes the list. Each folder is read once, on another thread, and only
-while the path bar is open. Folders on network shares aren't read; for an address, the recent
-servers are offered instead (see [Network shares](#network-shares)).
+while the path bar is open, so a folder made meanwhile shows the next time the path bar opens.
+Nothing on a network share, through FUSE (such as GVfs or sshfs) or on an autofs mount is read,
+and links are followed only as far as such a mount, so typing a path never wakes a NAS. For an
+address, the recent servers are offered instead (see [Network shares](#network-shares)).
 
 ## Searching
 
