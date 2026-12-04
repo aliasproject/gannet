@@ -791,7 +791,7 @@ impl App {
             self.paint_format_dialog(c, a);
             // Only a button with the keyboard shows as focused: Enter presses none otherwise.
             let at = if let FormatStop::Button(i) = a.focus { i } else { usize::MAX };
-            self.paint_dialog_buttons(c, &d, at, a.ready().is_none() && at != crate::format_drive::ERASE);
+            self.paint_dialog_buttons(c, &d, at, a.ready().is_none());
             self.dialog = Some(d);
             return;
         }
@@ -973,6 +973,10 @@ impl App {
             let w = self.text.measure(&b.label);
             let by = self.baseline(br.y, br.h);
             self.text.draw_str(c, &b.label, br.x as f32 + (br.w as f32 - w) / 2.0, by, fg);
+            // One that can't be pressed still shows it has the keyboard, with the outline alone.
+            if off && i == at {
+                c.frame(*br, self.px(size::FOCUS_OUTLINE).max(1), co.accent_mark);
+            }
         }
     }
 

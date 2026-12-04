@@ -31,7 +31,10 @@
 //!   nomkfs                the next CreatePartitionAndFormat makes the partition, then fails to
 //!                         make its filesystem, as with mkfs missing
 //!
-//! Each block's device number is made from its path, for a check's own /sys to name.
+//!   holder NAME HOLDER    a kernel device, like dm-0, built on NAME, as /sys says
+//!
+//! Each block's device number is made from its path. A /sys of the stand-in's own, at ROOT/.sys,
+//! has `dev/block/MAJ:MIN/holders` for each block it serves, for the checks to point Gannet at.
 //!   asked                 each Format and CreatePartitionAndFormat asked for, a line each
 //!                         starting `asked `, before the `ok`
 //!
@@ -134,6 +137,14 @@ fn held_open(dir: &Path) -> bool {
 fn devnum(at: &str) -> u64 {
     let minor = at.bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b.into())) % 1_000_000;
     rustix::fs::makedev(8, minor)
+}
+
+/// The block's holders folder in the stand-in's own /sys, made if it isn't there.
+fn holders_dir(root: &Path, at: &str) -> PathBuf {
+    let n = devnum(at);
+    let dir = root.join(format!(".sys/dev/block/{}:{}/holders", rustix::fs::major(n), rustix::fs::minor(n)));
+    let _ = std::fs::create_dir_all(&dir);
+    dir
 }
 
 fn path(kind: &str, name: &str) -> String {
@@ -385,6 +396,7 @@ impl EncryptedIface {
             inside
         };
         let server = conn.object_server();
+        holders_dir(&self.state.lock().unwrap().root.clone(), &inside);
         server.at(inside.as_str(), BlockIface { at: inside.clone(), state: self.state.clone() }).await?;
         server.at(inside.as_str(), FilesystemIface { at: inside.clone(), state: self.state.clone() }).await?;
         changed(conn, &self.at, "Encrypted").await;
@@ -486,10 +498,12 @@ impl TableIface {
         let (made, nomkfs) = made;
         let server = conn.object_server();
         if nomkfs {
-            server.at(made.as_str(), BlockIface { at: made.clone(), state: self.state.clone() }).await?;
+            holders_dir(&self.state.lock().unwrap().root.clone(), &made);
+        server.at(made.as_str(), BlockIface { at: made.clone(), state: self.state.clone() }).await?;
             server.at(made.as_str(), PartitionIface { at: made.clone(), state: self.state.clone() }).await?;
             return Err(UdError::Failed("Error creating file system 'vfat': Executable mkfs.vfat not found".into()));
         }
+        holders_dir(&self.state.lock().unwrap().root.clone(), &made);
         server.at(made.as_str(), BlockIface { at: made.clone(), state: self.state.clone() }).await?;
         server.at(made.as_str(), FilesystemIface { at: made.clone(), state: self.state.clone() }).await?;
         server.at(made.as_str(), PartitionIface { at: made.clone(), state: self.state.clone() }).await?;
@@ -518,6 +532,7 @@ impl ManagerIface {
 
 /// Serves a block's interfaces, as its state says it has.
 fn serve_block(conn: &Connection, state: &Shared, at: &str) {
+    holders_dir(&state.lock().unwrap().root, at);
     let (fs, luks, table, partition, looped) = {
         let s = state.lock().unwrap();
         let b = &s.blocks[at];
@@ -611,6 +626,10 @@ fn command(conn: &Connection, state: &Shared, line: &str) -> Result<(), String> 
         ["fail", why @ ..] if !why.is_empty() => state.lock().unwrap().fail = Some(why.join(" ")),
         ["hang", ms] => state.lock().unwrap().hang = Some(std::time::Duration::from_millis(ms.parse().map_err(|_| "not a number")?)),
         ["nomkfs"] => state.lock().unwrap().nomkfs = true,
+        ["holder", name, holder] => {
+            let root = state.lock().unwrap().root.clone();
+            std::fs::create_dir_all(holders_dir(&root, &path("block_devices", name)).join(holder)).map_err(|e| e.to_string())?;
+        }
         ["size", drive, bytes] => state.lock().unwrap().drives.get_mut(&path("drives", drive)).ok_or("no such drive")?.size = Some(bytes.parse().map_err(|_| "not a number")?),
         ["slow", name, ms] => state.lock().unwrap().blocks.get_mut(&path("block_devices", name)).ok_or("no such block")?.slow = Some(std::time::Duration::from_millis(ms.parse().map_err(|_| "not a number")?)),
         ["swap", drive] => state.lock().unwrap().drives.get_mut(&path("drives", drive)).ok_or("no such drive")?.media_detected += 1,

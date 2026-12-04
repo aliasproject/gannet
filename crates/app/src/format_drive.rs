@@ -193,7 +193,9 @@ mod tests {
         let mut a = FormatAsk::new(target(vec![], vec![]));
         a.name = Field::new("Holiday photos");
         a.check();
-        assert_eq!(a.ready(), Some((FsKind::Exfat, "Holiday photos".into())));
+        assert_eq!(a.name.error.as_deref(), Some("exFAT allows 11 characters. This has 14."));
+        a.pick(FsKind::Ext4);
+        assert_eq!(a.ready(), Some((FsKind::Ext4, "Holiday photos".into())), "fits ext4's 16 bytes");
         a.pick(FsKind::Fat32);
         assert_eq!(a.name.error.as_deref(), Some("FAT32 allows 11 characters. This has 14."));
         assert_eq!(a.ready(), None);

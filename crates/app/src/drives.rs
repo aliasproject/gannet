@@ -51,6 +51,20 @@ impl Doing {
     }
 }
 
+/// udisks2 on its own connection. In a bench build, the end-to-end checks can point it at a
+/// /sys of their own (`GANNET_SYSFS`), as their stand-in udisks2's devices aren't in the real one.
+fn connect(address: &str) -> Result<Udisks, DiskError> {
+    Udisks::connect(address).map(seams)
+}
+
+fn seams(u: Udisks) -> Udisks {
+    #[cfg(feature = "bench")]
+    if let Some(sys) = std::env::var_os("GANNET_SYSFS") {
+        return u.with_sysfs(sys.into());
+    }
+    u
+}
+
 /// Follows udisks2 on the system bus at `address`, sending `Msg::Volumes` with what's there now,
 /// and again whenever it changes. Without a system bus it gives up quietly. Without udisks2, its
 /// drives leave the sidebar, though anything mounted still shows as a mount.
@@ -64,7 +78,7 @@ pub fn watch(hub: Hub, address: String) {
         let tx2 = tx.clone();
         let Ok(_following) = bus.follow(rule, move |_| tx.send(()).is_ok()) else { return };
         let Ok(_starting) = bus.follow(started, move |_| tx2.send(()).is_ok()) else { return };
-        let udisks = Udisks::new(bus);
+        let udisks = seams(Udisks::new(bus));
         let mut sent: Option<Vec<disks::Volume>> = None;
         loop {
             match udisks.snapshot() {
@@ -97,7 +111,7 @@ pub fn watch(hub: Hub, address: String) {
 /// an unlock.
 pub fn act(hub: Hub, address: String, volume: Volume, doing: Doing) {
     let _ = std::thread::Builder::new().name("gannet-drive".into()).spawn(move || {
-        let result = Udisks::connect(&address).and_then(|udisks| -> Result<Option<PathBuf>, DiskError> {
+        let result = connect(&address).and_then(|udisks| -> Result<Option<PathBuf>, DiskError> {
             match &doing {
                 Doing::Mount => udisks.mount(&volume).map(Some),
                 Doing::Unlock(passphrase) => udisks.unlock(&volume, passphrase).map(Some),
@@ -115,14 +129,42 @@ pub fn act(hub: Hub, address: String, volume: Volume, doing: Doing) {
 /// can be made. Sends `Msg::FormatLooked`.
 pub fn look_to_format(hub: Hub, address: String, volume: Volume) {
     let _ = std::thread::Builder::new().name("gannet-drive".into()).spawn(move || {
-        let result = Udisks::connect(&address).and_then(|udisks| udisks.look_to_format(&volume));
+        let result = connect(&address).and_then(|udisks| udisks.look_to_format(&volume));
         hub.send(Msg::FormatLooked { volume, result });
     });
 }
 
-/// Formats the drive as `kind`, named `label`, keeping `job`'s progress: one step of four as
-/// each starts. A stop asked for before the erasing begins stops it. Sends `Msg::FormatDone`.
+/// Says a format is over even if its thread never ran or panicked, so the drive isn't left
+/// marked busy. It may have got as far as erasing, so that's what's said.
+struct FormatDoneGuard {
+    hub: Hub,
+    job: u64,
+    target: Option<FormatTarget>,
+    kind: FsKind,
+}
+
+impl FormatDoneGuard {
+    fn done(mut self, result: Result<Option<PathBuf>, disks::FormatFailed>) {
+        if let Some(target) = self.target.take() {
+            self.hub.send(Msg::FormatDone { job: self.job, target, kind: self.kind, result });
+        }
+    }
+}
+
+impl Drop for FormatDoneGuard {
+    fn drop(&mut self) {
+        if let Some(target) = self.target.take() {
+            let error = DiskError::Other("formatting stopped unexpectedly".into());
+            self.hub.send(Msg::FormatDone { job: self.job, target, kind: self.kind, result: Err(disks::FormatFailed { error, left: disks::Left::MaybeErased, left_unmounted: true }) });
+        }
+    }
+}
+
+/// Formats the drive as `kind`, named `label`, keeping `job`'s progress as steps finished, of
+/// four: each step's start means the ones before it are done, and the end, all four. A stop
+/// asked for before the erasing begins stops it. Sends `Msg::FormatDone`, always.
 pub fn format(hub: Hub, address: String, target: FormatTarget, kind: FsKind, label: String, job: Job) {
+    let guard = FormatDoneGuard { hub: hub.clone(), job: job.id, target: Some(target.clone()), kind };
     let _ = std::thread::Builder::new().name("gannet-format".into()).spawn(move || {
         let p = job.progress.clone();
         p.total_items.store(4, Ordering::Relaxed);
@@ -131,10 +173,13 @@ pub fn format(hub: Hub, address: String, target: FormatTarget, kind: FsKind, lab
             hub.send(Msg::Op(gannet_core::ops::Event::Progress(job.id)));
             !(job.is_cancelled() && s <= FormatStep::Erasing)
         };
-        let result = match Udisks::connect(&address) {
+        let result = match connect(&address) {
             Ok(udisks) => udisks.format(&target, kind, &label, &mut step),
             Err(error) => Err(disks::FormatFailed::before_erasing(error)),
         };
-        hub.send(Msg::FormatDone { job: job.id, target, kind, result });
+        if result.is_ok() {
+            p.done_items.store(4, Ordering::Relaxed);
+        }
+        guard.done(result);
     });
 }

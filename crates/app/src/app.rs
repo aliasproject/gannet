@@ -739,6 +739,9 @@ pub struct App {
     eject_pressed: Option<String>,
     /// Drives with something under way, so a second click doesn't start it again.
     pub drives_busy: Vec<String>,
+    /// A drive looked at to format while another dialog was open: its dialog opens once that's
+    /// answered, if the drive's still there.
+    pending_format: Option<FormatTarget>,
     /// The drive being opened, and the folder the window was on then. The window only goes to
     /// the drive if it's still there, as the user may have gone elsewhere meanwhile.
     opening: Option<(String, PathBuf)>,
@@ -972,6 +975,7 @@ impl App {
             pin_drag: None,
             eject_pressed: None,
             drives_busy: Vec::new(),
+            pending_format: None,
             opening: None,
             edit: Edit::None,
             menu: None,
@@ -3455,6 +3459,12 @@ impl App {
         if !self.pending_questions.is_empty() {
             let q = self.pending_questions.remove(0);
             self.show_asked(q);
+        } else if self.dialog.is_none()
+            && let Some(t) = self.pending_format.take()
+            && self.volumes.iter().any(|v| v.drive == t.drive && v.identity == t.identity)
+            && !self.drives_busy.contains(&t.drive)
+        {
+            self.open_format(t);
         }
     }
 
@@ -4084,15 +4094,20 @@ impl App {
     /// Opens the format dialog, keyboard on Cancel, unless another question is open meanwhile.
     fn format_looked(&mut self, volume: Volume, result: Result<FormatTarget, DiskError>) {
         match result {
-            Ok(target) if self.dialog.is_none() && !self.drives_busy.contains(&target.drive) => {
-                // A paste asked for before mustn't land in its name.
-                self.edit_gen += 1;
-                self.dialog = Some(Dialog::Format(Box::new(FormatAsk::new(target))));
-            }
-            Ok(_) | Err(DiskError::Cancelled) => {}
+            Ok(target) if self.drives_busy.contains(&target.drive) => {}
+            // Another question came first: this one waits for it.
+            Ok(target) if self.dialog.is_some() => self.pending_format = Some(target),
+            Ok(target) => self.open_format(target),
+            Err(DiskError::Cancelled) => {}
             Err(e) => self.notice(format!("Couldn't format “{}”: {e}", Self::drive_name(&volume))),
         }
         self.invalidate_all();
+    }
+
+    fn open_format(&mut self, target: FormatTarget) {
+        // A paste asked for before mustn't land in its name.
+        self.edit_gen += 1;
+        self.dialog = Some(Dialog::Format(Box::new(FormatAsk::new(target))));
     }
 
     /// Formats the drive, as a job: the window lets go of every folder on it first, and nothing

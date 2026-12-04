@@ -1561,6 +1561,11 @@ class StandIn:
             answer = self.proc.stdout.readline().strip()
             assert answer == "ok", f"{line}: {answer}"
 
+    @property
+    def env(self):
+        """The app's environment for it: its bus, and its own /sys for what's built on its drives."""
+        return {"DBUS_SYSTEM_BUS_ADDRESS": self.bus.address, "GANNET_SYSFS": str(self.root / ".sys")}
+
     def asked(self):
         """The formatting calls the stand-in was asked to make, oldest first."""
         self.proc.stdin.write("asked\n")
@@ -1616,7 +1621,7 @@ def drives_mount_unlock_and_eject_from_the_sidebar(h):
     disks = StandIn(media)
     try:
         disks.say("drive Stick Kingston-1234", "fs sdb1 Stick PHOTOS", "luks sdb2 Stick hunter2 SECRETS")
-        a = App(h, fs, extra_env={"DBUS_SYSTEM_BUS_ADDRESS": disks.bus.address})
+        a = App(h, fs, extra_env={**disks.env})
         s = a.wait(lambda s: place_flags(s, "PHOTOS") == {"eject"} and place_flags(s, "8.0 GB Volume") == {"locked", "eject"}, "both volumes, not mounted yet")
         a.shot("drives-sidebar")
         # A click mounts it and opens it.
@@ -1708,11 +1713,13 @@ def a_removable_drive_is_formatted_from_the_sidebar(h):
         disks.say("drive Sys SYS-1", "fs sys1 Sys SYSDATA", "fs sys2 Sys HIDDEN", "system sys2")
         # And the stick a live system is running from.
         disks.say("drive Live LIVE-1", "fs live1 Live LIVEDATA", "fs live2 Live LIVEBOOT", "at live2 /run/archiso/bootmnt")
-        env = {"DBUS_SYSTEM_BUS_ADDRESS": disks.bus.address}
+        # And one a device-mapper device is built on, as Ventoy's is.
+        disks.say("drive Vent VENT-1", "fs vent1 Vent VENTOY", "holder vent1 dm-0")
+        env = {**disks.env}
         a = App(h, fs, extra_env=env)
-        s = a.wait(lambda s: all(place_flags(s, l) is not None for l in ("ARCH_202512", "ARCHISO_EF1", "DATA", "CARDDATA", "SYSDATA", "LIVEDATA")), "the drives")
+        s = a.wait(lambda s: all(place_flags(s, l) is not None for l in ("ARCH_202512", "ARCHISO_EF1", "DATA", "CARDDATA", "SYSDATA", "LIVEDATA", "VENTOY")), "the drives")
         assert s["base"] == 0xfafafa, "light"
-        for label in ("DATA", "CARDDATA", "SYSDATA", "LIVEDATA"):
+        for label in ("DATA", "CARDDATA", "SYSDATA", "LIVEDATA", "VENTOY"):
             a.click(60, place_y(s, label), 0x111)
             items = a.wait(lambda s: s["menu"], f"{label}'s menu")["menu_items"]
             assert "Format…" not in items, f"{label}: {items}"
@@ -1729,7 +1736,7 @@ def a_removable_drive_is_formatted_from_the_sidebar(h):
         assert f["title"] == "Format “SanDisk Ultra, 16.0 GB”?", f
         assert re.fullmatch(r"Everything on “SanDisk Ultra, 16.0 GB” will be erased: the “ARCH_202512” partition, with [0-9.]+ [kMGT]?B of files, and the 8\.0 GB “ARCHISO_EF1” partition\. This can't be undone\.", f["warning"]), f["warning"]
         assert (f["focus"], f["kind"], f["name"], f["ready"]) == ("Button(1)", "exFAT", "", True), f
-        assert f["line"] == "Up to 15 characters, with no space at either end.", f
+        assert f["line"] == "Up to 11 characters (emoji count as 2), with no space at either end.", f
         assert [k[0] for k in f["kinds"]] == ["exFAT", "FAT32", "ext4"] and all(k[1] for k in f["kinds"]), f["kinds"]
         a.shot("format-dialog-light")
         # Enter on Cancel cancels.
@@ -1782,12 +1789,13 @@ def a_removable_drive_is_formatted_from_the_sidebar(h):
         s = a.wait(lambda s: s["format"]["kind"] == "ext4" and not s["format"]["error"], "fits ext4")
         assert s["format"]["line"].startswith("Up to 16 bytes"), s["format"]
         a.key("Down")
-        a.wait(lambda s: s["format"]["kind"] == "exFAT" and s["format"]["ready"], "fits exFAT, round past ext4")
+        s = a.wait(lambda s: s["format"]["kind"] == "exFAT" and s["format"]["error"], "too long for exFAT, round past ext4")
+        assert s["format"]["line"] == "exFAT allows 11 characters. This has 14.", s["format"]
         a.key("ISO_Left_Tab", mods=["shift"])
         format_focus(a, "Name")
         a.type(" 2026")
         s = a.wait(lambda s: s["format"]["error"], "too long for exFAT")
-        assert s["format"]["line"] == "exFAT allows 15 characters. This has 19.", s["format"]
+        assert s["format"]["line"] == "exFAT allows 11 characters. This has 19.", s["format"]
         a.key("a", mods=["ctrl"])
         a.type("Holiday")
 
@@ -1896,7 +1904,7 @@ def a_screen_reader_hears_the_format_warning(h):
     sr = ScreenReader()
     try:
         disks.say("drive Stick SanDisk-1234", "model Stick SanDisk Ultra", "fs sdb1 Stick PHOTOS", "lacks ext4 mkfs.ext4")
-        a = App(h, fs, extra_env={"DBUS_SYSTEM_BUS_ADDRESS": disks.bus.address, "DBUS_SESSION_BUS_ADDRESS": sr.session.address})
+        a = App(h, fs, extra_env={**disks.env, "DBUS_SESSION_BUS_ADDRESS": sr.session.address})
         a.wait(lambda s: place_flags(s, "PHOTOS") is not None, "the stick")
         sr.screen_reader(True)
         sr.until("apps", lambda x: x == ["Gannet"], "registered once a screen reader is on")
@@ -1909,7 +1917,7 @@ def a_screen_reader_hears_the_format_warning(h):
         assert alert["description"] == warning and warning.startswith("Everything on “SanDisk Ultra, 16.0 GB” will be erased"), alert
         assert "modal" in alert["states"], alert
         name = a11y_find(alert, "Name", "entry")
-        assert name and name["description"] == "Up to 15 characters, with no space at either end." and "invalid" not in name["states"], name
+        assert name and name["description"] == "Up to 11 characters (emoji count as 2), with no space at either end." and "invalid" not in name["states"], name
         radios = [a11y_find(alert, k, "radio button") for k in ("exFAT", "FAT32", "ext4")]
         assert all(radios), alert
         assert "checked" in radios[0]["states"] and "enabled" in radios[0]["states"], radios[0]
@@ -1922,7 +1930,7 @@ def a_screen_reader_hears_the_format_warning(h):
         a.type("Sixteen letters!")
         w = sr.until(f"dump {win}", lambda w: "invalid" in (a11y_find(w, "Name", "entry") or {"states": []})["states"], "the name marked as invalid")
         name = a11y_find(w, "Name", "entry")
-        assert name["description"] == "exFAT allows 15 characters. This has 16.", name
+        assert name["description"] == "exFAT allows 11 characters. This has 16.", name
         assert "enabled" not in a11y_find(w, "Erase and Format", "button")["states"], "can't go ahead"
         assert "default" not in a11y_find(w, "Cancel", "button")["states"], "Enter presses nothing from the name"
         # A format picked with the screen reader, and Cancel pressed with it.
@@ -2549,7 +2557,7 @@ def a_screen_reader_reads_columns_the_path_and_drives_and_hears_the_news(h):
     sr = ScreenReader()
     try:
         disks.say("drive Stick Kingston-1234", "fs sdb1 Stick PHOTOS")
-        a = App(h, fs / "docs", extra_env={"DBUS_SESSION_BUS_ADDRESS": sr.session.address, "DBUS_SYSTEM_BUS_ADDRESS": disks.bus.address})
+        a = App(h, fs / "docs", extra_env={"DBUS_SESSION_BUS_ADDRESS": sr.session.address, **disks.env})
         a.wait(lambda s: s["names"] == ["dest", "sub", "a.txt", "bb.txt"] and place_flags(s, "PHOTOS") == {"eject"}, "listed, with the drive")
         time.sleep(0.5)
         assert sr.ask("apps") == [], "registered with no screen reader on"
@@ -3090,7 +3098,7 @@ def a_screen_reader_can_use_menus_and_dialogs(h):
     sr = ScreenReader()
     try:
         disks.say("drive Stick Kingston-1234", "luks sdb2 Stick hunter2 SECRETS")
-        a = App(h, fs / "docs", extra_env={"DBUS_SESSION_BUS_ADDRESS": sr.session.address, "DBUS_SYSTEM_BUS_ADDRESS": disks.bus.address})
+        a = App(h, fs / "docs", extra_env={"DBUS_SESSION_BUS_ADDRESS": sr.session.address, **disks.env})
         a.wait(lambda s: s["names"] == ["a.txt", "b.txt"], "listed")
         sr.screen_reader(True)
         sr.until("apps", lambda x: x == ["Gannet"], "registered")
@@ -3271,7 +3279,7 @@ def pin_and_drive_menus_open_from_the_keyboard_and_a_screen_reader(h):
     sr = ScreenReader()
     try:
         disks.say("drive Stick Kingston-1234", "fs sdb1 Stick PHOTOS")
-        env = {"DBUS_SESSION_BUS_ADDRESS": sr.session.address, "DBUS_SYSTEM_BUS_ADDRESS": disks.bus.address}
+        env = {"DBUS_SESSION_BUS_ADDRESS": sr.session.address, **disks.env}
         conf = bookmarks_file(App(h, fs / "docs", launch=False, extra_env=env))
         conf.parent.mkdir(parents=True, exist_ok=True)
         conf.write_text("".join((fs / "pins" / n).as_uri() + "\n" for n in ["Projects", "Notes"]))
