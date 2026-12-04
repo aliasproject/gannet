@@ -111,6 +111,7 @@ the small SVG itself: keep it, and render the small PNGs from it again when the 
 | Jump to a name | Just type it |
 | Search here and in the folders inside | Ctrl+F |
 | Filter this folder, type a path | `/`, Ctrl+L |
+| In the path bar: complete a folder's name, then step through the folders or recent servers offered | Tab, Shift+Tab |
 | Show a search's match in its folder | Alt+Enter |
 | Hidden files | Ctrl+H |
 | Sort by name, size, modified (again to reverse) | Ctrl+1, Ctrl+2, Ctrl+3 |
@@ -122,6 +123,17 @@ the small SVG itself: keep it, and render the small PNGs from it again when the 
 | Stop the newest operation | Ctrl+. |
 | Context menu, of a file or of a pin or drive in the sidebar | Menu key, F10 or Shift+F10 |
 | Reload, new window, close | F5 or Ctrl+R, Ctrl+N, Ctrl+Q or Ctrl+W |
+
+While a path starting with `/` or `~/` is typed, the folders in the folder typed so far that
+start with the name after the last `/` are offered under the path bar, ignoring case, eight at
+a time with a count of the rest. Hidden folders are offered once the name starts with `.`. Tab
+fills in the one that fits, with a `/` after it, or as much as they all share; Tab again steps
+through them, and Escape closes the list. Each folder is read once, on another thread, and only
+while the path bar is open, so a folder made meanwhile shows the next time the path bar opens.
+Nothing on a network share, through FUSE (such as GVfs or sshfs, but not a local NTFS or
+exFAT drive) or on an autofs mount is read, and links are followed only as far as such a mount,
+so typing a path never wakes a NAS. For an address, the recent servers are offered instead (see
+[Network shares](#network-shares)).
 
 ## Searching
 
@@ -510,9 +522,10 @@ dialog, where a password can be pasted. "Remember password" keeps it in the keyr
 GVfs, where one is running. A password typed into an address is never kept or shown.
 
 The servers you've connected to are offered under the path bar as you type an address, newest
-first: Up and Down pick one, Enter connects, and Shift+Delete forgets the one picked. They're
-kept in `$XDG_STATE_HOME/gannet/servers`, without passwords. There's no list of computers found
-on the network: that needs Avahi running all the time and never shows servers reached over a VPN.
+first: Up and Down, or Tab and Shift+Tab, pick one, Enter connects, and Shift+Delete forgets
+the one picked. They're kept in `$XDG_STATE_HOME/gannet/servers`, without passwords. There's no
+list of computers found on the network: that needs Avahi running all the time and never shows
+servers reached over a VPN.
 
 Shares you've connected to, such as an SFTP server or a NAS's SMB share, show in the sidebar
 under Network, after the drives. Each is called by its share's name, like `photos`, or by the
@@ -769,15 +782,35 @@ bubblewrap (`bench/harness/isolate.py`), with:
 - an empty tmpfs over `/run/user/$UID`, which is also `XDG_RUNTIME_DIR`;
 - an empty `/tmp/.X11-unix`, no `DISPLAY` or `WAYLAND_DISPLAY`, and no network, so nothing
   can reach Xwayland;
-- `DBUS_SESSION_BUS_ADDRESS` pointing nowhere and `AT_SPI_BUS_ADDRESS` unset.
+- `DBUS_SESSION_BUS_ADDRESS` pointing nowhere and `AT_SPI_BUS_ADDRESS` unset;
+- the host's drives and network shares left out: `/mnt`, `/media`, `/run/media` (where a
+  symlink one leads, if it is one), and any other mount outside the system's folders or of
+  a network, FUSE or autofs filesystem, are empty tmpfs, and the system bus's socket is
+  `/dev/null`. The mount holding the checkout stays, even when it's one of its own (a
+  separate home or projects volume, or CI's docker bind), though what's mounted inside it
+  is still hidden. A checkout in a drive place or on a share can't stay: then the
+  harnesses and `scripts/test.sh` refuse to run, and say to move it.
+
+The app, and Orca in the tour, run in a second sandbox inside that one, with the real home
+hidden, the same drives and shares left out and everything but a scratch folder read-only.
+So the sidebar shows only the checks' stand-in drives, whatever is plugged in or mounted,
+and nothing can reach a real disk or share. The folders above those places are rebuilt in
+the sandbox rather than covered with a tmpfs, because a covered mount is still listed in
+`/proc/self/mountinfo`, where the sidebar finds drives. The outer sandbox needs the real
+filesystem for the tools, so the harness itself can still reach the real home, `/tmp`, the
+other system folders, the device nodes the user may open and the rest of `/run`; it only
+writes to its own scratch folders. `bench/run.py` runs Gannet without the second sandbox, to
+time it as it is, so there it sees what the outer one does. The folders above the hidden
+places, `/` and `/run` always among them, are listed once as the sandbox is made: something
+made in one of them during the run stays in the sandbox's copy, and isn't seen outside.
 
 Inside the sandbox, each one checks that the real sockets can't be seen, and refuses to run
 if they can. Outside it, the inode and times of `$XDG_RUNTIME_DIR/bus` and everything in
 `$XDG_RUNTIME_DIR/at-spi` are recorded before the run and checked after it. The run fails
 loudly, with exit code 3 if nothing else failed, when one was replaced, removed or added.
 `scripts/test.sh` does the same check around `cargo test`. Its test binaries already run
-with `/run` covered, but doc-tests and build scripts don't, so for those the check is the
-only guard. To check the guard itself:
+with `/run` covered and the host's drives and shares hidden as above, but doc-tests and
+build scripts don't, so for those the check is the only guard. To check the guard itself:
 
     python3 -B bench/harness/isolate.py --self-test
 

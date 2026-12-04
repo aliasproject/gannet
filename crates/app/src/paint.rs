@@ -14,7 +14,7 @@ use crate::field::Field;
 use crate::format;
 use crate::icons::Icon;
 use crate::rename_many::{Focus, RenameMany};
-use crate::connect::{AskKind, ServerAsk, Stop as ServerStop};
+use crate::connect::{AskKind, ServerAsk, Stop as ServerStop, more_label};
 
 impl App {
     pub fn paint(&mut self, c: &mut Canvas) {
@@ -884,8 +884,8 @@ impl App {
         }
     }
 
-    /// The recent servers offered under the path bar, with the one picked by Up or Down, or under
-    /// the pointer, highlighted.
+    /// The recent servers or folders offered under the path bar, with the one picked by Up, Down
+    /// or Tab, or under the pointer, highlighted, and how many more there are under them.
     fn paint_suggestions(&mut self, c: &mut Canvas) {
         let Some((r, row)) = self.suggestions_rect() else { return };
         let Some(s) = &self.suggest else { return };
@@ -894,7 +894,9 @@ impl App {
         c.frame(r, HAIRLINE, co.border);
         let icon = self.px(size::ICON);
         let top = r.y + self.px(spacing::SPACE_4);
-        for (i, item) in s.items.iter().enumerate() {
+        let tx = (r.x + self.px(spacing::SPACE_12) + icon + self.px(spacing::SPACE_8)) as f32;
+        let room = (r.right() - self.px(spacing::SPACE_12)) as f32 - tx;
+        for i in 0..s.items.len() {
             let y = top + i as i32 * row;
             if y + row > r.bottom() {
                 break;
@@ -909,9 +911,14 @@ impl App {
                 }
             }
             let fg = if picked { co.on_selection } else { co.foreground };
-            self.icons.draw(c, Icon::Server, r.x + self.px(spacing::SPACE_12), y + (row - icon) / 2, icon, fg);
-            let tx = (r.x + self.px(spacing::SPACE_12) + icon + self.px(spacing::SPACE_8)) as f32;
-            self.text.draw_fitted(c, item, tx, self.baseline(y, row), (r.right() - self.px(spacing::SPACE_12)) as f32 - tx, fg);
+            // Folders' icons are coloured as they are in the list.
+            let (shape, tint) = if s.folders { (Icon::Folder, if picked { fg } else { co.accent_mark }) } else { (Icon::Server, fg) };
+            self.icons.draw(c, shape, r.x + self.px(spacing::SPACE_12), y + (row - icon) / 2, icon, tint);
+            self.text.draw_fitted(c, s.label(i), tx, self.baseline(y, row), room, fg);
+        }
+        let y = top + s.items.len() as i32 * row;
+        if s.more > 0 && y + row <= r.bottom() {
+            self.text.draw_fitted(c, &more_label(s.more), tx, self.baseline(y, row), room, co.muted);
         }
     }
 
