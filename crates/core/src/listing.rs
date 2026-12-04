@@ -22,7 +22,7 @@ use rustix::fs::{AtFlags, FileType, RawDir, StatxFlags, statat, statx};
 use crate::mounts::read_mounts;
 use crate::sort::{natural_cmp, par_sort_by};
 use crate::trash::{self, Info, Root, Trashed};
-use crate::watch::Watch;
+use crate::watch::{Want, Watch};
 
 const SIZE_UNKNOWN: u64 = u64::MAX;
 const SIZE_FAILED: u64 = u64::MAX - 1;
@@ -106,6 +106,11 @@ pub struct TrashRows {
 }
 
 impl Listing {
+    /// The folder itself, held open: it stays the same folder wherever it's moved to.
+    pub fn folder(&self) -> Option<Arc<File>> {
+        self.fd.clone()
+    }
+
     /// Every folder this listing holds open, both as it was named and where it really is, with
     /// symlinks resolved: its own, or for the Trash view, each Trash folder it reads from, which
     /// can be on another drive. Where one really is comes from the kernel's record of the open
@@ -489,7 +494,9 @@ pub struct Loaded {
 pub enum LoadEvent {
     /// A snapshot. More follow unless `settled`.
     Ready(Loaded),
-    Failed { generation: u64, dir: PathBuf, error: String },
+    /// `gone` is the nearest folder up the path that's still there, when the folder itself
+    /// isn't: nothing is at its path, or a file now is. Other failures leave it `None`.
+    Failed { generation: u64, dir: PathBuf, error: String, gone: Option<PathBuf> },
 }
 
 pub struct LoadHandle {
@@ -516,9 +523,9 @@ pub fn spawn_load(req: LoadRequest, sink: impl Fn(LoadEvent) + Send + Sync + 'st
     spawn_load_watching(req, None, sink)
 }
 
-/// As `spawn_load`, also pointing `watch` at the folder first, on the same thread: that
-/// can hang just as reading can, and a change after the watch but before the read can't
-/// be missed.
+/// As `spawn_load`, also asking `watch` to watch the folder first, and waiting, briefly, until
+/// it does, so a change after the watch but before the read can't be missed. The watch's own
+/// thread makes the change, so one stuck on a dead mount holds up only that.
 pub fn spawn_load_watching(req: LoadRequest, watch: Option<Arc<Watch>>, sink: impl Fn(LoadEvent) + Send + Sync + 'static) -> LoadHandle {
     let cancel = Arc::new(AtomicBool::new(false));
     let c = cancel.clone();
@@ -532,17 +539,17 @@ pub fn spawn_load_watching(req: LoadRequest, watch: Option<Arc<Watch>>, sink: im
             None if req.search.is_some() => load_search(req, watch.as_ref(), &c, &s2),
             None => {
                 if let Some(w) = &watch {
-                    w.set_dirs_unless(std::slice::from_ref(&dir), || c.load(atomic::Ordering::Relaxed));
+                    w.want(generation, Want::Folder(dir.clone()));
                 }
-                load(req, &c, &s2)
+                load(req, watch.as_ref(), &c, &s2)
             }
         }));
         if done.is_err() {
-            s2(LoadEvent::Failed { generation, dir, error: "Reading this folder failed unexpectedly".into() });
+            s2(LoadEvent::Failed { generation, dir, error: "Reading this folder failed unexpectedly".into(), gone: None });
         }
     });
     if let Err(e) = spawned {
-        sink(LoadEvent::Failed { generation: r2.generation, dir: r2.dir, error: describe(&e) });
+        sink(LoadEvent::Failed { generation: r2.generation, dir: r2.dir, error: describe(&e), gone: None });
     }
     LoadHandle { cancel }
 }
@@ -552,11 +559,50 @@ fn open_dir(path: &std::path::Path) -> std::io::Result<File> {
     OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK).open(path)
 }
 
-fn load(req: LoadRequest, cancel: &Arc<AtomicBool>, sink: &LoadSink) {
-    let file = match open_dir(&req.dir) {
+/// Whether an error opening a folder means it isn't there any more: nothing is at its path,
+/// something that isn't a folder is, at it or above it, or, on NFS, another computer deleted
+/// it (ESTALE). A mount that's gone (ENOTCONN, ENODEV) isn't: the folder may well be there.
+fn is_missing(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR | libc::ESTALE))
+}
+
+/// The nearest folder up from `dir` that's there.
+fn nearest_folder(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors().skip(1).find(|a| a.is_dir()).map(Path::to_path_buf)
+}
+
+/// Opens the folder. When it isn't there, the watch moves to the nearest folder above it, for
+/// the way down appearing, so it coming back is noticed, and the folder is tried once more, as it could have come back
+/// before that watch was in place.
+fn open_or_watch_above(dir: &Path, generation: u64, watch: Option<&Arc<Watch>>) -> Result<File, (std::io::Error, Option<PathBuf>)> {
+    let e = match open_dir(dir) {
+        Ok(f) => return Ok(f),
+        Err(e) if is_missing(&e) => e,
+        Err(e) => return Err((e, None)),
+    };
+    let above = nearest_folder(dir);
+    let Some(w) = watch else { return Err((e, above)) };
+    // Only the next name down appearing there, or that folder going, counts.
+    if let Some(up) = &above
+        && let Some(name) = dir.strip_prefix(up).ok().and_then(|rest| rest.iter().next())
+    {
+        w.want(generation, Want::Awaiting(up.clone(), name.to_os_string()));
+    }
+    match open_dir(dir) {
+        Ok(f) => {
+            w.want(generation, Want::Folder(dir.to_path_buf()));
+            Ok(f)
+        }
+        Err(e) if is_missing(&e) => Err((e, above)),
+        Err(e) => Err((e, None)),
+    }
+}
+
+fn load(req: LoadRequest, watch: Option<&Arc<Watch>>, cancel: &Arc<AtomicBool>, sink: &LoadSink) {
+    let file = match open_or_watch_above(&req.dir, req.generation, watch) {
         Ok(f) => Arc::new(f),
-        Err(e) => {
-            sink(LoadEvent::Failed { generation: req.generation, dir: req.dir.clone(), error: describe(&e) });
+        Err((e, gone)) => {
+            sink(LoadEvent::Failed { generation: req.generation, dir: req.dir.clone(), error: describe(&e), gone });
             return;
         }
     };
@@ -704,7 +750,7 @@ fn load_trash(req: LoadRequest, spec: &TrashSpec, watch: Option<&Arc<Watch>>, ca
     // Made now, so the first item trashed later is noticed by the watch.
     let _ = trash::ensure_dirs(&home.root);
     if let Some(w) = watch {
-        w.set_dirs_unless(&[home.files()], stale);
+        w.want(req.generation, Want::Dirs(vec![home.files()]));
     }
     let mut l = Listing { dir: req.dir.clone(), fd: None, names: Vec::new(), slots: Vec::new(), meta: Vec::new(), complete: false, read_error: None, slow_stat: req.slow_stat, trash: None, recent: None, search: None };
     let mut t = TrashRows { roots: Vec::new(), fds: Vec::new(), root_of: Vec::new(), file_names: Vec::new(), info: Vec::new() };
@@ -750,7 +796,7 @@ fn load_trash(req: LoadRequest, spec: &TrashSpec, watch: Option<&Arc<Watch>>, ca
                 Ok(DiskMsg::Watch(dirs)) => {
                     if let Some(w) = watch {
                         let all: Vec<PathBuf> = std::iter::once(spec.home_trash.join("files")).chain(dirs).collect();
-                        w.set_dirs_unless(&all, stale);
+                        w.want(req.generation, Want::Dirs(all));
                     }
                 }
                 Ok(DiskMsg::Root(root, file, entries)) => {
@@ -781,7 +827,7 @@ fn load_trash(req: LoadRequest, spec: &TrashSpec, watch: Option<&Arc<Watch>>, ca
 fn load_recent(req: LoadRequest, watch: Option<&Arc<Watch>>, cancel: &Arc<AtomicBool>, sink: &LoadSink) {
     let stale = || cancel.load(atomic::Ordering::Relaxed);
     if let (Some(w), Some(parent)) = (watch, req.dir.parent()) {
-        w.set_dirs_unless(&[parent], stale);
+        w.want(req.generation, Want::Dirs(vec![parent.to_path_buf()]));
     }
     let mut l = Listing { dir: req.dir.clone(), fd: None, names: Vec::new(), slots: Vec::new(), meta: Vec::new(), complete: false, read_error: None, slow_stat: req.slow_stat, trash: None, recent: None, search: None };
     let found = match read_list(&req.dir) {
@@ -847,7 +893,7 @@ const SEARCH_SHOW_EVERY: Duration = Duration::from_millis(100);
 fn load_search(req: LoadRequest, watch: Option<&Arc<Watch>>, cancel: &Arc<AtomicBool>, sink: &LoadSink) {
     let stale = || cancel.load(atomic::Ordering::Relaxed);
     if let Some(w) = watch {
-        w.set_dirs_unless(std::slice::from_ref(&req.dir), stale);
+        w.want(req.generation, Want::Dirs(vec![req.dir.clone()]));
     }
     let query = req.search.clone().unwrap_or_default();
     let limit = crate::search::LIMIT;
@@ -880,7 +926,7 @@ fn load_search(req: LoadRequest, watch: Option<&Arc<Watch>>, cancel: &Arc<Atomic
     match result {
         Ok(Some(walked)) => emit(Arc::new(search_listing(&req, &query, &found, Some(walked))), req.sort, &req, cancel, true, sink),
         Ok(None) => {}
-        Err(e) if !stale() => sink(LoadEvent::Failed { generation: req.generation, dir: req.dir.clone(), error: describe(&e) }),
+        Err(e) if !stale() => sink(LoadEvent::Failed { generation: req.generation, dir: req.dir.clone(), error: describe(&e), gone: None }),
         Err(_) => {}
     }
 }
@@ -1186,6 +1232,52 @@ mod tests {
         let s = Scratch::new();
         let events = run(request(&s.path().join("gone")));
         assert!(matches!(&events[0], LoadEvent::Failed { error, .. } if error.contains("No such file")));
+    }
+
+    #[test]
+    fn a_missing_folder_says_which_folder_above_is_there_and_watches_it() {
+        let s = Scratch::new();
+        let dir = s.path().join("a/b/c");
+        fs::create_dir(s.path().join("a")).unwrap();
+        let w = Arc::new(Watch::threaded().unwrap());
+        let (tx, rx) = mpsc::channel();
+        spawn_load_watching(request(&dir), Some(w.clone()), move |e| {
+            let _ = tx.send(e);
+        });
+        match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            LoadEvent::Failed { gone, error, .. } => assert_eq!((gone, error.contains("No such file")), (Some(s.path().join("a")), true)),
+            LoadEvent::Ready(_) => panic!("listed a missing folder"),
+        }
+        w.drain();
+        // Its parent coming back, on the way to it, is noticed.
+        fs::create_dir(s.path().join("a/b")).unwrap();
+        assert!(w.drain(), "the folder above wasn't watched");
+    }
+
+    #[test]
+    fn a_folder_that_became_a_file_is_gone_and_other_failures_arent() {
+        let s = Scratch::new();
+        let f = s.file("x", b"");
+        match run(request(&f)).remove(0) {
+            LoadEvent::Failed { gone, .. } => assert_eq!(gone, Some(s.path().to_path_buf())),
+            LoadEvent::Ready(_) => panic!("listed a file"),
+        }
+        let locked = s.dir("locked");
+        fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+        let got = run(request(&locked)).remove(0);
+        fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        match got {
+            LoadEvent::Failed { gone, error, .. } => assert_eq!((gone, error.as_str()), (None, "Permission denied")),
+            LoadEvent::Ready(_) => panic!("listed a folder it can't read"),
+        }
+    }
+
+    #[test]
+    fn a_folder_deleted_on_another_nfs_client_is_gone_and_a_lost_mount_isnt() {
+        let e = |n| std::io::Error::from_raw_os_error(n);
+        assert!(is_missing(&e(libc::ENOENT)) && is_missing(&e(libc::ENOTDIR)) && is_missing(&e(libc::ESTALE)));
+        assert!(!is_missing(&e(libc::ENOTCONN)) && !is_missing(&e(libc::ENODEV)) && !is_missing(&e(libc::EACCES)));
+        assert!(crate::mounts::inodes_may_change("fuseblk") && crate::mounts::inodes_may_change("fuse.sshfs") && !crate::mounts::inodes_may_change("ext4"));
     }
 
     #[test]

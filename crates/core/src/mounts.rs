@@ -52,6 +52,13 @@ fn unescape(s: &[u8]) -> Vec<u8> {
     }
 }
 
+/// Whether a folder on this kind of filesystem can show a different inode number from one look
+/// to the next: a network share, or anything through FUSE, such as GVfs, sshfs or an NTFS
+/// drive through ntfs-3g (`fuseblk`).
+pub fn inodes_may_change(fs_type: &str) -> bool {
+    ["nfs", "nfs4", "cifs", "smb3", "smbfs", "9p", "ceph", "glusterfs", "davfs"].contains(&fs_type) || fs_type.starts_with("fuse")
+}
+
 /// The mount point holding `path`, which should already be canonical.
 pub fn mount_point_of(mounts: &[Mount], path: &Path) -> Option<PathBuf> {
     mounts.iter().filter(|m| path.starts_with(&m.point)).max_by_key(|m| m.point.as_os_str().len()).map(|m| m.point.clone())

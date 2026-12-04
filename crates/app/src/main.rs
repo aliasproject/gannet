@@ -243,7 +243,7 @@ fn main() {
     let mut app = App::new(hub.clone(), engine, d.data.join("Trash/files"), colors, source, text, places, start_dir.clone(), w, h, wl.scale());
     app.folder_sorts = gannet_core::folder_sorts::FolderSorts::new(d.state.join("gannet/sorts"), gannet_core::places::newest_first_dirs(&d.home, &d.config));
     app.servers_file = Some(d.state.join("gannet/servers"));
-    let dir_watch = Watch::new().ok().map(Arc::new);
+    let dir_watch = Watch::threaded().ok().map(Arc::new);
     app.watch = dir_watch.clone();
     app.cache_home = Some(d.cache.clone());
     app.terminal = gannet_core::terminal::Terminal::find(std::env::var_os("PATH").as_deref(), std::env::var_os("XDG_RUNTIME_DIR").as_deref().map(Path::new));
@@ -857,12 +857,15 @@ mod bench {
         let places = (0..a.places.len()).map(|i| crate::canvas::Rect::new(l.sidebar.x, a.place_top(i), l.sidebar.w, a.place_h())).collect();
         let ejects = (0..a.places.len()).filter_map(|i| a.eject_rect(i)).collect();
         let closes = (0..a.panel_rows()).map(|k| a.panel_close_rect(k)).collect();
+        // A gone folder's buttons, each as its label, its place, and whether it has the keyboard.
+        let focus = a.gone.as_ref().and_then(|g| g.focus);
+        let gone = format!("[{}]", a.gone_buttons().into_iter().map(|(b, label, r)| format!("[{},{},{}]", esc(&label), rect(r), focus == Some(b))).collect::<Vec<_>>().join(","));
         let menu = a.menu.as_ref().map(|m| {
             let (r, row) = (a.menu_rect(m), a.menu_row_h(m.items.len()));
             (0..m.items.len()).map(|i| crate::canvas::Rect::new(r.x, r.y + a.px(gannet_core::tokens::spacing::SPACE_4) + i as i32 * row, r.w, row)).collect()
         });
         format!(
-            "{{\"large\":{},\"nav\":{},\"crumbs\":{},\"row_h\":{},\"header\":{},\"places\":{},\"ejects\":{},\"closes\":{},\"menu\":{}}}",
+            "{{\"large\":{},\"nav\":{},\"crumbs\":{},\"row_h\":{},\"header\":{},\"places\":{},\"ejects\":{},\"closes\":{},\"menu\":{},\"gone\":{}}}",
             a.large_targets,
             rects((0..3).map(|i| a.nav_rect(i)).collect()),
             rects(crumbs),
@@ -872,6 +875,7 @@ mod bench {
             rects(ejects),
             rects(closes),
             menu.map_or_else(|| "null".to_string(), rects),
+            gone,
         )
     }
 
@@ -885,7 +889,7 @@ mod bench {
             Edit::NewFolder(f) => format!("newfolder:{}", f.text),
         };
         format!(
-            "{{\"dir\":{},\"loading\":{},\"count\":{},\"names\":{},\"cursor\":{},\"cursor_shown\":{},\"selected\":{},\"filter\":{},\"edit\":{},\"name_error\":{},\"hidden\":{},\"sort\":{},\"desc\":{},\"scroll\":{},\"notices\":{},\"menu\":{},\"menu_items\":{},\"error\":{},\"base\":{},\"can_back\":{},\"can_forward\":{},\"jobs\":{},\"visible_jobs\":{},\"dialog\":{},\"undo\":{},\"redo\":{},\"panel\":{},\"preview\":{},\"previewing\":{},\"drag\":{},\"places\":{},\"headings\":{},\"side_scroll\":{},\"side_max\":{},\"chooser\":{},\"searching\":{},\"found\":{},\"locations\":{},\"status\":{},\"thumbs\":{},\"side_focus\":{},\"server\":{},\"suggest\":{},\"targets\":{}}}\n",
+            "{{\"dir\":{},\"loading\":{},\"count\":{},\"names\":{},\"cursor\":{},\"cursor_shown\":{},\"selected\":{},\"filter\":{},\"edit\":{},\"name_error\":{},\"hidden\":{},\"sort\":{},\"desc\":{},\"scroll\":{},\"notices\":{},\"menu\":{},\"menu_items\":{},\"error\":{},\"base\":{},\"can_back\":{},\"can_forward\":{},\"jobs\":{},\"visible_jobs\":{},\"dialog\":{},\"undo\":{},\"redo\":{},\"panel\":{},\"preview\":{},\"previewing\":{},\"drag\":{},\"places\":{},\"headings\":{},\"side_scroll\":{},\"side_max\":{},\"chooser\":{},\"searching\":{},\"found\":{},\"locations\":{},\"status\":{},\"thumbs\":{},\"side_focus\":{},\"server\":{},\"suggest\":{},\"message\":{},\"targets\":{}}}\n",
             esc(&a.dir.to_string_lossy()),
             a.loading,
             a.rows.len(),
@@ -944,6 +948,7 @@ mod bench {
             a.side_focus().map_or(-1, |i| i as i64),
             server(a),
             suggest(a),
+            a.list_message().map_or_else(|| "null".to_string(), |m| esc(&m.0)),
             targets,
         )
     }

@@ -8,7 +8,7 @@ use gannet_core::tokens::{radius, scale, size, spacing};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
-use crate::app::{ActiveDrag, App, Dialog, DragGhost, Edit, FileDrag, HAIRLINE, Hit, Pane, icon_for};
+use crate::app::{ActiveDrag, App, Dialog, DragGhost, Edit, FileDrag, GoneButton, HAIRLINE, Hit, Pane, icon_for};
 use crate::canvas::{Canvas, Rect};
 use crate::field::Field;
 use crate::format;
@@ -161,6 +161,44 @@ impl App {
         c.rrect(if r.h >= l.trash_bar.h { pill } else { r }, self.px(radius::CONTROL), bg);
         let w = self.text.measure("Empty Trash");
         self.text.draw_str(c, "Empty Trash", r.x as f32 + (r.w as f32 - w) / 2.0, self.baseline(r.y, r.h), if on { co.foreground } else { co.muted });
+    }
+
+    /// Restore and Go to, under a gone folder's message. Restore, the way back, is filled with
+    /// the accent as a dialog's default button is; Go to is drawn as Empty Trash is. The one
+    /// with the keyboard has the focus outline around it, so it isn't told by colour alone.
+    fn paint_gone_buttons(&mut self, c: &mut Canvas) {
+        let co = self.colors;
+        let focus = self.gone.as_ref().and_then(|g| g.focus).filter(|_| self.side_focus().is_none() && matches!(self.edit, Edit::None));
+        for (b, label, r) in self.gone_buttons() {
+            let hover = self.hover == Hit::Gone(b);
+            let (bg, fg) = match b {
+                GoneButton::Restore => (if hover { co.accent_hover } else { co.accent }, co.on_accent),
+                GoneButton::GoTo => (if hover { co.button_hover() } else { co.hover }, co.foreground),
+            };
+            // Drawn at a control's height inside the 44 px it takes clicks across.
+            let h = self.target(size::CONTROL_HEIGHT).min(r.h);
+            let pill = Rect::new(r.x, r.y + (r.h - h) / 2, r.w, h);
+            // The hover fill is too faint against the list to show the button's shape, so Go to
+            // has a control's outline, drawn as the rounded shape under the fill. Restore's accent
+            // fill is 3:1 on its own.
+            let r_px = self.px(radius::CONTROL);
+            if b == GoneButton::GoTo {
+                c.rrect(pill, r_px, co.control_border);
+                let inner = Rect::new(pill.x + HAIRLINE, pill.y + HAIRLINE, pill.w - 2 * HAIRLINE, pill.h - 2 * HAIRLINE);
+                c.rrect(inner, (r_px - HAIRLINE).max(0), bg);
+            } else {
+                c.rrect(pill, r_px, bg);
+            }
+            // A long name is cut short only when the window is too narrow for all of it.
+            let room = (r.w - self.px(spacing::SPACE_14 * 2.0)) as f32 + 1.0;
+            let w = self.text.measure(&label).min(room);
+            self.text.draw_fitted(c, &label, r.x as f32 + (r.w as f32 - w) / 2.0, self.baseline(pill.y, pill.h), room, fg);
+            if focus == Some(b) {
+                let gap = self.px(spacing::SPACE_2);
+                let ring = Rect::new(pill.x - 2 * gap, pill.y - 2 * gap, pill.w + 4 * gap, pill.h + 4 * gap);
+                c.frame(ring, self.px(size::FOCUS_OUTLINE).max(1), co.accent_mark);
+            }
+        }
     }
 
     fn paint_toolbar(&mut self, c: &mut Canvas) {
@@ -518,7 +556,10 @@ impl App {
             return;
         }
         if let Some((msg, error)) = self.list_message() {
-            self.paint_center(c, area, &msg, if error { co.danger } else { co.muted });
+            // A folder that's gone is news, not a quiet note like an empty folder's.
+            let color = if error { co.danger } else if self.gone.is_some() { co.foreground } else { co.muted };
+            self.paint_center(c, area, &msg, color);
+            self.paint_gone_buttons(c);
         }
         let Some(listing) = self.listing.clone().filter(|_| !self.rows.is_empty()) else { return };
         let row_h = l.row_h;

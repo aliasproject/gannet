@@ -1302,7 +1302,9 @@ impl Ctx {
             // So is a name refused on Enter in the rename or new folder field
             // (`News::name_refused`). The error changing or going as the name is typed is sent.
             let refused = n.id == a11y::NAME_FIELD && new.news.name_refused.0 != old.news.name_refused.0;
-            if o.description != n.description && !(n.id == a11y::DIALOG && new.get(a11y::PASSPHRASE).is_some()) && !refused {
+            // So is the folder showing gone (`News::gone_said`), or it would be heard twice.
+            let gone = n.id == a11y::LIST && new.news.gone_said.0 != old.news.gone_said.0;
+            if o.description != n.description && !(n.id == a11y::DIALOG && new.get(a11y::PASSPHRASE).is_some()) && !refused && !gone {
                 self.event(&path, OBJECT_EVENT, "PropertyChange", ("accessible-description", 0), Variant::from(n.description.clone()));
             }
             let invalid = |n: &Node| n.field.as_ref().is_some_and(|f| f.error.is_some());
