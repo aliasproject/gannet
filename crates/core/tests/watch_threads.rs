@@ -25,7 +25,7 @@ fn a_thousand_loads_leave_one_watch_thread_and_no_more_threads() {
     let (tx, rx) = mpsc::channel();
     for g in 1..=1000u64 {
         let dir = dirs[g as usize % dirs.len()].clone();
-        let req = LoadRequest { dir, generation: g, sort: SortSpec::default(), show_hidden: false, filter: String::new(), first_row: 0, row_count: 64, slow_read: None, slow_stat: None, trash: None, recent: false, search: None, search_skips_trash: None };
+        let req = LoadRequest { dir, generation: g, sort: SortSpec::default(), show_hidden: false, filter: String::new(), first_row: 0, row_count: 64, slow_read: None, slow_stat: None, trash: None, recent: false, search: None, search_skips_trash: None, prior: None };
         let tx = tx.clone();
         spawn_load_watching(req, Some(w.clone()), move |e| {
             if matches!(&e, LoadEvent::Failed { .. }) || matches!(&e, LoadEvent::Ready(l) if l.settled) {

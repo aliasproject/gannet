@@ -1,6 +1,6 @@
 //! Drawing the window. Each part checks the clip first, so a small change repaints little.
 
-use gannet_core::listing::{Kind, SortKey, Stat};
+use gannet_core::listing::{SortKey, Stat};
 use gannet_core::places::PlaceKind;
 use gannet_core::time;
 use gannet_core::tokens::{radius, scale, size, spacing};
@@ -318,7 +318,9 @@ impl App {
                 let first = (self.scroll / l.row_h.max(1) as f64) as usize;
                 let offset = (self.scroll - first as f64 * l.row_h as f64) as i32;
                 let y = area.y + (row as i32 - first as i32) * l.row_h - offset;
-                Some(Rect::new(name_x - self.px(spacing::SPACE_4), y + 1, name_max(self) + self.px(spacing::SPACE_8), box_h))
+                // The width the field was last drawn at, which a wide count beside it narrows.
+                let w = self.rename_room.unwrap_or_else(|| name_max(self).max(self.px(size::TARGET)));
+                Some(Rect::new(name_x - self.px(spacing::SPACE_4), y + 1, w + self.px(spacing::SPACE_8), box_h))
             }
             _ => None,
         }
@@ -627,6 +629,12 @@ impl App {
                 }
                 let shown = String::from_utf8_lossy(name);
                 let by = y + ((row_h as f32 + self.text.ascent - self.text.descent) / 2.0).round() as i32;
+                // A file's size, or how many items a folder holds. A long count, like "10,000+
+                // items", reaches left of its column, and the name beside it stops short of it.
+                let size_text = format::size_cell(&listing, id, self.show_hidden);
+                let size_w = if size_text.is_empty() { 0.0 } else { self.text.measure(&size_text) };
+                let size_left = (date_x - self.px(spacing::SPACE_16)) as f32 - size_w;
+                let row_name_max = if origin.is_none() { name_max.min(size_left - (self.px(spacing::SPACE_10) + name_x) as f32) } else { name_max };
                 // Recent's and the Trash's rows are each somewhere of their own.
                 let is_cut = !self.cut_paths.is_empty() && {
                     let here = listing.path(id);
@@ -641,6 +649,8 @@ impl App {
                     c.rrect(Rect::new(bx - pad, by - pad, b + pad * 2, b + pad * 2), b / 2 + pad, row_bg);
                     self.icons.draw(c, crate::icons::Icon::Scissors, bx, by, b, fg);
                 }
+                // Whether the rename field covers this row's count, which then isn't drawn over it.
+                let mut covered = false;
                 // Search results can have several rows of one name.
                 if let Edit::Rename { name: editing, field, path, .. } = &self.edit
                     && editing.as_slice() == name
@@ -648,9 +658,16 @@ impl App {
                 {
                     let f = field.clone();
                     let box_h = (row_h - self.px(spacing::SPACE_2)).max(1);
-                    self.paint_field(c, Rect::new(name_x - self.px(spacing::SPACE_4), y + 1, name_max as i32 + self.px(spacing::SPACE_8), box_h), &f, true);
+                    // As narrow as the name beside a wide count is, so it doesn't cover it, but never
+                    // narrower than a target or a few letters: with no room beside the count, it
+                    // covers the count while it's open.
+                    let least = (self.px(size::TARGET) as f32).max(self.text.measure("MMMM"));
+                    let room = (row_name_max.max(least) as i32).min(name_max as i32).max(least as i32);
+                    self.rename_room = Some(room);
+                    covered = (name_x + room + self.px(spacing::SPACE_4)) as f32 > size_left;
+                    self.paint_field(c, Rect::new(name_x - self.px(spacing::SPACE_4), y + 1, room + self.px(spacing::SPACE_8), box_h), &f, true);
                 } else {
-                    self.text.draw_fitted(c, &shown, name_x as f32, by, name_max, if is_cut { dim } else { fg });
+                    self.text.draw_fitted(c, &shown, name_x as f32, by, row_name_max, if is_cut { dim } else { fg });
                 }
                 if let Some((ox, ow)) = origin
                     && let Some(folder) = listing.location(id)
@@ -658,13 +675,11 @@ impl App {
                     let shown = if listing.search().is_some() { self.search_location(folder) } else { crate::app::home_location(folder, home.as_deref()) };
                     self.text.draw_fitted(c, &shown, ox as f32, by, ow as f32, dim);
                 }
+                if !size_text.is_empty() && !covered {
+                    self.text.draw_str(c, &size_text, size_left, by, dim);
+                }
                 match listing.stat(id) {
-                    Stat::Known { size, mtime } => {
-                        if !matches!(kind, Kind::Dir | Kind::LinkDir) {
-                            let s = format::size(size);
-                            let w = self.text.measure(&s);
-                            self.text.draw_str(c, &s, (date_x - self.px(spacing::SPACE_16)) as f32 - w, by, dim);
-                        }
+                    Stat::Known { mtime, .. } => {
                         let d = format::date(mtime, now);
                         self.text.draw_str(c, &d, date_x as f32, by, dim);
                     }

@@ -59,6 +59,15 @@ const SMALL_BUTTON: f32 = size::SMALL_BUTTON;
 const DOUBLE_CLICK: Duration = motion::DOUBLE_CLICK;
 const TYPE_AHEAD_RESET: Duration = motion::TYPE_AHEAD_RESET;
 const HOLD_FOR_LOAD: Duration = motion::HOLD_FOR_LOAD;
+/// How long after a counted folder changes it's counted again, so a burst of changes is one
+/// count. It paces work, so it stays here rather than in the design tokens.
+const RECOUNT_AFTER: Duration = Duration::from_millis(100);
+/// A folder counted again sooner than this after its last count waits twice as long as last
+/// time for the next; one quiet this long goes back to `RECOUNT_AFTER`.
+const RECOUNT_QUIET: Duration = Duration::from_millis(1000);
+/// The longest a folder that keeps changing waits to be counted again, so a busy folder's count
+/// updates at most this often.
+const RECOUNT_MAX_WAIT: Duration = Duration::from_millis(2000);
 const JOB_SHOW_AFTER: Duration = motion::JOB_SHOW_AFTER;
 const UNDO_DEPTH: usize = 20;
 pub(crate) const DIALOG_GUARD: Duration = motion::DIALOG_GUARD;
@@ -91,7 +100,8 @@ pub enum Msg {
     /// The folders in a parent typed in the path bar: the answer to `App::list_folders`.
     PathFolders(Box<Folders>),
     Stats(u64),
-    Derived { generation: u64, listing: Arc<Listing>, sorted: Arc<Vec<u32>>, rows: Vec<u32>, sort: SortSpec },
+    /// `sorted_hidden` is the show-hidden setting it was sorted again with, if it was.
+    Derived { generation: u64, listing: Arc<Listing>, sorted: Arc<Vec<u32>>, rows: Vec<u32>, sort: SortSpec, sorted_hidden: Option<bool> },
     Font(PathBuf, u32),
     PrimaryFont(PathBuf, u32),
     /// What fontconfig chose for one of the preview's document fonts.
@@ -828,8 +838,23 @@ pub struct App {
     /// from another window. Many compositors keep the keyboard from a window during one.
     pub(crate) has_keyboard: bool,
     pub watch: Option<Arc<Watch>>,
+    /// The watches on folders whose items are counted, which the window polls.
+    pub counts: Option<Arc<gannet_core::counts::Watches>>,
+    /// When the soonest folder that changed is counted again.
+    recount_at: Option<Instant>,
+    /// Folders that changed, by row, and when each is counted again: a moment after its first
+    /// change, so a burst of them is one count.
+    recount_due: HashMap<u32, Instant>,
+    /// When each folder was last counted again, and how long it waited: one that keeps
+    /// changing waits twice as long each time, up to `RECOUNT_MAX_WAIT`.
+    recounted: HashMap<u32, (Instant, Duration)>,
     /// A re-sort is on its way, so a lighter request mustn't replace it.
     resort_pending: bool,
+    /// Whether hidden files showed when `sorted` was sorted, as a sort by size goes by them.
+    sorted_hidden: bool,
+    /// How wide the rename field was last drawn, narrower than a name's room when the row's
+    /// count is wide, so clicks and the screen reader find it where it is.
+    pub(crate) rename_room: Option<i32>,
     /// A change arrived during a load, so another load follows it.
     reload_after_load: bool,
     stater_gen: u64,
@@ -873,6 +898,8 @@ struct Cached {
     listing: Arc<Listing>,
     sorted: Arc<Vec<u32>>,
     sort: SortSpec,
+    /// Whether hidden files showed when it was sorted, which a sort by size goes by.
+    hidden: bool,
 }
 
 /// The folder showing, gone: deleted, or moved away, perhaps to a Trash. The window stays on
@@ -1037,7 +1064,13 @@ impl App {
             mods_now: Mods::default(),
             has_keyboard: false,
             watch: None,
+            counts: None,
+            recount_at: None,
+            recount_due: HashMap::new(),
+            recounted: HashMap::new(),
             resort_pending: false,
+            sorted_hidden: false,
+            rename_room: None,
             reload_after_load: false,
             stater_gen: 0,
             first_load: true,
@@ -1273,11 +1306,17 @@ impl App {
     }
 
     fn show_cached(&mut self, c: Cached) {
-        let same_sort = c.sort == self.view_sort();
+        // Folders sorted by size go by the items that show, so hidden files shown or hidden
+        // since it was sorted sort it again.
+        let same_sort = c.sort == self.view_sort() && (c.sort.key != SortKey::Size || c.hidden == self.show_hidden);
+        self.sorted_hidden = c.hidden;
         self.listing = Some(c.listing.clone());
         self.sorted = c.sorted;
         self.rows = self.choosable(&c.listing, visible_rows(&c.listing, &self.sorted, self.show_hidden, &self.filter));
         self.selected = vec![0; c.listing.len().div_ceil(64)];
+        // Its folders weren't watched while it was away: each on screen is watched again, and
+        // read again if it changed.
+        c.listing.forget_watches();
         self.new_stater(c.listing);
         self.place_pending_cursor(true, false);
         self.request_stats();
@@ -1326,6 +1365,9 @@ impl App {
             trash: self.is_trash_view().then(|| TrashSpec { home_trash: self.home_trash(), uid: rustix::process::geteuid().as_raw(), mounts: self.trash_mounts.clone(), disks_give_up: DISKS_GIVE_UP }),
             recent: self.is_recent_view(),
             search: self.req_search.clone(),
+            // Reading the folder again starts from the counts it has, so only folders that
+            // changed are read again.
+            prior: self.listing.clone().filter(|l| l.dir == self.dir && l.search().is_none() && self.req_search.is_none()).map(gannet_core::listing::Prior),
             search_skips_trash: Some((self.home_trash(), rustix::process::geteuid().as_raw())),
         };
         let hub = self.hub.clone();
@@ -1350,6 +1392,16 @@ impl App {
         if self.hold_paint.is_some_and(|t| t <= now) {
             self.hold_paint = None;
         }
+        if self.recount_at.is_some_and(|t| t <= now) {
+            let due: Vec<u32> = self.recount_due.iter().filter(|&(_, &t)| t <= now).map(|(&row, _)| row).collect();
+            self.recount_due.retain(|_, t| *t > now);
+            self.recount_at = self.recount_due.values().min().copied();
+            if let Some(l) = &self.listing {
+                l.recount(Some(&due));
+            }
+            self.stats_range = (0, 0);
+            self.request_stats();
+        }
         self.band_on_timer(now);
         self.side_scroll_on_timer(now);
         self.preview_on_timer(now);
@@ -1369,7 +1421,7 @@ impl App {
         // A clash takes answers once it has been up a moment. Its buttons look and read the
         // same meanwhile, so the wake-up only ends the guard on time.
         let guard = self.dialog_guard.map(|t| t + DIALOG_GUARD).filter(|&t| t > Instant::now() && self.dialog.is_some());
-        [self.reload_at, self.hold_paint, job, self.preview_deadline(), band, self.side_scroll_at, guard].into_iter().flatten().min()
+        [self.reload_at, self.hold_paint, self.recount_at, job, self.preview_deadline(), band, self.side_scroll_at, guard].into_iter().flatten().min()
     }
 
     fn on_loaded(&mut self, l: Loaded) {
@@ -1417,6 +1469,7 @@ impl App {
         let (keep_cursor, keep_anchor) = (name_at(self.cursor, &self.rows), name_at(self.anchor, &self.rows));
         self.listing = Some(l.listing.clone());
         self.sorted = Arc::new(l.sorted);
+        self.sorted_hidden = self.req_hidden;
         self.rows = self.choosable(&l.listing, l.rows);
         self.selected = vec![0; l.listing.len().div_ceil(64)];
         self.sel_count = 0;
@@ -1480,12 +1533,13 @@ impl App {
         if l.sort != self.view_sort() {
             self.rederive(true);
         } else if self.req_hidden != self.show_hidden || self.req_filter != self.filter {
-            self.rederive(false);
+            // Folders sorted by size go by the items that show.
+            self.rederive(self.req_hidden != self.show_hidden && self.view_sort().key == SortKey::Size);
         }
+        self.clamp_scroll();
         if l.settled && l.listing.complete {
             self.remember(l.listing, l.sort);
         }
-        self.clamp_scroll();
         self.stats_range = (0, 0);
         self.request_stats();
         self.invalidate_all();
@@ -1502,7 +1556,7 @@ impl App {
             return;
         }
         self.cache.retain(|c| c.listing.dir != listing.dir);
-        self.cache.push(Cached { listing, sorted: self.sorted.clone(), sort });
+        self.cache.push(Cached { listing, sorted: self.sorted.clone(), sort, hidden: self.sorted_hidden });
         while self.cache.len() > CACHE_ENTRIES || self.cache.iter().map(|c| c.listing.len()).sum::<usize>() > CACHE_TOTAL_ROWS {
             if self.cache.len() <= 1 {
                 break;
@@ -1515,7 +1569,13 @@ impl App {
         let hub = self.hub.clone();
         self.stater_gen += 1;
         let generation = self.stater_gen;
-        self.stater = Stater::new(listing, move || hub.send(Msg::Stats(generation)));
+        // A new listing lets go of the last one's watches on counted folders.
+        let watch = self.counts.as_ref().map(|w| (w.clone(), w.begin()));
+        // Rows are numbered afresh in each listing.
+        self.recount_due.clear();
+        self.recounted.clear();
+        self.recount_at = None;
+        self.stater = Stater::counting(listing, watch, move || hub.send(Msg::Stats(generation)));
         self.stats_range = (0, 0);
     }
 
@@ -1559,14 +1619,14 @@ impl App {
         let (hub, generation, sort, hidden, filter, cancel, sorted) = (self.hub.clone(), self.derive_gen, self.view_sort(), self.show_hidden, self.filter.clone(), self.derive_cancel.clone(), self.sorted.clone());
         let choosing = self.chooser.as_ref().map(|c| c.rows.clone());
         let spawned = std::thread::Builder::new().name("gannet-derive".into()).spawn(move || {
-            let sorted = if resort { Arc::new(sort_entries(&l, sort, &cancel)) } else { sorted };
+            let sorted = if resort { Arc::new(sort_entries(&l, sort, hidden, &cancel)) } else { sorted };
             let rows = visible_rows(&l, &sorted, hidden, &filter);
             let rows = match &choosing {
                 Some(only) => only.keep_rows(&l, rows),
                 None => rows,
             };
             if !cancel.load(Ordering::Relaxed) {
-                hub.send(Msg::Derived { generation, listing: l, sorted, rows, sort });
+                hub.send(Msg::Derived { generation, listing: l, sorted, rows, sort, sorted_hidden: resort.then_some(hidden) });
             }
         });
         if spawned.is_err() {
@@ -1703,11 +1763,14 @@ impl App {
                 // One that was stopped may be back on screen.
                 self.request_thumbnails();
             }
-            Msg::Derived { generation, listing, sorted, rows, sort } => {
+            Msg::Derived { generation, listing, sorted, rows, sort, sorted_hidden } => {
                 let current = self.listing.as_ref().is_some_and(|l| Arc::ptr_eq(l, &listing));
                 if generation == self.derive_gen && current {
                     self.resort_pending = false;
                     self.sorted = sorted;
+                    if let Some(h) = sorted_hidden {
+                        self.sorted_hidden = h;
+                    }
                     self.remember(listing, sort);
                     self.apply_rows(rows);
                 }
@@ -1885,19 +1948,47 @@ impl App {
         self.thumbs.as_ref()?.picture(&l.path(id))
     }
 
-    /// Asks for sizes and times of the rows on screen, and a screenful around them.
-    pub fn request_stats(&mut self) {
-        self.request_thumbnails();
-        let (Some(l), Some(st)) = (self.listing.clone(), self.stater.as_ref()) else { return };
+    /// The rows on screen, and half a screenful each side, whose sizes, times and counts are
+    /// wanted.
+    fn stats_window(&self) -> (usize, usize) {
         let row_h = self.layout().row_h.max(1) as f64;
         let cap = self.row_capacity();
         let first = (self.scroll / row_h) as usize;
-        let range = (first.saturating_sub(cap / 2).min(self.rows.len()), (first + cap + cap / 2).min(self.rows.len()));
+        (first.saturating_sub(cap / 2).min(self.rows.len()), (first + cap + cap / 2).min(self.rows.len()))
+    }
+
+    /// Folders whose items were counted changed: each is counted again shortly, showing what it
+    /// had until then. One counted again less than `RECOUNT_QUIET` ago waits twice as long as
+    /// it did last time, up to `RECOUNT_MAX_WAIT`, so a folder that never stops changing is
+    /// counted at most that often.
+    pub fn counts_changed(&mut self) {
+        let Some(w) = self.counts.clone() else { return };
+        let now = Instant::now();
+        for row in w.drain() {
+            let wait = match self.recounted.get(&row) {
+                Some(&(last, wait)) if now.duration_since(last) < RECOUNT_QUIET => (wait * 2).min(RECOUNT_MAX_WAIT),
+                _ => RECOUNT_AFTER,
+            };
+            if let std::collections::hash_map::Entry::Vacant(e) = self.recount_due.entry(row) {
+                e.insert(now + wait);
+                self.recounted.insert(row, (now + wait, wait));
+            }
+        }
+        self.recount_at = self.recount_due.values().min().copied();
+    }
+
+    /// Asks for sizes and times of the rows on screen, and a screenful around them, and how
+    /// many items each folder among them holds.
+    pub fn request_stats(&mut self) {
+        self.request_thumbnails();
+        let (Some(l), Some(st)) = (self.listing.clone(), self.stater.as_ref()) else { return };
+        let range = self.stats_window();
         if range == self.stats_range {
             return;
         }
         self.stats_range = range;
-        let ids: Vec<u32> = self.rows[range.0..range.1].iter().copied().filter(|&i| l.stat(i) == Stat::Unknown).collect();
+        let freed = self.counts.as_ref().map(|w| w.freed());
+        let ids: Vec<u32> = self.rows[range.0..range.1].iter().copied().filter(|&i| l.stat(i) == Stat::Unknown || l.wants_count(i) || freed.is_some_and(|f| l.wants_watch(i, f))).collect();
         if !ids.is_empty() {
             st.request(ids);
         }
@@ -2431,7 +2522,8 @@ impl App {
             Action::Preview => self.open_preview(),
             Action::ToggleHidden => {
                 self.show_hidden = !self.show_hidden;
-                self.rederive(false);
+                // Folders sorted by size go by the items that show.
+                self.rederive(self.view_sort().key == SortKey::Size);
                 // Hidden folders are only searched when they show.
                 if self.search_query().is_some() {
                     self.start_load();
@@ -2931,6 +3023,7 @@ impl App {
         // about the last can't land in it.
         if e != self.edit {
             self.edit_gen += 1;
+            self.rename_room = None;
         }
         self.edit = e;
         if !matches!(self.edit, Edit::None) {
@@ -13364,6 +13457,183 @@ mod tests {
         app.paint(&mut crate::canvas::Canvas::new(&mut px, app.w, app.h));
     }
 
+    /// What each row's Size cell says, by name, once every folder on screen is counted.
+    fn size_cells(r: &mut Rig) -> Vec<(String, String)> {
+        r.pump_until("counts known", |a| a.listing.as_ref().is_some_and(|l| a.rows.iter().all(|&e| !l.wants_count(e) && l.stat(e) != Stat::Unknown)));
+        let l = r.app.listing.clone().unwrap();
+        r.app.rows.iter().map(|&i| (String::from_utf8_lossy(l.name(i)).into_owned(), crate::format::size_cell(&l, i, r.app.show_hidden))).collect()
+    }
+
+    fn cells(v: &[(&str, &str)]) -> Vec<(String, String)> {
+        v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+    }
+
+    #[test]
+    fn a_folders_size_is_how_many_items_it_holds_following_hidden_files() {
+        let mut r = Rig::new("counts");
+        fs::create_dir(r.work().join("eight")).unwrap();
+        for i in 0..8 {
+            fs::write(r.work().join("eight").join(i.to_string()), "").unwrap();
+        }
+        fs::create_dir_all(r.work().join("one/sub")).unwrap();
+        fs::create_dir(r.work().join("none")).unwrap();
+        fs::create_dir(r.work().join("secret")).unwrap();
+        fs::write(r.work().join("secret/.hidden"), "").unwrap();
+        fs::write(r.work().join("file.txt"), "abc").unwrap();
+        r.open(r.work());
+        assert_eq!(size_cells(&mut r), cells(&[("eight", "8 items"), ("none", "Empty"), ("one", "1 item"), ("secret", "Empty"), ("file.txt", "3 B")]));
+        r.app.action(Action::ToggleHidden);
+        r.pump_until("hidden shown", |a| a.show_hidden);
+        assert_eq!(size_cells(&mut r).iter().find(|(n, _)| n == "secret").unwrap().1, "1 item", "a hidden file counts once hidden files show");
+    }
+
+    #[test]
+    fn sorting_by_size_keeps_folders_first_ordered_by_how_many_items_they_hold() {
+        let mut r = Rig::new("counts-sort");
+        for (dir, n) in [("a", 3), ("b", 1), ("c", 5)] {
+            fs::create_dir(r.work().join(dir)).unwrap();
+            for i in 0..n {
+                fs::write(r.work().join(dir).join(i.to_string()), "").unwrap();
+            }
+        }
+        fs::write(r.work().join("big.bin"), vec![0u8; 5000]).unwrap();
+        fs::write(r.work().join("small.txt"), "x").unwrap();
+        r.open(r.work());
+        r.app.action(Action::SortBy(SortKey::Size));
+        r.pump_until("sorted by size", |a| a.sort.key == SortKey::Size && !a.loading && a.rows.len() == 5 && !a.resort_pending);
+        assert_eq!(r.row_names(), ["c", "a", "b", "big.bin", "small.txt"], "biggest first, folders before files");
+        r.app.action(Action::SortBy(SortKey::Size));
+        r.pump_until("reversed", |a| !a.sort.descending && !a.resort_pending);
+        assert_eq!(r.row_names(), ["b", "a", "c", "small.txt", "big.bin"]);
+    }
+
+    /// Folders whose order by size depends on hidden files: `many` 2 + 1 hidden, `few` 1,
+    /// `lots` 4 hidden.
+    fn hidden_sized(r: &Rig) {
+        for (f, names) in [("many", &["a", "b", ".c"][..]), ("few", &["a"][..]), ("lots", &[".a", ".b", ".c", ".d"][..])] {
+            fs::create_dir(r.work().join(f)).unwrap();
+            for n in names {
+                fs::write(r.work().join(f).join(n), "").unwrap();
+            }
+        }
+    }
+
+    fn settled(a: &App) -> bool {
+        !a.loading && !a.resort_pending && a.rows.len() == 3
+    }
+
+    #[test]
+    fn showing_hidden_files_during_a_load_sorts_by_size_again() {
+        let mut r = Rig::new("counts-hidden-load");
+        hidden_sized(&r);
+        r.open(r.work());
+        r.app.action(Action::SortBy(SortKey::Size));
+        r.pump_until("sorted", |a| a.sort.key == SortKey::Size && settled(a));
+        assert_eq!(r.row_names(), ["many", "few", "lots"]);
+        // Read again, and hidden files shown before that's done.
+        r.app.reload();
+        r.app.show_hidden = true;
+        r.pump_until("read and sorted again", settled);
+        r.pump_until("sorted by what shows now", |a| settled(a) && a.sorted_hidden);
+        assert_eq!(r.row_names(), ["lots", "many", "few"]);
+    }
+
+    #[test]
+    fn a_folder_shown_again_sorts_by_size_again_if_hidden_files_changed_meanwhile() {
+        let mut r = Rig::new("counts-hidden-cache");
+        hidden_sized(&r);
+        r.open(r.work());
+        r.app.action(Action::SortBy(SortKey::Size));
+        r.pump_until("sorted", |a| a.sort.key == SortKey::Size && settled(a));
+        assert_eq!(r.row_names(), ["many", "few", "lots"]);
+        r.open(r.work().join("few"));
+        r.app.action(Action::ToggleHidden);
+        // Back, from what was kept of it: sorted again at once, not only once it's read again.
+        r.app.go(Stop { dir: r.work(), cursor_name: None, search: None });
+        assert!(r.app.resort_pending, "the kept order was for hidden files hidden");
+        let work = r.work();
+        r.pump_until("shown again, and sorted", |a| a.dir == work && settled(a) && a.sorted_hidden);
+        assert_eq!(r.row_names(), ["lots", "many", "few"]);
+    }
+
+    #[test]
+    fn a_change_in_a_counted_folder_counts_it_again_without_reading_the_folder_showing() {
+        let mut r = Rig::new("counts-watch");
+        r.app.counts = Some(Arc::new(gannet_core::counts::Watches::new().unwrap()));
+        fs::create_dir(r.work().join("sub")).unwrap();
+        r.open(r.work());
+        assert_eq!(size_cells(&mut r), cells(&[("sub", "Empty")]));
+        let loads = r.app.loads();
+        fs::write(r.work().join("sub/new.txt"), "").unwrap();
+        // The window polls the watches; here they're drained as it would on hearing from them.
+        let cell = |a: &App| a.listing.as_ref().map(|l| crate::format::size_cell(l, a.rows[0], false)).unwrap_or_default();
+        let end = Instant::now() + Duration::from_secs(10);
+        while cell(&r.app) != "1 item" {
+            assert!(Instant::now() < end, "timed out: counted again");
+            r.app.counts_changed();
+            assert!(!cell(&r.app).is_empty(), "the old count shows until the new one");
+            if let Ok(m) = r.rx.recv_timeout(Duration::from_millis(20)) {
+                r.app.on_msg(m);
+            }
+            r.app.on_timer(Instant::now());
+        }
+        assert_eq!(r.app.loads(), loads, "only the folder that changed is read again");
+    }
+
+    #[test]
+    fn a_folder_that_keeps_changing_is_counted_again_less_and_less_often() {
+        let mut r = Rig::new("counts-backoff");
+        r.app.counts = Some(Arc::new(gannet_core::counts::Watches::new().unwrap()));
+        fs::create_dir(r.work().join("busy")).unwrap();
+        r.open(r.work());
+        assert_eq!(size_cells(&mut r), cells(&[("busy", "Empty")]));
+        let row = r.app.rows[0];
+        let mut waits = Vec::new();
+        for n in 1..=6 {
+            fs::write(r.work().join(format!("busy/{n}")), "").unwrap();
+            let end = Instant::now() + Duration::from_secs(10);
+            // Heard, then counted again once its wait is over.
+            while !r.app.recount_due.contains_key(&row) {
+                assert!(Instant::now() < end, "timed out: heard");
+                r.app.counts_changed();
+            }
+            waits.push(r.app.recounted[&row].1);
+            let want = if n == 1 { "1 item".to_string() } else { format!("{n} items") };
+            let cell = |a: &App| a.listing.as_ref().map(|l| crate::format::size_cell(l, a.rows[0], false)).unwrap_or_default();
+            while cell(&r.app) != want {
+                assert!(Instant::now() < end, "timed out: counted again");
+                if let Ok(m) = r.rx.recv_timeout(Duration::from_millis(10)) {
+                    r.app.on_msg(m);
+                }
+                r.app.on_timer(Instant::now());
+            }
+        }
+        assert_eq!(waits, [RECOUNT_AFTER, RECOUNT_AFTER * 2, RECOUNT_AFTER * 4, RECOUNT_AFTER * 8, RECOUNT_AFTER * 16, RECOUNT_MAX_WAIT], "doubling, up to the most");
+        // Quiet for a while, it's back to the first wait.
+        r.app.recounted.insert(row, (Instant::now() - RECOUNT_QUIET, RECOUNT_MAX_WAIT));
+        fs::write(r.work().join("busy/quiet"), "").unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        while !r.app.recount_due.contains_key(&row) {
+            assert!(Instant::now() < end, "timed out: heard after quiet");
+            r.app.counts_changed();
+        }
+        assert_eq!(r.app.recounted[&row].1, RECOUNT_AFTER);
+    }
+
+    #[test]
+    fn reading_the_folder_again_keeps_its_counts_showing() {
+        let mut r = Rig::new("counts-reload");
+        fs::create_dir(r.work().join("sub")).unwrap();
+        fs::write(r.work().join("sub/x"), "").unwrap();
+        r.open(r.work());
+        assert_eq!(size_cells(&mut r), cells(&[("sub", "1 item")]));
+        let old = r.app.listing.clone().unwrap();
+        r.app.reload();
+        r.pump_until("read again", |a| a.listing.as_ref().is_some_and(|l| !Arc::ptr_eq(l, &old)));
+        let l = r.app.listing.clone().unwrap();
+        assert_eq!(crate::format::size_cell(&l, r.app.rows[0], false), "1 item", "shown from the last reading until it's counted again");
+    }
+
     #[test]
     fn a_screen_reader_reads_the_list_as_a_table_and_sorts_by_its_headings() {
         use crate::a11y::{Act, Column, Role, COLUMN_LOCATION, COLUMN_MODIFIED, COLUMN_NAME, COLUMN_SIZE, FRAME, LIST};
@@ -13371,7 +13641,7 @@ mod tests {
         fs::write(r.work().join("a.txt"), "aaaa").unwrap();
         fs::create_dir(r.work().join("sub")).unwrap();
         r.open(r.work());
-        r.pump_until("sizes known", |a| a.listing.as_ref().is_some_and(|l| a.rows.iter().all(|&e| matches!(l.stat(e), Stat::Known { .. }))));
+        r.pump_until("sizes and counts known", |a| a.listing.as_ref().is_some_and(|l| a.rows.iter().all(|&e| matches!(l.stat(e), Stat::Known { .. }) && !l.wants_count(e))));
         let s = a11y_snapshot(&mut r.app);
         assert_eq!(s.get(LIST).map(|n| n.role), Some(Role::Table));
         assert_eq!(s.get(LIST).unwrap().name, s.get(FRAME).unwrap().name.trim_end_matches(" - Gannet"), "the table is named for its folder");
@@ -13381,16 +13651,16 @@ mod tests {
         let size = s.get(COLUMN_SIZE).unwrap();
         assert_eq!((size.role, size.action.map(|a| a.keys)), (Role::ColumnHeader, Some("<Control>2")));
         assert_eq!(s.rows.sort, (Column::Name, false));
-        // Each row's cells read as the list shows them: a folder has no size.
+        // Each row's cells read as the list shows them: a folder's size is how many items it holds.
         let now = gannet_core::time::now();
         let (sub, a) = (s.rows.entry(0).unwrap(), s.rows.entry(1).unwrap());
         assert_eq!((s.rows.name(a), s.rows.cell(a, Column::Size, now)), ("a.txt".to_string(), "4 B".to_string()));
-        assert_eq!(s.rows.cell(sub, Column::Size, now), "");
+        assert_eq!(s.rows.cell(sub, Column::Size, now), "Empty");
         let date = s.rows.cell(a, Column::Modified, now);
         assert!(!date.is_empty());
         assert_eq!(s.rows.summary(a, now), format!("4 B, {date}"), "the row says its other cells");
         // A folder says so first, as its icon does: its name alone can't tell it from a file.
-        assert_eq!(s.rows.summary(sub, now), format!("folder, {date}"));
+        assert_eq!(s.rows.summary(sub, now), format!("folder, Empty, {date}"));
         // A heading sorts by its column, as a click does, and the new order is news.
         r.app.on_msg(Msg::A11y(Act::Press(COLUMN_SIZE)));
         r.pump_until("sorted by size", |a| a.sort.key == SortKey::Size && !a.rows.is_empty());

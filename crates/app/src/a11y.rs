@@ -334,6 +334,8 @@ pub struct Rows {
     pub columns: Vec<Col>,
     /// The column the list is sorted by, and whether it's in descending order.
     pub sort: (Column, bool),
+    /// Whether hidden files show, which a folder's count of items follows.
+    pub show_hidden: bool,
 }
 
 /// One of the file list's columns.
@@ -382,7 +384,7 @@ impl PartialEq for Rows {
             (None, None) => true,
             _ => false,
         };
-        self.era == o.era && same_listing && Arc::ptr_eq(&self.order, &o.order) && Arc::ptr_eq(&self.selected, &o.selected) && Arc::ptr_eq(&self.cut, &o.cut) && self.area == o.area && self.row_h == o.row_h && self.scroll == o.scroll && self.columns == o.columns && self.sort == o.sort
+        self.era == o.era && same_listing && Arc::ptr_eq(&self.order, &o.order) && Arc::ptr_eq(&self.selected, &o.selected) && Arc::ptr_eq(&self.cut, &o.cut) && self.area == o.area && self.row_h == o.row_h && self.scroll == o.scroll && self.columns == o.columns && self.sort == o.sort && self.show_hidden == o.show_hidden
     }
 }
 
@@ -413,14 +415,14 @@ impl Rows {
         Some(if l.search().is_some() { crate::app::search_location(folder, &self.here.dir, &self.here.title) } else { crate::app::home_location(folder, self.here.home.as_deref()) })
     }
 
-    /// What a row's cell in a column says, as the list shows it. A folder has no size, and a
-    /// file not looked at yet has none of either.
+    /// What a row's cell in a column says, as the list shows it. A folder's size is how many
+    /// items it holds, and a row not looked at yet has none of either.
     pub fn cell(&self, entry: u32, column: Column, now: i64) -> String {
         let Some(l) = self.listing.as_deref().filter(|l| (entry as usize) < l.len()) else { return String::new() };
         match (column, l.stat(entry)) {
             (Column::Name, _) => self.name(entry),
             (Column::Location, _) => self.location(entry).unwrap_or_default(),
-            (Column::Size, Stat::Known { size, .. }) if !matches!(l.kind(entry), Kind::Dir | Kind::LinkDir) => crate::format::size(size),
+            (Column::Size, _) => crate::format::size_cell(l, entry, self.show_hidden),
             (Column::Modified, Stat::Known { mtime, .. }) => crate::format::date(mtime, now),
             (Column::Modified, Stat::Failed) => "unknown".into(),
             _ => String::new(),
@@ -849,7 +851,7 @@ impl Link {
             SortKey::Size => Column::Size,
             SortKey::Modified => Column::Modified,
         };
-        let rows = Rows { era: self.era, listing: app.listing.clone(), order, index, selected, cut: app.cut_paths.clone(), area: l.list, row_h: l.row_h.max(1), scroll: app.scroll, here: self.here.clone(), columns: columns(app, &l), sort: (column, sort.descending) };
+        let rows = Rows { era: self.era, listing: app.listing.clone(), order, index, selected, cut: app.cut_paths.clone(), area: l.list, row_h: l.row_h.max(1), scroll: app.scroll, here: self.here.clone(), columns: columns(app, &l), sort: (column, sort.descending), show_hidden: app.show_hidden };
 
         let place_h = app.place_h();
         let places: Vec<Node> = app.places.iter().enumerate().map(|(i, p)| {

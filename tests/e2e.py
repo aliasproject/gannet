@@ -848,6 +848,85 @@ def live_refresh_keeps_selection(h):
 
 
 @check
+def a_folders_size_says_how_many_items_it_holds(h):
+    fs = fresh_fs()
+    spec = {f"eight/{i}.txt": "" for i in range(8)}
+    spec.update({"one/x.txt": "", "none": None, "secret/.hidden": "", "notes.txt": "abc"})
+    tree(fs, spec)
+    # Past 10,000, counting stops. The long name shows the count fits beside a name cut short.
+    big = fs / "Every photo from the whole trip, from every camera and phone, sorted by day, with the ones from the boat and the hike up the mountain too"
+    big.mkdir()
+    for i in range(10_001):
+        (big / str(i)).touch()
+    sizes = lambda s: dict(zip(s["names"], s["sizes"]))
+    want = {big.name: "10,000+ items", "eight": "8 items", "none": "Empty", "one": "1 item", "secret": "Empty", "notes.txt": "3 B"}
+    # The built-in themes, light then dark, whatever theme an earlier check left.
+    shutil.rmtree(SCRATCH / "client/home/.local/state/aliasos", ignore_errors=True)
+    gtk = SCRATCH / "client/config/gtk-4.0"
+    try:
+        for theme in ("light", "dark"):
+            if theme == "dark":
+                gtk.mkdir(parents=True, exist_ok=True)
+                (gtk / "settings.ini").write_text("[Settings]\ngtk-application-prefer-dark-theme=1\n")
+            a = App(h, fs)
+            s = a.wait(lambda s: sizes(s) == want, "each folder's count")
+            assert (s["base"] == 0xfafafa) == (theme == "light"), f"{theme}: {s['base']:06x}"
+            a.shot(f"folder-counts-{theme}")
+            # Renaming the folder beside the wide count: the field stops short of it.
+            a.type("Every")
+            a.wait(lambda s: s["cursor"] == s["names"].index(big.name), "on the long name")
+            a.key("F2")
+            a.wait(lambda s: s["edit"].startswith("rename:"), "renaming")
+            a.shot(f"folder-counts-rename-{theme}")
+            a.key("Escape")
+            a.wait(lambda s: s["edit"] == "none", "rename put away")
+            if theme == "light":
+                # A change in a folder shown counts it again, by itself.
+                (fs / "one/y.txt").write_text("")
+                a.wait(lambda s: sizes(s)["one"] == "2 items", "counted again after a change in it")
+                (fs / "eight/0.txt").unlink()
+                a.wait(lambda s: sizes(s)["eight"] == "7 items", "and after a removal")
+                # Hidden files count once they show.
+                a.key("h", mods=["ctrl"])
+                a.wait(lambda s: s["hidden"] and sizes(s).get("secret") == "1 item", "a hidden file counts once shown")
+                a.key("h", mods=["ctrl"])
+                a.wait(lambda s: not s["hidden"] and sizes(s).get("secret") == "Empty", "and not once hidden again")
+                # Sorted by size, folders stay first, the fullest first.
+                a.key("2", mods=["ctrl"])
+                a.wait(lambda s: s["sort"] == "Size" and s["names"] == [big.name, "eight", "one", "none", "secret", "notes.txt"], "folders by count, before files")
+                a.shot("folder-counts-by-size-light")
+                (fs / "one/y.txt").unlink()
+                (fs / "eight/0.txt").write_text("")
+            else:
+                # 480 px wide at twice the scale: no room beside the count, so the rename field
+                # covers it rather than vanish.
+                try:
+                    a.sway("output * mode 960x800")
+                    a.sway("output * scale 2")
+                    a.wait(lambda s: s["targets"]["row_h"] >= 2 * ROW, "at twice the scale")
+                    a.type("Every")
+                    a.key("F2")
+                    s = a.wait(lambda s: s["edit"].startswith("rename:") and s["targets"]["name_field"], "renaming, narrow")
+                    x, y, w, fh = s["targets"]["name_field"]
+                    assert w >= 2 * 44, s["targets"]["name_field"]
+                    a.shot("folder-counts-rename-narrow-dark")
+                    a.key("Escape")
+                    a.wait(lambda s: s["edit"] == "none", "rename put away")
+                finally:
+                    a.sway("output * scale 1")
+                    a.sway("output * mode 1280x800")
+                a.wait(lambda s: s["targets"]["row_h"] == ROW, "back to one")
+                # Opened sorted by size, every folder was counted for the sort, and each on
+                # screen is still watched.
+                assert s["sort"] == "Size", s["sort"]
+                (fs / "none/new.txt").write_text("")
+                a.wait(lambda s: sizes(s)["none"] == "1 item", "a folder counted for the sort counted again after a change")
+            a.close()
+    finally:
+        shutil.rmtree(gtk, ignore_errors=True)
+
+
+@check
 def theme_follows_swaps_and_works_without_any(h):
     fs = fresh_fs()
     client = SCRATCH / "client"
@@ -2717,10 +2796,11 @@ def a_screen_reader_reads_columns_the_path_and_drives_and_hears_the_news(h):
         sr.until("apps", lambda x: x == ["Gannet"], "registered once a screen reader is on")
 
         # The list is a table: its headings say which sorts it, and each row's cells read as shown.
-        t = sr.until("table", lambda t: len(t["rows"]) == 4 and t["rows"][2][1] == "4 B", "the table, sizes known")
+        t = sr.until("table", lambda t: len(t["rows"]) == 4 and t["rows"][2][1] == "4 B" and t["rows"][1][1], "the table, sizes and counts known")
         assert (t["role"], t["row_role"]) == ("table", "table row"), t
         assert [(c["name"], c["role"], c["sort"], c["actions"]) for c in t["columns"]] == [("Name", "column header", "ascending", 1), ("Size", "column header", "none", 1), ("Modified", "column header", "none", 1)], t["columns"]
-        assert [r[:2] for r in t["rows"]] == [["dest", ""], ["sub", ""], ["a.txt", "4 B"], ["bb.txt", "2.0 kB"]], t["rows"]
+        # A folder's size is how many items it holds.
+        assert [r[:2] for r in t["rows"]] == [["dest", "1 item"], ["sub", "1 item"], ["a.txt", "4 B"], ["bb.txt", "2.0 kB"]], t["rows"]
         assert all(r[2] for r in t["rows"]), "every row has a date"
         assert t["cell"] == {"role": "table cell", "position": [0, 2], "headings": ["Modified"], "parent": "dest"}, t["cell"]
         # A row says its other cells after its name.
