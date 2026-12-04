@@ -4998,6 +4998,18 @@ impl App {
             self.suggest_scroll = to;
             let r = self.suggestions_rect().map(|(r, _)| r).unwrap_or_default();
             self.invalidate(r);
+            // The rows moved under the pointer, so what it hovers changes with them. Inside the
+            // box, the repaint above already covers both, so only the box is drawn again.
+            if self.pointer.0 >= 0 {
+                let h = self.hit(self.pointer.0, self.pointer.1);
+                let in_box = |h: Hit| matches!(h, Hit::Suggestion(_) | Hit::Popup);
+                if in_box(h) && (in_box(self.hover) || self.hover == Hit::None) {
+                    self.hover = h;
+                    self.set_cursor(cursor_for(h));
+                } else {
+                    self.set_hover(h);
+                }
+            }
         }
     }
 
@@ -14998,6 +15010,10 @@ mod tests {
         let sc = r.app.suggest_scroller().unwrap();
         assert_eq!(sc.scroll, sc.most());
         assert_eq!(r.app.dirty, rect);
+        let (px, py) = r.app.pointer;
+        let under = r.app.hit(px, py);
+        assert_eq!(r.app.hover, under, "the hover follows the rows the wheel moved under the pointer");
+        assert!(matches!(r.app.hover, Hit::Suggestion(_)));
         assert!(sc.cues().0.is_some() && sc.cues().1.is_none());
         // The count, last, shows, and takes no clicks; nor does the cue.
         let count = sc.item(SUGGESTIONS);
