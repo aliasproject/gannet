@@ -22,7 +22,7 @@ use rustix::fs::{AtFlags, FileType, RawDir, StatxFlags, statat, statx};
 use crate::mounts::read_mounts;
 use crate::sort::{natural_cmp, par_sort_by};
 use crate::trash::{self, Info, Root, Trashed};
-use crate::watch::Watch;
+use crate::watch::{Want, Watch};
 
 const SIZE_UNKNOWN: u64 = u64::MAX;
 const SIZE_FAILED: u64 = u64::MAX - 1;
@@ -523,9 +523,9 @@ pub fn spawn_load(req: LoadRequest, sink: impl Fn(LoadEvent) + Send + Sync + 'st
     spawn_load_watching(req, None, sink)
 }
 
-/// As `spawn_load`, also pointing `watch` at the folder first, on the same thread: that
-/// can hang just as reading can, and a change after the watch but before the read can't
-/// be missed.
+/// As `spawn_load`, also asking `watch` to watch the folder first, and waiting, briefly, until
+/// it does, so a change after the watch but before the read can't be missed. The watch's own
+/// thread makes the change, so one stuck on a dead mount holds up only that.
 pub fn spawn_load_watching(req: LoadRequest, watch: Option<Arc<Watch>>, sink: impl Fn(LoadEvent) + Send + Sync + 'static) -> LoadHandle {
     let cancel = Arc::new(AtomicBool::new(false));
     let c = cancel.clone();
@@ -539,7 +539,7 @@ pub fn spawn_load_watching(req: LoadRequest, watch: Option<Arc<Watch>>, sink: im
             None if req.search.is_some() => load_search(req, watch.as_ref(), &c, &s2),
             None => {
                 if let Some(w) = &watch {
-                    w.set_folder_unless(&dir, || c.load(atomic::Ordering::Relaxed));
+                    w.want(generation, Want::Folder(dir.clone()));
                 }
                 load(req, watch.as_ref(), &c, &s2)
             }
@@ -574,7 +574,7 @@ fn nearest_folder(dir: &Path) -> Option<PathBuf> {
 /// Opens the folder. When it isn't there, the watch moves to the nearest folder above it, for
 /// the way down appearing, so it coming back is noticed, and the folder is tried once more, as it could have come back
 /// before that watch was in place.
-fn open_or_watch_above(dir: &Path, watch: Option<&Arc<Watch>>, stale: impl Fn() -> bool) -> Result<File, (std::io::Error, Option<PathBuf>)> {
+fn open_or_watch_above(dir: &Path, generation: u64, watch: Option<&Arc<Watch>>) -> Result<File, (std::io::Error, Option<PathBuf>)> {
     let e = match open_dir(dir) {
         Ok(f) => return Ok(f),
         Err(e) if is_missing(&e) => e,
@@ -586,11 +586,11 @@ fn open_or_watch_above(dir: &Path, watch: Option<&Arc<Watch>>, stale: impl Fn() 
     if let Some(up) = &above
         && let Some(name) = dir.strip_prefix(up).ok().and_then(|rest| rest.iter().next())
     {
-        w.set_awaiting_unless(up, name, &stale);
+        w.want(generation, Want::Awaiting(up.clone(), name.to_os_string()));
     }
     match open_dir(dir) {
         Ok(f) => {
-            w.set_folder_unless(dir, &stale);
+            w.want(generation, Want::Folder(dir.to_path_buf()));
             Ok(f)
         }
         Err(e) if is_missing(&e) => Err((e, above)),
@@ -599,7 +599,7 @@ fn open_or_watch_above(dir: &Path, watch: Option<&Arc<Watch>>, stale: impl Fn() 
 }
 
 fn load(req: LoadRequest, watch: Option<&Arc<Watch>>, cancel: &Arc<AtomicBool>, sink: &LoadSink) {
-    let file = match open_or_watch_above(&req.dir, watch, || cancel.load(atomic::Ordering::Relaxed)) {
+    let file = match open_or_watch_above(&req.dir, req.generation, watch) {
         Ok(f) => Arc::new(f),
         Err((e, gone)) => {
             sink(LoadEvent::Failed { generation: req.generation, dir: req.dir.clone(), error: describe(&e), gone });
@@ -750,7 +750,7 @@ fn load_trash(req: LoadRequest, spec: &TrashSpec, watch: Option<&Arc<Watch>>, ca
     // Made now, so the first item trashed later is noticed by the watch.
     let _ = trash::ensure_dirs(&home.root);
     if let Some(w) = watch {
-        w.set_dirs_unless(&[home.files()], stale);
+        w.want(req.generation, Want::Dirs(vec![home.files()]));
     }
     let mut l = Listing { dir: req.dir.clone(), fd: None, names: Vec::new(), slots: Vec::new(), meta: Vec::new(), complete: false, read_error: None, slow_stat: req.slow_stat, trash: None, recent: None, search: None };
     let mut t = TrashRows { roots: Vec::new(), fds: Vec::new(), root_of: Vec::new(), file_names: Vec::new(), info: Vec::new() };
@@ -796,7 +796,7 @@ fn load_trash(req: LoadRequest, spec: &TrashSpec, watch: Option<&Arc<Watch>>, ca
                 Ok(DiskMsg::Watch(dirs)) => {
                     if let Some(w) = watch {
                         let all: Vec<PathBuf> = std::iter::once(spec.home_trash.join("files")).chain(dirs).collect();
-                        w.set_dirs_unless(&all, stale);
+                        w.want(req.generation, Want::Dirs(all));
                     }
                 }
                 Ok(DiskMsg::Root(root, file, entries)) => {
@@ -827,7 +827,7 @@ fn load_trash(req: LoadRequest, spec: &TrashSpec, watch: Option<&Arc<Watch>>, ca
 fn load_recent(req: LoadRequest, watch: Option<&Arc<Watch>>, cancel: &Arc<AtomicBool>, sink: &LoadSink) {
     let stale = || cancel.load(atomic::Ordering::Relaxed);
     if let (Some(w), Some(parent)) = (watch, req.dir.parent()) {
-        w.set_dirs_unless(&[parent], stale);
+        w.want(req.generation, Want::Dirs(vec![parent.to_path_buf()]));
     }
     let mut l = Listing { dir: req.dir.clone(), fd: None, names: Vec::new(), slots: Vec::new(), meta: Vec::new(), complete: false, read_error: None, slow_stat: req.slow_stat, trash: None, recent: None, search: None };
     let found = match read_list(&req.dir) {
@@ -893,7 +893,7 @@ const SEARCH_SHOW_EVERY: Duration = Duration::from_millis(100);
 fn load_search(req: LoadRequest, watch: Option<&Arc<Watch>>, cancel: &Arc<AtomicBool>, sink: &LoadSink) {
     let stale = || cancel.load(atomic::Ordering::Relaxed);
     if let Some(w) = watch {
-        w.set_dirs_unless(std::slice::from_ref(&req.dir), stale);
+        w.want(req.generation, Want::Dirs(vec![req.dir.clone()]));
     }
     let query = req.search.clone().unwrap_or_default();
     let limit = crate::search::LIMIT;
@@ -1239,7 +1239,7 @@ mod tests {
         let s = Scratch::new();
         let dir = s.path().join("a/b/c");
         fs::create_dir(s.path().join("a")).unwrap();
-        let w = Arc::new(Watch::new().unwrap());
+        let w = Arc::new(Watch::threaded().unwrap());
         let (tx, rx) = mpsc::channel();
         spawn_load_watching(request(&dir), Some(w.clone()), move |e| {
             let _ = tx.send(e);

@@ -1,25 +1,73 @@
-//! A thin inotify wrapper. The fd goes in the app's poll set; nothing here blocks.
+//! A thin inotify wrapper. The fd goes in the app's poll set, and `drain` never blocks.
+//!
+//! Every change to what's watched is made in one place: the caller's thread for a watch only
+//! one thread uses (`Watch::new`), or a thread of the watch's own, `gannet-watch`, for one many
+//! loads ask of at once (`Watch::threaded`). That thread owns every add and remove and what
+//! the kernel holds for each watch, takes the newest request waiting, and applies it against
+//! what it holds, so no two requests can interleave. A path lookup stuck on a dead mount
+//! stalls only that thread; requests meanwhile wait, and only the newest is applied.
 
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
 use rustix::io::Errno;
 
-/// Shareable between threads. Adding a watch looks up a path, which can hang on a dead
-/// mount, so that happens with no lock held; `drain` only reads the fd.
+/// What a load wants watched.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Want {
+    /// These folders, each for everything in it.
+    Dirs(Vec<PathBuf>),
+    /// A folder for everything in it, and for it or anything above it going.
+    Folder(PathBuf),
+    /// A folder that's gone: the nearest folder there, for the next name down appearing.
+    Awaiting(PathBuf, OsString),
+}
+
+/// What each watch is for, as `drain` filters by: its folder, its watch, its mask, and the
+/// names that count in it, for a watch that counts only some events.
+#[derive(Default)]
+struct Published {
+    watches: Vec<(PathBuf, i32, WatchFlags)>,
+    named: Vec<(i32, OsString)>,
+}
+
+/// The one owner of the watches: what the kernel holds for each, and the newest request
+/// applied.
+struct Owner {
+    fd: Arc<OwnedFd>,
+    published: Arc<Mutex<Published>>,
+    /// What the kernel holds: each watch's folder and mask, set exactly, never added to.
+    held: HashMap<i32, (PathBuf, WatchFlags)>,
+    applied: u64,
+}
+
+enum Cmd {
+    Want { generation: u64, want: Want, done: Option<mpsc::Sender<()>> },
+    /// Watches the kernel has ended, as for a folder deleted, to forget.
+    Ended(Vec<i32>),
+}
+
+/// How long a load waits for its folder to be watched before reading it, so a change between
+/// the two isn't missed. A watch stuck on a dead mount can't keep a folder from showing
+/// longer than this.
+const WAIT_FOR_WATCH: Duration = Duration::from_millis(250);
+
+/// Shareable between threads.
 pub struct Watch {
-    fd: OwnedFd,
-    /// Each folder watched, its watch, and what it's watched for.
-    current: Mutex<Vec<(PathBuf, i32, WatchFlags)>>,
-    /// The watches that count only some events: a folder going, and a name in it, if one's given.
-    named: Mutex<Vec<(i32, Option<OsString>)>>,
-    /// What the kernel holds for each watch, as far as this process has told it: a mask added
-    /// to is the union, one set again is the new one. `current` says what each should be.
-    applied: Mutex<std::collections::HashMap<i32, WatchFlags>>,
+    fd: Arc<OwnedFd>,
+    published: Arc<Mutex<Published>>,
+    /// The watch's own thread, for one made with `threaded`; else changes are made here.
+    tx: Option<Mutex<mpsc::Sender<Cmd>>>,
+    inline: Option<Mutex<Owner>>,
+    /// The newest generation asked for, so `set_dirs` can ask for a newer one.
+    newest: AtomicU64,
 }
 
 /// Everything that changes what a folder lists.
@@ -36,6 +84,7 @@ const FULL: WatchFlags = WatchFlags::CREATE
 /// What a folder is watched for, other than everything in it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Role {
+    Full,
     /// A folder above: only it being moved, renamed or moved to a Trash, or deleted. Nothing
     /// beside it reaches the window, so changes in busy folders like /tmp or ~/.cache cost
     /// nothing.
@@ -55,6 +104,7 @@ impl Role {
     fn mask(self) -> WatchFlags {
         let own = WatchFlags::DELETE_SELF | WatchFlags::MOVE_SELF | WatchFlags::ONLYDIR;
         match self {
+            Role::Full => FULL,
             Role::Above => own,
             Role::Parent => own | WatchFlags::DELETE | WatchFlags::MOVED_TO,
             Role::LinkParent => own | WatchFlags::DELETE | WatchFlags::MOVED_FROM | WatchFlags::MOVED_TO,
@@ -63,204 +113,247 @@ impl Role {
     }
 }
 
-type Extra = (PathBuf, Role, Option<OsString>);
+type Entry = (PathBuf, Role, Option<OsString>);
 
-impl Watch {
-    pub fn new() -> rustix::io::Result<Self> {
-        Ok(Self { fd: inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?, current: Mutex::new(Vec::new()), named: Mutex::new(Vec::new()), applied: Mutex::new(std::collections::HashMap::new()) })
-    }
-
-    /// Watches these folders for entries changing. Folders already watched keep their
-    /// watch, so no change there can slip by, and a path whose folder got replaced moves
-    /// to the new one. One that can't be watched is skipped: the app still works, it
-    /// just needs a manual reload.
-    pub fn set_dirs<P: AsRef<Path>>(&self, dirs: &[P]) {
-        self.set_dirs_unless(dirs, || false);
-    }
-
-    /// As `set_dirs`, but does nothing further if `stale` says this request has been
-    /// overtaken while the lookups ran.
-    pub fn set_dirs_unless<P: AsRef<Path>>(&self, dirs: &[P], stale: impl Fn() -> bool) {
-        self.set(dirs, Vec::new(), stale);
-    }
-
-    /// Watches one folder, as `set_dirs_unless` does, and also notices it going, or any folder
-    /// above it going, up to the top of its disk: each folder above for itself being moved or
-    /// deleted, and the parent also for the folder's name being deleted or replaced. The
-    /// folders above are where the folder really is, with links resolved, so a real folder
-    /// renamed behind a link is noticed. A link on the path as typed is watched for too, in the
-    /// folder that holds it, with the folders above that.
-    pub fn set_folder_unless(&self, dir: &Path, stale: impl Fn() -> bool) {
-        let real = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-        let mut extra = Self::above(&real, true);
-        for link in dir.ancestors().filter(|a| std::fs::symlink_metadata(a).is_ok_and(|m| m.file_type().is_symlink())) {
-            let (Some(holder), Some(name)) = (link.parent(), link.file_name()) else { continue };
-            let holder = std::fs::canonicalize(holder).unwrap_or_else(|_| holder.to_path_buf());
-            extra.push((holder.clone(), Role::LinkParent, Some(name.to_os_string())));
-            extra.extend(Self::above(&holder, false));
-        }
-        self.set(&[dir], extra, stale);
-    }
-
-    /// While a folder is gone, watches the nearest folder there above it, `up`, for the next
-    /// name down appearing, and for `up` itself going, and nothing else.
-    pub fn set_awaiting_unless(&self, up: &Path, name: &OsStr, stale: impl Fn() -> bool) {
-        self.set::<&Path>(&[], vec![(up.to_path_buf(), Role::Awaiting, Some(name.to_os_string()))], stale);
-    }
-
-    /// Each folder above `dir` on the same disk. With `parent`, the first is watched as the
-    /// parent of `dir`, for its name.
-    fn above(dir: &Path, parent: bool) -> Vec<Extra> {
-        use std::os::unix::fs::MetadataExt;
-        let dev = |p: &Path| std::fs::metadata(p).ok().map(|m| m.dev());
-        let Some(disk) = dev(dir) else { return Vec::new() };
-        let mut out = Vec::new();
-        for a in dir.ancestors().skip(1) {
-            if dev(a) != Some(disk) {
-                break;
-            }
-            let role = if parent && out.is_empty() { Role::Parent } else { Role::Above };
-            out.push((a.to_path_buf(), role, if role == Role::Parent { dir.file_name().map(OsStr::to_os_string) } else { None }));
-        }
-        out
-    }
-
-    /// Adds a watch, or adds to one, and notes what the kernel now holds for it.
-    fn add(&self, p: &Path, mask: WatchFlags, add_to: bool) -> Option<i32> {
-        let wd = inotify::add_watch(&self.fd, p, if add_to { mask | WatchFlags::MASK_ADD } else { mask }).ok()?;
-        if let Ok(mut applied) = self.applied.lock() {
-            let held = applied.entry(wd).or_insert(WatchFlags::empty());
-            *held = if add_to { *held | mask } else { mask };
-        }
-        Some(wd)
-    }
-
-    fn remove(&self, wd: i32) {
-        let _ = inotify::remove_watch(&self.fd, wd);
-        if let Ok(mut applied) = self.applied.lock() {
-            applied.remove(&wd);
-        }
-    }
-
-    fn set<P: AsRef<Path>>(&self, dirs: &[P], extra: Vec<Extra>, stale: impl Fn() -> bool) {
-        // Adding is idempotent: the same inode gets the same watch back, and a replaced
-        // folder gets a new one. Adds come before removes so nothing goes unwatched.
-        let mut next: Vec<(PathBuf, i32, WatchFlags)> = Vec::with_capacity(dirs.len() + extra.len());
-        let note = |next: &mut Vec<(PathBuf, i32, WatchFlags)>, p: &Path, wd: i32, mask: WatchFlags| match next.iter_mut().find(|e| e.1 == wd) {
-            // One folder in two roles, as a link's folder can be a folder above too.
-            Some(e) => e.2 |= mask,
-            None => next.push((p.to_path_buf(), wd, mask)),
-        };
-        for d in dirs {
-            let d = d.as_ref();
-            if let Some(wd) = self.add(d, FULL, false) {
-                note(&mut next, d, wd, FULL);
-            }
-        }
-        // Added to whatever a folder is already watched for, never in place of it, as the
-        // folder showing can be one of these and a load overtaken while it ran mustn't narrow
-        // it. Whatever ends up wider than the latest request wants is narrowed after.
-        let mut named = Vec::with_capacity(extra.len());
-        for (p, role, name) in extra {
-            if let Some(wd) = self.add(&p, role.mask(), true) {
-                note(&mut next, &p, wd, role.mask());
-                named.push((wd, name));
-            }
-        }
-        {
-            let (Ok(mut current), Ok(mut was_named)) = (self.current.lock(), self.named.lock()) else { return };
-            if stale() {
-                // A newer request owns the list now. Anything only this one added has to go.
-                for (_, wd, _) in &next {
-                    if !current.iter().any(|(_, w, _)| w == wd) {
-                        self.remove(*wd);
-                    }
+impl Want {
+    /// Each folder to watch, what for, and the name that counts in it, if only one does. This
+    /// looks up paths, so it runs where the watches are changed.
+    fn entries(&self) -> Vec<Entry> {
+        match self {
+            Want::Dirs(dirs) => dirs.iter().map(|d| (d.clone(), Role::Full, None)).collect(),
+            Want::Awaiting(up, name) => vec![(up.clone(), Role::Awaiting, Some(name.clone()))],
+            Want::Folder(dir) => {
+                // The folders above are where the folder really is, with links resolved, so a
+                // real folder renamed behind a link is noticed. A link on the path as typed is
+                // watched for too, in the folder that holds it, with the folders above that.
+                let real = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+                let mut out = vec![(dir.clone(), Role::Full, None)];
+                out.extend(above(&real, true));
+                for link in dir.ancestors().filter(|a| std::fs::symlink_metadata(a).is_ok_and(|m| m.file_type().is_symlink())) {
+                    let (Some(holder), Some(name)) = (link.parent(), link.file_name()) else { continue };
+                    let holder = std::fs::canonicalize(holder).unwrap_or_else(|_| holder.to_path_buf());
+                    out.push((holder.clone(), Role::LinkParent, Some(name.to_os_string())));
+                    out.extend(above(&holder, false));
                 }
-            } else {
-                let old = std::mem::replace(&mut *current, next);
-                *was_named = named;
-                for (_, wd, _) in old {
-                    if !current.iter().any(|(_, w, _)| *w == wd) {
-                        self.remove(wd);
-                    }
-                }
-            }
-        }
-        self.reconcile();
-    }
-
-    /// Sets each watch the kernel holds for more, or less, than the latest request wants for it,
-    /// as after a folder's role narrows, the parent becoming a folder above on going one level
-    /// deeper, or a request overtaken while it ran added to one, back to what's wanted. Run
-    /// after every request, overtaken or not, so the last change to any watch is followed by
-    /// this. It goes by path: a path that's another folder by now gets a watch of its own,
-    /// which is let go of at once unless it's one wanted anyway. The old one's folder moved,
-    /// which its own watch hears.
-    fn reconcile(&self) {
-        let off: Vec<(PathBuf, i32, WatchFlags)> = {
-            let (Ok(current), Ok(applied)) = (self.current.lock(), self.applied.lock()) else { return };
-            current.iter().filter(|(_, wd, want)| applied.get(wd) != Some(want)).cloned().collect()
-        };
-        for (p, wd, want) in off {
-            if let Some(got) = self.add(&p, want, false)
-                && got != wd
-                && !self.current.lock().is_ok_and(|c| c.iter().any(|(_, w, _)| *w == got))
-            {
-                self.remove(got);
-            }
-        }
-    }
-
-    /// The folders being watched, the folders above a folder watched for it going among them.
-    pub fn watched(&self) -> Vec<PathBuf> {
-        self.current.lock().map(|c| c.iter().map(|(p, ..)| p.clone()).collect()).unwrap_or_default()
-    }
-
-    /// Reads everything pending; true if anything changed. Removing a watch queues an
-    /// "ignored" event, which isn't a change and doesn't count, and nor does anything in a
-    /// folder watched for less than everything but it going or the name it's watched for, or
-    /// anything a watch let go of had queued.
-    pub fn drain(&self) -> bool {
-        let (Ok(current), Ok(named)) = (self.current.lock(), self.named.lock()) else { return false };
-        let counts = |ev: &inotify::Event<'_>| {
-            if ev.events().contains(ReadFlags::IGNORED) {
-                return false;
-            }
-            // Events were lost: one reload for all of them, as this returns once.
-            if ev.events().contains(ReadFlags::QUEUE_OVERFLOW) {
-                return true;
-            }
-            match current.iter().find(|(_, wd, _)| *wd == ev.wd()) {
-                // Queued by a watch since let go of, which isn't about anything showing now.
-                None => false,
-                Some((_, _, mask)) if mask.contains(FULL) => true,
-                Some(_) => {
-                    ev.events().intersects(ReadFlags::DELETE_SELF | ReadFlags::MOVE_SELF)
-                        || named.iter().filter(|(wd, _)| *wd == ev.wd()).any(|(_, name)| name.as_ref().is_some_and(|name| ev.file_name().is_some_and(|n| n.to_bytes() == name.as_bytes())))
-                }
-            }
-        };
-        let mut any = false;
-        let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 4096];
-        loop {
-            let mut reader = inotify::Reader::new(&self.fd, &mut buf);
-            match reader.next() {
-                Ok(ev) => {
-                    any |= counts(&ev);
-                    while let Ok(ev) = reader.next() {
-                        any |= counts(&ev);
-                    }
-                }
-                Err(Errno::INTR) => continue,
-                Err(_) => return any,
+                out
             }
         }
     }
 }
 
+/// Each folder above `dir` on the same disk. With `parent`, the first is watched as the
+/// parent of `dir`, for its name.
+fn above(dir: &Path, parent: bool) -> Vec<Entry> {
+    use std::os::unix::fs::MetadataExt;
+    let dev = |p: &Path| std::fs::metadata(p).ok().map(|m| m.dev());
+    let Some(disk) = dev(dir) else { return Vec::new() };
+    let mut out = Vec::new();
+    for a in dir.ancestors().skip(1) {
+        if dev(a) != Some(disk) {
+            break;
+        }
+        let role = if parent && out.is_empty() { Role::Parent } else { Role::Above };
+        out.push((a.to_path_buf(), role, if role == Role::Parent { dir.file_name().map(OsStr::to_os_string) } else { None }));
+    }
+    out
+}
+
+impl Owner {
+    /// Makes the kernel hold exactly what `want` asks for. Adds come before removes, so
+    /// nothing goes unwatched, and each watch is set to its mask outright: one folder in two
+    /// roles, as a link's folder can also be a folder above, gets both.
+    fn apply(&mut self, want: &Want) {
+        let mut next: Vec<(PathBuf, i32, WatchFlags)> = Vec::new();
+        let mut named: Vec<(i32, OsString)> = Vec::new();
+        for (p, role, name) in want.entries() {
+            let Ok(wd) = inotify::add_watch(&*self.fd, &p, role.mask()) else { continue };
+            match next.iter_mut().find(|e| e.1 == wd) {
+                Some(e) => {
+                    e.2 |= role.mask();
+                    let _ = inotify::add_watch(&*self.fd, &p, e.2);
+                }
+                None => next.push((p, wd, role.mask())),
+            }
+            if let Some(name) = name {
+                named.push((wd, name));
+            }
+        }
+        let old = std::mem::take(&mut self.held);
+        self.held = next.iter().map(|(p, wd, mask)| (*wd, (p.clone(), *mask))).collect();
+        for wd in old.keys().filter(|wd| !self.held.contains_key(wd)) {
+            let _ = inotify::remove_watch(&*self.fd, *wd);
+        }
+        if let Ok(mut p) = self.published.lock() {
+            *p = Published { watches: next, named };
+        }
+    }
+
+    fn handle(&mut self, cmd: Cmd) -> Option<mpsc::Sender<()>> {
+        match cmd {
+            Cmd::Want { generation, want, done } => {
+                // One overtaken by a newer request already applied is dropped.
+                if generation >= self.applied {
+                    self.applied = generation;
+                    self.apply(&want);
+                }
+                done
+            }
+            Cmd::Ended(wds) => {
+                for wd in wds {
+                    self.held.remove(&wd);
+                }
+                None
+            }
+        }
+    }
+}
+
+impl Watch {
+    /// A watch changed only from one thread at a time, as a config folder's is: each change is
+    /// made at once, on the caller's thread.
+    pub fn new() -> rustix::io::Result<Self> {
+        let fd = Arc::new(inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?);
+        let published = Arc::new(Mutex::new(Published::default()));
+        let owner = Owner { fd: fd.clone(), published: published.clone(), held: HashMap::new(), applied: 0 };
+        Ok(Self { fd, published, tx: None, inline: Some(Mutex::new(owner)), newest: AtomicU64::new(0) })
+    }
+
+    /// A watch many loads ask of at once, with a thread of its own, `gannet-watch`, that makes
+    /// every change. It ends when the watch is dropped.
+    pub fn threaded() -> rustix::io::Result<Self> {
+        let fd = Arc::new(inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?);
+        let published = Arc::new(Mutex::new(Published::default()));
+        let mut owner = Owner { fd: fd.clone(), published: published.clone(), held: HashMap::new(), applied: 0 };
+        let (tx, rx) = mpsc::channel::<Cmd>();
+        std::thread::Builder::new()
+            .name("gannet-watch".into())
+            .spawn(move || {
+                while let Ok(first) = rx.recv() {
+                    // Everything waiting, of which only the newest request is applied; the
+                    // others' loads are told at once that theirs won't be.
+                    let mut cmds = vec![first];
+                    cmds.extend(rx.try_iter());
+                    let newest = cmds.iter().filter_map(|c| if let Cmd::Want { generation, .. } = c { Some(*generation) } else { None }).max();
+                    let mut done = Vec::new();
+                    for cmd in cmds {
+                        match cmd {
+                            Cmd::Want { generation, .. } if Some(generation) != newest => {}
+                            cmd => done.extend(owner.handle(cmd)),
+                        }
+                    }
+                    for d in done {
+                        let _ = d.send(());
+                    }
+                }
+            })
+            .map_err(|_| Errno::AGAIN)?;
+        Ok(Self { fd, published, tx: Some(Mutex::new(tx)), inline: None, newest: AtomicU64::new(0) })
+    }
+
+    /// Watches what `want` asks for, in place of what was watched, unless a request with a
+    /// newer `generation` came first. On a threaded watch, waits until it's in place, but no
+    /// longer than `WAIT_FOR_WATCH`.
+    pub fn want(&self, generation: u64, want: Want) {
+        self.newest.fetch_max(generation, Ordering::Relaxed);
+        if let Some(inline) = &self.inline {
+            if let Ok(mut owner) = inline.lock() {
+                owner.handle(Cmd::Want { generation, want, done: None });
+            }
+            return;
+        }
+        let (done, wait) = mpsc::channel();
+        let sent = self.tx.as_ref().and_then(|tx| tx.lock().ok()).is_some_and(|tx| tx.send(Cmd::Want { generation, want, done: Some(done) }).is_ok());
+        if sent {
+            let _ = wait.recv_timeout(WAIT_FOR_WATCH);
+        }
+    }
+
+    /// Watches these folders for entries changing, in place of what was watched. Folders
+    /// already watched keep their watch, so no change there can slip by, and a path whose
+    /// folder got replaced moves to the new one. One that can't be watched is skipped: the app
+    /// still works, it just needs a manual reload.
+    pub fn set_dirs<P: AsRef<Path>>(&self, dirs: &[P]) {
+        let generation = self.newest.fetch_add(1, Ordering::Relaxed) + 1;
+        self.want(generation, Want::Dirs(dirs.iter().map(|d| d.as_ref().to_path_buf()).collect()));
+    }
+
+    /// The folders being watched, the folders above a folder watched for it going among them.
+    pub fn watched(&self) -> Vec<PathBuf> {
+        self.published.lock().map(|p| p.watches.iter().map(|(path, ..)| path.clone()).collect()).unwrap_or_default()
+    }
+
+    /// Reads everything pending; true if anything changed. Removing a watch queues an
+    /// "ignored" event, which isn't a change and doesn't count, and nor does anything in a
+    /// folder watched for less than everything but it going or the name it's watched for, or
+    /// anything a watch let go of had queued. A watch the kernel ended itself is forgotten.
+    pub fn drain(&self) -> bool {
+        let mut ended = Vec::new();
+        let any = {
+            let Ok(published) = self.published.lock() else { return false };
+            let mut counts = |ev: &inotify::Event<'_>| {
+                if ev.events().contains(ReadFlags::IGNORED) {
+                    ended.push(ev.wd());
+                    return false;
+                }
+                // Events were lost: one reload for all of them, as this returns once.
+                if ev.events().contains(ReadFlags::QUEUE_OVERFLOW) {
+                    return true;
+                }
+                match published.watches.iter().find(|(_, wd, _)| *wd == ev.wd()) {
+                    // Queued by a watch since let go of, which isn't about anything showing now.
+                    None => false,
+                    Some((_, _, mask)) if mask.contains(FULL) => true,
+                    Some(_) => {
+                        ev.events().intersects(ReadFlags::DELETE_SELF | ReadFlags::MOVE_SELF)
+                            || published.named.iter().filter(|(wd, _)| *wd == ev.wd()).any(|(_, name)| ev.file_name().is_some_and(|n| n.to_bytes() == name.as_bytes()))
+                    }
+                }
+            };
+            let mut any = false;
+            let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 4096];
+            'read: loop {
+                let mut reader = inotify::Reader::new(&*self.fd, &mut buf);
+                match reader.next() {
+                    Ok(ev) => {
+                        any |= counts(&ev);
+                        while let Ok(ev) = reader.next() {
+                            any |= counts(&ev);
+                        }
+                    }
+                    Err(Errno::INTR) => continue,
+                    Err(_) => break 'read,
+                }
+            }
+            any
+        };
+        if !ended.is_empty() {
+            if let Some(inline) = &self.inline {
+                if let Ok(mut owner) = inline.lock() {
+                    owner.handle(Cmd::Ended(ended));
+                }
+            } else if let Some(tx) = self.tx.as_ref().and_then(|tx| tx.lock().ok()) {
+                let _ = tx.send(Cmd::Ended(ended));
+            }
+        }
+        any
+    }
+
+    /// What the kernel holds for each watch, read back from it, for tests: each watch's inode
+    /// and its event mask.
+    #[cfg(test)]
+    fn kernel(&self) -> Vec<(u64, u32)> {
+        use std::os::fd::AsRawFd;
+        let text = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", self.fd.as_raw_fd())).unwrap();
+        let field = |line: &str, key: &str| line.split_whitespace().find_map(|f| f.strip_prefix(key)).map(str::to_string);
+        let mut out: Vec<(u64, u32)> = text.lines().filter(|l| l.starts_with("inotify ")).filter_map(|l| Some((u64::from_str_radix(&field(l, "ino:")?, 16).ok()?, u32::from_str_radix(&field(l, "mask:")?, 16).ok()?))).collect();
+        out.sort();
+        out
+    }
+}
+
 impl AsFd for Watch {
     fn as_fd(&self) -> BorrowedFd<'_> {
-        self.fd.as_fd()
+        self.fd.as_ref().as_fd()
     }
 }
 
@@ -312,6 +405,11 @@ mod tests {
     use super::*;
     use crate::testutil::Scratch;
 
+    /// Watches a folder, as a load of it newer than any before does.
+    fn folder(w: &Watch, p: &Path) {
+        w.want(w.newest.load(Ordering::Relaxed) + 1, Want::Folder(p.to_path_buf()));
+    }
+
     #[test]
     fn notices_create_and_delete() {
         let s = Scratch::new();
@@ -330,9 +428,10 @@ mod tests {
         let (a, b) = (Scratch::new(), Scratch::new());
         let w = Watch::new().unwrap();
         w.set_dirs(&[a.path()]);
-        let before = w.current.lock().unwrap()[0].1;
+        let before = w.published.lock().unwrap().watches[0].1;
         w.set_dirs(&[a.path(), b.path()]);
-        let current = w.current.lock().unwrap();
+        let current = w.published.lock().unwrap();
+        let current = &current.watches;
         assert_eq!(current.iter().find(|(p, ..)| p == a.path()).unwrap().1, before);
         assert_eq!(current.len(), 2);
     }
@@ -357,7 +456,7 @@ mod tests {
         let (a, b) = (Scratch::new(), Scratch::new());
         let w = Watch::new().unwrap();
         w.set_dirs(&[a.path()]);
-        w.set_dirs_unless(&[b.path()], || true);
+        w.want(0, Want::Dirs(vec![b.path().to_path_buf()]));
         w.drain();
         b.file("y", b"");
         assert!(!w.drain(), "the stale folder's watch must be gone");
@@ -384,7 +483,7 @@ mod tests {
         let d = s.dir("shown");
         let held = std::fs::File::open(&d).unwrap();
         let w = Watch::new().unwrap();
-        w.set_folder_unless(&d, || false);
+        folder(&w, &d);
         s.file("beside", b"");
         std::fs::remove_file(s.path().join("beside")).unwrap();
         s.dir("other");
@@ -395,7 +494,7 @@ mod tests {
         drop(held);
         // Moving it away is noticed too.
         let d = s.dir("again");
-        w.set_folder_unless(&d, || false);
+        folder(&w, &d);
         w.drain();
         std::fs::rename(&d, s.path().join("moved")).unwrap();
         assert!(w.drain());
@@ -407,7 +506,7 @@ mod tests {
         let d = s.dir("a/b/c");
         let held = std::fs::File::open(&d).unwrap();
         let w = Watch::new().unwrap();
-        w.set_folder_unless(&d, || false);
+        folder(&w, &d);
         // Every folder above it on the same disk, up to the top of the disk.
         let above: Vec<PathBuf> = d.ancestors().skip(1).take_while(|a| dev(a) == dev(&d)).map(Path::to_path_buf).collect();
         assert!(above.len() >= 3, "{above:?}");
@@ -434,10 +533,10 @@ mod tests {
         let shown = s.dir("shown");
         let below = s.dir("shown/below");
         let w = Watch::new().unwrap();
-        w.set_folder_unless(&shown, || false);
+        folder(&w, &shown);
         // A load of the folder below, overtaken while it set its watches, which would have
         // watched the folder showing only for the way down.
-        w.set_folder_unless(&below, || true);
+        w.want(0, Want::Folder(PathBuf::from(&below)));
         w.drain();
         s.file("shown/new.txt", b"");
         assert!(w.drain(), "a new file in the folder showing went unnoticed");
@@ -451,7 +550,7 @@ mod tests {
         let shown = s.path().join("link/inside");
         let held = std::fs::File::open(&shown).unwrap();
         let w = Watch::new().unwrap();
-        w.set_folder_unless(&shown, || false);
+        folder(&w, &shown);
         w.drain();
         std::fs::rename(s.path().join("real"), s.path().join("renamed")).unwrap();
         assert!(w.drain());
@@ -461,7 +560,7 @@ mod tests {
     /// Whether the kernel has queued anything, which would wake the window, counted or not.
     fn queued(w: &Watch) -> bool {
         use rustix::event::{PollFd, PollFlags, poll};
-        let mut fds = [PollFd::new(&w.fd, PollFlags::IN)];
+        let mut fds = [PollFd::new(&*w.fd, PollFlags::IN)];
         poll(&mut fds, Some(&rustix::time::Timespec { tv_sec: 0, tv_nsec: 0 })).unwrap() > 0
     }
 
@@ -471,7 +570,7 @@ mod tests {
         let d = s.dir("a/b/c");
         let held = std::fs::File::open(&d).unwrap();
         let w = Watch::new().unwrap();
-        w.set_folder_unless(&d, || false);
+        folder(&w, &d);
         w.drain();
         // Beside a folder two above, and at the top of the scratch folder.
         s.file("a/x", b"");
@@ -483,7 +582,7 @@ mod tests {
         // Opening a folder below the one showing narrows the one showing to what its parent's
         // watch needs: a file made and written there no longer counts.
         let e = s.dir("a/b/c/e");
-        w.set_folder_unless(&e, || false);
+        folder(&w, &e);
         w.drain();
         s.file("a/b/c/new", b"written");
         assert!(!queued(&w), "the folder above, once the one showing, still wakes the window");
@@ -498,7 +597,7 @@ mod tests {
         for d in ["a", "a/b", "a/b/c"] {
             let d = s.dir(d);
             held.push(std::fs::File::open(&d).unwrap());
-            w.set_folder_unless(&d, || false);
+            folder(&w, &d);
         }
         w.drain();
         // In every folder above: the top, a, and b, the parent, beside the way down.
@@ -528,8 +627,8 @@ mod tests {
         }
         // The latest, a/b/c, has a as a folder above. Then one overtaken, for a/b, which adds
         // a as its parent and a/b in full, after the latest is in place.
-        w.set_folder_unless(&s.path().join("a/b/c"), || false);
-        w.set_folder_unless(&s.path().join("a/b"), || true);
+        folder(&w, &s.path().join("a/b/c"));
+        w.want(0, Want::Folder(PathBuf::from(&s.path().join("a/b"))));
         w.drain();
         s.file("a/unrelated", b"x");
         std::fs::remove_file(s.path().join("a/unrelated")).unwrap();
@@ -541,7 +640,7 @@ mod tests {
     fn a_gone_folders_nearest_folder_wakes_the_window_only_for_its_name() {
         let s = Scratch::new();
         let w = Watch::new().unwrap();
-        w.set_awaiting_unless(s.path(), OsStr::new("Projects"), || false);
+        w.want(w.newest.load(Ordering::Relaxed) + 1, Want::Awaiting(s.path().to_path_buf(), "Projects".into()));
         s.file("other", b"x");
         std::fs::rename(s.path().join("other"), s.path().join("moved")).unwrap();
         std::fs::remove_file(s.path().join("moved")).unwrap();
@@ -551,12 +650,12 @@ mod tests {
         let (a, b) = (Scratch::new(), Scratch::new());
         let x = b.dir("x");
         let w = Watch::new().unwrap();
-        w.set_awaiting_unless(a.path(), OsStr::new("Projects"), || false);
+        w.want(w.newest.load(Ordering::Relaxed) + 1, Want::Awaiting(a.path().to_path_buf(), "Projects".into()));
         std::fs::rename(&x, a.path().join("Projects")).unwrap();
         assert!(w.drain(), "a folder moved in under the name");
         // Only the folder's own name and it going wake it at all: creating a file there does.
         let w = Watch::new().unwrap();
-        w.set_awaiting_unless(a.path(), OsStr::new("Other"), || false);
+        w.want(w.newest.load(Ordering::Relaxed) + 1, Want::Awaiting(a.path().to_path_buf(), "Other".into()));
         a.file("new", b"x");
         assert!(queued(&w), "a create beside it does wake the window: it's watched for CREATE");
     }
@@ -571,7 +670,7 @@ mod tests {
         let shown = link.join("inside");
         let held = std::fs::File::open(&shown).unwrap();
         let w = Watch::new().unwrap();
-        w.set_folder_unless(&shown, || false);
+        folder(&w, &shown);
         w.drain();
         s.file("home/beside", b"x");
         std::fs::remove_file(s.path().join("home/beside")).unwrap();
@@ -586,7 +685,7 @@ mod tests {
         let s = Scratch::new();
         let watch = |p: &Path| {
             let w = Watch::new().unwrap();
-            w.set_folder_unless(p, || false);
+            folder(&w, p);
             w.drain();
             w
         };
@@ -620,5 +719,73 @@ mod tests {
     fn dev(p: &Path) -> u64 {
         use std::os::unix::fs::MetadataExt;
         std::fs::metadata(p).unwrap().dev()
+    }
+
+    /// What the kernel should hold for `want`: each folder's inode and event mask.
+    fn expected(want: &Want) -> Vec<(u64, u32)> {
+        use std::os::unix::fs::MetadataExt;
+        let mut out: Vec<(u64, u32)> = Vec::new();
+        for (p, role, _) in want.entries() {
+            let ino = std::fs::metadata(&p).unwrap().ino();
+            let bits = (role.mask() - WatchFlags::ONLYDIR).bits();
+            match out.iter_mut().find(|e| e.0 == ino) {
+                Some(e) => e.1 |= bits,
+                None => out.push((ino, bits)),
+            }
+        }
+        out.sort();
+        out
+    }
+
+    fn events_only(k: Vec<(u64, u32)>) -> Vec<(u64, u32)> {
+        k.into_iter().map(|(ino, m)| (ino, m & WatchFlags::ALL_EVENTS.bits())).collect()
+    }
+
+    #[test]
+    fn the_watch_thread_ends_up_with_exactly_the_newest_request() {
+        let s = Scratch::new();
+        let d = s.dir("a/d");
+        let e = s.dir("a/d/e");
+        let w = Arc::new(Watch::threaded().unwrap());
+        for round in 0..50u64 {
+            // The newest widens d to everything, while an older one, sent at the same moment
+            // from another thread, wanted d only as a folder above e.
+            let (newer, older) = (round * 2 + 2, round * 2 + 1);
+            let w2 = w.clone();
+            let e2 = e.clone();
+            let t = std::thread::spawn(move || w2.want(older, Want::Folder(e2)));
+            w.want(newer, Want::Folder(d.clone()));
+            t.join().unwrap();
+            w.want(newer, Want::Folder(d.clone()));
+            assert_eq!(events_only(w.kernel()), expected(&Want::Folder(d.clone())), "round {round}");
+        }
+    }
+
+    #[test]
+    fn a_folder_made_again_between_two_requests_is_watched_and_the_old_watch_forgotten() {
+        let s = Scratch::new();
+        let x = s.dir("x");
+        let w = Watch::threaded().unwrap();
+        w.want(1, Want::Folder(x.clone()));
+        std::fs::remove_dir(&x).unwrap();
+        std::fs::create_dir(&x).unwrap();
+        w.want(2, Want::Folder(x.clone()));
+        // The kernel ended the old folder's watch; reading says so, and it's forgotten.
+        assert!(w.drain());
+        w.want(3, Want::Folder(x.clone()));
+        assert_eq!(events_only(w.kernel()), expected(&Want::Folder(x.clone())));
+        s.file("x/new", b"");
+        assert!(w.drain(), "the folder made again is watched");
+    }
+
+    #[test]
+    fn an_inline_watch_ends_up_with_exactly_the_newest_request_too() {
+        let s = Scratch::new();
+        let d = s.dir("a/d");
+        let e = s.dir("a/d/e");
+        let w = Watch::new().unwrap();
+        w.want(2, Want::Folder(d.clone()));
+        w.want(1, Want::Folder(e));
+        assert_eq!(events_only(w.kernel()), expected(&Want::Folder(d)));
     }
 }

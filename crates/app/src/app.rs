@@ -13919,7 +13919,7 @@ mod tests {
     impl Rig {
         /// Watches folders as the window does, reloading on a change.
         fn watching(&mut self) {
-            self.app.watch = Some(Arc::new(Watch::new().unwrap()));
+            self.app.watch = Some(Arc::new(Watch::threaded().unwrap()));
         }
 
         fn pump_watching(&mut self, what: &str, done: impl Fn(&App) -> bool) {
