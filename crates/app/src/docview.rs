@@ -309,6 +309,11 @@ impl Layout {
             return 0;
         }
         let Some(line) = self.lines.get(self.line_at(y)) else { return self.total };
+        Self::along(line, x, fonts, nearest)
+    }
+
+    /// The offset in a line nearest `x`, or before the character under it.
+    fn along(line: &Line, x: f32, fonts: &mut Fonts, nearest: bool) -> usize {
         let mut at = line.at;
         for p in &line.pieces {
             if x < p.x {
@@ -339,7 +344,7 @@ impl Layout {
             let end = start + p.text.len();
             if at < end || (at == end && std::ptr::eq(p, line.pieces.last().unwrap_or(p))) {
                 let i = floor_char(&p.text, at - start);
-                let word = |c: char| c.is_alphanumeric() || c == '_';
+                let word = is_word;
                 let after = p.text[i..].chars().next();
                 if !after.is_some_and(word) {
                     // Past a word's end, at a space or the line's end, it's that word.
@@ -371,6 +376,179 @@ impl Layout {
         let last = (i..self.lines.len()).find(|&k| !joined(k)).unwrap_or(self.lines.len() - 1);
         let l = &self.lines[last];
         (self.lines[first].at, l.at + l.len())
+    }
+
+    /// The character just after an offset and the offset after it. A line break is a `'\n'`, one
+    /// place long; where a line wraps, its end is the next line's start, so it's that line's
+    /// first character. Nothing at the end.
+    pub fn char_after(&self, at: usize) -> Option<(char, usize)> {
+        let mut i = self.line_of(at);
+        while let Some(l) = self.lines.get(i) {
+            let end = l.at + l.len();
+            if at < end {
+                let mut start = l.at;
+                for p in &l.pieces {
+                    if at < start + p.text.len() {
+                        let k = floor_char(&p.text, at.max(start) - start);
+                        let c = p.text[k..].chars().next()?;
+                        return Some((c, start + k + c.len_utf8()));
+                    }
+                    start += p.text.len();
+                }
+                return None;
+            }
+            if l.end.units() > 0 {
+                return (at == end).then_some(('\n', end + 1));
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// The character just before an offset and the offset before it, as `char_after` has them.
+    pub fn char_before(&self, at: usize) -> Option<(char, usize)> {
+        // The last line that starts before it: past a wrap, that's the line it ends.
+        let i = self.lines.partition_point(|l| l.at < at).checked_sub(1)?;
+        let l = &self.lines[i];
+        let end = l.at + l.len();
+        if at > end {
+            return Some(('\n', end));
+        }
+        let mut start = l.at;
+        for p in &l.pieces {
+            if at <= start + p.text.len() && at > start {
+                let k = floor_char(&p.text, at - start);
+                let (b, c) = p.text[..k].char_indices().next_back()?;
+                return Some((c, start + b));
+            }
+            start += p.text.len();
+        }
+        None
+    }
+
+    /// The line a caret at an offset is drawn on: `hint` while the offset is on it, so the end
+    /// of a wrapped line stays at that end; otherwise the last line starting at or before it,
+    /// which puts it at the start of the next line. Never a rule, which has no text.
+    pub fn caret_line(&self, at: usize, hint: Option<usize>) -> usize {
+        let on = |i: usize| self.lines.get(i).is_some_and(|l| l.mark != Mark::Rule && l.at <= at && at <= l.at + l.len());
+        if let Some(i) = hint.filter(|&i| on(i)) {
+            return i;
+        }
+        let last = self.lines.partition_point(|l| l.at <= at).saturating_sub(1);
+        (0..=last).rev().find(|&i| self.lines[i].mark != Mark::Rule).unwrap_or(last)
+    }
+
+    /// Where a caret goes on its line, in the layout's pixels, and the face of what's there. At
+    /// a place between two pieces, it's at the start of the second.
+    pub fn caret_x(&self, c: Caret, fonts: &mut Fonts) -> (f32, Face) {
+        let Some(line) = self.lines.get(c.line) else { return (fonts.px(spacing::DOC_MARGIN) as f32, Face::Body) };
+        let mut start = line.at;
+        let n = line.pieces.len();
+        for (k, p) in line.pieces.iter().enumerate() {
+            let end = start + p.text.len();
+            if c.at < end || k + 1 == n {
+                let byte = floor_char(&p.text, c.at.clamp(start, end) - start);
+                let x = stops(p, fonts).iter().find(|s| s.0 == byte).map_or(0.0, |s| s.1);
+                return (p.x + x, p.face);
+            }
+            start = end;
+        }
+        // A line with no text: an empty table row, an item with nothing in it, or an empty line of
+        // a code block or quote. It's where its text would start.
+        let x = match (&line.mark, &line.marker) {
+            (Mark::Table { left, .. }, _) => (left + fonts.px(spacing::SPACE_10)) as f32,
+            (_, Some((x, marker))) => x + fonts.get(Face::Body).measure(marker) + fonts.px(spacing::SPACE_8) as f32,
+            (Mark::Code(left, _), _) => (left + fonts.px(spacing::SPACE_10)) as f32,
+            _ => (fonts.px(spacing::DOC_MARGIN) + line.quote as i32 * fonts.px(spacing::DOC_QUOTE)) as f32,
+        };
+        (x, Face::Body)
+    }
+
+    /// The caret moved one character left or right, over a line break as one.
+    pub fn caret_step(&self, c: Caret, right: bool) -> Caret {
+        let next = if right { self.char_after(c.at) } else { self.char_before(c.at) };
+        next.map_or(c, |(_, at)| Caret { at, line: self.caret_line(at, Some(c.line)) })
+    }
+
+    /// The caret moved by a word: right to the end of the next word, left to the start of the
+    /// one before, as a text field moves. A word is letters, digits and `_`, as a double click
+    /// finds one.
+    pub fn caret_word(&self, c: Caret, right: bool) -> Caret {
+        let step = |at: usize| if right { self.char_after(at) } else { self.char_before(at) };
+        let mut at = c.at;
+        while let Some((_, next)) = step(at).filter(|(ch, _)| !is_word(*ch)) {
+            at = next;
+        }
+        while let Some((_, next)) = step(at).filter(|(ch, _)| is_word(*ch)) {
+            at = next;
+        }
+        Caret { at, line: self.caret_line(at, Some(c.line)) }
+    }
+
+    /// The caret moved a line up or down, as near `x` as that line has a place, past rules.
+    /// From the first line up, it goes to the start; from the last down, to the end.
+    pub fn caret_vertical(&self, c: Caret, down: bool, x: f32, fonts: &mut Fonts) -> Caret {
+        let mut i = c.line;
+        loop {
+            let next = if down { i.checked_add(1).filter(|&n| n < self.lines.len()) } else { i.checked_sub(1) };
+            let Some(n) = next else {
+                return if down { self.line_end(c.line) } else { self.line_start(0) };
+            };
+            i = n;
+            if self.lines[i].mark != Mark::Rule {
+                break;
+            }
+        }
+        Caret { at: Self::along(&self.lines[i], x, fonts, true), line: i }
+    }
+
+    /// The caret at the start of a line as it's shown: Home.
+    pub fn line_start(&self, line: usize) -> Caret {
+        let line = self.caret_line(self.lines.get(line).map_or(0, |l| l.at), Some(line));
+        Caret { at: self.lines.get(line).map_or(0, |l| l.at), line }
+    }
+
+    /// The caret at the end of a line as it's shown, before its break: End.
+    pub fn line_end(&self, line: usize) -> Caret {
+        match self.lines.get(line) {
+            Some(l) => Caret { at: l.at + l.len(), line },
+            None => Caret { at: self.total, line: self.caret_line(self.total, None) },
+        }
+    }
+
+    /// A line's text for a screen reader, with a space between table cells that have none, and
+    /// where a caret at `at` and the selection's other end (see `CaretMode::other_end`) fall in
+    /// it, as bytes. An offset before the line is its start, and one after it its end.
+    pub fn line_for_reading(&self, line: usize, at: usize, other: Option<usize>) -> (String, usize, usize) {
+        let Some(l) = self.lines.get(line) else { return (String::new(), 0, 0) };
+        let mut text = String::new();
+        // Where each piece starts among the offsets and in the text, and how long it is.
+        let mut places: Vec<(usize, usize, usize)> = Vec::new();
+        let mut start = l.at;
+        for (k, p) in l.pieces.iter().enumerate() {
+            if k > 0 && p.col != l.pieces[k - 1].col && !text.ends_with(char::is_whitespace) && !text.is_empty() {
+                text.push(' ');
+            }
+            places.push((start, text.len(), p.text.len()));
+            text.push_str(&p.text);
+            start += p.text.len();
+        }
+        let end = start;
+        let place = |off: usize| -> usize {
+            if off <= l.at {
+                return 0;
+            }
+            if off >= end {
+                return text.len();
+            }
+            // Between two cells, it's at the end of the first.
+            let &(from, to, _) = places.iter().find(|(from, _, len)| off <= from + len).unwrap_or(&(l.at, 0, 0));
+            to + off.saturating_sub(from)
+        };
+        let caret = place(at);
+        let caret = floor_char(&text, caret);
+        let anchor = other.map_or(caret, |o| floor_char(&text, place(o)));
+        (text, caret, anchor)
     }
 
     /// The text between two offsets, as copying gives it.
@@ -423,6 +601,19 @@ impl Layout {
         }
         out
     }
+}
+
+/// Caret mode's caret: an offset among the text's (see `Layout::text`), and the line it's drawn
+/// on, as the end of a wrapped line and the start of the next are the same offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Caret {
+    pub at: usize,
+    pub line: usize,
+}
+
+/// What a word is made of, to the caret and a double click.
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
 }
 
 /// The last character boundary at or before `i`.
@@ -847,8 +1038,9 @@ pub struct Ink {
 }
 
 /// Draws the lines in view, `scroll` pixels down, inside `area`. `selected` is a range of
-/// offsets, drawn in the selection's colours.
-pub fn paint(c: &mut Canvas, area: Rect, scroll: i32, layout: &Layout, fonts: &mut Fonts, ink: Ink, selected: Option<(usize, usize)>) {
+/// offsets, drawn in the selection's colours, and `caret` caret mode's caret.
+#[allow(clippy::too_many_arguments)]
+pub fn paint(c: &mut Canvas, area: Rect, scroll: i32, layout: &Layout, fonts: &mut Fonts, ink: Ink, selected: Option<(usize, usize)>, caret: Option<Caret>) {
     let selected = selected.filter(|(a, b)| a < b);
     let bar = fonts.px(size::QUOTE_BAR).max(1);
     let pad = fonts.px(spacing::DOC_MARGIN);
@@ -967,6 +1159,9 @@ pub fn paint(c: &mut Canvas, area: Rect, scroll: i32, layout: &Layout, fonts: &m
             c.fill(Rect::new(ends_at.floor() as i32, y, fonts.px(size::LINE_END_MARK).max(2), line.h), ink.selection);
         }
     }
+    if let Some(at) = caret {
+        paint_caret(c, area, scroll, layout, fonts, ink, selected, at);
+    }
     // Where in the document this is, when there's more of it than fits.
     if layout.height > area.h && area.h > 0 {
         let track = area.h - fonts.px(spacing::SPACE_8);
@@ -976,6 +1171,31 @@ pub fn paint(c: &mut Canvas, area: Rect, scroll: i32, layout: &Layout, fonts: &m
         let w = fonts.px(size::DOC_SCROLLBAR).max(2);
         c.rrect(Rect::new(area.right() - w - fonts.px(spacing::SPACE_3), y, w, thumb), w / 2, ink.rule);
     }
+}
+
+/// The caret: a bar as tall as the text where it is, in the text's colour on the background and
+/// in the selection's text colour on the selection. At an edge of the selection it's half in
+/// each, so each half stands out from what it's on (see the `doc-caret` token).
+#[allow(clippy::too_many_arguments)]
+fn paint_caret(c: &mut Canvas, area: Rect, scroll: i32, layout: &Layout, fonts: &mut Fonts, ink: Ink, selected: Option<(usize, usize)>, caret: Caret) {
+    let Some(line) = layout.lines.get(caret.line) else { return };
+    let (x, face) = layout.caret_x(caret, fonts);
+    let t = fonts.get(face);
+    let y = area.y - scroll + line.y;
+    let top = (y + line.baseline - t.ascent.round() as i32).max(y);
+    let h = (t.line_height().ceil() as i32).min(y + line.h - top);
+    let w = fonts.px(size::DOC_CARET).max(2);
+    let x = (area.x as f32 + x).round() as i32;
+    // Whether the selection is drawn just left of it on this line, and just right of it: a
+    // character, or the mark past the line's end for its break.
+    let end = line.at + line.len();
+    let (at, sel) = (caret.at, selected.filter(|(a, b)| a < b));
+    let on_left = sel.is_some_and(|(a, b)| a < at && at <= b && at > line.at);
+    let on_right = sel.is_some_and(|(a, b)| a <= at && at < b && (at < end || line.end.units() > 0));
+    let (left, right) = (Rect::new(x - w / 2, top, w / 2, h), Rect::new(x, top, w - w / 2, h));
+    let colour = |selected: bool| if selected { ink.on_selection } else { ink.text };
+    c.fill(left, colour(on_left));
+    c.fill(right, colour(on_right));
 }
 
 #[cfg(test)]
@@ -1244,6 +1464,141 @@ mod tests {
         let odd = Doc { blocks: vec![cell(Starts::Nothing), cell(Starts::Row), cell(Starts::Nothing), cell(Starts::Nothing), cell(Starts::Table)], cut: false };
         let layout = lay_out(&odd, 10, &mut fonts);
         assert_eq!(layout.lines.len(), 3, "two tables, the first of two rows");
+    }
+
+    /// Where a caret ends up after each of `steps` from `c`, as offsets.
+    fn walk(layout: &Layout, mut c: Caret, steps: usize, step: impl Fn(&Layout, Caret) -> Caret) -> Vec<usize> {
+        (0..steps)
+            .map(|_| {
+                c = step(layout, c);
+                c.at
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_caret_steps_by_characters_over_line_breaks_and_wide_ones() {
+        let Some(mut fonts) = fonts() else { return };
+        let layout = lay_out(&doc::plain("ab\né\n".into(), false), 800, &mut fonts);
+        let start = layout.line_start(0);
+        assert_eq!(walk(&layout, start, 6, |l, c| l.caret_step(c, true)), [1, 2, 3, 5, 6, 6], "é is two bytes, a break one place, and the end stays put");
+        let end = Caret { at: layout.total, line: layout.caret_line(layout.total, None) };
+        assert_eq!(walk(&layout, end, 6, |l, c| l.caret_step(c, false)), [5, 3, 2, 1, 0, 0]);
+        // Across the break, the caret goes to the next line's start.
+        let c = layout.caret_step(Caret { at: 2, line: 0 }, true);
+        assert_eq!(c, Caret { at: 3, line: 1 });
+        assert_eq!(layout.text(0, 5), "ab\né", "what the steps cover copies as the file has it");
+    }
+
+    #[test]
+    fn the_caret_moves_by_words_to_their_ends_right_and_starts_left() {
+        let Some(mut fonts) = fonts() else { return };
+        let text = "one two_x, three\nfour";
+        let layout = lay_out(&doc::plain(text.into(), false), 800, &mut fonts);
+        let start = layout.line_start(0);
+        assert_eq!(walk(&layout, start, 5, |l, c| l.caret_word(c, true)), [3, 9, 16, 21, 21], "_ is part of a word, and the break is passed over");
+        let end = Caret { at: layout.total, line: 1 };
+        assert_eq!(walk(&layout, end, 5, |l, c| l.caret_word(c, false)), [17, 11, 4, 0, 0]);
+        let c = layout.caret_word(start, true);
+        assert_eq!(layout.text(0, c.at), "one");
+    }
+
+    #[test]
+    fn up_and_down_keep_to_a_column_over_shorter_lines() {
+        let Some(mut fonts) = fonts() else { return };
+        let layout = lay_out(&doc::plain("a long line here\nab\nanother line\n".into(), false), 800, &mut fonts);
+        let c = Caret { at: 10, line: 0 };
+        let (x, _) = layout.caret_x(c, &mut fonts);
+        let down = layout.caret_vertical(c, true, x, &mut fonts);
+        assert_eq!(down, layout.line_end(1), "a short line's end");
+        let again = layout.caret_vertical(down, true, x, &mut fonts);
+        assert_eq!(again, Caret { at: layout.lines[2].at + 10, line: 2 }, "back to the column it started in");
+        let up = layout.caret_vertical(layout.caret_vertical(again, false, x, &mut fonts), false, x, &mut fonts);
+        assert_eq!(up, c);
+        // Past the first line it goes to the start, and past the last to the end.
+        assert_eq!(layout.caret_vertical(c, false, x, &mut fonts), layout.line_start(0));
+        let last = layout.lines.len() - 1;
+        assert_eq!(layout.caret_vertical(Caret { at: layout.lines[last].at, line: last }, true, x, &mut fonts), layout.line_end(last));
+    }
+
+    #[test]
+    fn home_and_end_go_to_the_ends_of_the_line_as_its_shown() {
+        let Some(mut fonts) = fonts() else { return };
+        let text = format!("{}\nnext\n", "word ".repeat(60));
+        let layout = lay_out(&doc::plain(text, false), 300, &mut fonts);
+        assert!(layout.lines.len() > 3 && layout.lines[0].end == End::Wrap, "it wrapped");
+        let end = layout.line_end(0);
+        assert_eq!(end.at, layout.lines[1].at, "the end of a wrapped line is the next one's start");
+        assert_eq!(end.line, 0, "but it's drawn at the end of its own line");
+        assert!(layout.caret_x(end, &mut fonts).0 > layout.caret_x(layout.line_start(1), &mut fonts).0);
+        assert_eq!(layout.line_start(1), Caret { at: layout.lines[1].at, line: 1 });
+        // Right from the end of a wrapped line goes past the next line's first character, and
+        // left from there back to that line's start.
+        let right = layout.caret_step(end, true);
+        assert_eq!(right, Caret { at: layout.lines[1].at + 1, line: 1 });
+        assert_eq!(layout.caret_step(right, false), layout.line_start(1));
+        // Down from a line's start keeps to the left.
+        assert_eq!(layout.caret_vertical(layout.line_start(0), true, layout.caret_x(layout.line_start(0), &mut fonts).0, &mut fonts), layout.line_start(1));
+        // Home and End on the whole wrapped line, selected with Shift, copy it as one.
+        let last = layout.lines.iter().position(|l| l.end != End::Wrap).unwrap();
+        assert_eq!(layout.text(layout.line_start(0).at, layout.line_end(last).at), "word ".repeat(60));
+    }
+
+    #[test]
+    fn a_tab_is_one_step_and_its_columns_count_for_up_and_down() {
+        let Some(mut fonts) = fonts() else { return };
+        let layout = lay_out(&doc::plain("\tx\nabcdefgh\n".into(), false), 800, &mut fonts);
+        let advance = fonts.get(Face::Mono).measure("0");
+        let after_tab = layout.caret_step(layout.line_start(0), true);
+        assert_eq!(after_tab.at, 1, "the tab is one character");
+        let (x, _) = layout.caret_x(after_tab, &mut fonts);
+        assert!((x - (layout.lines[0].pieces[0].x + advance * 4.0)).abs() < 0.5, "drawn at the tab's stop");
+        let down = layout.caret_vertical(after_tab, true, x, &mut fonts);
+        assert_eq!(down.at - layout.lines[1].at, 4, "the fifth column below it");
+        assert_eq!(layout.caret_vertical(down, false, x, &mut fonts), after_tab);
+        assert_eq!(layout.text(0, 1), "\t", "it copies as a tab");
+    }
+
+    #[test]
+    fn the_caret_walks_a_markdown_table_cell_by_cell_and_passes_rules() {
+        let Some(mut fonts) = fonts() else { return };
+        let layout = lay_out(&doc::markdown("Above.\n\n---\n\n| Key | Value |\n|---|---|\n| a | 1 |\n", false), 800, &mut fonts);
+        let rule = layout.lines.iter().position(|l| l.mark == Mark::Rule).unwrap();
+        let x = layout.caret_x(layout.line_start(0), &mut fonts).0;
+        let below = layout.caret_vertical(layout.line_start(0), true, x, &mut fonts);
+        assert_eq!(below.line, rule + 1, "the rule is passed over");
+        assert_eq!(layout.caret_vertical(below, false, x, &mut fonts).line, 0);
+        let row = layout.lines.len() - 1;
+        let start = layout.line_start(row);
+        // a, then 1: the step from a's end is past the next cell's first character.
+        assert_eq!(walk(&layout, start, 3, |l, c| l.caret_step(c, true)).iter().map(|&at| at - start.at).collect::<Vec<_>>(), [1, 2, 3]);
+        let end = layout.line_end(row);
+        assert_eq!(layout.text(start.at, end.at), "a\t1", "a row selected from Home to End copies cell by cell");
+        assert!(layout.caret_x(end, &mut fonts).0 > layout.caret_x(Caret { at: start.at + 1, line: row }, &mut fonts).0, "1 is to the right of a");
+        // Down from the header's start lands on the row's first cell.
+        let header = row - 1;
+        let x = layout.caret_x(layout.line_start(header), &mut fonts).0;
+        assert_eq!(layout.caret_vertical(layout.line_start(header), true, x, &mut fonts), start);
+        assert_eq!(layout.text(layout.line_start(header).at, end.at), "Key\tValue\na\t1");
+        // A screen reader reads the row with its cells apart.
+        assert_eq!(layout.line_for_reading(row, start.at + 1, Some(start.at)), ("a 1".to_string(), 1, 0));
+        assert_eq!(layout.line_for_reading(row, end.at, None), ("a 1".to_string(), 3, 3));
+    }
+
+    #[test]
+    fn on_an_empty_item_or_quote_line_the_caret_is_where_its_text_would_be() {
+        let Some(mut fonts) = fonts() else { return };
+        let layout = lay_out(&doc::markdown("- one\n-\n\n> quoted\n", false), 800, &mut fonts);
+        let item = layout.lines.iter().position(|l| l.pieces.is_empty() && l.marker.is_some()).expect("the empty item");
+        let one = layout.caret_x(layout.line_start(0), &mut fonts).0;
+        assert!((layout.caret_x(layout.line_start(item), &mut fonts).0 - one).abs() < 1.0, "under the first item's text");
+        // An empty line in a quote, made as a quote's line with its words taken out.
+        let quoted = layout.lines.iter().position(|l| l.quote > 0).unwrap();
+        let q = &layout.lines[quoted];
+        let empty = Line { y: q.y, h: q.h, baseline: q.baseline, quote: q.quote, mark: Mark::None, marker: None, pieces: Vec::new(), at: 0, end: q.end };
+        let alone = Layout { width: 800, generation: 0, height: 100, lines: vec![empty], total: 0 };
+        let inside = layout.caret_x(layout.line_start(quoted), &mut fonts).0;
+        assert!((alone.caret_x(Caret { at: 0, line: 0 }, &mut fonts).0 - inside).abs() < 1.0, "inside the quote");
     }
 
     #[test]

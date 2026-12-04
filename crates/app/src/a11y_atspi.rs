@@ -244,6 +244,7 @@ fn role_of(r: Role) -> (u32, &'static str) {
         Role::Label => (29, "label"),
         Role::Heading => (83, "heading"),
         Role::Document => (82, "document frame"),
+        Role::Paragraph => (73, "paragraph"),
         Role::Table => (55, "table"),
         Role::ColumnHeader => (10, "column header"),
         Role::Link => (88, "link"),
@@ -479,6 +480,14 @@ impl Ctx {
                 _ => {}
             }
         }
+        // A document's line in caret mode is only read: the keys move its caret and select, and
+        // Ctrl+C copies. A screen reader asking to move them, or to edit it, is told no.
+        if let Target::Fixed(n) = &target
+            && n.role == Role::Paragraph
+            && (request || iface == EDITABLE_TEXT)
+        {
+            return self.reply(&h, &(false,));
+        }
         match (iface, member.as_str()) {
             (PROPS, "Get") => {
                 let Ok((i, name)) = body.deserialize::<(String, String)>() else { return self.error(&h, "org.freedesktop.DBus.Error.InvalidArgs", "") };
@@ -606,6 +615,7 @@ impl Ctx {
                     Role::PasswordText => on.extend([STATE_FOCUSABLE, STATE_EDITABLE, STATE_SINGLE_LINE]),
                     Role::MenuItem => on.extend([STATE_SELECTABLE, STATE_FOCUSABLE]),
                     Role::Document => on.extend([STATE_FOCUSABLE, STATE_READ_ONLY]),
+                    Role::Paragraph => on.extend([STATE_FOCUSABLE, STATE_READ_ONLY, STATE_SINGLE_LINE, STATE_SELECTABLE_TEXT]),
                     Role::Table => on.extend([STATE_FOCUSABLE, STATE_MULTISELECTABLE, STATE_MANAGES_DESCENDANTS]),
                     Role::ProgressBar if snap.news.jobs.iter().any(|j| a11y::JOB0 + j.id == n.id && j.percent.is_none()) => on.push(STATE_INDETERMINATE),
                     Role::List => on.push(STATE_FOCUSABLE),
@@ -772,8 +782,11 @@ impl Ctx {
                     Target::Fixed(n) if n.role == Role::ProgressBar => v.push(VALUE),
                     _ => {}
                 }
-                if matches!(target, Target::Fixed(n) if n.field.is_some()) {
-                    v.extend([TEXT, EDITABLE_TEXT]);
+                match target {
+                    // A document's line is read, not typed in.
+                    Target::Fixed(n) if n.field.is_some() && n.role == Role::Paragraph => v.push(TEXT),
+                    Target::Fixed(n) if n.field.is_some() => v.extend([TEXT, EDITABLE_TEXT]),
+                    _ => {}
                 }
                 self.reply(h, &(v,))
             }
@@ -1326,6 +1339,13 @@ impl Ctx {
                 // new field under the same id, not an edit of the last.
                 if old.edit_gen == new.edit_gen {
                     self.emit_text_changes(&path, of, nf);
+                } else if n.role == Role::Paragraph {
+                    // The caret went to another line of a document: its text isn't an edit, so
+                    // only the caret is said to move, and a screen reader reads the line there.
+                    self.event(&path, OBJECT_EVENT, "TextCaretMoved", ("", nf.chars_before(nf.caret) as i32), Variant::from(0i32));
+                    if of.has_selection() || nf.has_selection() {
+                        self.event(&path, OBJECT_EVENT, "TextSelectionChanged", ("", 0), Variant::from(0i32));
+                    }
                 }
             }
             // Whether it can be used: a menu or dialog opening over it, or closing, changes that.

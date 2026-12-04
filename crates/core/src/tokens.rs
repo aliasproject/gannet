@@ -1218,6 +1218,9 @@ pub mod size {
     /// Quick View's text: how far a selection reaches past a line's end to show it takes the line break, at least 2 device pixels.
     pub const LINE_END_MARK: f32 = 6.0;
 
+    /// Quick View's caret in caret mode (F7), at least 2 device pixels: it doesn't blink, so it's twice a text field's caret to be found at a glance. Drawn in foreground on the background and in on-selection on the selection; at the selection's edge, half in each, so each half has its own background's contrast.
+    pub const DOC_CARET: f32 = 2.0;
+
     /// Quick View's documents: the scroll bar's width, at least 2 device pixels.
     pub const DOC_SCROLLBAR: f32 = 4.0;
 

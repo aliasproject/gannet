@@ -3138,6 +3138,22 @@ def a_screen_reader_can_read_and_walk_the_preview_window(h):
         w = sr.until("dump [\"Preview\"]", lambda w: w["name"] == "b.txt - Preview" and "3 lines" in (a11y_find(w, "b.txt", "document frame") or {}).get("description", ""), "the next file")
         assert a11y_focus(w) == ["b.txt"], a11y_focus(w)
         heard = sr.until("events", lambda e: any(x["type"] == "object:property-change:accessible-name" and x["source"] == "b.txt" for x in e), "the new name heard where the keyboard is")
+        # F7 in a text: caret mode is announced, and the keyboard goes to the caret's line,
+        # which is read as the caret moves.
+        sr.ask("events")
+        a.key("F7")
+        heard = sr.until("events", lambda e: any(x.get("said") == "Caret mode on" for x in e), "caret mode on heard")
+        line = sr.ask("caret_line Preview")
+        assert line and (line["role"], line["text"], line["caret"], line["focused"], line["editable"]) == ("paragraph", "one", 0, True, False), line
+        a.key("Down")
+        a.key("Right", mods=["shift"])
+        heard = sr.until("events", lambda e: any(x["type"] == "object:text-selection-changed" for x in e), "the selection heard")
+        assert any(x["type"] == "object:text-caret-moved" for x in heard), heard
+        line = sr.ask("caret_line Preview")
+        assert (line["text"], line["caret"], line["selections"]) == ("two", 1, [[0, 1]]), line
+        a.key("F7")
+        sr.until("events", lambda e: any(x.get("said") == "Caret mode off" for x in e), "caret mode off heard")
+        assert sr.ask("caret_line Preview") is None
         sr.ask("do [\"Preview\", \"Next file\"]")
         w = sr.until("dump [\"Preview\"]", lambda w: w["name"] == "c.md - Preview", "the last file")
         assert "enabled" not in a11y_find(w, "Next file")["states"], w
@@ -4673,6 +4689,68 @@ def text_in_a_preview_can_be_selected_and_copied(h):
     assert got == "Notes\n\nSome fine words.\n\nKey\tValue\na\t1\n", repr(got)[:300]
     assert a.alive()
     a.close()
+
+
+@check
+def caret_mode_selects_part_of_a_line_from_the_keyboard(h):
+    fs = fresh_fs()
+    (fs / "a.env").write_text("DB_HOST=localhost\nDB_PASS=hunter2\n\tindented\n")
+    (fs / "b-notes.md").write_text("# Notes\n\n| Key | Value |\n|---|---|\n| host | db1 |\n")
+
+    def run(theme):
+        a = App(h, fs, extra_env={"LANG": "C.UTF-8"})
+        s = a.wait(lambda s: s["count"] == 2, "listing")
+        assert (s["base"] == 0xfafafa) == (theme == "light"), f"{theme}: {s['base']:06x}"
+        a.key("space")
+        a.wait(lambda s: preview_of(s).get("name") == "a.env" and len(doc_of(s).get("line_starts", [])) > 2, "the .env, laid out")
+
+        def pasted():
+            a.key("c", mods=["ctrl"])
+            time.sleep(0.2)
+            return wl_tool(a, ["wl-paste", "-n", "-t", "text/plain;charset=utf-8"]).stdout.decode()
+
+        # F7 puts the caret at the start; the keys take it to the password, and Shift+End
+        # selects it.
+        a.key("F7")
+        a.wait(lambda s: doc_of(s).get("caret") == [0, 0], "the caret at the start")
+        a.shot(f"preview-caret-{theme}")
+        a.key("Down")
+        a.key("Right", mods=["ctrl"])
+        a.key("Right")
+        a.key("End", mods=["shift"])
+        a.wait(lambda s: doc_of(s).get("selected") == "hunter2", "the password selected from the keyboard")
+        a.shot(f"preview-caret-selected-{theme}")
+        got = pasted()
+        assert got == "hunter2", repr(got)
+        # Escape turns caret mode off, and the window stays.
+        a.key("Escape")
+        s = a.wait(lambda s: doc_of(s).get("caret") is None, "caret mode off")
+        assert preview_of(s).get("name") == "a.env" and doc_of(s)["selected"] == "hunter2", s["preview"]
+        # In a Markdown table, a row from Home to End copies cell by cell.
+        a.key("Down")
+        a.wait(lambda s: preview_of(s).get("name") == "b-notes.md" and doc_of(s).get("lines", 0) > 0, "the Markdown")
+        a.key("F7")
+        a.wait(lambda s: (doc_of(s).get("caret") or [None])[0] == 0, "the caret at the heading")
+        a.key("Down")
+        a.key("Down")
+        a.key("End", mods=["shift"])
+        a.wait(lambda s: doc_of(s).get("selected") == "host\tdb1", "the row")
+        a.shot(f"preview-caret-table-{theme}")
+        got = pasted()
+        assert got == "host\tdb1", repr(got)
+        assert a.alive()
+        a.close()
+
+    # The built-in themes, light then dark, whatever theme an earlier check left.
+    shutil.rmtree(SCRATCH / "client/home/.local/state/aliasos", ignore_errors=True)
+    run("light")
+    gtk = SCRATCH / "client/config/gtk-4.0"
+    gtk.mkdir(parents=True, exist_ok=True)
+    try:
+        (gtk / "settings.ini").write_text("[Settings]\ngtk-application-prefer-dark-theme=1\n")
+        run("dark")
+    finally:
+        shutil.rmtree(gtk)
 
 
 @check

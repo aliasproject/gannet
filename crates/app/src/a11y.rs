@@ -59,6 +59,8 @@ pub const PREVIEW_SHOWS: u64 = 53;
 pub const PREVIEW_PREVIOUS: u64 = 54;
 pub const PREVIEW_NEXT: u64 = 55;
 pub const PREVIEW_CLOSE: u64 = 56;
+/// The line of a document the caret is on, in caret mode.
+pub const PREVIEW_CARET_LINE: u64 = 57;
 // The Open With window. Its apps and headings are numbered from `OPEN_WITH_ROW0`, each keeping
 // its number while the window is open.
 pub const OPEN_WITH_SEARCH: u64 = 60;
@@ -127,6 +129,9 @@ pub enum Role {
     Heading,
     /// What the preview window shows.
     Document,
+    /// A line of a document that can be read and selected from, not typed in: the caret's in
+    /// caret mode. Its text is the node's `field`.
+    Paragraph,
     /// The file list, whose rows are table rows of cells.
     Table,
     ColumnHeader,
@@ -553,6 +558,8 @@ pub struct News {
     pub name_refused: (u64, String),
     /// How many times the folder showing has gone, and what was said the last time.
     pub gone_said: (u64, String),
+    /// Whether the preview window's caret mode is on.
+    pub caret_mode: bool,
 }
 
 /// A job as the panel shows it.
@@ -599,6 +606,10 @@ impl Snapshot {
         // while the list has the keyboard, and isn't sent this time (see `a11y_atspi`).
         if is.gone_said.0 > was.gone_said.0 {
             out.push((is.gone_said.1.clone(), false));
+        }
+        // Caret mode going on or off, whatever turned it: F7, Escape, or another file.
+        if is.caret_mode != was.caret_mode {
+            out.push((if is.caret_mode { "Caret mode on" } else { "Caret mode off" }.to_string(), false));
         }
         out
     }
@@ -1006,9 +1017,13 @@ impl Link {
     /// The preview window: the file's name, its kind and what's shown of it, and buttons to
     /// walk its folder and close it.
     fn build_viewer(&mut self, app: &App) -> Snapshot {
-        let s = app.a11y_preview();
+        let mut s = app.a11y_preview();
+        let (caret, area) = (s.caret.take(), s.area);
+        // In caret mode the arrows and Escape move the caret and leave the mode, so they aren't
+        // the buttons' keys then.
+        let keys = |k: &'static str| if caret.is_some() { "" } else { k };
         let r = Rect::new(0, 0, app.w, app.h);
-        let fixed = vec![
+        let mut fixed = vec![
             Node::new(FRAME, Role::Frame, if s.name.is_empty() { "Preview".to_string() } else { format!("{} - Preview", s.name) }, r, 0).with_children(vec![PREVIEW, PREVIEW_PREVIOUS, PREVIEW_NEXT, PREVIEW_CLOSE]),
             // What has the keyboard, so moving to another file reads out its name, and the rest
             // is there to be read.
@@ -1017,11 +1032,24 @@ impl Link {
             Node::new(PREVIEW_KIND, Role::Label, s.kind, s.area, PREVIEW),
             Node::new(PREVIEW_SHOWS, Role::Label, s.shows, s.foot, PREVIEW),
             // Placed as the keys that do the same: there are no buttons on screen.
-            Node::new(PREVIEW_PREVIOUS, Role::PushButton, "Previous file", Rect::default(), FRAME).enabled(s.can_step.0).doing(click("Show the previous file in the folder", "Left")),
-            Node::new(PREVIEW_NEXT, Role::PushButton, "Next file", Rect::default(), FRAME).enabled(s.can_step.1).doing(click("Show the next file in the folder", "Right")),
-            Node::new(PREVIEW_CLOSE, Role::PushButton, "Close", Rect::default(), FRAME).doing(click("Close the preview", "Escape")),
+            Node::new(PREVIEW_PREVIOUS, Role::PushButton, "Previous file", Rect::default(), FRAME).enabled(s.can_step.0).doing(click("Show the previous file in the folder", keys("Left"))),
+            Node::new(PREVIEW_NEXT, Role::PushButton, "Next file", Rect::default(), FRAME).enabled(s.can_step.1).doing(click("Show the next file in the folder", keys("Right"))),
+            Node::new(PREVIEW_CLOSE, Role::PushButton, "Close", Rect::default(), FRAME).doing(click("Close the preview", keys("Escape"))),
         ];
-        Snapshot { fixed, rows: self.no_rows(), focus: Focus::Node(PREVIEW), window_focused: app.has_keyboard, dir: self.dir.clone(), text_geometry: Vec::new(), edit_gen: 0, news: News::default(), modal: None }
+        // In caret mode the keyboard is on the caret's line, which a screen reader reads as the
+        // caret moves. Each line is a new one, not an edit of the last (`edit_gen`): its caret is
+        // said to move, and the line is read from there.
+        let (mut focus, mut edit_gen) = (Focus::Node(PREVIEW), 0);
+        if let Some(c) = caret {
+            fixed[1].children.push(PREVIEW_CARET_LINE);
+            let mut n = Node::new(PREVIEW_CARET_LINE, Role::Paragraph, "", c.rect.intersect(area), PREVIEW);
+            n.field = Some(c.field);
+            fixed.push(n);
+            focus = Focus::Node(PREVIEW_CARET_LINE);
+            edit_gen = c.line.wrapping_add(1);
+        }
+        let news = News { caret_mode: focus != Focus::Node(PREVIEW), ..News::default() };
+        Snapshot { fixed, rows: self.no_rows(), focus, window_focused: app.has_keyboard, dir: self.dir.clone(), text_geometry: Vec::new(), edit_gen, news, modal: None }
     }
 }
 
@@ -1037,6 +1065,17 @@ pub struct PreviewText {
     pub foot: Rect,
     /// Whether there's a file before it and after it.
     pub can_step: (bool, bool),
+    /// In caret mode, the line the caret is on.
+    pub caret: Option<CaretLine>,
+}
+
+/// The line of a document the caret is on, its caret and selection, as a field has them.
+pub struct CaretLine {
+    pub field: Field,
+    /// Which line of which layout it is, so moving to another, or the same laid out again, is a
+    /// new line, not an edit.
+    pub line: u64,
+    pub rect: Rect,
 }
 
 /// The menu open, if one is: its parts, the menu first, and the part with the keyboard. That's
@@ -1352,7 +1391,7 @@ fn panel(app: &App, l: &Layout) -> (Node, Vec<Node>, News) {
         parts.push(Node::new(DISMISS0 + i as u64, Role::PushButton, "Dismiss", close(first + i), NOTICES).described(text.clone()).showing(shown).doing(click("Dismiss the notice", "")));
     }
     let panel = Node::new(NOTICES, Role::Panel, "Notices", l.notices, FRAME).showing(l.notices.h > 0).with_children(parts.iter().map(|n| n.id).collect());
-    let news = News { posted: app.notices_posted, notices: app.notices.clone(), info: app.info_notices.clone(), jobs, ended: app.jobs_ended.clone(), name_refused: app.name_refused.clone(), gone_said: app.gone_said.clone() };
+    let news = News { posted: app.notices_posted, notices: app.notices.clone(), info: app.info_notices.clone(), jobs, ended: app.jobs_ended.clone(), name_refused: app.name_refused.clone(), gone_said: app.gone_said.clone(), caret_mode: false };
     (panel, parts, news)
 }
 
