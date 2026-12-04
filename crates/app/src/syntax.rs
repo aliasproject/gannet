@@ -486,9 +486,16 @@ impl Scan<'_> {
                     continue;
                 }
                 let shell_word = lang != Lang::Shell || (!(i > 0 && matches!(self.b[i - 1], b'$' | b'-' | b'.' | b'/' | b'{')) && !matches!(self.at(end), b'-' | b'.' | b'/' | b'='));
-                // A member or a variable is a name, whatever it's called: PHP's `$list` and
-                // `->class`, JavaScript's `obj.type`, `Foo::new`. Rust's `.await` is the exception.
-                let member = i > 0 && (matches!(self.b[i - 1], b'$' | b'.') || (i > 1 && matches!(&self.b[i - 2..i], b"->" | b"::")));
+                // A member or a variable is a name, whatever it's called: PHP's `$list`,
+                // `->class` and `Foo::new`, JavaScript's `obj.type`. Not after a range or a
+                // spread (`0..self.n`, `...this`), nor after `->` or `::` where those don't lead
+                // to a member (Rust's `-> Self` and `Self::new`, Python's `-> None`). Rust's
+                // `.await` is a keyword wherever it is.
+                let dot = |n: usize| i >= n && self.b[i - n] == b'.';
+                let member = i > 0
+                    && (self.b[i - 1] == b'$'
+                        || (dot(1) && !dot(2))
+                        || (matches!(lang, Lang::Php | Lang::Js) && i > 1 && matches!(&self.b[i - 2..i], b"->" | b"::")));
                 let member = member && !(lang == Lang::Rust && word == b"await");
                 if shell_word && !member && keyword(lang, word) {
                     self.push(i, end, Tok::Keyword);
@@ -1152,6 +1159,16 @@ mod tests {
         assert_eq!(of(&r, Keyword), ["if", "return", "this"]);
         let r = colour(Lang::Rust, "let f = x.await; Foo::type_of(); self.match_it();");
         assert_eq!(of(&r, Keyword), ["let", "await", "self"]);
+    }
+
+    #[test]
+    fn keywords_after_a_range_a_spread_or_a_path_stay_keywords() {
+        assert_eq!(of(&colour(Lang::Rust, "for i in 0..self.n {} fn f() -> Self { Self::new() } x.await"), Keyword), ["for", "in", "self", "fn", "Self", "Self", "await"]);
+        assert_eq!(of(&colour(Lang::Js, "f(...this.args); a.this"), Keyword), ["this"]);
+        assert_eq!(of(&colour(Lang::Go, "func f(a ...interface{}) {}"), Keyword), ["func", "interface"]);
+        assert_eq!(of(&colour(Lang::Python, "def f() -> None: return x.None"), Keyword), ["def", "None", "return"]);
+        assert_eq!(of(&colour(Lang::C, "auto f() -> int { return std::nullptr; }"), Keyword), ["auto", "int", "return", "nullptr"]);
+        assert_eq!(of(&colour(Lang::Php, "<?php $a->class; Foo::new; ...$args; [...self::X];"), Keyword), ["<?php", "self"]);
     }
 
     #[test]
