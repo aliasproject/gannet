@@ -4,8 +4,13 @@
 //! one thread uses (`Watch::new`), or a thread of the watch's own, `gannet-watch`, for one many
 //! loads ask of at once (`Watch::threaded`). That thread owns every add and remove and what
 //! the kernel holds for each watch, takes the newest request waiting, and applies it against
-//! what it holds, so no two requests can interleave. A path lookup stuck on a dead mount
-//! stalls only that thread; requests meanwhile wait, and only the newest is applied.
+//! what it holds, so no two requests can interleave.
+//!
+//! Every path lookup, which can hang on a dead mount, is made by the thread asking, before it
+//! asks: it opens each folder to watch with O_PATH and sends those. The watch thread adds each
+//! watch through the folder's `/proc/self/fd` link, which goes straight to the open folder
+//! without looking anything up on its disk. A load stuck looking up never asks, and the watch
+//! thread goes on serving the others.
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -48,8 +53,17 @@ struct Owner {
     applied: u64,
 }
 
+/// One folder to watch, already looked up and held open with O_PATH, and what for: the union
+/// of its roles, and the names that count in it if it's watched for less than everything.
+struct Resolved {
+    path: PathBuf,
+    folder: OwnedFd,
+    mask: WatchFlags,
+    names: Vec<OsString>,
+}
+
 enum Cmd {
-    Want { generation: u64, want: Want, done: Option<mpsc::Sender<()>> },
+    Want { generation: u64, folders: Vec<Resolved>, done: Option<mpsc::Sender<()>> },
     /// Watches the kernel has ended, as for a folder deleted, to forget.
     Ended(Vec<i32>),
 }
@@ -116,8 +130,30 @@ impl Role {
 type Entry = (PathBuf, Role, Option<OsString>);
 
 impl Want {
-    /// Each folder to watch, what for, and the name that counts in it, if only one does. This
-    /// looks up paths, so it runs where the watches are changed.
+    /// Each folder to watch, opened, with the union of what it's watched for: a folder can be in
+    /// two roles, as a link's folder can also be a folder above. This looks up paths, which can
+    /// hang, so it runs on the thread asking.
+    fn resolve(&self) -> Vec<Resolved> {
+        use rustix::fs::{Mode, OFlags};
+        let mut out: Vec<((u64, u64), Resolved)> = Vec::new();
+        for (path, role, name) in self.entries() {
+            #[cfg(test)]
+            tests::resolving(&path);
+            let Ok(folder) = rustix::fs::open(&path, OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()) else { continue };
+            let Ok(st) = rustix::fs::fstat(&folder) else { continue };
+            let key = (st.st_dev, st.st_ino);
+            match out.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, r)) => {
+                    r.mask |= role.mask();
+                    r.names.extend(name);
+                }
+                None => out.push((key, Resolved { path, folder, mask: role.mask(), names: name.into_iter().collect() })),
+            }
+        }
+        out.into_iter().map(|(_, r)| r).collect()
+    }
+
+    /// Each folder to watch, what for, and the name that counts in it, if only one does.
     fn entries(&self) -> Vec<Entry> {
         match self {
             Want::Dirs(dirs) => dirs.iter().map(|d| (d.clone(), Role::Full, None)).collect(),
@@ -159,24 +195,24 @@ fn above(dir: &Path, parent: bool) -> Vec<Entry> {
 }
 
 impl Owner {
-    /// Makes the kernel hold exactly what `want` asks for. Adds come before removes, so
-    /// nothing goes unwatched, and each watch is set to its mask outright: one folder in two
-    /// roles, as a link's folder can also be a folder above, gets both.
-    fn apply(&mut self, want: &Want) {
-        let mut next: Vec<(PathBuf, i32, WatchFlags)> = Vec::new();
+    /// Makes the kernel hold exactly what was asked for. Each watch is added through the
+    /// folder's `/proc/self/fd` link, set to its mask outright, and published as it's added,
+    /// so `drain` counts what it hears at once. Adds come before removes, so nothing goes
+    /// unwatched. The folders are let go of here, used.
+    fn apply(&mut self, folders: Vec<Resolved>) {
+        use std::os::fd::AsRawFd;
+        let mut next: Vec<(PathBuf, i32, WatchFlags)> = Vec::with_capacity(folders.len());
         let mut named: Vec<(i32, OsString)> = Vec::new();
-        for (p, role, name) in want.entries() {
-            let Ok(wd) = inotify::add_watch(&*self.fd, &p, role.mask()) else { continue };
-            match next.iter_mut().find(|e| e.1 == wd) {
-                Some(e) => {
-                    e.2 |= role.mask();
-                    let _ = inotify::add_watch(&*self.fd, &p, e.2);
-                }
-                None => next.push((p, wd, role.mask())),
+        for r in folders {
+            let Ok(wd) = inotify::add_watch(&*self.fd, format!("/proc/self/fd/{}", r.folder.as_raw_fd()), r.mask) else { continue };
+            if let Ok(mut p) = self.published.lock() {
+                p.watches.retain(|e| e.1 != wd);
+                p.watches.push((r.path.clone(), wd, r.mask));
+                p.named.retain(|e| e.0 != wd);
+                p.named.extend(r.names.iter().map(|n| (wd, n.clone())));
             }
-            if let Some(name) = name {
-                named.push((wd, name));
-            }
+            named.extend(r.names.into_iter().map(|n| (wd, n)));
+            next.push((r.path, wd, r.mask));
         }
         let old = std::mem::take(&mut self.held);
         self.held = next.iter().map(|(p, wd, mask)| (*wd, (p.clone(), *mask))).collect();
@@ -190,11 +226,12 @@ impl Owner {
 
     fn handle(&mut self, cmd: Cmd) -> Option<mpsc::Sender<()>> {
         match cmd {
-            Cmd::Want { generation, want, done } => {
-                // One overtaken by a newer request already applied is dropped.
+            Cmd::Want { generation, folders, done } => {
+                // One overtaken by a newer request already applied is dropped, and its folders
+                // let go of.
                 if generation >= self.applied {
                     self.applied = generation;
-                    self.apply(&want);
+                    self.apply(folders);
                 }
                 done
             }
@@ -255,14 +292,16 @@ impl Watch {
     /// longer than `WAIT_FOR_WATCH`.
     pub fn want(&self, generation: u64, want: Want) {
         self.newest.fetch_max(generation, Ordering::Relaxed);
+        // Looked up here, where a hang holds up only this request.
+        let folders = want.resolve();
         if let Some(inline) = &self.inline {
             if let Ok(mut owner) = inline.lock() {
-                owner.handle(Cmd::Want { generation, want, done: None });
+                owner.handle(Cmd::Want { generation, folders, done: None });
             }
             return;
         }
         let (done, wait) = mpsc::channel();
-        let sent = self.tx.as_ref().and_then(|tx| tx.lock().ok()).is_some_and(|tx| tx.send(Cmd::Want { generation, want, done: Some(done) }).is_ok());
+        let sent = self.tx.as_ref().and_then(|tx| tx.lock().ok()).is_some_and(|tx| tx.send(Cmd::Want { generation, folders, done: Some(done) }).is_ok());
         if sent {
             let _ = wait.recv_timeout(WAIT_FOR_WATCH);
         }
@@ -284,8 +323,8 @@ impl Watch {
 
     /// Reads everything pending; true if anything changed. Removing a watch queues an
     /// "ignored" event, which isn't a change and doesn't count, and nor does anything in a
-    /// folder watched for less than everything but it going or the name it's watched for, or
-    /// anything a watch let go of had queued. A watch the kernel ended itself is forgotten.
+    /// folder watched for less than everything but it going or the name it's watched for. A
+    /// watch the kernel ended itself is forgotten.
     pub fn drain(&self) -> bool {
         let mut ended = Vec::new();
         let any = {
@@ -300,8 +339,9 @@ impl Watch {
                     return true;
                 }
                 match published.watches.iter().find(|(_, wd, _)| *wd == ev.wd()) {
-                    // Queued by a watch since let go of, which isn't about anything showing now.
-                    None => false,
+                    // A watch not known here: one let go of since, or one being added. Counted,
+                    // at the cost of a reload at worst, so nothing a new watch hears is lost.
+                    None => true,
                     Some((_, _, mask)) if mask.contains(FULL) => true,
                     Some(_) => {
                         ev.events().intersects(ReadFlags::DELETE_SELF | ReadFlags::MOVE_SELF)
@@ -404,6 +444,44 @@ impl ConfigWatch {
 mod tests {
     use super::*;
     use crate::testutil::Scratch;
+
+    /// A folder whose lookup stands still until the test lets it go, as one on a dead mount
+    /// does: the folder, and the gate, opened by sending to it.
+    type Gate = Arc<Mutex<mpsc::Receiver<()>>>;
+    static HANG: Mutex<Option<(PathBuf, Gate)>> = Mutex::new(None);
+
+    pub(super) fn resolving(path: &Path) {
+        let gate = HANG.lock().unwrap().as_ref().filter(|(p, _)| p == path).map(|(_, g)| g.clone());
+        if let Some(gate) = gate {
+            let _ = gate.lock().unwrap().recv();
+        }
+    }
+
+    #[test]
+    fn a_load_stuck_looking_up_its_folder_holds_up_no_other() {
+        let s = Scratch::new();
+        let stuck = s.dir("dead-mount/folder");
+        let other = s.dir("elsewhere");
+        let (open, gate) = mpsc::channel();
+        *HANG.lock().unwrap() = Some((stuck.clone(), Arc::new(Mutex::new(gate))));
+        let w = Arc::new(Watch::threaded().unwrap());
+        let w2 = w.clone();
+        let stuck2 = stuck.clone();
+        let hung = std::thread::spawn(move || w2.want(1, Want::Folder(stuck2)));
+        std::thread::sleep(Duration::from_millis(50));
+        // A later load of another folder is watched at once.
+        let started = std::time::Instant::now();
+        w.want(2, Want::Folder(other.clone()));
+        let took = started.elapsed();
+        let kernel = events_only(w.kernel());
+        let _ = open.send(());
+        hung.join().unwrap();
+        *HANG.lock().unwrap() = None;
+        assert!(took < Duration::from_millis(100), "the later load waited {took:?}");
+        assert_eq!(kernel, expected(&Want::Folder(other.clone())));
+        // The stuck one, older, is dropped when it finally asks.
+        assert_eq!(events_only(w.kernel()), expected(&Want::Folder(other)));
+    }
 
     /// Watches a folder, as a load of it newer than any before does.
     fn folder(w: &Watch, p: &Path) {

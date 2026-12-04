@@ -309,8 +309,13 @@ mod tests {
         assert!(w.changed(), "the file written");
         // The written file's close can be heard late: a test running alongside that starts a
         // program forks while the file's open, and the copy in the child closes it at exec.
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        while w.changed() {}
+        // Read until two looks 50 ms apart in a row hear nothing, for at most 2 s.
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut quiet = 0;
+        while quiet < 2 && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            quiet = if w.changed() { 0 } else { quiet + 1 };
+        }
         // Something unrelated in the config folder no longer counts once the folder's there.
         std::fs::write(config.join("other.conf"), b"x").unwrap();
         assert!(!w.changed());
