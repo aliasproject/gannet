@@ -4661,10 +4661,20 @@ def preview_colours(a, name):
     ppm = SCRATCH / f"{name}.ppm"
     subprocess.run(["grim", "-t", "ppm", str(ppm)], env=a.env, capture_output=True, timeout=10)
     data = ppm.read_bytes()
-    # P6, then width, height and the most a value can be, then the pixels.
-    fields = data.split(maxsplit=4)
+    # P6, then width, height and the most a value can be, each after whitespace, then one
+    # whitespace byte and the pixels, whose first bytes may look like whitespace too.
+    fields, at = [], 0
+    while len(fields) < 4:
+        while data[at:at + 1].isspace():
+            at += 1
+        start = at
+        while not data[at:at + 1].isspace():
+            at += 1
+        fields.append(data[start:at])
+    assert fields[0] == b"P6" and fields[3] == b"255", fields
     w, hgt = int(fields[1]), int(fields[2])
-    px = fields[4]
+    px = data[at + 1:]
+    assert len(px) == w * hgt * 3, (len(px), w, hgt)
     x0, y0, pw, ph = a.preview_window()
     counts = {}
     for y in range(max(y0, 0), min(y0 + ph, hgt)):

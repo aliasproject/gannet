@@ -1216,31 +1216,12 @@ pub fn paint(c: &mut Canvas, area: Rect, scroll: i32, layout: &Layout, fonts: &m
                     let (l, r) = (x + x_of(a), x + x_of(b));
                     c.fill(Rect::new(l.floor() as i32, y, (r.ceil() - l.floor()) as i32, line.h), ink.selection);
                 }
-                // Drawn in runs between tabs, the selection's ends and code's coloured runs, each
-                // where it starts. Selected text keeps the selection's colour.
+                // Drawn in runs, each where it starts.
                 let t = fonts.get(piece.face);
-                let (mut run, mut run_x) = (0, 0.0);
-                // The next end of a coloured run to cut at, by the piece's bytes, and the run
-                // that holds where a part starts.
-                let mut cuts = spans.iter().flat_map(|s| [s.from as usize, s.to as usize]).map(|b| b.saturating_sub(from)).filter(|&b| b > 0).peekable();
-                let tok_at = |b: usize| spans.iter().find(|s| (s.from as usize) <= from + b && from + b < s.to as usize).map(|s| s.tok);
-                for (k, &(byte, bx)) in stops.iter().enumerate().skip(1) {
-                    let tab = piece.tabbed && piece.text[stops[k - 1].0..byte] == *"\t";
-                    let mut edge = picked.is_some_and(|(a, b)| byte == a || byte == b);
-                    while cuts.peek().is_some_and(|&b| b <= byte) {
-                        edge |= cuts.next() == Some(byte);
-                    }
-                    let last = k + 1 == stops.len();
-                    if tab || edge || last {
-                        let to = if tab { stops[k - 1].0 } else { byte };
-                        if run < to {
-                            let inside = picked.is_some_and(|(a, b)| run >= a && to <= b);
-                            let colour = if inside { ink.on_selection } else { tok_at(run).map_or(color, |tok| ink.token(tok)) };
-                            t.draw_str(c, &piece.text[run..to], x + run_x, baseline, colour);
-                        }
-                        (run, run_x) = (byte, bx);
-                    }
-                }
+                piece_runs(piece, picked, spans, from, &ink, color, |a, b, colour| {
+                    let ax = stops[stops.partition_point(|s| s.0 < a)].1;
+                    t.draw_str(c, &piece.text[a..b], x + ax, baseline, colour);
+                });
                 if piece.style & (doc::STRUCK | doc::LINK) != 0 {
                     let w = t.measure(piece.text.trim_end_matches(' ')).ceil() as i32;
                     let at = if piece.style & doc::STRUCK != 0 { baseline - (t.ascent * 0.3).round() as i32 } else { baseline + 2 };
@@ -1294,6 +1275,34 @@ pub fn paint(c: &mut Canvas, area: Rect, scroll: i32, layout: &Layout, fonts: &m
         let y = area.y + fonts.px(spacing::SPACE_4) + ((track - thumb) as f64 * along.clamp(0.0, 1.0)) as i32;
         let w = fonts.px(size::DOC_SCROLLBAR).max(2);
         c.rrect(Rect::new(area.right() - w - fonts.px(spacing::SPACE_3), y, w, thumb), w / 2, ink.rule);
+    }
+}
+
+/// The runs a piece is drawn in, as (from, to, colour) by its bytes: split at its tabs (which
+/// are left out, as they're only room), at the selection's ends (`picked`) and at the ends of
+/// code's coloured runs (`spans`, by bytes from `from` before the piece). Selected text is in
+/// the selection's text colour whatever it is; the rest in its token's colour, or `color`.
+fn piece_runs(piece: &Piece, picked: Option<(usize, usize)>, spans: &[Span], from: usize, ink: &Ink, color: u32, mut draw: impl FnMut(usize, usize, u32)) {
+    let text = piece.text.as_str();
+    let mut run = 0;
+    let mut cuts = spans.iter().flat_map(|s| [s.from as usize, s.to as usize]).map(|b| b.saturating_sub(from)).filter(|&b| b > 0).peekable();
+    let tok_at = |b: usize| spans.iter().find(|s| (s.from as usize) <= from + b && from + b < s.to as usize).map(|s| s.tok);
+    let mut prev = 0;
+    for byte in text.char_indices().map(|(i, _)| i).skip(1).chain(std::iter::once(text.len())) {
+        let tab = piece.tabbed && &text[prev..byte] == "\t";
+        let mut edge = picked.is_some_and(|(a, b)| byte == a || byte == b);
+        while cuts.peek().is_some_and(|&b| b <= byte) {
+            edge |= cuts.next() == Some(byte);
+        }
+        if tab || edge || byte == text.len() {
+            let to = if tab { prev } else { byte };
+            if run < to {
+                let inside = picked.is_some_and(|(a, b)| run >= a && to <= b);
+                draw(run, to, if inside { ink.on_selection } else { tok_at(run).map_or(color, |tok| ink.token(tok)) });
+            }
+            run = byte;
+        }
+        prev = byte;
     }
 }
 
@@ -1822,6 +1831,23 @@ mod tests {
         let runs: Vec<Vec<(String, Tok)>> = got.into_iter().map(|(_, r)| r).filter(|r| !r.is_empty()).collect();
         let s = |t: &str, k| (t.to_string(), k);
         assert_eq!(runs, [vec![s("fn", Tok::Keyword), s("// hi", Tok::Comment)], vec![s("<b><?php", Tok::Keyword), s("echo", Tok::Keyword), s("1", Tok::Number), s("?></b>", Tok::Keyword)]]);
+    }
+
+    /// What colouring and a selection make of a piece, with no fonts needed, so it runs anywhere.
+    #[test]
+    fn selected_code_is_drawn_in_the_selections_text_colour_and_the_rest_in_its_tokens() {
+        let ink = Ink { text: 1, muted: 2, link: 3, code: 0, rule: 0, selection: 0, on_selection: 9, syntax: [10, 11, 12, 13] };
+        let piece = Piece { x: 0.0, face: Face::Mono, style: doc::CODE, text: "fn x\t\"s\" 7".into(), col: 0, tabbed: true };
+        // As tokenized from the source line's start, with this piece 3 bytes into it.
+        let spans = [Span { from: 3, to: 5, tok: Tok::Keyword }, Span { from: 8, to: 11, tok: Tok::String }, Span { from: 12, to: 13, tok: Tok::Number }];
+        let runs = |picked| {
+            let mut out = Vec::new();
+            piece_runs(&piece, picked, &spans, 3, &ink, ink.text, |a, b, c| out.push((&piece.text[a..b], c)));
+            out
+        };
+        assert_eq!(runs(None), [("fn", 12), (" x", 1), ("\"s\"", 11), (" ", 1), ("7", 13)], "the tab is room, not drawn");
+        assert_eq!(runs(Some((1, 7))), [("f", 12), ("n", 9), (" x", 9), ("\"s", 9), ("\"", 11), (" ", 1), ("7", 13)], "selected, every kind is in the selection's text colour");
+        assert!(runs(Some((0, piece.text.len()))).iter().all(|r| r.1 == 9), "all of it selected");
     }
 
     #[test]

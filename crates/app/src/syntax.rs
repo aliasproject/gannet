@@ -129,6 +129,9 @@ pub struct State {
     html: Html,
     /// For PHP, inside `<?php … ?>`; outside it, the file is HTML.
     php: bool,
+    /// For CSS, how many `{` deep, so a `:` starts a value only inside a block, not in a
+    /// selector's `a:hover`.
+    css: u8,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -159,13 +162,23 @@ enum Here {
 enum Html {
     #[default]
     Text,
-    /// Inside a tag, among its attributes.
-    Tag,
-    /// In a quoted attribute value.
-    Attr(u8),
+    /// Inside a tag, among its attributes. For `<script` and `<style`, which of them (see
+    /// `RAW`), as their text runs raw to their closing tag.
+    Tag(u8),
+    /// In a quoted attribute value, in a tag as above.
+    Attr(u8, u8),
     /// In `<!-- … -->`.
     Comment,
+    /// In a `<script>` or `<style>` element's text, until its closing tag: not HTML at all, so
+    /// a `<` in it starts no tag.
+    Raw(u8),
 }
+
+/// The elements whose text is raw, by their number in `Html::Tag`, from 1.
+const RAW: [&[u8]; 2] = [b"script", b"style"];
+
+/// The longest JavaScript regex looked for, in bytes.
+const REGEX_MAX: usize = 1024;
 
 /// The heredoc labels a file has used, so a state can name one in two bytes.
 #[derive(Default)]
@@ -191,7 +204,10 @@ impl Labels {
 /// Tokenizes one line (without its line break), from the state the line starts in, adding its
 /// coloured runs to `out` in order. Returns the state the next line starts in.
 pub fn line(lang: Lang, state: State, text: &str, labels: &mut Labels, out: &mut Vec<Span>) -> State {
-    let mut s = Scan { b: text.as_bytes(), i: 0, out, prev: 0 };
+    // A Windows line end isn't part of the line. (Quick View's text has none, as the decoder
+    // turns them into plain line breaks, but a line given with one reads the same.)
+    let text = text.strip_suffix('\r').unwrap_or(text);
+    let mut s = Scan { b: text.as_bytes(), i: 0, out, prev: 0, arith: 0, depth: state.css, last_slash: None };
     let mut state = state;
     match lang {
         Lang::Php => {
@@ -221,6 +237,7 @@ pub fn line(lang: Lang, state: State, text: &str, labels: &mut Labels, out: &mut
         }
         _ => {
             state.code = s.code(lang, state.code, labels).0;
+            state.css = s.depth;
             state
         }
     }
@@ -232,6 +249,12 @@ struct Scan<'a> {
     out: &'a mut Vec<Span>,
     /// The last byte that wasn't a space, for telling a JavaScript regex from a division.
     prev: u8,
+    /// How many shell `((` the scan is in, where `<<` is a shift, not a heredoc.
+    arith: u32,
+    /// CSS's `{` depth (`State::css`).
+    depth: u8,
+    /// Where the line's last `/` is, once a JavaScript regex has looked: none can close past it.
+    last_slash: Option<Option<usize>>,
 }
 
 /// Part of a name: letters, digits, `_`, and anything not ASCII.
@@ -305,6 +328,24 @@ impl Scan<'_> {
                 self.i += 1;
                 continue;
             }
+            if lang == Lang::Shell {
+                // A backslash outside quotes takes the next character as it is: `it\'s`.
+                if c == b'\\' {
+                    self.i = (i + if self.at(i + 1).is_ascii() { 2 } else { 1 }).min(self.b.len());
+                    continue;
+                }
+                // In `(( … ))` and `$(( … ))`, `<<` shifts.
+                if c == b'(' && self.at(i + 1) == b'(' {
+                    self.arith += 1;
+                    self.i += 2;
+                    continue;
+                }
+                if c == b')' && self.at(i + 1) == b')' && self.arith > 0 {
+                    self.arith -= 1;
+                    self.i += 2;
+                    continue;
+                }
+            }
             // Comments.
             let slashes = matches!(lang, Lang::Rust | Lang::C | Lang::Js | Lang::Go | Lang::Php | Lang::Json);
             let hash = match lang {
@@ -325,14 +366,15 @@ impl Scan<'_> {
                 self.i = i + 2;
                 let open = self.resume_block(lang, 1, i);
                 if open != Inner::Code {
-                    return (open, false);
+                    return (pending.unwrap_or(open), false);
                 }
                 continue;
             }
             // Strings.
             if let Some(open) = self.string_start(lang, i, labels, &mut pending) {
                 if open != Inner::Code {
-                    return (open, false);
+                    // A heredoc that starts on this line comes first: its lines are next.
+                    return (pending.unwrap_or(open), false);
                 }
                 self.prev = b'"';
                 continue;
@@ -353,8 +395,16 @@ impl Scan<'_> {
             }
             if lang == Lang::Css {
                 match c {
-                    b':' => css_value = true,
-                    b';' | b'{' | b'}' => css_value = false,
+                    b':' => css_value = self.depth > 0,
+                    b'{' => {
+                        css_value = false;
+                        self.depth = self.depth.saturating_add(1);
+                    }
+                    b'}' => {
+                        css_value = false;
+                        self.depth = self.depth.saturating_sub(1);
+                    }
+                    b';' => css_value = false,
                     b'#' if css_value => {
                         let end = self.name_end(i + 1);
                         if matches!(end - i - 1, 3 | 4 | 6 | 8) && self.b[i + 1..end].iter().all(u8::is_ascii_hexdigit) {
@@ -418,7 +468,7 @@ impl Scan<'_> {
                 // Rust's byte, C and raw strings and byte characters: the prefix goes with it.
                 if lang == Lang::Rust && matches!(word, b"r" | b"br" | b"cr" | b"b" | b"c") && let Some(open) = self.rust_prefixed(i, end) {
                     if open != Inner::Code {
-                        return (open, false);
+                        return (pending.unwrap_or(open), false);
                     }
                     continue;
                 }
@@ -430,13 +480,17 @@ impl Scan<'_> {
                             first.from = i as u32;
                         }
                         if open != Inner::Code {
-                            return (open, false);
+                            return (pending.unwrap_or(open), false);
                         }
                     }
                     continue;
                 }
                 let shell_word = lang != Lang::Shell || (!(i > 0 && matches!(self.b[i - 1], b'$' | b'-' | b'.' | b'/' | b'{')) && !matches!(self.at(end), b'-' | b'.' | b'/' | b'='));
-                if shell_word && keyword(lang, word) {
+                // A member or a variable is a name, whatever it's called: PHP's `$list` and
+                // `->class`, JavaScript's `obj.type`, `Foo::new`. Rust's `.await` is the exception.
+                let member = i > 0 && (matches!(self.b[i - 1], b'$' | b'.') || (i > 1 && matches!(&self.b[i - 2..i], b"->" | b"::")));
+                let member = member && !(lang == Lang::Rust && word == b"await");
+                if shell_word && !member && keyword(lang, word) {
                     self.push(i, end, Tok::Keyword);
                 }
                 self.i = end;
@@ -468,7 +522,9 @@ impl Scan<'_> {
                 || (c == b'.' && next.is_ascii_digit())
                 || (matches!(c, b'+' | b'-') && matches!(self.b[k - 1], b'e' | b'E') && next.is_ascii_digit() && !self.b[start..].starts_with(b"0x"))
                 || (lang == Lang::Toml && matches!(c, b'-' | b':') && next.is_ascii_digit())
-                || (lang == Lang::Css && c == b'%');
+                || (lang == Lang::Css && c == b'%')
+                // C++14's digit separators: `1'000'000`.
+                || (lang == Lang::C && c == b'\'' && next.is_ascii_hexdigit() && self.b[k - 1].is_ascii_hexdigit());
             if !ok {
                 break;
             }
@@ -478,12 +534,17 @@ impl Scan<'_> {
     }
 
     /// The end of a JavaScript regex starting at `k`, if it closes on this line.
-    fn regex_end(&self, k: usize) -> Option<usize> {
+    fn regex_end(&mut self, k: usize) -> Option<usize> {
         if matches!(self.at(k + 1), b'/' | b'*' | 0) {
             return None;
         }
+        // Only as far as the line's last `/`, and no further than any real regex runs, so a
+        // long line of divisions (minified code) can't take as long as its length squared.
+        let b = self.b;
+        let last = *self.last_slash.get_or_insert_with(|| b.iter().rposition(|&c| c == b'/'));
+        let stop = last.map_or(0, |l| l + 1).min(k + 1 + REGEX_MAX);
         let (mut j, mut class) = (k + 1, false);
-        while j < self.b.len() {
+        while j < stop {
             match self.b[j] {
                 b'\\' => j += 1,
                 b'[' => class = true,
@@ -504,7 +565,7 @@ impl Scan<'_> {
         if c == b'<' && self.starts(k, b"<<") {
             let (here, mut j) = match lang {
                 Lang::Php if self.starts(k, b"<<<") => (Here::Php, k + 3),
-                Lang::Shell if !self.starts(k, b"<<<") => (if self.at(k + 2) == b'-' { Here::ShellTabs } else { Here::Shell }, k + 2 + usize::from(self.at(k + 2) == b'-')),
+                Lang::Shell if !self.starts(k, b"<<<") && self.arith == 0 => (if self.at(k + 2) == b'-' { Here::ShellTabs } else { Here::Shell }, k + 2 + usize::from(self.at(k + 2) == b'-')),
                 _ => return None,
             };
             while matches!(self.at(j), b' ' | b'\t') {
@@ -527,6 +588,9 @@ impl Scan<'_> {
         let (quote, escapes, multi) = match (lang, c) {
             (Lang::Rust, b'"') => (b'"', true, true),
             (Lang::Rust, b'\'') => return self.rust_char(k),
+            // In YAML a quote starts a string only where a value or an item does: in `don't`
+            // it's just a letter.
+            (Lang::Yaml, _) if !self.b[..k].iter().rev().find(|&&c| c != b' ' && c != b'\t').is_none_or(|c| b":-[{,?".contains(c)) => return None,
             (Lang::C | Lang::Json | Lang::Css | Lang::Yaml, b'"') => (b'"', true, false),
             (Lang::C | Lang::Css | Lang::Yaml, b'\'') => (b'\'', lang != Lang::Yaml, false),
             (Lang::Python | Lang::Toml, b'"' | b'\'') => {
@@ -745,22 +809,35 @@ impl Scan<'_> {
                         }
                     }
                 }
-                Html::Attr(q) => {
+                Html::Raw(r) => {
+                    // To its closing tag, which Text then colours, or to PHP inside it.
+                    let name = RAW[(r as usize - 1).min(RAW.len() - 1)];
+                    let close = (i..self.b.len()).find(|&k| (self.b[k] == b'<' && self.at(k + 1) == b'/' && self.b.get(k + 2..k + 2 + name.len()).is_some_and(|n| n.eq_ignore_ascii_case(name)) && !ident(self.at(k + 2 + name.len()))) || (php && self.starts(k, b"<?")));
+                    match close {
+                        Some(k) if !self.starts(k, b"<?") => {
+                            self.i = k;
+                            st = Html::Text;
+                        }
+                        Some(k) => self.i = k,
+                        None => self.i = self.b.len(),
+                    }
+                }
+                Html::Attr(q, r) => {
                     let stop = (i..self.b.len()).find(|&k| self.b[k] == q || (php && self.starts(k, b"<?"))).unwrap_or(self.b.len());
                     if self.at(stop) == q {
                         self.push(i, stop + 1, Tok::String);
                         self.i = stop + 1;
-                        st = Html::Tag;
+                        st = Html::Tag(r);
                     } else {
                         self.push(i, stop, Tok::String);
                         self.i = stop;
                     }
                 }
-                Html::Tag => match c {
+                Html::Tag(r) => match c {
                     b'>' => {
                         self.push(i, i + 1, Tok::Keyword);
                         self.i += 1;
-                        st = Html::Text;
+                        st = if r > 0 { Html::Raw(r) } else { Html::Text };
                     }
                     b'/' if self.at(i + 1) == b'>' => {
                         self.push(i, i + 2, Tok::Keyword);
@@ -770,7 +847,7 @@ impl Scan<'_> {
                     b'"' | b'\'' => {
                         self.push(i, i + 1, Tok::String);
                         self.i += 1;
-                        st = Html::Attr(c);
+                        st = Html::Attr(c, r);
                     }
                     _ => self.i += 1,
                 },
@@ -787,7 +864,9 @@ impl Scan<'_> {
                         }
                         self.push(i, end, Tok::Keyword);
                         self.i = end;
-                        st = Html::Tag;
+                        // An opening `<script` or `<style`, whose text is raw.
+                        let raw = if self.at(i + 1) == b'/' { None } else { RAW.iter().position(|n| self.b[from..end].eq_ignore_ascii_case(n)) };
+                        st = Html::Tag(raw.map_or(0, |n| n as u8 + 1));
                     } else {
                         self.i += 1;
                     }
@@ -1003,6 +1082,98 @@ mod tests {
         assert_eq!(of(&r, Str), ["<<<EOT", "  Hello $name", "  EOTX not yet", "  EOT", "<<<'NOW'", "raw {$x}", "NOW", "'x'"]);
         assert_eq!(of(&r, Keyword), ["<?php", "return"]);
         assert_eq!(of(&r, Number), ["1"]);
+    }
+
+    #[test]
+    fn a_shift_in_shell_arithmetic_isnt_a_heredoc() {
+        let r = colour(Lang::Shell, "echo $(( 1<<n )) && (( x << y ))\nif true; then cat << EOF\nbody\nEOF\nfi");
+        assert_eq!(of(&r, Str), ["<< EOF", "body", "EOF"], "a heredoc's label may follow a space");
+        assert_eq!(of(&r, Keyword), ["if", "then", "fi"], "the arithmetic left the rest of the file alone");
+        assert_eq!(of(&r, Number), ["1"]);
+    }
+
+    #[test]
+    fn a_backslash_in_shell_escapes_a_quote() {
+        let r = colour(Lang::Shell, "echo it\\'s and \\\"so\\\" # note\nif x; then 'real'\nfi");
+        assert_eq!(of(&r, Str), ["'real'"]);
+        assert_eq!(of(&r, Comment), ["# note"]);
+        assert_eq!(of(&r, Keyword), ["if", "then", "fi"]);
+    }
+
+    #[test]
+    fn windows_line_ends_are_ignored() {
+        let r = colour(Lang::Shell, "cat <<EOF\r\nbody\r\nEOF\r\nif x\r");
+        assert_eq!(of(&r, Str), ["<<EOF", "body", "EOF"]);
+        assert_eq!(of(&r, Keyword), ["if"]);
+        let r = colour(Lang::Yaml, "name: x\r\nport: 80\r");
+        assert_eq!(of(&r, Keyword), ["name", "port"]);
+        let r = colour(Lang::Php, "<?php $a = <<<EOT\r\nx\r\nEOT;\r\nreturn 1;\r");
+        assert_eq!(of(&r, Keyword), ["<?php", "return"]);
+    }
+
+    #[test]
+    fn script_and_style_text_is_raw_until_its_closing_tag() {
+        let r = colour(Lang::Html, "<script type=\"x\">if (a <b && c) {}\n  x = '<div>';\n</SCRIPT><p class=\"y\">t</p>\n<style>a<b{}</style><i>");
+        assert_eq!(of(&r, Keyword), ["<script", ">", "</SCRIPT><p", ">", "</p>", "<style>", "</style><i>"]);
+        assert_eq!(of(&r, Str), ["\"x\"", "\"y\""], "a quote in a script starts no attribute");
+        let r = colour(Lang::Php, "<script>var a = 1 <x;<?php echo 'hi' ?> b</script><b>");
+        assert_eq!(of(&r, Keyword), ["<script>", "<?php", "echo", "?>", "</script><b>"]);
+    }
+
+    #[test]
+    fn a_long_line_of_slashes_stays_fast() {
+        let line = "x = a / b / c ".repeat(10_000) + "= /";
+        let start = std::time::Instant::now();
+        let r = colour(Lang::Js, &line);
+        assert!(start.elapsed() < std::time::Duration::from_millis(200), "{:?}", start.elapsed());
+        assert!(of(&r, Str).is_empty());
+        let mut long = String::from("x = (/");
+        long += &"a".repeat(5000);
+        long += "/)";
+        assert!(of(&colour(Lang::Js, &long), Str).is_empty(), "a regex longer than any real one isn't looked for");
+        assert_eq!(of(&colour(Lang::Js, "f(/a\\/b[/]/g, 1 / 2)"), Str), ["/a\\/b[/]/g"]);
+    }
+
+    #[test]
+    fn a_quote_inside_a_word_isnt_a_string() {
+        let r = colour(Lang::Yaml, "msg: don't stop # c\nnext: 'quoted'\n- \"item\"\nflow: [a, 'b']");
+        assert_eq!(of(&r, Str), ["'quoted'", "\"item\"", "'b'"]);
+        assert_eq!(of(&r, Comment), ["# c"]);
+        let r = colour(Lang::C, "int n = 1'000'000; char c = 'x';");
+        assert_eq!(of(&r, Number), ["1'000'000"]);
+        assert_eq!(of(&r, Str), ["'x'"]);
+    }
+
+    #[test]
+    fn members_and_variables_are_names_not_keywords() {
+        let r = colour(Lang::Php, "<?php $list = $this->class; static::new(); return $x;");
+        assert_eq!(of(&r, Keyword), ["<?php", "static", "return"]);
+        let r = colour(Lang::Js, "if (obj.type || a?.class) return this;");
+        assert_eq!(of(&r, Keyword), ["if", "return", "this"]);
+        let r = colour(Lang::Rust, "let f = x.await; Foo::type_of(); self.match_it();");
+        assert_eq!(of(&r, Keyword), ["let", "await", "self"]);
+    }
+
+    #[test]
+    fn a_css_id_in_a_selector_isnt_a_colour() {
+        let r = colour(Lang::Css, "a:hover #add, #fff {\n  color: #add;\n}\n#bad:focus { x: 1 }");
+        assert_eq!(of(&r, Number), ["#add", "1"]);
+    }
+
+    #[test]
+    fn a_python_prefix_right_after_a_string_goes_with_its_own() {
+        let r = colour(Lang::Python, "x = \"a\"f\"b\" 'c' rb'd'");
+        assert_eq!(of(&r, Str), ["\"a\"", "f\"b\"", "'c'", "rb'd'"]);
+    }
+
+    #[test]
+    fn a_heredoc_comes_first_when_a_string_opens_after_it() {
+        let r = colour(Lang::Shell, "cat <<EOF; echo \"open\nbody\nEOF\nif x");
+        assert_eq!(of(&r, Str), ["<<EOF", "\"open", "body", "EOF"]);
+        assert_eq!(of(&r, Keyword), ["if"]);
+        let r = colour(Lang::Php, "<?php $a = <<<EOT . 'run\nbody\nEOT;\nreturn 1;");
+        assert_eq!(of(&r, Str), ["<<<EOT", "'run", "body", "EOT"]);
+        assert_eq!(of(&r, Keyword), ["<?php", "return"]);
     }
 
     #[test]

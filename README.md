@@ -609,8 +609,11 @@ colours, each held to 4.5:1 against the page and a code block's background. That
 C++, Python, JavaScript and TypeScript, shell, Go, PHP (with the HTML around it), JSON, TOML,
 YAML, HTML and CSS, known by the file's name or a script's `#!` line, and Markdown code blocks
 whose fence names one of them. Gannet's own small tokenizers do it, a line at a time and only
-for the lines in view, so a long file costs no more than a short one. Anything else is plain
-text, as before, and the colours change nothing a selection, a copy or a screen reader gets.
+for the lines in view, remembering where each line starts (in a comment, a string or a
+heredoc). Scrolling then costs about what plain text does; a jump far down, like Ctrl+End,
+works out the lines it skipped once, which the 128 KiB limit keeps short. Anything else is
+plain text, as before, and the colours change nothing a selection, a copy or a screen reader
+gets.
 
 Dragging over text selects it, a double click takes a word and a third the line, Ctrl+A takes
 all of it, and Ctrl+C copies. To select from the keyboard, F7 turns on caret mode, with a caret
