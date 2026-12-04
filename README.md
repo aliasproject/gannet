@@ -753,7 +753,8 @@ bubblewrap (`bench/harness/isolate.py`), with:
 - the host's drives and network shares left out: `/mnt`, `/media`, `/run/media` (where a
   symlink one leads, if it is one), and any other mount outside the system's folders or of
   a network, FUSE or autofs filesystem, are empty tmpfs, and the system bus's socket is
-  `/dev/null`. A checkout inside one of them is bound back in on its own.
+  `/dev/null`. The checkout can't be inside one of them: if it is, the harnesses and
+  `scripts/test.sh` refuse to run, and say to move it.
 
 The app, and Orca in the tour, run in a second sandbox inside that one, with the real home
 hidden, the same drives and shares left out and everything but a scratch folder read-only.

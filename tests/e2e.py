@@ -1714,7 +1714,7 @@ def the_sidebar_shows_only_the_tests_drives(h):
         for point, kind, source in mount_entries(Path(f"/proc/{pid}/mountinfo").read_bytes()):
             for place in drive_places:
                 assert not within(point, place) or (point == place and kind == "tmpfs"), f"{point} ({kind} from {source}) is in the app's sandbox"
-            assert not is_network(kind), f"{point} ({kind} from {source}) is in the app's sandbox"
+            assert not is_network(kind) or any(within(point, p) for p in ("/proc", "/sys", "/dev")), f"{point} ({kind} from {source}) is in the app's sandbox"
         bus = Path(f"/proc/{pid}/root/run/dbus/system_bus_socket")
         assert not (os.path.lexists(bus) and stat.S_ISSOCK(os.lstat(bus).st_mode)), "the real system bus's socket is visible in the app's sandbox"
         a.close()

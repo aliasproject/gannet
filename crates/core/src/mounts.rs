@@ -99,29 +99,44 @@ garbage line\n";
         assert_eq!(mount_point_of(&m, Path::new("/homework")).unwrap(), Path::new("/"));
     }
 
+    /// Why `place`, a real path, isn't an empty cover in these mounts, if it isn't: a lookup
+    /// reaches the last mount at or above it, which has to be a tmpfs on the place itself,
+    /// with nothing mounted on it since.
+    fn uncovered(mounts: &[Mount], place: &Path) -> Option<String> {
+        let i = mounts.iter().rposition(|m| place.starts_with(&m.point))?;
+        if (mounts[i].point.as_path(), mounts[i].fs_type.as_str()) != (place, "tmpfs") {
+            return Some(format!("{} isn't covered: it's on {} ({})", place.display(), mounts[i].point.display(), mounts[i].fs_type));
+        }
+        mounts[i + 1..].iter().find(|m| m.point.starts_with(place)).map(|m| format!("{} has {} mounted on its cover", place.display(), m.point.display()))
+    }
+
+    #[test]
+    fn a_cover_is_a_tmpfs_on_the_place_with_nothing_on_it() {
+        let m = parse_mountinfo(b"1 0 0:1 / / rw - btrfs /dev/vda3 rw\n2 1 0:2 / /var rw - btrfs /dev/vda3 rw\n3 2 0:3 / /var/mnt/nas rw - cifs //nas/x rw\n");
+        // As on Fedora Atomic, where /mnt is a symlink to /var/mnt: uncovered, a share on it.
+        assert!(uncovered(&m, Path::new("/var/mnt")).unwrap().contains("isn't covered"));
+        let mut covered = m.clone();
+        covered.extend(parse_mountinfo(b"4 2 0:4 / /var/mnt rw - tmpfs tmpfs rw\n"));
+        assert_eq!(uncovered(&covered, Path::new("/var/mnt")), None);
+        covered.extend(parse_mountinfo(b"5 4 0:5 / /var/mnt/stick rw - vfat /dev/sdb1 rw\n"));
+        assert!(uncovered(&covered, Path::new("/var/mnt")).unwrap().contains("mounted on its cover"));
+    }
+
     /// scripts/sandbox-run.sh covers where drives and network shares mount with empty tmpfs,
     /// so no test can reach a real drive or share, and leaves no system bus to reach. Checked
-    /// from mountinfo, never by looking inside: an automounted share would connect.
+    /// from mountinfo, never by looking inside: an automounted share would connect. A place
+    /// that's a symlink, as /mnt is on Fedora Atomic, is checked where it leads, as mountinfo
+    /// has real paths.
     #[test]
     fn the_test_sandbox_hides_the_hosts_drives_and_system_bus() {
         use std::os::unix::fs::FileTypeExt;
         assert!(std::env::var_os("GANNET_TEST_SANDBOX").is_some(), "run tests with scripts/test.sh");
         let mounts = read_mounts();
         for place in ["/mnt", "/media", "/run/media"].map(Path::new) {
-            // A checkout inside the place is bound back in over its cover, so the place has a
-            // mount on it by design, and this can't tell it from a real drive.
-            if Path::new(env!("CARGO_MANIFEST_DIR")).starts_with(place) {
-                eprintln!("skipped {}: the checkout is inside it", place.display());
-                continue;
+            let Ok(real) = place.canonicalize() else { continue };
+            if let Some(problem) = uncovered(&mounts, &real) {
+                panic!("{problem}");
             }
-            if !place.exists() {
-                continue;
-            }
-            // A lookup reaches the last mount at or above the place, which has to be an empty
-            // tmpfs on the place itself, with nothing mounted on it since.
-            let i = mounts.iter().rposition(|m| place.starts_with(&m.point)).unwrap();
-            assert_eq!((mounts[i].point.as_path(), mounts[i].fs_type.as_str()), (place, "tmpfs"), "{} isn't covered", place.display());
-            assert!(mounts[i + 1..].iter().all(|m| !m.point.starts_with(place)), "{} has mounts on its cover", place.display());
         }
         if let Ok(meta) = std::fs::symlink_metadata("/run/dbus/system_bus_socket") {
             assert!(!meta.file_type().is_socket(), "the real system bus's socket is visible");
