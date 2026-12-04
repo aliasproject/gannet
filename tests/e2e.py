@@ -2332,10 +2332,11 @@ def a_screen_reader_reads_columns_the_path_and_drives_and_hears_the_news(h):
         sr.until("apps", lambda x: x == ["Gannet"], "registered once a screen reader is on")
 
         # The list is a table: its headings say which sorts it, and each row's cells read as shown.
-        t = sr.until("table", lambda t: len(t["rows"]) == 4 and t["rows"][2][1] == "4 B", "the table, sizes known")
+        t = sr.until("table", lambda t: len(t["rows"]) == 4 and t["rows"][2][1] == "4 B" and t["rows"][1][1], "the table, sizes and counts known")
         assert (t["role"], t["row_role"]) == ("table", "table row"), t
         assert [(c["name"], c["role"], c["sort"], c["actions"]) for c in t["columns"]] == [("Name", "column header", "ascending", 1), ("Size", "column header", "none", 1), ("Modified", "column header", "none", 1)], t["columns"]
-        assert [r[:2] for r in t["rows"]] == [["dest", ""], ["sub", ""], ["a.txt", "4 B"], ["bb.txt", "2.0 kB"]], t["rows"]
+        # A folder's size is how many items it holds.
+        assert [r[:2] for r in t["rows"]] == [["dest", "1 item"], ["sub", "1 item"], ["a.txt", "4 B"], ["bb.txt", "2.0 kB"]], t["rows"]
         assert all(r[2] for r in t["rows"]), "every row has a date"
         assert t["cell"] == {"role": "table cell", "position": [0, 2], "headings": ["Modified"], "parent": "dest"}, t["cell"]
         # A row says its other cells after its name.
