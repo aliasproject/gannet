@@ -17,7 +17,7 @@ use gannet_core::mounts::Mount;
 use gannet_core::trash;
 use gannet_core::ops::{self, Answer, Choice, Conflict, Engine, Expands, Job, Request, Undo};
 use gannet_core::watch::Watch;
-use gannet_core::disks::{DiskError, FormatTarget, FsKind, Volume};
+use gannet_core::disks::{DiskError, FormatFailed, FormatTarget, FsKind, Volume};
 use gannet_core::gvfs::{ConnectError, Share, ShareError};
 use gannet_core::servers::{self, Address};
 use gannet_core::bookmarks::{self, Spot};
@@ -103,7 +103,7 @@ pub enum Msg {
     /// What's on a drive picked to be formatted, or why it can't be.
     FormatLooked { volume: Volume, result: Result<FormatTarget, DiskError> },
     /// Formatting has finished: where the new filesystem is mounted, if it could be.
-    FormatDone { job: u64, target: FormatTarget, kind: FsKind, result: Result<Option<PathBuf>, DiskError> },
+    FormatDone { job: u64, target: FormatTarget, kind: FsKind, result: Result<Option<PathBuf>, FormatFailed> },
     /// The network shares GVfs has connected now.
     Shares(Vec<Share>),
     /// A share has been disconnected, or couldn't be.
@@ -284,8 +284,10 @@ pub struct FormatLayout {
     /// The warning's lines, under the title.
     pub lines: Vec<String>,
     pub name: Rect,
-    /// The line under the name: why it can't be used, or the format's rule for names.
+    /// The lines under the name: why it can't be used, or the format's rule for names, wrapped
+    /// to its width. It's as tall as the longest rule, so it doesn't jump as formats are picked.
     pub name_line: Rect,
+    pub name_lines: Vec<String>,
     /// Where the formats' heading is drawn, beside the first.
     pub kinds_label: Rect,
     /// Each format's row, in `FsKind::ALL`'s order.
@@ -3499,7 +3501,7 @@ impl App {
             Dialog::Unlock { volume, field, error, .. } => {
                 if label == "Unlock" {
                     // Kept open, waiting, until udisks2 says whether it worked.
-                    let busy = self.drives_busy.contains(&volume.block);
+                    let busy = self.drive_busy(&volume);
                     let waiting = !field.text.is_empty() && self.drive_act(volume.clone(), Doing::Unlock(field.text.clone()));
                     if waiting {
                         self.opening = Some((volume.block.clone(), self.dir.clone()));
@@ -3859,7 +3861,7 @@ impl App {
             return false;
         };
         // Nothing else is done to a drive while it's formatted.
-        if self.drives_busy.contains(&v.block) || self.drives_busy.contains(&v.drive) {
+        if self.drive_busy(&v) {
             return false;
         }
         self.drives_busy.push(v.block.clone());
@@ -3929,19 +3931,26 @@ impl App {
         self.invalidate_all();
     }
 
+    /// Whether something's under way on a volume: on it, or on its whole drive, as a format is.
+    pub fn drive_busy(&self, v: &Volume) -> bool {
+        self.drives_busy.contains(&v.block) || self.drives_busy.contains(&v.drive)
+    }
+
     fn open_drive_menu(&mut self, v: Volume, x: i32, y: i32) {
+        // Nothing but opening while it's formatted.
+        let formatting = self.drives_busy.contains(&v.drive);
         let items = vec![
             MenuItem { label: if v.locked { "Unlock" } else { "Open" }, keys: "", action: Action::OpenDrive, enabled: true },
             // Unmounting what's inside an encrypted volume locks it, and one that's unlocked but
             // not mounted can still be locked.
-            MenuItem { label: if v.unlocked && v.mount.is_none() { "Lock" } else { "Unmount" }, keys: "", action: Action::Unmount, enabled: v.mount.is_some() || v.unlocked },
-            MenuItem { label: "Eject", keys: "", action: Action::Eject, enabled: v.removable },
+            MenuItem { label: if v.unlocked && v.mount.is_none() { "Lock" } else { "Unmount" }, keys: "", action: Action::Unmount, enabled: (v.mount.is_some() || v.unlocked) && !formatting },
+            MenuItem { label: "Eject", keys: "", action: Action::Eject, enabled: v.removable && !formatting },
         ];
         // Only for a drive meant to come out, never the system's (`Snapshot::format_refusal`), and
         // not in a chooser, which another program is waiting on.
         let mut items = items;
         if v.formattable && self.chooser.is_none() {
-            items.push(MenuItem { label: "Format…", keys: "", action: Action::FormatDrive, enabled: !self.drives_busy.contains(&v.drive) });
+            items.push(MenuItem { label: "Format…", keys: "", action: Action::FormatDrive, enabled: !formatting });
         }
         self.drive_menu = Some(v);
         self.menu = Some(Menu { items, x, y, at: usize::MAX });
@@ -4108,7 +4117,9 @@ impl App {
     }
 
     /// A format has finished. The drive shows under Devices by its new name as udisks2 says so.
-    fn format_done(&mut self, id: u64, target: FormatTarget, kind: FsKind, result: Result<Option<PathBuf>, DiskError>) {
+    /// What's said depends on what it left: nothing erased and all mounted again, nothing erased
+    /// but some of it left unmounted (or locked), or erased with no partition made.
+    fn format_done(&mut self, id: u64, target: FormatTarget, kind: FsKind, result: Result<Option<PathBuf>, FormatFailed>) {
         self.drives_busy.retain(|b| *b != target.drive);
         let view = self.jobs.iter().position(|j| j.job.id == id).map(|i| self.jobs.remove(i));
         let stopped = view.as_ref().is_some_and(|v| v.job.is_cancelled());
@@ -4119,11 +4130,14 @@ impl App {
         let name = FormatAsk::new(target).drive_name();
         match result {
             Ok(_) => self.note(format!("Formatted “{name}” as {}", kind.name())),
+            Err(FormatFailed { error, erased: true, .. }) => self.notice(format!("Couldn't format “{name}”: {error}. It was erased, and has no partition now")),
             // Stopped before anything was erased.
-            Err(DiskError::Cancelled) if stopped => self.note(format!("Stopped formatting “{name}”. Nothing was erased")),
-            // The user said no at polkit's prompt, and knows.
-            Err(DiskError::Cancelled) => {}
-            Err(e) => self.notice(format!("Couldn't format “{name}”: {e}")),
+            Err(FormatFailed { error: DiskError::Cancelled, left_unmounted: false, .. }) if stopped => self.note(format!("Stopped formatting “{name}”. Nothing was erased")),
+            // The user said no at polkit's prompt, knows, and it's as it was.
+            Err(FormatFailed { error: DiskError::Cancelled, left_unmounted: false, .. }) => {}
+            Err(FormatFailed { error: DiskError::Cancelled, .. }) => self.note(format!("Didn't format “{name}”. Nothing was erased, but it was left unmounted")),
+            Err(FormatFailed { error, left_unmounted: false, .. }) => self.notice(format!("Couldn't format “{name}”: {error}. Nothing was erased")),
+            Err(FormatFailed { error, .. }) => self.notice(format!("Couldn't format “{name}”: {error}. Nothing was erased, but it was left unmounted")),
         }
         self.clamp_scroll();
         self.invalidate_all();
@@ -4199,7 +4213,11 @@ impl App {
         let kind_h = self.target(size::FORMAT_OPTION_ROW);
         let n = gannet_core::disks::FsKind::ALL.len() as i32;
         let gap = self.px(spacing::SPACE_8);
-        let rest = self.px(spacing::SPACE_12) + row + gap + field_h + row + gap + n * kind_h + self.px(spacing::SPACE_10) + self.dialog_button_h() + self.px(spacing::SPACE_12);
+        let name_w = (w - 2 * pad - label).max(1);
+        let text = &mut self.text;
+        let name_lines = crate::connect::wrap(&a.name_line(), name_w as f32, |s| text.measure(s));
+        let rule_rows = gannet_core::disks::FsKind::ALL.iter().map(|k| crate::connect::wrap(k.label_rule(), name_w as f32, |s| text.measure(s)).len()).max().unwrap_or(1).max(name_lines.len()) as i32;
+        let rest = self.px(spacing::SPACE_12) + row + gap + field_h + row * rule_rows + gap + n * kind_h + self.px(spacing::SPACE_10) + self.dialog_button_h() + self.px(spacing::SPACE_12);
         // In a short window, the warning's lines that don't fit go, the last kept ending in "…".
         // A screen reader still has it all.
         let room = ((self.h - self.px(spacing::DIALOG_MARGIN * 2.0) - rest) / row.max(1)).max(0) as usize;
@@ -4209,11 +4227,11 @@ impl App {
         let rect = Rect::new((self.w - w) / 2, (self.h - h) / 2, w, h);
         let y = rect.y + self.px(spacing::SPACE_12) + row * (1 + lines.len() as i32) + gap;
         let name = Rect::new(rect.x + pad + label, y, w - 2 * pad - label, field_h);
-        let name_line = Rect::new(name.x, name.bottom(), name.w, row);
+        let name_line = Rect::new(name.x, name.bottom(), name.w, row * rule_rows);
         let top = name_line.bottom() + gap;
         let kinds: Vec<Rect> = (0..n).map(|i| Rect::new(name.x, top + i * kind_h, name.w, kind_h)).collect();
         let kinds_label = Rect::new(rect.x + pad, top, label, kind_h);
-        FormatLayout { rect, lines, name, name_line, kinds_label, kinds }
+        FormatLayout { rect, lines, name, name_line, name_lines, kinds_label, kinds }
     }
 
     // ---- Network shares ----
@@ -12646,7 +12664,7 @@ mod tests {
         let v = stick(&r, Some("PHOTOS"), None, false);
         r.app.on_msg(Msg::Volumes(vec![v.clone()]));
         r.app.system_bus = Some("unix:path=/nonexistent".into());
-        let target = FormatTarget { drive: v.drive.clone(), identity: v.identity.clone(), whole: "/b/whole".into(), model: "SanDisk Ultra".into(), size: 16_000_000_000, parts: vec![Part { label: Some("PHOTOS".into()), size: 8_000_000_000, stored: None, locked: false }], missing: vec![] };
+        let target = FormatTarget { drive: v.drive.clone(), identity: v.identity.clone(), whole: "/b/whole".into(), model: "SanDisk Ultra".into(), size: 16_000_000_000, parts: vec![Part { label: Some("PHOTOS".into()), size: 8_000_000_000, stored: None, locked: false }], missing: vec![], mkfs_args: true };
         r.app.on_msg(Msg::FormatLooked { volume: v.clone(), result: Ok(target.clone()) });
         let focus = |r: &Rig| match &r.app.dialog {
             Some(Dialog::Format(a)) => Some(a.focus),
@@ -12666,6 +12684,14 @@ mod tests {
         assert!(r.app.drives_busy.contains(&v.drive) && !r.app.drive_act(v.clone(), Doing::Mount));
         let id = r.app.jobs[0].job.id;
         r.app.on_msg(Msg::FormatDone { job: id, target, kind: FsKind::Exfat, result: Ok(None) });
+        // A no at the password prompt, with all of it mounted again, says nothing; left
+        // unmounted, it says so.
+        let target = FormatTarget { drive: v.drive.clone(), identity: v.identity.clone(), whole: "/b/whole".into(), model: "SanDisk Ultra".into(), size: 16_000_000_000, parts: vec![], missing: vec![], mkfs_args: true };
+        let before = r.app.notices.len();
+        r.app.on_msg(Msg::FormatDone { job: 999, target: target.clone(), kind: FsKind::Exfat, result: Err(FormatFailed { error: DiskError::Cancelled, erased: false, left_unmounted: false }) });
+        assert_eq!(r.app.notices.len(), before);
+        r.app.on_msg(Msg::FormatDone { job: 999, target, kind: FsKind::Exfat, result: Err(FormatFailed { error: DiskError::Cancelled, erased: false, left_unmounted: true }) });
+        assert_eq!(r.app.notices.last().map(String::as_str), Some("Didn't format “SanDisk Ultra, 16.0 GB”. Nothing was erased, but it was left unmounted"));
         assert!(r.app.jobs.is_empty() && r.app.drives_busy.is_empty());
         assert!(r.app.notices.contains(&"Formatted “SanDisk Ultra, 16.0 GB” as exFAT".to_string()), "{:?}", r.app.notices);
     }

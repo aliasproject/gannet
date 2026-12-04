@@ -1257,7 +1257,7 @@ fn sidebar(app: &App, l: &Layout, mut places: Vec<Node>) -> (Vec<u64>, Vec<Node>
         let Some(r) = app.eject_rect(i) else { continue };
         let id = EJECT0 + i as u64;
         let button = if let Some(v) = app.places.get(i).and_then(|p| p.volume.as_ref()) {
-            Node::new(id, Role::PushButton, format!("Eject {}", n.name), r, n.id).enabled(!app.drives_busy.contains(&v.block)).doing(click("Eject the drive", ""))
+            Node::new(id, Role::PushButton, format!("Eject {}", n.name), r, n.id).enabled(!app.drive_busy(v)).doing(click("Eject the drive", ""))
         } else if let Some(share) = app.share_at(i) {
             Node::new(id, Role::PushButton, format!("Disconnect {}", n.name), r, n.id).enabled(!app.shares_busy.contains(&share.path)).doing(click("Disconnect the share", ""))
         } else {

@@ -890,7 +890,7 @@ mod bench {
             Edit::NewFolder(f) => format!("newfolder:{}", f.text),
         };
         format!(
-            "{{\"dir\":{},\"loading\":{},\"count\":{},\"names\":{},\"cursor\":{},\"cursor_shown\":{},\"selected\":{},\"filter\":{},\"edit\":{},\"name_error\":{},\"hidden\":{},\"sort\":{},\"desc\":{},\"scroll\":{},\"notices\":{},\"menu\":{},\"menu_items\":{},\"error\":{},\"base\":{},\"can_back\":{},\"can_forward\":{},\"jobs\":{},\"visible_jobs\":{},\"dialog\":{},\"undo\":{},\"redo\":{},\"panel\":{},\"preview\":{},\"previewing\":{},\"drag\":{},\"places\":{},\"headings\":{},\"side_scroll\":{},\"side_max\":{},\"chooser\":{},\"searching\":{},\"found\":{},\"locations\":{},\"status\":{},\"thumbs\":{},\"side_focus\":{},\"server\":{},\"format\":{},\"suggest\":{},\"message\":{},\"targets\":{}}}\n",
+            "{{\"dir\":{},\"loading\":{},\"count\":{},\"names\":{},\"cursor\":{},\"cursor_shown\":{},\"selected\":{},\"filter\":{},\"edit\":{},\"name_error\":{},\"hidden\":{},\"sort\":{},\"desc\":{},\"scroll\":{},\"notices\":{},\"menu\":{},\"menu_items\":{},\"menu_off\":{},\"error\":{},\"base\":{},\"can_back\":{},\"can_forward\":{},\"jobs\":{},\"visible_jobs\":{},\"dialog\":{},\"undo\":{},\"redo\":{},\"panel\":{},\"preview\":{},\"previewing\":{},\"drag\":{},\"places\":{},\"headings\":{},\"side_scroll\":{},\"side_max\":{},\"chooser\":{},\"searching\":{},\"found\":{},\"locations\":{},\"status\":{},\"thumbs\":{},\"side_focus\":{},\"server\":{},\"format\":{},\"suggest\":{},\"message\":{},\"targets\":{}}}\n",
             esc(&a.dir.to_string_lossy()),
             a.loading,
             a.rows.len(),
@@ -908,6 +908,7 @@ mod bench {
             list(a.notices.iter().cloned()),
             a.menu.is_some(),
             list(a.menu.iter().flat_map(|m| m.items.iter().map(|i| i.label.to_string()))),
+            list(a.menu.iter().flat_map(|m| m.items.iter().filter(|i| !i.enabled).map(|i| i.label.to_string()))),
             a.load_error.as_ref().map_or_else(|| "null".to_string(), |e| esc(e)),
             a.colors.base,
             a.history.can_go_back(),
@@ -1048,7 +1049,7 @@ mod bench {
                 s.push_str("|off");
             }
             if let Some(v) = &p.volume {
-                for (on, word) in [(v.mount.is_some(), "mounted"), (v.locked, "locked"), (v.removable, "eject"), (a.drives_busy.contains(&v.block), "busy")] {
+                for (on, word) in [(v.mount.is_some(), "mounted"), (v.locked, "locked"), (v.removable, "eject"), (a.drive_busy(v), "busy")] {
                     if on {
                         s.push('|');
                         s.push_str(word);

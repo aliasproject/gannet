@@ -473,7 +473,7 @@ impl App {
             let tx = (r.x + self.px(size::PLACE_NAME_INSET)) as f32;
             // A drive that's busy, or not mounted yet, is quieter than the rest, as is a share
             // being disconnected.
-            let waiting = p.volume.as_ref().is_some_and(|v| v.mount.is_none() || self.drives_busy.contains(&v.block)) || (p.kind == PlaceKind::Network && self.shares_busy.contains(&p.path));
+            let waiting = p.volume.as_ref().is_some_and(|v| v.mount.is_none() || self.drive_busy(v)) || (p.kind == PlaceKind::Network && self.shares_busy.contains(&p.path));
             let color = if here { co.on_selection } else if off { co.border } else if waiting { co.muted } else { co.foreground };
             let eject = ejects[i];
             let right = eject.map_or(r.right() - self.px(spacing::SPACE_6), |e| e.x);
@@ -897,7 +897,9 @@ impl App {
         self.text.draw_fitted(c, "Name", x, self.baseline(l.name.y, l.name.h), label_max, co.muted);
         self.paint_field(c, l.name, &a.name, a.focus == FormatStop::Name);
         let line_color = if a.name.error.is_some() { co.danger } else { co.muted };
-        self.text.draw_fitted(c, &a.name_line(), l.name_line.x as f32, self.baseline(l.name_line.y, l.name_line.h), l.name_line.w as f32, line_color);
+        for (i, line) in l.name_lines.iter().enumerate() {
+            self.text.draw_fitted(c, line, l.name_line.x as f32, self.baseline(l.name_line.y + row * i as i32, row), l.name_line.w as f32, line_color);
+        }
         let half = |r: Rect| r.h / 2;
         self.text.draw_fitted(c, "Format", x, self.baseline(l.kinds_label.y, half(l.kinds_label)), label_max, co.muted);
         let ring = self.px(size::RADIO);

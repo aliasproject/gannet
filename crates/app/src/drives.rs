@@ -131,7 +131,10 @@ pub fn format(hub: Hub, address: String, target: FormatTarget, kind: FsKind, lab
             hub.send(Msg::Op(gannet_core::ops::Event::Progress(job.id)));
             !(job.is_cancelled() && s <= FormatStep::Erasing)
         };
-        let result = Udisks::connect(&address).and_then(|udisks| udisks.format(&target, kind, &label, &mut step));
+        let result = match Udisks::connect(&address) {
+            Ok(udisks) => udisks.format(&target, kind, &label, &mut step),
+            Err(error) => Err(disks::FormatFailed { error, erased: false, left_unmounted: false }),
+        };
         hub.send(Msg::FormatDone { job: job.id, target, kind, result });
     });
 }

@@ -478,8 +478,11 @@ files up to 4 GB) or ext4 (Linux only). The dialog says what will be erased: the
 and size, and each partition on it with how much it holds. The keyboard starts on Cancel, and
 Enter never erases: choose Erase and Format with the pointer, or Tab to it and press Space.
 The system then asks for your password. The whole drive gets a new partition table and one
-partition, which is mounted when it's done. Format is only offered for drives that can come
-out, never for one udisks2 marks as the system's or one the system is mounted from or swaps to.
+partition, which is mounted when it's done. Cancelling at the password prompt, or stopping the
+job before the erasing starts, leaves everything as it was and mounts again what was mounted;
+an unlocked encrypted partition stays locked, and Gannet says so. Format is only offered for
+drives that can come out, never for one udisks2 marks as the system's, one the system is
+mounted from or swaps to, or the stick a live or installer system is running from.
 
 ## Network shares
 

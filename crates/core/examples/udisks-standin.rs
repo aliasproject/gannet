@@ -16,6 +16,14 @@
 //!   system NAME           udisks2 marks the block as the system's (HintSystem)
 //!   lacks TYPE UTILITY    Manager.CanFormat says TYPE needs UTILITY, which isn't installed
 //!   refuse                the next Format is refused, as when polkit's prompt is dismissed
+//!   slow NAME MS          unmounting NAME takes MS milliseconds, during which other commands
+//!                         are taken
+//!   swap DRIVE            another card or stick of the same make in its place: the time its
+//!                         media went in changes
+//!   uuid NAME UUID        the filesystem's UUID (each block's device is /dev/NAME)
+//!   loop NAME FILE        a loop device made from FILE
+//!   container NAME DRIVE  an MBR extended partition on it, holding the logical ones
+//!   version V             what Manager.Version says (2.12.0 to start with)
 //!   asked                 each Format and CreatePartitionAndFormat asked for, a line each
 //!                         starting `asked `, before the `ok`
 //!
@@ -41,6 +49,7 @@ const ROOT: &str = "/org/freedesktop/UDisks2";
 #[derive(Clone, Default)]
 struct DriveState {
     id: String,
+    media_detected: u64,
     vendor: String,
     model: String,
     removable: bool,
@@ -58,6 +67,11 @@ struct BlockState {
     /// For a partition: its disk's block.
     partition_of: Option<String>,
     system: bool,
+    container: bool,
+    uuid: String,
+    loop_file: Option<String>,
+    /// Unmounting takes this long.
+    slow: Option<std::time::Duration>,
     /// `Some` for a filesystem: where it's mounted, if it is.
     mounted: Option<Option<PathBuf>>,
     /// `Some` for an encrypted volume: its passphrase, the label inside, and its contents' path.
@@ -73,6 +87,7 @@ struct State {
     /// Filesystem types CanFormat says can't be made, and the program each needs.
     lacks: HashMap<String, String>,
     refuse: bool,
+    version: String,
     /// The formatting calls made, as `asked` lists them.
     asked: Vec<String>,
 }
@@ -157,7 +172,7 @@ impl DriveIface {
     }
     #[zbus(property)]
     fn time_media_detected(&self) -> u64 {
-        1_700_000_000_000_000
+        1_700_000_000_000_000 + self.state.lock().unwrap().drives.get(&self.at).map_or(0, |d| d.media_detected)
     }
 
     fn power_off(&self, _options: HashMap<String, OwnedVariant>, #[zbus(connection)] conn: &Connection) -> Result<(), UdError> {
@@ -215,6 +230,14 @@ impl BlockIface {
     #[zbus(property)]
     fn crypto_backing_device(&self) -> OwnedObjectPath {
         object(&self.get(|b| b.backing.clone()))
+    }
+    #[zbus(property, name = "IdUUID")]
+    fn id_uuid(&self) -> String {
+        self.get(|b| b.uuid.clone())
+    }
+    #[zbus(property)]
+    fn device(&self) -> Vec<u8> {
+        [format!("/dev/{}", self.at.rsplit('/').next().unwrap_or("")).as_bytes(), b"\0"].concat()
     }
 
     /// A new, empty partition table on a whole disk, in this stand-in's state alone.
@@ -289,6 +312,10 @@ impl FilesystemIface {
                 return Err(UdError::DeviceBusy("Error unmounting: target is busy".into()));
             }
             b.mounted = Some(None);
+            if let Some(d) = b.slow {
+                drop(state);
+                std::thread::sleep(d);
+            }
         }
         changed(conn, &self.at, "Filesystem").await;
         Ok(())
@@ -354,6 +381,7 @@ fn written(options: &HashMap<String, OwnedVariant>) -> String {
     let mut v: Vec<String> = options.iter().map(|(k, val)| format!("{k}={}", match &**val {
         Variant::Str(s) => s.to_string(),
         Variant::Bool(b) => b.to_string(),
+        Variant::Array(a) => a.iter().map(|x| if let Variant::Str(s) = x { s.to_string() } else { format!("{x:?}") }).collect::<Vec<_>>().join(","),
         other => format!("{other:?}"),
     })).collect();
     v.sort();
@@ -371,6 +399,24 @@ impl PartitionIface {
     fn table(&self) -> OwnedObjectPath {
         let s = self.state.lock().unwrap();
         object(s.blocks.get(&self.at).and_then(|b| b.partition_of.clone()).as_deref().unwrap_or("/"))
+    }
+    #[zbus(property)]
+    fn is_container(&self) -> bool {
+        self.state.lock().unwrap().blocks.get(&self.at).is_some_and(|b| b.container)
+    }
+}
+
+struct LoopIface {
+    at: String,
+    state: Shared,
+}
+
+#[zbus::interface(name = "org.freedesktop.UDisks2.Loop")]
+impl LoopIface {
+    #[zbus(property)]
+    fn backing_file(&self) -> Vec<u8> {
+        let s = self.state.lock().unwrap();
+        [s.blocks.get(&self.at).and_then(|b| b.loop_file.clone()).unwrap_or_default().as_bytes(), b"\0"].concat()
     }
 }
 
@@ -418,6 +464,11 @@ struct ManagerIface {
 
 #[zbus::interface(name = "org.freedesktop.UDisks2.Manager")]
 impl ManagerIface {
+    #[zbus(property)]
+    fn version(&self) -> String {
+        self.state.lock().unwrap().version.clone()
+    }
+
     fn can_format(&self, kind: String) -> (bool, String) {
         match self.state.lock().unwrap().lacks.get(&kind) {
             Some(utility) => (false, utility.clone()),
@@ -428,10 +479,10 @@ impl ManagerIface {
 
 /// Serves a block's interfaces, as its state says it has.
 fn serve_block(conn: &Connection, state: &Shared, at: &str) {
-    let (fs, luks, table, partition) = {
+    let (fs, luks, table, partition, looped) = {
         let s = state.lock().unwrap();
         let b = &s.blocks[at];
-        (b.mounted.is_some(), b.luks.is_some(), b.table, b.partition_of.is_some())
+        (b.mounted.is_some(), b.luks.is_some(), b.table, b.partition_of.is_some(), b.loop_file.is_some())
     };
     let server = conn.object_server();
     block_on(server.at(at, BlockIface { at: at.into(), state: state.clone() })).unwrap();
@@ -446,6 +497,9 @@ fn serve_block(conn: &Connection, state: &Shared, at: &str) {
     }
     if table {
         block_on(server.at(at, TableIface { at: at.into(), state: state.clone() })).unwrap();
+    }
+    if looped {
+        block_on(server.at(at, LoopIface { at: at.into(), state: state.clone() })).unwrap();
     }
 }
 
@@ -515,6 +569,20 @@ fn command(conn: &Connection, state: &Shared, line: &str) -> Result<(), String> 
             state.lock().unwrap().lacks.insert(kind.to_string(), utility.to_string());
         }
         ["refuse"] => state.lock().unwrap().refuse = true,
+        ["slow", name, ms] => state.lock().unwrap().blocks.get_mut(&path("block_devices", name)).ok_or("no such block")?.slow = Some(std::time::Duration::from_millis(ms.parse().map_err(|_| "not a number")?)),
+        ["swap", drive] => state.lock().unwrap().drives.get_mut(&path("drives", drive)).ok_or("no such drive")?.media_detected += 1,
+        ["uuid", name, uuid] => state.lock().unwrap().blocks.get_mut(&path("block_devices", name)).ok_or("no such block")?.uuid = uuid.to_string(),
+        ["version", v] => state.lock().unwrap().version = v.to_string(),
+        ["loop", name, file] => {
+            let at = path("block_devices", name);
+            state.lock().unwrap().blocks.insert(at.clone(), BlockState { drive: "/".into(), usage: "filesystem".into(), backing: "/".into(), loop_file: Some(file.to_string()), ..BlockState::default() });
+            serve_block(conn, state, &at);
+        }
+        ["container", name, drive] => {
+            let at = path("block_devices", name);
+            state.lock().unwrap().blocks.insert(at.clone(), BlockState { drive: path("drives", drive), backing: "/".into(), partition_of: Some(path("block_devices", drive)), container: true, ..BlockState::default() });
+            serve_block(conn, state, &at);
+        }
         ["asked"] => {
             for a in &state.lock().unwrap().asked {
                 println!("asked {a}");
@@ -551,7 +619,7 @@ fn main() {
     let bus = Bus::connect(address).expect("the bus");
     let conn = bus.connection().clone();
     block_on(conn.object_server().at(ROOT, zbus::fdo::ObjectManager)).expect("the object manager");
-    let state: Shared = Arc::new(Mutex::new(State { root: PathBuf::from(root), ..State::default() }));
+    let state: Shared = Arc::new(Mutex::new(State { root: PathBuf::from(root), version: "2.12.0".into(), ..State::default() }));
     block_on(conn.object_server().at(format!("{ROOT}/Manager"), ManagerIface { state: state.clone() })).expect("the manager");
     assert!(bus.own_name("org.freedesktop.UDisks2").expect("the name"), "someone else is udisks2 on this bus");
     println!("ok");

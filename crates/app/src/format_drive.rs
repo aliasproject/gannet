@@ -54,7 +54,7 @@ impl FormatAsk {
         [Cow::Borrowed("Erase and Format"), Cow::Borrowed("Cancel")]
     }
 
-    /// The package `kind` needs, if it can't be made here.
+    /// Why `kind` can't be made here, if it can't, like "needs the exfatprogs package".
     pub fn missing(&self, kind: FsKind) -> Option<&str> {
         self.target.missing.iter().find(|(k, _)| *k == kind).map(|(_, p)| p.as_str())
     }
@@ -62,7 +62,7 @@ impl FormatAsk {
     /// What a format's choice says under its name: what it's for, or what it needs.
     pub fn note(&self, kind: FsKind) -> String {
         match self.missing(kind) {
-            Some(package) => format!("Unavailable: needs the {package} package"),
+            Some(why) => format!("Unavailable: {why}"),
             None => kind_note(kind).to_string(),
         }
     }
@@ -158,7 +158,7 @@ mod tests {
     use gannet_core::disks::{Identity, Part};
 
     fn target(parts: Vec<Part>, missing: Vec<(FsKind, String)>) -> FormatTarget {
-        FormatTarget { drive: "/d".into(), identity: Identity { id: "x".into(), size: 1, media_detected: 1 }, whole: "/b".into(), model: "SanDisk Ultra".into(), size: 116_000_000_000, parts, missing }
+        FormatTarget { drive: "/d".into(), identity: Identity { id: "x".into(), size: 1, media_detected: 1 }, whole: "/b".into(), model: "SanDisk Ultra".into(), size: 116_000_000_000, parts, missing, mkfs_args: true }
     }
 
     #[test]
@@ -178,7 +178,7 @@ mod tests {
     fn it_starts_on_cancel_with_the_first_format_that_can_be_made() {
         let a = FormatAsk::new(target(vec![], vec![]));
         assert_eq!((a.focus, a.kind), (Stop::Button(CANCEL), FsKind::Exfat));
-        let mut a = FormatAsk::new(target(vec![], vec![(FsKind::Exfat, "exfatprogs".into())]));
+        let mut a = FormatAsk::new(target(vec![], vec![(FsKind::Exfat, "needs the exfatprogs package".into())]));
         assert_eq!(a.kind, FsKind::Fat32);
         assert_eq!(a.note(FsKind::Exfat), "Unavailable: needs the exfatprogs package");
         assert!(!a.pick(FsKind::Exfat), "can't be picked");

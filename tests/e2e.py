@@ -1706,11 +1706,13 @@ def a_removable_drive_is_formatted_from_the_sidebar(h):
         disks.say("internal Disk WD-1", "fs sdc1 Disk DATA")
         disks.say("drive Card SD-1", "fs mmc1 Card CARDBOOT", "fs mmc2 Card CARDDATA", "at mmc1 /boot")
         disks.say("drive Sys SYS-1", "fs sys1 Sys SYSDATA", "fs sys2 Sys HIDDEN", "system sys2")
+        # And the stick a live system is running from.
+        disks.say("drive Live LIVE-1", "fs live1 Live LIVEDATA", "fs live2 Live LIVEBOOT", "at live2 /run/archiso/bootmnt")
         env = {"DBUS_SYSTEM_BUS_ADDRESS": disks.bus.address}
         a = App(h, fs, extra_env=env)
-        s = a.wait(lambda s: all(place_flags(s, l) is not None for l in ("ARCH_202512", "ARCHISO_EF1", "DATA", "CARDDATA", "SYSDATA")), "the drives")
+        s = a.wait(lambda s: all(place_flags(s, l) is not None for l in ("ARCH_202512", "ARCHISO_EF1", "DATA", "CARDDATA", "SYSDATA", "LIVEDATA")), "the drives")
         assert s["base"] == 0xfafafa, "light"
-        for label in ("DATA", "CARDDATA", "SYSDATA"):
+        for label in ("DATA", "CARDDATA", "SYSDATA", "LIVEDATA"):
             a.click(60, place_y(s, label), 0x111)
             items = a.wait(lambda s: s["menu"], f"{label}'s menu")["menu_items"]
             assert "Format…" not in items, f"{label}: {items}"
@@ -1727,6 +1729,7 @@ def a_removable_drive_is_formatted_from_the_sidebar(h):
         assert f["title"] == "Format “SanDisk Ultra, 16.0 GB”?", f
         assert re.fullmatch(r"Everything on “SanDisk Ultra, 16.0 GB” will be erased: the “ARCH_202512” partition, with [0-9.]+ [kMGT]?B of files, and the 8\.0 GB “ARCHISO_EF1” partition\. This can't be undone\.", f["warning"]), f["warning"]
         assert (f["focus"], f["kind"], f["name"], f["ready"]) == ("Button(1)", "exFAT", "", True), f
+        assert f["line"] == "Up to 15 characters, with no space at either end.", f
         assert [k[0] for k in f["kinds"]] == ["exFAT", "FAT32", "ext4"] and all(k[1] for k in f["kinds"]), f["kinds"]
         a.shot("format-dialog-light")
         # Enter on Cancel cancels.
@@ -1792,7 +1795,15 @@ def a_removable_drive_is_formatted_from_the_sidebar(h):
         # drive first, then it's there again by its new name, mounted.
         a.key("Tab", "Tab")
         format_focus(a, "Button(0)")
+        # Unmounting takes a moment, and meanwhile the drive shows as busy, and can't be ejected.
+        disks.say("slow sdb1 2500")
         a.key("space")
+        s = a.wait(lambda s: "busy" in (place_flags(s, "ARCH_202512") or set()) and "busy" in place_flags(s, "ARCHISO_EF1"), "busy while it's formatted")
+        a.shot("format-busy-light")
+        a.click(60, place_y(s, "ARCHISO_EF1"), 0x111)
+        menu = a.wait(lambda s: s["menu"], "its menu")
+        a.key("Escape")
+        assert menu["menu_items"][-2:] == ["Eject", "Format…"] and {"Unmount", "Eject", "Format…"} <= set(menu["menu_off"]), menu
         s = a.wait(lambda s: place_flags(s, "Holiday") == {"mounted", "eject"} and s["jobs"] == 0, "formatted and mounted", timeout=10)
         assert place_flags(s, "ARCH_202512") is None and place_flags(s, "ARCHISO_EF1") is None, s["places"]
         assert not s["dir"].startswith(str(media / "ARCH_202512")), "the window left the drive"
@@ -1809,7 +1820,8 @@ def a_removable_drive_is_formatted_from_the_sidebar(h):
         a.wait(lambda s: s["format"]["kind"] == "FAT32" and s["format"]["ready"], "FAT32")
         a.key("Tab", "space")
         s = a.wait(lambda s: place_flags(s, "CAMERA") == {"mounted", "eject"} and s["jobs"] == 0, "formatted as FAT32", timeout=10)
-        assert disks.asked()[-1] == 'CreatePartitionAndFormat Stick1 1048576 0 ebd0a0a2-b9e5-4433-87c0-68b6b72699c7 "" vfat auth.no_user_interaction=false label=CAMERA' or disks.asked()[-1].endswith('"" vfat auth.no_user_interaction=false label=CAMERA'), disks.asked()
+        # Asked for as FAT32, as the stand-in's udisks2 (2.12) passes mkfs-args on.
+        assert disks.asked()[-1] == 'CreatePartitionAndFormat Stick 1048576 0 ebd0a0a2-b9e5-4433-87c0-68b6b72699c7 "" vfat auth.no_user_interaction=false label=CAMERA mkfs-args=-F,32', disks.asked()
 
         # ext4, whose top folder is made the user's.
         open_format_dialog(a, "CAMERA")
@@ -1897,7 +1909,7 @@ def a_screen_reader_hears_the_format_warning(h):
         assert alert["description"] == warning and warning.startswith("Everything on “SanDisk Ultra, 16.0 GB” will be erased"), alert
         assert "modal" in alert["states"], alert
         name = a11y_find(alert, "Name", "entry")
-        assert name and name["description"] == "Up to 15 characters." and "invalid" not in name["states"], name
+        assert name and name["description"] == "Up to 15 characters, with no space at either end." and "invalid" not in name["states"], name
         radios = [a11y_find(alert, k, "radio button") for k in ("exFAT", "FAT32", "ext4")]
         assert all(radios), alert
         assert "checked" in radios[0]["states"] and "enabled" in radios[0]["states"], radios[0]
