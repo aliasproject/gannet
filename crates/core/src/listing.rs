@@ -98,6 +98,9 @@ struct Counted {
     stale: bool,
     /// Its folder is watched, so a change in it marks it stale.
     watched: bool,
+    /// Its watch couldn't be added, when `Watches::freed` was this: it's tried again only once
+    /// a watch has been let go of since.
+    watch_failed: Option<u64>,
     /// Taken from the last listing of this folder: right if the folder's stamp is the same.
     seeded: bool,
     /// What the folder was when counted.
@@ -303,7 +306,7 @@ impl Listing {
             Some(st) => {
                 // A folder's count taken from the last listing stands if the folder is as it was.
                 if self.kind(i) == Kind::Dir && self.trash.is_none() {
-                    self.check_seeded(i, Stamp { ino: st.stx_ino, sec: st.stx_mtime.tv_sec, nsec: st.stx_mtime.tv_nsec });
+                    self.check_seeded(i, Stamp { dev: libc::makedev(st.stx_dev_major, st.stx_dev_minor), ino: st.stx_ino, sec: st.stx_mtime.tv_sec, nsec: st.stx_mtime.tv_nsec });
                 }
                 // Release pairs with the Acquire in stat(): a reader that sees the size sees the time.
                 m.mtime.store(deleted.unwrap_or(st.stx_mtime.tv_sec), atomic::Ordering::Relaxed);
@@ -356,8 +359,15 @@ impl Listing {
     /// up to `counts::CAP`, or more than that. `None` until it's counted, and for good on a
     /// network place.
     pub fn items(&self, i: u32, show_hidden: bool) -> Option<u32> {
+        self.items_more(i, show_hidden).map(|(n, _)| n)
+    }
+
+    /// As `items`, and whether there may be more than that: a folder of so many hidden entries
+    /// that reading stopped before the count of those that show was known.
+    pub fn items_more(&self, i: u32, show_hidden: bool) -> Option<(u32, bool)> {
         let counts = self.counts.lock().ok()?;
-        Some(counts.get(&i)?.count?.items(show_hidden))
+        let c = counts.get(&i)?.count?;
+        Some((c.items(show_hidden), c.more(show_hidden)))
     }
 
     /// Whether a row is a folder still to count, or to count again.
@@ -366,9 +376,10 @@ impl Listing {
     }
 
     /// Whether a row's count is right but its folder isn't watched, as when it was counted for
-    /// a sort, or there was no room for a watch: on screen, it's worth watching.
-    pub fn wants_watch(&self, i: u32) -> bool {
-        self.kind(i).is_dirlike() && self.counts_folders() && self.counts.lock().is_ok_and(|c| c.get(&i).is_some_and(|c| !c.stale && !c.watched && c.count.is_some()))
+    /// a sort: on screen, it's worth watching. One whose watch failed waits until `freed`, from
+    /// `Watches::freed`, says a watch has been let go of since.
+    pub fn wants_watch(&self, i: u32, freed: u64) -> bool {
+        self.kind(i).is_dirlike() && self.counts_folders() && self.counts.lock().is_ok_and(|c| c.get(&i).is_some_and(|c| !c.stale && !c.watched && c.count.is_some() && c.watch_failed != Some(freed)))
     }
 
     /// Where rows may be counted: nowhere on a network place. Where the folder really is comes
@@ -384,29 +395,38 @@ impl Listing {
 
     /// Counts a folder's row if it needs it, or watches it if it needs only that; true if it
     /// did either. A count is watched for changes with `watch`, for the listing of its
-    /// generation, before the folder is read, and a folder only being watched is read again only
+    /// generation, before the folder is read. A folder only being watched, or with a count from
+    /// the last listing (as a link to a folder's is, whose stat is the link's), is read again only
     /// if it changed since it was counted.
     fn count_one(&self, i: u32, buf: &mut Vec<MaybeUninit<u8>>, watch: Option<(&Watches, u64)>) -> bool {
         let to_count = self.wants_count(i);
-        if !to_count && !(watch.is_some_and(|(w, _)| w.has_room()) && self.wants_watch(i)) {
+        if !to_count && !watch.is_some_and(|(w, _)| self.wants_watch(i, w.freed())) {
             return false;
         }
         let Some(fd) = self.fd.as_ref() else { return false };
-        let (dirty, known) = self.counts.lock().ok().and_then(|c| c.get(&i).map(|c| (c.dirty, c.stamp))).unwrap_or_default();
+        let (dirty, known, seeded) = self.counts.lock().ok().and_then(|c| c.get(&i).map(|c| (c.dirty, c.stamp, c.seeded))).unwrap_or_default();
+        let trust = !to_count || seeded;
         let name = self.name(i);
-        let (mut watched, mut stamp) = (false, None);
+        let (mut watched, mut failed, mut stamp) = (false, None, None);
         let got = if self.policy().allows(name) {
             if buf.is_empty() {
                 buf.resize(READ_BUFFER, MaybeUninit::uninit());
             }
             CString::new(name).ok().and_then(|n| {
                 counts::count_in(fd.as_fd(), n.as_c_str(), buf, |f| {
-                    watched = watch.is_some_and(|(w, generation)| w.add(generation, f, i));
+                    if let Some((w, generation)) = watch {
+                        match w.add(generation, f, i) {
+                            counts::Added::Watched => watched = true,
+                            counts::Added::Failed => failed = Some(w.freed()),
+                            counts::Added::Old => {}
+                        }
+                    }
                     stamp = Stamp::of(f);
                     #[cfg(test)]
                     DURING_COUNT.with(|h| if let Some(h) = h.borrow().as_ref() { h(self, i) });
-                    // Only watching: the count stands if the folder is as it was.
-                    to_count || stamp.is_none() || stamp != known
+                    // Only watching, or counted for the last listing: the count stands if the
+                    // folder is as it was.
+                    !(trust && stamp.is_some() && stamp == known)
                 })
             })
         } else {
@@ -423,6 +443,7 @@ impl Listing {
         }
         e.stale = missed;
         e.watched = watched;
+        e.watch_failed = failed;
         e.seeded = false;
         e.stamp = stamp;
         true
@@ -456,7 +477,13 @@ impl Listing {
                         if start >= dirs.len() {
                             return;
                         }
-                        self.count_entries(&dirs[start..(start + 64).min(dirs.len())], &mut buf, None);
+                        // Checked between folders too, as a big one takes a while to read.
+                        for &i in &dirs[start..(start + 64).min(dirs.len())] {
+                            if cancel.load(atomic::Ordering::Relaxed) {
+                                return;
+                            }
+                            self.count_one(i, &mut buf, None);
+                        }
                     }
                 });
             }
@@ -471,7 +498,7 @@ impl Listing {
             return;
         }
         let known: HashMap<&[u8], Counted> = match old.counts.lock() {
-            Ok(c) if !c.is_empty() => c.iter().filter(|(i, c)| (**i as usize) < old.len() && c.count.is_some() && c.stamp.is_some()).map(|(&i, c)| (old.name(i), *c)).collect(),
+            Ok(c) if !c.is_empty() => c.iter().filter(|(i, c)| (**i as usize) < old.len() && c.count.is_some()).map(|(&i, c)| (old.name(i), *c)).collect(),
             _ => return,
         };
         if known.is_empty() {
@@ -482,7 +509,8 @@ impl Listing {
             if self.kind(i).is_dirlike()
                 && let Some(c) = known.get(self.name(i))
             {
-                counts.insert(i, Counted { count: c.count, stale: true, watched: false, seeded: true, stamp: c.stamp, dirty: 0 });
+                // One with no stamp it can trust is shown, and read again.
+                counts.insert(i, Counted { count: c.count, stale: true, seeded: c.stamp.is_some(), stamp: c.stamp, ..Counted::default() });
             }
         }
     }
@@ -1711,6 +1739,13 @@ mod tests {
         last(run(r))
     }
 
+    /// Sets a folder's modified time well back, so its stamp is trusted at once. Always the same
+    /// time, so a folder changed and settled again looks unchanged to its stamp.
+    fn settle(dir: &Path) {
+        let t = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        fs::File::open(dir).unwrap().set_modified(t).unwrap();
+    }
+
     fn count_now(l: &Listing, name: &str, watch: Option<(&Watches, u64)>) -> bool {
         let mut buf = Vec::new();
         l.count_one(l.find(name.as_bytes()).unwrap(), &mut buf, watch)
@@ -1738,16 +1773,18 @@ mod tests {
         let s = Scratch::new();
         s.file("kept/a", b"");
         s.file("changed/a", b"");
+        settle(&s.path().join("kept"));
+        settle(&s.path().join("changed"));
         let size = SortSpec { key: SortKey::Size, descending: true };
         let l = loaded(s.path(), size, None).listing;
         let (kept, changed) = (l.find(b"kept").unwrap(), l.find(b"changed").unwrap());
-        assert!(!l.wants_count(kept) && l.wants_watch(kept), "counted for the sort, not watched");
+        assert!(!l.wants_count(kept) && l.wants_watch(kept, 0), "counted for the sort, not watched");
         let w = Watches::new().unwrap();
         let g = w.begin();
         s.file("changed/b", b"");
         assert!(count_now(&l, "kept", Some((&w, g))) && count_now(&l, "changed", Some((&w, g))));
         assert_eq!(w.len(), 2, "both watched now");
-        assert!(!l.wants_watch(kept) && !l.wants_count(kept));
+        assert!(!l.wants_watch(kept, w.freed()) && !l.wants_count(kept));
         assert_eq!((l.items(kept, false), l.items(changed, false)), (Some(1), Some(2)), "the one that changed since is read again");
         // A change now is heard.
         s.file("kept/b", b"");
@@ -1759,6 +1796,8 @@ mod tests {
         let s = Scratch::new();
         s.file("same/a", b"");
         s.file("grew/a", b"");
+        settle(&s.path().join("same"));
+        settle(&s.path().join("grew"));
         let size = SortSpec { key: SortKey::Size, descending: true };
         let old = loaded(s.path(), size, None).listing;
         s.file("grew/b", b"");
@@ -1788,6 +1827,8 @@ mod tests {
         let s = Scratch::new();
         s.file("same/a", b"");
         s.file("grew/a", b"");
+        settle(&s.path().join("same"));
+        settle(&s.path().join("grew"));
         let old = loaded(s.path(), SortSpec::default(), None).listing;
         let mut buf = Vec::new();
         old.count_entries(&(0..old.len() as u32).collect::<Vec<_>>(), &mut buf, None);
@@ -1802,6 +1843,69 @@ mod tests {
         l.stat_entries(&[id("same"), id("grew")]);
         assert!(!l.wants_count(id("same")), "the same folder, unchanged: its count stands");
         assert!(l.wants_count(id("grew")), "changed since: read again");
+    }
+
+    #[test]
+    fn a_folder_just_changed_has_no_stamp_and_is_read_again() {
+        let s = Scratch::new();
+        s.file("fresh/a", b"");
+        let old = loaded(s.path(), SortSpec::default(), None).listing;
+        let mut buf = Vec::new();
+        old.count_entries(&(0..old.len() as u32).collect::<Vec<_>>(), &mut buf, None);
+        let mut r = request(s.path());
+        r.prior = Some(Prior(old));
+        r.row_count = 0;
+        let l = last(run(r)).listing;
+        assert_eq!(l.items(0, false), Some(1), "shown from the last listing");
+        l.stat_entries(&[0]);
+        assert!(l.wants_count(0), "but its time was too new to trust, so it's read again");
+    }
+
+    #[test]
+    fn a_link_to_a_folder_keeps_its_count_on_a_reload_without_reading_it() {
+        let s = Scratch::new();
+        s.file("real/a", b"");
+        settle(&s.path().join("real"));
+        let here = s.dir("here");
+        std::os::unix::fs::symlink("../real", here.join("link")).unwrap();
+        let old = loaded(&here, SortSpec::default(), None).listing;
+        assert!(count_now(&old, "link", None));
+        let mut r = request(&here);
+        r.prior = Some(Prior(old));
+        r.row_count = 0;
+        let l = last(run(r)).listing;
+        l.stat_all(&AtomicBool::new(false));
+        // A file added with the folder's time put back: a read would see it, and the count
+        // taken on trust from its stamp doesn't.
+        s.file("real/b", b"");
+        settle(&s.path().join("real"));
+        let mut buf = Vec::new();
+        assert!(l.count_entries(&[0], &mut buf, None));
+        assert_eq!(l.items(0, false), Some(1), "opened to check its stamp, not read");
+        assert!(!l.wants_count(0));
+    }
+
+    #[test]
+    fn a_failed_watch_isnt_tried_again_until_one_is_let_go_of() {
+        let s = Scratch::new();
+        s.file("a/x", b"");
+        s.file("b/x", b"");
+        settle(&s.path().join("a"));
+        let l = loaded(s.path(), SortSpec::default(), None).listing;
+        let w = Watches::new().unwrap();
+        let g = w.begin();
+        w.fail_adds(true);
+        assert!(count_now(&l, "a", Some((&w, g))));
+        w.fail_adds(false);
+        let a = l.find(b"a").unwrap();
+        assert!(!l.wants_watch(a, w.freed()), "not tried again on every scroll");
+        // Another folder's watch goes, which frees a place.
+        assert!(count_now(&l, "b", Some((&w, g))));
+        fs::File::create(s.path().join("b/y")).unwrap();
+        assert_eq!(w.drain(), [l.find(b"b").unwrap()]);
+        assert!(l.wants_watch(a, w.freed()), "tried again now");
+        assert!(count_now(&l, "a", Some((&w, g))));
+        assert_eq!(w.len(), 1);
     }
 
     #[test]

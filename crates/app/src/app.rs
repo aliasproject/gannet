@@ -96,7 +96,8 @@ pub enum Msg {
     /// The folder showing isn't the one at its path any more: the answer to `App::check_folder`.
     NotTheSame(PathBuf),
     Stats(u64),
-    Derived { generation: u64, listing: Arc<Listing>, sorted: Arc<Vec<u32>>, rows: Vec<u32>, sort: SortSpec },
+    /// `sorted_hidden` is the show-hidden setting it was sorted again with, if it was.
+    Derived { generation: u64, listing: Arc<Listing>, sorted: Arc<Vec<u32>>, rows: Vec<u32>, sort: SortSpec, sorted_hidden: Option<bool> },
     Font(PathBuf, u32),
     PrimaryFont(PathBuf, u32),
     /// What fontconfig chose for one of the preview's document fonts.
@@ -799,6 +800,11 @@ pub struct App {
     recounted: HashMap<u32, (Instant, Duration)>,
     /// A re-sort is on its way, so a lighter request mustn't replace it.
     resort_pending: bool,
+    /// Whether hidden files showed when `sorted` was sorted, as a sort by size goes by them.
+    sorted_hidden: bool,
+    /// How wide the rename field was last drawn, narrower than a name's room when the row's
+    /// count is wide, so clicks and the screen reader find it where it is.
+    pub(crate) rename_room: Option<i32>,
     /// A change arrived during a load, so another load follows it.
     reload_after_load: bool,
     stater_gen: u64,
@@ -842,6 +848,8 @@ struct Cached {
     listing: Arc<Listing>,
     sorted: Arc<Vec<u32>>,
     sort: SortSpec,
+    /// Whether hidden files showed when it was sorted, which a sort by size goes by.
+    hidden: bool,
 }
 
 /// The folder showing, gone: deleted, or moved away, perhaps to a Trash. The window stays on
@@ -1005,6 +1013,8 @@ impl App {
             recount_due: HashMap::new(),
             recounted: HashMap::new(),
             resort_pending: false,
+            sorted_hidden: false,
+            rename_room: None,
             reload_after_load: false,
             stater_gen: 0,
             first_load: true,
@@ -1239,7 +1249,10 @@ impl App {
     }
 
     fn show_cached(&mut self, c: Cached) {
-        let same_sort = c.sort == self.view_sort();
+        // Folders sorted by size go by the items that show, so hidden files shown or hidden
+        // since it was sorted sort it again.
+        let same_sort = c.sort == self.view_sort() && (c.sort.key != SortKey::Size || c.hidden == self.show_hidden);
+        self.sorted_hidden = c.hidden;
         self.listing = Some(c.listing.clone());
         self.sorted = c.sorted;
         self.rows = self.choosable(&c.listing, visible_rows(&c.listing, &self.sorted, self.show_hidden, &self.filter));
@@ -1399,6 +1412,7 @@ impl App {
         let (keep_cursor, keep_anchor) = (name_at(self.cursor, &self.rows), name_at(self.anchor, &self.rows));
         self.listing = Some(l.listing.clone());
         self.sorted = Arc::new(l.sorted);
+        self.sorted_hidden = self.req_hidden;
         self.rows = self.choosable(&l.listing, l.rows);
         self.selected = vec![0; l.listing.len().div_ceil(64)];
         self.sel_count = 0;
@@ -1462,7 +1476,8 @@ impl App {
         if l.sort != self.view_sort() {
             self.rederive(true);
         } else if self.req_hidden != self.show_hidden || self.req_filter != self.filter {
-            self.rederive(false);
+            // Folders sorted by size go by the items that show.
+            self.rederive(self.req_hidden != self.show_hidden && self.view_sort().key == SortKey::Size);
         }
         self.clamp_scroll();
         if l.settled && l.listing.complete {
@@ -1484,7 +1499,7 @@ impl App {
             return;
         }
         self.cache.retain(|c| c.listing.dir != listing.dir);
-        self.cache.push(Cached { listing, sorted: self.sorted.clone(), sort });
+        self.cache.push(Cached { listing, sorted: self.sorted.clone(), sort, hidden: self.sorted_hidden });
         while self.cache.len() > CACHE_ENTRIES || self.cache.iter().map(|c| c.listing.len()).sum::<usize>() > CACHE_TOTAL_ROWS {
             if self.cache.len() <= 1 {
                 break;
@@ -1554,7 +1569,7 @@ impl App {
                 None => rows,
             };
             if !cancel.load(Ordering::Relaxed) {
-                hub.send(Msg::Derived { generation, listing: l, sorted, rows, sort });
+                hub.send(Msg::Derived { generation, listing: l, sorted, rows, sort, sorted_hidden: resort.then_some(hidden) });
             }
         });
         if spawned.is_err() {
@@ -1690,11 +1705,14 @@ impl App {
                 // One that was stopped may be back on screen.
                 self.request_thumbnails();
             }
-            Msg::Derived { generation, listing, sorted, rows, sort } => {
+            Msg::Derived { generation, listing, sorted, rows, sort, sorted_hidden } => {
                 let current = self.listing.as_ref().is_some_and(|l| Arc::ptr_eq(l, &listing));
                 if generation == self.derive_gen && current {
                     self.resort_pending = false;
                     self.sorted = sorted;
+                    if let Some(h) = sorted_hidden {
+                        self.sorted_hidden = h;
+                    }
                     self.remember(listing, sort);
                     self.apply_rows(rows);
                 }
@@ -1902,8 +1920,8 @@ impl App {
             return;
         }
         self.stats_range = range;
-        let watching = self.counts.is_some();
-        let ids: Vec<u32> = self.rows[range.0..range.1].iter().copied().filter(|&i| l.stat(i) == Stat::Unknown || l.wants_count(i) || (watching && l.wants_watch(i))).collect();
+        let freed = self.counts.as_ref().map(|w| w.freed());
+        let ids: Vec<u32> = self.rows[range.0..range.1].iter().copied().filter(|&i| l.stat(i) == Stat::Unknown || l.wants_count(i) || freed.is_some_and(|f| l.wants_watch(i, f))).collect();
         if !ids.is_empty() {
             st.request(ids);
         }
@@ -2927,6 +2945,7 @@ impl App {
         // about the last can't land in it.
         if e != self.edit {
             self.edit_gen += 1;
+            self.rename_room = None;
         }
         self.edit = e;
         if !matches!(self.edit, Edit::None) {
@@ -12932,6 +12951,55 @@ mod tests {
         r.app.action(Action::SortBy(SortKey::Size));
         r.pump_until("reversed", |a| !a.sort.descending && !a.resort_pending);
         assert_eq!(r.row_names(), ["b", "a", "c", "small.txt", "big.bin"]);
+    }
+
+    /// Folders whose order by size depends on hidden files: `many` 2 + 1 hidden, `few` 1,
+    /// `lots` 4 hidden.
+    fn hidden_sized(r: &Rig) {
+        for (f, names) in [("many", &["a", "b", ".c"][..]), ("few", &["a"][..]), ("lots", &[".a", ".b", ".c", ".d"][..])] {
+            fs::create_dir(r.work().join(f)).unwrap();
+            for n in names {
+                fs::write(r.work().join(f).join(n), "").unwrap();
+            }
+        }
+    }
+
+    fn settled(a: &App) -> bool {
+        !a.loading && !a.resort_pending && a.rows.len() == 3
+    }
+
+    #[test]
+    fn showing_hidden_files_during_a_load_sorts_by_size_again() {
+        let mut r = Rig::new("counts-hidden-load");
+        hidden_sized(&r);
+        r.open(r.work());
+        r.app.action(Action::SortBy(SortKey::Size));
+        r.pump_until("sorted", |a| a.sort.key == SortKey::Size && settled(a));
+        assert_eq!(r.row_names(), ["many", "few", "lots"]);
+        // Read again, and hidden files shown before that's done.
+        r.app.reload();
+        r.app.show_hidden = true;
+        r.pump_until("read and sorted again", settled);
+        r.pump_until("sorted by what shows now", |a| settled(a) && a.sorted_hidden);
+        assert_eq!(r.row_names(), ["lots", "many", "few"]);
+    }
+
+    #[test]
+    fn a_folder_shown_again_sorts_by_size_again_if_hidden_files_changed_meanwhile() {
+        let mut r = Rig::new("counts-hidden-cache");
+        hidden_sized(&r);
+        r.open(r.work());
+        r.app.action(Action::SortBy(SortKey::Size));
+        r.pump_until("sorted", |a| a.sort.key == SortKey::Size && settled(a));
+        assert_eq!(r.row_names(), ["many", "few", "lots"]);
+        r.open(r.work().join("few"));
+        r.app.action(Action::ToggleHidden);
+        // Back, from what was kept of it: sorted again at once, not only once it's read again.
+        r.app.go(Stop { dir: r.work(), cursor_name: None, search: None });
+        assert!(r.app.resort_pending, "the kept order was for hidden files hidden");
+        let work = r.work();
+        r.pump_until("shown again, and sorted", |a| a.dir == work && settled(a) && a.sorted_hidden);
+        assert_eq!(r.row_names(), ["lots", "many", "few"]);
     }
 
     #[test]

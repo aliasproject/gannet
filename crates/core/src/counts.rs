@@ -30,17 +30,30 @@ pub const CAP: u32 = 10_000;
 pub struct Count {
     pub all: u32,
     pub shown: u32,
+    /// Reading stopped at `READ_CEILING` before the cap: there are at least `shown` that
+    /// aren't hidden, and maybe more.
+    pub more: bool,
 }
 
 impl Count {
+    pub fn new(all: u32, shown: u32) -> Self {
+        Self { all, shown, more: false }
+    }
+
     /// The count the list shows, by the show-hidden setting.
     pub fn items(self, show_hidden: bool) -> u32 {
         if show_hidden { self.all } else { self.shown }
     }
+
+    /// Whether there may be more than `items` says: "3+ items".
+    pub fn more(self, show_hidden: bool) -> bool {
+        self.more && !show_hidden && self.shown <= CAP
+    }
 }
 
-/// The most entries a count reads. A folder of this many hidden ones isn't read to the end:
-/// it says "10,000+ items" either way.
+/// The most entries a count reads. A folder of this many, mostly hidden, isn't read to the end:
+/// with hidden files showing it says "10,000+ items", and without, how many that aren't hidden
+/// it found, as "3+ items".
 pub const READ_CEILING: u32 = 100_000;
 
 /// What `count_in` did with an open folder.
@@ -51,19 +64,32 @@ pub enum Opened {
     Kept,
 }
 
-/// What a folder was when it was counted: its inode and modified time, which change with any
-/// entry added, removed or renamed in it. A folder whose stamp is the same needn't be read again.
+/// What a folder was when it was counted: its disk, inode and modified time, which changes with
+/// any entry added, removed or renamed in it. A folder whose stamp is the same needn't be read
+/// again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stamp {
+    pub dev: u64,
     pub ino: u64,
     pub sec: i64,
     pub nsec: u32,
 }
 
+/// How much older than now a folder's modified time must be for its stamp to be trusted. Some
+/// disks keep times only to the second or two (vfat, ext3), so a change soon after a count
+/// can leave the time as it was.
+pub const STAMP_SETTLE_SECS: i64 = 2;
+
 impl Stamp {
+    /// The stamp of an open folder, if it can be trusted now.
     pub fn of(fd: BorrowedFd<'_>) -> Option<Self> {
         let st = rustix::fs::fstat(fd).ok()?;
-        Some(Self { ino: st.st_ino as u64, sec: st.st_mtime as i64, nsec: st.st_mtime_nsec as u32 })
+        Self::taken(Self { dev: st.st_dev as u64, ino: st.st_ino as u64, sec: st.st_mtime as i64, nsec: st.st_mtime_nsec as u32 }, crate::time::now())
+    }
+
+    /// The stamp, if its time is old enough at `now` (seconds) to be sure a later change moves it.
+    pub fn taken(self, now: i64) -> Option<Self> {
+        (now - self.sec >= STAMP_SETTLE_SECS).then_some(self)
     }
 }
 
@@ -82,7 +108,7 @@ pub fn count_in(dir: BorrowedFd<'_>, name: &CStr, buf: &mut [MaybeUninit<u8>], o
 }
 
 fn count_open(fd: &OwnedFd, buf: &mut [MaybeUninit<u8>], ceiling: u32) -> Option<Count> {
-    let mut c = Count { all: 0, shown: 0 };
+    let mut c = Count::new(0, 0);
     let mut read = 0;
     let mut iter = RawDir::new(fd, buf);
     while let Some(e) = iter.next() {
@@ -99,10 +125,10 @@ fn count_open(fd: &OwnedFd, buf: &mut [MaybeUninit<u8>], ceiling: u32) -> Option
                 break;
             }
         }
-        // So many hidden entries that what shows can't be told without reading on: over the
-        // cap, as far as the count goes.
+        // So many entries, mostly hidden, that how many show can't be told without reading on:
+        // at least what's been seen.
         if read >= ceiling {
-            return Some(Count { all: CAP + 1, shown: CAP + 1 });
+            return Some(Count { all: CAP + 1, shown: c.shown, more: true });
         }
     }
     c.all = c.all.min(CAP + 1);
@@ -226,6 +252,22 @@ struct Inner {
     generation: u64,
     /// Each watch, and the rows it's for: two rows can be one folder, as a link to it is.
     rows: HashMap<i32, Vec<u32>>,
+    /// Goes up each time watches go, so a row whose watch couldn't be added knows when to try
+    /// again.
+    freed: u64,
+    #[cfg(test)]
+    fail_adds: bool,
+}
+
+/// What `Watches::add` did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Added {
+    Watched,
+    /// The listing has `MAX_WATCHES`, or the system wouldn't add it (ENOSPC, or no /proc): it
+    /// may when watches are let go of.
+    Failed,
+    /// For a listing that's been replaced.
+    Old,
 }
 
 impl Watches {
@@ -241,23 +283,43 @@ impl Watches {
             let _ = inotify::remove_watch(&self.fd, wd);
         }
         inner.generation += 1;
+        inner.freed += 1;
         inner.generation
     }
 
     /// Watches an open folder for a row of the listing of `generation`, unless a newer listing
-    /// has started. Added through `/proc/self/fd`, so no name is looked up. False if it isn't
-    /// watched: past `MAX_WATCHES`, or the system's limit (ENOSPC), or for an old listing.
-    pub fn add(&self, generation: u64, folder: BorrowedFd<'_>, row: u32) -> bool {
-        let Ok(mut inner) = self.inner.lock() else { return false };
-        if inner.generation != generation || inner.rows.len() >= MAX_WATCHES {
-            return false;
+    /// has started. Added through `/proc/self/fd`, so no name is looked up.
+    pub fn add(&self, generation: u64, folder: BorrowedFd<'_>, row: u32) -> Added {
+        let Ok(mut inner) = self.inner.lock() else { return Added::Failed };
+        if inner.generation != generation {
+            return Added::Old;
         }
-        let Ok(wd) = inotify::add_watch(&self.fd, format!("/proc/self/fd/{}", folder.as_raw_fd()), MASK) else { return false };
+        #[cfg(test)]
+        if inner.fail_adds {
+            return Added::Failed;
+        }
+        if inner.rows.len() >= MAX_WATCHES {
+            return Added::Failed;
+        }
+        let Ok(wd) = inotify::add_watch(&self.fd, format!("/proc/self/fd/{}", folder.as_raw_fd()), MASK) else { return Added::Failed };
         let rows = inner.rows.entry(wd).or_default();
         if !rows.contains(&row) {
             rows.push(row);
         }
-        true
+        Added::Watched
+    }
+
+    /// Goes up each time watches are let go of: a row whose watch failed tries again once it has.
+    pub fn freed(&self) -> u64 {
+        self.inner.lock().map_or(0, |i| i.freed)
+    }
+
+    /// Test seam: makes every add fail, as the system's limit would.
+    #[cfg(test)]
+    pub(crate) fn fail_adds(&self, fail: bool) {
+        if let Ok(mut i) = self.inner.lock() {
+            i.fail_adds = fail;
+        }
     }
 
     /// Whether another folder could be watched now.
@@ -274,9 +336,12 @@ impl Watches {
             match reader.next() {
                 Ok(ev) => {
                     let mut take = |ev: &inotify::Event<'_>| {
+                        // A folder deleted, or its disk unmounted, says only that its watch is
+                        // gone (IGNORED): that frees its place, and counts it again. After a
+                        // change, the watch has gone already, and its IGNORED finds nothing.
                         if ev.events().contains(ReadFlags::QUEUE_OVERFLOW) {
                             wds.push(-1);
-                        } else if !ev.events().contains(ReadFlags::IGNORED) {
+                        } else {
                             wds.push(ev.wd());
                         }
                     };
@@ -299,8 +364,11 @@ impl Watches {
             // A watch fires once, so it's gone; counting again watches it again.
             if let Some(rows) = inner.rows.remove(&wd) {
                 out.extend(rows);
+                inner.freed += 1;
             }
         }
+        out.sort_unstable();
+        out.dedup();
         out
     }
 
@@ -343,8 +411,8 @@ mod tests {
         s.file("f/.b", b"");
         s.dir("f/sub");
         s.dir("empty");
-        assert_eq!(count(s.path(), "f"), Some(Count { all: 3, shown: 2 }));
-        assert_eq!(count(s.path(), "empty"), Some(Count { all: 0, shown: 0 }));
+        assert_eq!(count(s.path(), "f"), Some(Count::new(3, 2)));
+        assert_eq!(count(s.path(), "empty"), Some(Count::new(0, 0)));
         assert_eq!(count(s.path(), "f").unwrap().items(false), 2);
         assert_eq!(count(s.path(), "f").unwrap().items(true), 3);
     }
@@ -364,7 +432,7 @@ mod tests {
         for i in 0..CAP + 5 {
             fs::File::create(big.join(i.to_string())).unwrap();
         }
-        assert_eq!(count(s.path(), "big"), Some(Count { all: CAP + 1, shown: CAP + 1 }));
+        assert_eq!(count(s.path(), "big"), Some(Count::new(CAP + 1, CAP + 1)));
     }
 
     #[test]
@@ -372,7 +440,7 @@ mod tests {
         let s = Scratch::new();
         s.file("real/x", b"");
         std::os::unix::fs::symlink(s.path().join("real"), s.path().join("link")).unwrap();
-        assert_eq!(count(s.path(), "link"), Some(Count { all: 1, shown: 1 }));
+        assert_eq!(count(s.path(), "link"), Some(Count::new(1, 1)));
     }
 
     fn mount(point: &str, fs_type: &str) -> Mount {
@@ -445,13 +513,14 @@ mod tests {
         for i in 0..30 {
             fs::File::create(d.join(format!(".{i}"))).unwrap();
         }
-        fs::File::create(d.join("shown")).unwrap();
-        let f = fs::File::open(&d).unwrap();
         let mut buf = vec![MaybeUninit::uninit(); 4096];
-        let fd: OwnedFd = f.into();
-        assert_eq!(count_open(&fd, &mut buf, 10), Some(Count { all: CAP + 1, shown: CAP + 1 }), "past the ceiling, it says the cap");
         let fd: OwnedFd = fs::File::open(&d).unwrap().into();
-        assert_eq!(count_open(&fd, &mut buf, 100), Some(Count { all: 31, shown: 1 }));
+        let c = count_open(&fd, &mut buf, 10).unwrap();
+        assert_eq!(c, Count { all: CAP + 1, shown: 0, more: true }, "past the ceiling: what showed so far, and maybe more");
+        assert!((c.items(false), c.more(false)) == (0, true) && (c.items(true), c.more(true)) == (CAP + 1, false), "with hidden ones showing, over the cap");
+        fs::File::create(d.join("shown")).unwrap();
+        let fd: OwnedFd = fs::File::open(&d).unwrap().into();
+        assert_eq!(count_open(&fd, &mut buf, 100), Some(Count::new(31, 1)));
     }
 
     #[test]
@@ -462,12 +531,68 @@ mod tests {
         let g = w.begin();
         let d = fs::File::open(s.path()).unwrap();
         let mut buf = vec![MaybeUninit::uninit(); 4096];
-        count_in(d.as_fd(), c"sub", &mut buf, |f| w.add(g, f, 7)).unwrap();
+        count_in(d.as_fd(), c"sub", &mut buf, |f| w.add(g, f, 7) == Added::Watched).unwrap();
         assert_eq!(w.drain(), Vec::<u32>::new(), "counting isn't a change");
         fs::File::create(sub.join("new")).unwrap();
         assert_eq!(w.drain(), [7]);
         fs::File::create(sub.join("newer")).unwrap();
         assert_eq!(w.drain(), Vec::<u32>::new(), "a watch fires once, until counted again");
+    }
+
+    #[test]
+    fn a_counted_folder_deleted_frees_its_watch_and_counts_again() {
+        let s = Scratch::new();
+        let w = Watches::new().unwrap();
+        let g = w.begin();
+        let d = fs::File::open(s.path()).unwrap();
+        let mut buf = vec![MaybeUninit::uninit(); 4096];
+        // More times than there are watches: each deleted folder's place is freed.
+        for n in 0..MAX_WATCHES as u32 + 10 {
+            fs::create_dir(s.path().join("gone")).unwrap();
+            count_in(d.as_fd(), c"gone", &mut buf, |f| {
+                assert_eq!(w.add(g, f, n), Added::Watched, "round {n}");
+                true
+            })
+            .unwrap();
+            fs::remove_dir(s.path().join("gone")).unwrap();
+            // The kernel lets go of the folder, and says so, once nothing holds it, which on a
+            // busy machine can be a moment later.
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut heard = w.drain();
+            while heard.is_empty() && std::time::Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                heard = w.drain();
+            }
+            assert_eq!(heard, [n], "deleted: counted again");
+            assert!(w.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_failed_watch_says_so_and_freeing_one_says_to_try_again() {
+        let s = Scratch::new();
+        s.dir("a");
+        let w = Watches::new().unwrap();
+        let g = w.begin();
+        let d = fs::File::open(s.path()).unwrap();
+        let mut buf = vec![MaybeUninit::uninit(); 4096];
+        w.fail_adds(true);
+        count_in(d.as_fd(), c"a", &mut buf, |f| w.add(g, f, 1) == Added::Failed).unwrap();
+        w.fail_adds(false);
+        let before = w.freed();
+        count_in(d.as_fd(), c"a", &mut buf, |f| w.add(g, f, 1) == Added::Watched).unwrap();
+        assert_eq!(w.freed(), before, "adding frees nothing");
+        fs::File::create(s.path().join("a/x")).unwrap();
+        assert_eq!(w.drain(), [1]);
+        assert!(w.freed() > before, "a watch let go of");
+    }
+
+    #[test]
+    fn a_stamp_is_trusted_only_once_its_time_has_settled() {
+        let st = Stamp { dev: 1, ino: 2, sec: 1000, nsec: 0 };
+        assert_eq!(st.taken(1000), None, "just changed: a disk with coarse times could miss the next change");
+        assert_eq!(st.taken(1001), None);
+        assert_eq!(st.taken(1000 + STAMP_SETTLE_SECS), Some(st));
     }
 
     #[test]
@@ -484,7 +609,7 @@ mod tests {
         assert!(w.is_empty());
         count_in(d.as_fd(), c"sub", &mut buf, |f| { w.add(old, f, 1); true }).unwrap();
         assert!(w.is_empty(), "an old listing's thread can't add to the new one");
-        count_in(d.as_fd(), c"sub", &mut buf, |f| w.add(new, f, 2)).unwrap();
+        count_in(d.as_fd(), c"sub", &mut buf, |f| w.add(new, f, 2) == Added::Watched).unwrap();
         fs::File::create(sub.join("x")).unwrap();
         assert_eq!(w.drain(), [2]);
     }

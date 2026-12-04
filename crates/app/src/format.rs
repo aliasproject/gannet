@@ -41,11 +41,12 @@ fn grouped(n: usize) -> String {
 }
 
 /// How many items a folder holds: `Empty`, `1 item`, `8 items`, or `10,000+ items` past the
-/// most that's counted.
-pub fn items(n: u32) -> String {
+/// most that's counted. With `more`, reading stopped first, so it's at least `n`: `3+ items`.
+pub fn items(n: u32, more: bool) -> String {
     match n {
-        0 => "Empty".into(),
         n if n > CAP => format!("{}+ items", grouped(CAP as usize)),
+        n if more => format!("{}+ items", grouped(n as usize)),
+        0 => "Empty".into(),
         n => count(n as usize, "item", "items"),
     }
 }
@@ -55,7 +56,7 @@ pub fn items(n: u32) -> String {
 /// and for good for a folder on a network place.
 pub fn size_cell(l: &Listing, id: u32, show_hidden: bool) -> String {
     if l.kind(id).is_dirlike() {
-        return l.items(id, show_hidden).map(items).unwrap_or_default();
+        return l.items_more(id, show_hidden).map(|(n, more)| items(n, more)).unwrap_or_default();
     }
     match l.stat(id) {
         Stat::Known { size: bytes, .. } => size(bytes),
@@ -89,11 +90,16 @@ mod tests {
 
     #[test]
     fn folder_counts_read_well() {
-        assert_eq!(items(0), "Empty");
-        assert_eq!(items(1), "1 item");
-        assert_eq!(items(8), "8 items");
-        assert_eq!(items(1234), "1,234 items");
-        assert_eq!(items(CAP), "10,000 items");
-        assert_eq!(items(CAP + 1), "10,000+ items");
+        assert_eq!(items(0, false), "Empty");
+        assert_eq!(items(1, false), "1 item");
+        assert_eq!(items(8, false), "8 items");
+        assert_eq!(items(1234, false), "1,234 items");
+        assert_eq!(items(CAP, false), "10,000 items");
+        assert_eq!(items(CAP + 1, false), "10,000+ items");
+        // Reading stopped before the count of those that show was known.
+        assert_eq!(items(3, true), "3+ items");
+        assert_eq!(items(1, true), "1+ items");
+        assert_eq!(items(0, true), "0+ items");
+        assert_eq!(items(CAP + 1, true), "10,000+ items");
     }
 }

@@ -772,6 +772,14 @@ def a_folders_size_says_how_many_items_it_holds(h):
             s = a.wait(lambda s: sizes(s) == want, "each folder's count")
             assert (s["base"] == 0xfafafa) == (theme == "light"), f"{theme}: {s['base']:06x}"
             a.shot(f"folder-counts-{theme}")
+            # Renaming the folder beside the wide count: the field stops short of it.
+            a.type("Every")
+            a.wait(lambda s: s["cursor"] == s["names"].index(big.name), "on the long name")
+            a.key("F2")
+            a.wait(lambda s: s["edit"].startswith("rename:"), "renaming")
+            a.shot(f"folder-counts-rename-{theme}")
+            a.key("Escape")
+            a.wait(lambda s: s["edit"] == "none", "rename put away")
             if theme == "light":
                 # A change in a folder shown counts it again, by itself.
                 (fs / "one/y.txt").write_text("")

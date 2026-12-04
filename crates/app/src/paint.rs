@@ -317,7 +317,9 @@ impl App {
                 let first = (self.scroll / l.row_h.max(1) as f64) as usize;
                 let offset = (self.scroll - first as f64 * l.row_h as f64) as i32;
                 let y = area.y + (row as i32 - first as i32) * l.row_h - offset;
-                Some(Rect::new(name_x - self.px(spacing::SPACE_4), y + 1, name_max(self) + self.px(spacing::SPACE_8), box_h))
+                // The width the field was last drawn at, which a wide count beside it narrows.
+                let w = self.rename_room.map_or(name_max(self), |r| r.min(name_max(self)));
+                Some(Rect::new(name_x - self.px(spacing::SPACE_4), y + 1, w + self.px(spacing::SPACE_8), box_h))
             }
             _ => None,
         }
@@ -653,7 +655,9 @@ impl App {
                 {
                     let f = field.clone();
                     let box_h = (row_h - self.px(spacing::SPACE_2)).max(1);
-                    self.paint_field(c, Rect::new(name_x - self.px(spacing::SPACE_4), y + 1, name_max as i32 + self.px(spacing::SPACE_8), box_h), &f, true);
+                    // As narrow as the name beside a wide count is, so it doesn't cover it.
+                    self.rename_room = Some(row_name_max as i32);
+                    self.paint_field(c, Rect::new(name_x - self.px(spacing::SPACE_4), y + 1, row_name_max as i32 + self.px(spacing::SPACE_8), box_h), &f, true);
                 } else {
                     self.text.draw_fitted(c, &shown, name_x as f32, by, row_name_max, if is_cut { dim } else { fg });
                 }

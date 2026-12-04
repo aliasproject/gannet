@@ -154,8 +154,9 @@ and Save dialogs from other apps read and save the same orders. The orders are k
 `$XDG_STATE_HOME/gannet/sorts`, which is `~/.local/state/gannet/sorts` by default.
 
 A folder's Size says how many items it holds: "8 items", "1 item", "Empty", or "10,000+ items",
-where counting stops (also after reading 100,000 entries, mostly hidden ones). Hidden items count
-only while hidden files show. Only folders on screen are counted, on a thread of their own after
+where counting stops. Hidden items count only while hidden files show. A folder of more than
+100,000 entries, nearly all hidden, is read only that far: it says how many that show it found,
+as "3+ items", and sorts by that. Only folders on screen are counted, on a thread of their own after
 the rows show, so opening a folder is no slower. Each folder on screen is watched once counted,
 so a change in it counts it again, a moment later; one that keeps changing is counted at most
 every 2 seconds. Sorting by size counts every folder, fullest first, without watching them; each
