@@ -11,8 +11,10 @@ bus sockets and runs the script again inside bubblewrap, where:
   unshared, so nothing reaches Xwayland, even through its abstract socket;
 - DBUS_SESSION_BUS_ADDRESS points nowhere and AT_SPI_BUS_ADDRESS is unset;
 - the host's drives and network shares (/mnt, /media, /run/media and any other mount outside
-  the system's folders, or any network or FUSE one) are empty tmpfs, and the system bus's
-  socket is /dev/null (`host_root`).
+  the system's folders, or any network, FUSE or autofs one) are empty tmpfs, and the system
+  bus's socket is /dev/null (`host_root`). The folders above them, / and /run always among
+  them, are listed once, as the sandbox is made: something made in one during the run stays
+  in the sandbox's copy of it.
 
 Everything else is the host's own, writable as it is outside: the tools need the real
 filesystem. So the run can still reach the real home, /tmp, /var and the other system
@@ -139,40 +141,70 @@ SYSTEM = ("/usr", "/etc", "/var", "/proc", "/sys", "/dev", "/run", "/tmp", "/boo
 SYSTEM_BUS = "/run/dbus/system_bus_socket"
 
 
-def host_places(keep=(), omit=(), mounts=None):
+class Places:
+    """What `host_places` leaves out of a sandbox, and what it lets back in.
+
+    - `hidden`: places to leave empty, each with its mount type ("" for a plain folder);
+    - `restored`: `keep` paths inside a hidden place, bound back in over it;
+    - `inner`: places inside a restored path to leave empty again, as `hidden`."""
+
+    def __init__(self, hidden, restored, inner):
+        self.hidden, self.restored, self.inner = hidden, restored, inner
+
+
+def host_places(keep=(), omit=(), mounts=None, lexists=os.path.lexists, realpath=os.path.realpath):
     """The host's places to leave out of a sandbox: /mnt, /media, /run/media and the runtime
-    folder's gvfs, any other mount outside the system's own folders (SYSTEM), and any network
-    or FUSE filesystem wherever it is, so a share mounted somewhere unusual is left out too.
-    A mount that holds a `keep` path or is inside one stays, and nothing under `omit` is
-    listed. Mount points come from mountinfo: no share is ever opened, listed or looked
-    inside, as an automounted one would connect if it were."""
-    hidden = []
+    folder's gvfs, any other mount outside the system's own folders (SYSTEM), and any network,
+    FUSE or autofs mount wherever it is, so a share mounted somewhere unusual is left out too.
+    Nothing under `omit`, which the caller replaces itself, is listed.
 
-    def skip(point):
-        return any(within(point, c) for c in [*omit, *hidden]) or any(within(k, point) or within(point, k) for k in keep)
+    A `keep` path never stops a place being hidden: one that's inside a hidden place, like a
+    checkout under /mnt, is bound back in over it on its own (`restored`), with any mount
+    inside it that has to be hidden covered again (`inner`). Its own mount is all that comes
+    back with it: never the drive place, nor any other mount, around it.
 
+    A drive place that's a symlink, as /mnt is on Fedora Atomic, is hidden where it leads.
+    Mount points come from mountinfo, and the places are only looked at themselves, with
+    lstat and realpath: no share is ever opened, listed or looked inside, as an automounted
+    one would connect if it were. `lexists` and `realpath` are there for the self-test."""
     if mounts is None:
         mounts = visible_mounts()
+    kinds = {point: kind for point, kind, _ in mounts}
+    found = {}
     for place in DRIVE_PLACES:
-        if not skip(place) and os.path.isdir(place):
-            hidden.append(place)
+        if lexists(place):
+            target = realpath(place)
+            if target != "/":
+                found.setdefault(target, kinds.get(target, ""))
     gvfs = f"/run/user/{os.geteuid()}/gvfs"
-    if any(point == gvfs for point, _, _ in mounts) and not skip(gvfs):
-        hidden.append(gvfs)
-    # By path, so a mount comes before those inside it, which go with it.
-    for point, kind, _ in sorted(mounts):
-        if point == "/" or skip(point) or any(within(point, p) for p in ("/proc", "/sys", "/dev")):
+    if gvfs in kinds:
+        found[gvfs] = kinds[gvfs]
+    for point, kind, _ in mounts:
+        if point == "/" or any(within(point, p) for p in ("/proc", "/sys", "/dev")):
             continue
         if is_network(kind) or not (point == "/home" or any(within(point, p) for p in SYSTEM)):
-            hidden.append(point)
-    return hidden
+            found.setdefault(point, kind)
+    candidates = sorted((p, k) for p, k in found.items() if not any(within(p, o) for o in omit))
+
+    def outermost(places):
+        # By path, so a place comes before those inside it, which go with it.
+        out = []
+        for p, k in places:
+            if not any(within(p, q) for q, _ in out):
+                out.append((p, k))
+        return out
+
+    hidden = outermost(candidates)
+    restored = [k for k in keep if any(within(k, h) for h, _ in hidden)]
+    inner = outermost([(p, k) for p, k in candidates if any(within(p, r) and p != r for r in restored)])
+    return Places(hidden, restored, inner)
 
 
 def cover(place, kind):
     """The bwrap arguments that leave `place`, a mount of type `kind`, empty: a tmpfs over a
     folder, /dev/null over anything else, since bwrap can't mount a tmpfs on a file. A share
-    or an automount point is taken to be a folder; any other mount point is looked at with
-    lstat, itself only, never anything under it."""
+    or an automount point is taken to be a folder; any other place is looked at with lstat,
+    itself only, never anything under it."""
     if kind and is_network(kind):
         return ["--tmpfs", place]
     try:
@@ -180,6 +212,16 @@ def cover(place, kind):
     except OSError:
         folder = True
     return ["--tmpfs", place] if folder else ["--ro-bind", "/dev/null", place]
+
+
+def restore_args(places, bind="--ro-bind"):
+    """The arguments that bind `places.restored` back in, then cover `places.inner` again."""
+    out = []
+    for path in places.restored:
+        out.extend([bind, path, path])
+    for place, kind in places.inner:
+        out.extend(cover(place, kind))
+    return out
 
 
 def host_root(bind="--ro-bind", keep=(), omit=()):
@@ -192,10 +234,14 @@ def host_root(bind="--ro-bind", keep=(), omit=()):
     sandbox's mountinfo, and the app's sidebar lists drives from there. So the folders above
     each place are made afresh, with everything else in them bound one by one, and the place
     itself is never bound. `omit` are places the caller fills itself, like a tmpfs home, left
-    out the same way, so nothing mounted under them comes in either."""
-    mounts = visible_mounts()
-    kinds = {point: kind for point, kind, _ in mounts}
-    hidden = host_places(keep, omit, mounts)
+    out the same way, so nothing mounted under them comes in either.
+
+    The folders above the places, / and /run always among them, are listed once, when this
+    is called. Something made in one of them afterwards, before or while the sandbox runs,
+    lands in the sandbox's own copy of that folder and isn't seen outside, and the reverse;
+    something removed before bwrap starts is skipped (the binds are the -try kind)."""
+    places = host_places(keep, omit)
+    hidden = dict(places.hidden)
     nulled = [SYSTEM_BUS] if os.path.lexists(SYSTEM_BUS) and not any(within(SYSTEM_BUS, k) for k in [*omit, *hidden]) else []
     out = []
 
@@ -203,11 +249,11 @@ def host_root(bind="--ro-bind", keep=(), omit=()):
         if path in omit:
             return
         if path in hidden:
-            out.extend(cover(path, kinds.get(path, "")))
+            out.extend(cover(path, hidden[path]))
         elif path in nulled:
             out.extend(["--ro-bind", "/dev/null", path])
         elif not any(within(h, path) for h in [*omit, *hidden, *nulled]):
-            out.extend([bind, path, path])
+            out.extend([bind + "-try", path, path])
         else:
             # Only the folders above a place left out are listed, never the place itself.
             if path != "/":
@@ -220,7 +266,8 @@ def host_root(bind="--ro-bind", keep=(), omit=()):
                     build(child)
 
     build("/")
-    return out, hidden
+    out.extend(restore_args(places, bind))
+    return out, list(hidden)
 
 
 def sandbox_command(argv):
@@ -234,8 +281,9 @@ def sandbox_command(argv):
     # this user, and Xwayland refuses a /tmp/.X11-unix it doesn't trust.
     x11 = ["--tmpfs", "/tmp/.X11-unix"] if os.path.isdir("/tmp/.X11-unix") else []
     # The tools need the real filesystem, but not the host's drives, shares or system bus. The
-    # checkout and the folder the run started in stay, whatever they're mounted on.
-    root, _ = host_root("--dev-bind", keep=[str(Path(__file__).resolve().parents[2]), os.getcwd()], omit=["/proc", f"/run/user/{uid}"])
+    # checkout is kept, even inside a drive place, as the harnesses run from it. The folder the
+    # run started in isn't: they use absolute paths only.
+    root, _ = host_root("--dev-bind", keep=[str(Path(__file__).resolve().parents[2])], omit=["/proc", f"/run/user/{uid}"])
     return [bwrap, "--die-with-parent", "--unshare-pid", "--unshare-net", *root, "--proc", "/proc",
             "--perms", "0700", "--tmpfs", f"/run/user/{uid}", *x11,
             "--setenv", MARK, "1", "--setenv", "XDG_RUNTIME_DIR", f"/run/user/{uid}",
@@ -346,9 +394,9 @@ def isolate():
 
 
 def cover_self_test(scratch):
-    """Which mounts are left out, and how: a file can't take a tmpfs, so it gets /dev/null."""
-    # Made up, so it's the same on every machine: a stick, a share under /mnt and one
-    # elsewhere, a disk image mounted on a file, the system's own mounts, and the checkout.
+    """Which places are left out, and how, on a made-up machine, so it's the same on every one."""
+    # A stick, a share under /mnt and others elsewhere, a disk image mounted on a file, the
+    # system's own mounts, and a local disk that isn't one of the system's.
     fake = (b"1 0 0:1 / / rw - btrfs /dev/mapper/root rw\n"
             b"2 1 0:2 / /home rw - btrfs /dev/mapper/root rw\n"
             b"3 1 0:3 / /var/lib/docker/x rw - overlay overlay rw\n"
@@ -357,10 +405,32 @@ def cover_self_test(scratch):
             b"6 1 0:5 / /var/nas rw - nfs4 nas:/x rw\n"
             b"7 1 7:0 / /data/disk.img rw - ext4 /dev/loop0 rw\n"
             b"8 1 0:6 / /srv/work rw - ext4 /dev/sdc1 rw\n"
-            b"9 1 0:7 / /srv/work/inside rw - ext4 /dev/sdc2 rw\n")
-    places = host_places(keep=["/srv/work/inside/checkout"], mounts=visible_mounts(fake))
-    expect = [p for p in DRIVE_PLACES if os.path.isdir(p)] + ["/data/disk.img", "/var/nas"]
-    assert places == expect, places
+            b"9 1 0:7 / /home/u/nas rw - cifs //nas/u rw\n"
+            b"10 1 0:8 / /mnt/disk rw - ext4 /dev/sdd1 rw\n"
+            b"11 10 0:9 / /mnt/disk/repo/share rw - cifs //nas/s rw\n")
+    mounts = visible_mounts(fake)
+
+    def places(keep=(), drives=("/mnt", "/run/media"), links=None):
+        links = links or {}
+        p = host_places(keep=keep, mounts=mounts, lexists=lambda q: q in drives, realpath=lambda q: links.get(q, q))
+        return [h for h, _ in p.hidden], p.restored, [i for i, _ in p.inner]
+
+    everything = ["/data/disk.img", "/home/u/nas", "/mnt", "/run/media", "/srv/work", "/var/nas"]
+    assert places() == (everything, [], []), places()
+    # No keep path stops anything being hidden: not /, not a home with a share inside it,
+    # nor a checkout on a disk of its own.
+    assert places(keep=["/"]) == (everything, [], []), places(keep=["/"])
+    assert places(keep=["/home/u"]) == (everything, [], []), places(keep=["/home/u"])
+    assert places(keep=["/srv/work/repo"]) == (everything, ["/srv/work/repo"], []), places(keep=["/srv/work/repo"])
+    # A checkout under /mnt: /mnt is still hidden, and only the checkout comes back, with the
+    # share mounted inside it hidden again.
+    assert places(keep=["/mnt/disk/repo"]) == (everything, ["/mnt/disk/repo"], ["/mnt/disk/repo/share"]), places(keep=["/mnt/disk/repo"])
+    # A /mnt that's a symlink, as on Fedora Atomic, is hidden where it leads, with the share
+    # mounted there.
+    atomic = visible_mounts(b"1 0 0:1 / / rw - btrfs /dev/vda3 rw\n2 1 0:2 / /var rw - btrfs /dev/vda3 rw\n"
+                            b"3 2 0:3 / /var/mnt/nas rw - cifs //nas/x rw\n")
+    got = host_places(mounts=atomic, lexists=lambda q: q == "/mnt", realpath=lambda q: {"/mnt": "/var/mnt"}.get(q, q))
+    assert (got.hidden, got.restored, got.inner) == ([("/var/mnt", "")], [], []), (got.hidden, got.restored, got.inner)
     # A file mount point gets /dev/null, a folder a tmpfs, and a share is a folder unlooked-at.
     f, d = scratch / "disk.img", scratch / "folder"
     f.write_bytes(b"")
@@ -369,9 +439,26 @@ def cover_self_test(scratch):
     assert cover(str(d), "ext4") == ["--tmpfs", str(d)]
     assert cover(str(scratch / "gone/share"), "cifs") == ["--tmpfs", str(scratch / "gone/share")]
     # And bwrap takes both.
-    r = subprocess.run([shutil.which("bwrap") or "/usr/bin/bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+    bwrap = shutil.which("bwrap") or "/usr/bin/bwrap"
+    r = subprocess.run([bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
                         *cover(str(f), "ext4"), *cover(str(d), "ext4"), "stat", "-c", "%F", str(f), str(d)], capture_output=True, text=True)
     assert r.returncode == 0 and r.stdout.split("\n")[:2] == ["character special file", "directory"], (r.returncode, r.stdout, r.stderr)
+
+
+def unit_sandbox_self_test(scratch):
+    """scripts/sandbox-run.sh starts, and refuses to run anything if it can't work out what to
+    hide, rather than running it with nothing hidden."""
+    root = Path(__file__).resolve().parents[2]
+    (root / "target/test").mkdir(parents=True, exist_ok=True)
+    script = str(root / "scripts/sandbox-run.sh")
+    r = subprocess.run([script, "/usr/bin/echo", "ran"], capture_output=True, text=True)
+    assert r.returncode == 0 and r.stdout == "ran\n", (r.returncode, r.stdout, r.stderr)
+    stub = scratch / "stub"
+    stub.mkdir()
+    (stub / "python3").write_text("#!/bin/sh\nexit 1\n")
+    (stub / "python3").chmod(0o755)
+    r = subprocess.run([script, "/usr/bin/echo", "ran"], capture_output=True, text=True, env={**os.environ, "PATH": f"{stub}:{os.environ.get('PATH', '/usr/bin')}"})
+    assert r.returncode != 0 and r.stdout == "" and "refusing" in r.stderr, (r.returncode, r.stdout, r.stderr)
 
 
 def self_test():
@@ -427,6 +514,7 @@ def self_test():
         r = subprocess.run(sandbox_command([sys.executable, "-I", "-B", "-c", inner]), capture_output=True, text=True)
         assert r.returncode == 0 and r.stdout.split("\n")[:2] == ["[]", "False"], (r.returncode, r.stdout, r.stderr)
         cover_self_test(scratch)
+        unit_sandbox_self_test(scratch)
         for s in socks:
             s.close()
         print("isolate self-test passed")

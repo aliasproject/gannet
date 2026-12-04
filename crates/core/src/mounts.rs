@@ -108,6 +108,12 @@ garbage line\n";
         assert!(std::env::var_os("GANNET_TEST_SANDBOX").is_some(), "run tests with scripts/test.sh");
         let mounts = read_mounts();
         for place in ["/mnt", "/media", "/run/media"].map(Path::new) {
+            // A checkout inside the place is bound back in over its cover, so the place has a
+            // mount on it by design, and this can't tell it from a real drive.
+            if Path::new(env!("CARGO_MANIFEST_DIR")).starts_with(place) {
+                eprintln!("skipped {}: the checkout is inside it", place.display());
+                continue;
+            }
             if !place.exists() {
                 continue;
             }
