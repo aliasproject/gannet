@@ -4,7 +4,7 @@ use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 
-use crate::mounts;
+use crate::{complete, mounts};
 
 /// The bytes this user can still write in `folder`: the smaller of what the filesystem has free
 /// and what's left of the user's quota on it. `/tmp` on a tmpfs mounted with `usrquota` can
@@ -31,12 +31,16 @@ fn quota_left(f: &File) -> Option<u64> {
     Some(q.dqb_bhardlimit.saturating_mul(1024).saturating_sub(q.dqb_curspace))
 }
 
-/// Whether `folder` is on a network share or FUSE, where asking for free space is a round
-/// trip that can hang. A FUSE drive on a local disk (`fuseblk`, as ntfs-3g) is asked.
+/// Whether `folder` is on, or inside, a network share, autofs or FUSE mount, where asking for
+/// free space is a round trip that can hang. The same mounts the path bar's completion keeps
+/// out of ([`complete::avoided_fs`]): a FUSE drive on a local disk (`fuseblk`, as ntfs-3g) is
+/// asked, and so is `/`, even as a container's fuse-overlayfs root.
 pub fn is_remote(folder: &Path) -> bool {
-    let all = mounts::read_mounts();
-    let Some(point) = mounts::mount_point_of(&all, folder) else { return false };
-    all.iter().rev().find(|m| m.point == point).is_some_and(|m| mounts::inodes_may_change(&m.fs_type) && m.fs_type != "fuseblk")
+    remote_in(&mounts::read_mounts(), folder)
+}
+
+fn remote_in(all: &[mounts::Mount], folder: &Path) -> bool {
+    all.iter().any(|m| complete::avoided_fs(&m.fs_type) && m.point != Path::new("/") && folder.starts_with(&m.point))
 }
 
 /// What a file of `len` bytes takes on a disk with 4 KiB blocks, which most use.
@@ -70,6 +74,18 @@ mod tests {
         let free = free(Path::new(SMALL)).unwrap();
         assert!(free <= 4 << 20 && free > 0, "{free}");
         assert!(!is_remote(Path::new(SMALL)));
+    }
+
+    #[test]
+    fn shares_and_fuse_are_never_asked_but_local_disks_are() {
+        let m = |point: &str, fs_type: &str| mounts::Mount { point: point.into(), fs_type: fs_type.into(), source: String::new() };
+        let all = [m("/", "fuse.fuse-overlayfs"), m("/mnt/nas", "cifs"), m("/mnt/nas/usb", "ext4"), m("/run/media/me/USB", "fuseblk"), m("/home/me/cloud", "fuse.rclone"), m("/net", "autofs")];
+        assert!(!remote_in(&all, Path::new("/home/me/Documents")), "/ is never a share");
+        assert!(remote_in(&all, Path::new("/mnt/nas/photos")));
+        assert!(remote_in(&all, Path::new("/mnt/nas/usb")), "a mount inside a share counts as the share");
+        assert!(!remote_in(&all, Path::new("/run/media/me/USB/x")));
+        assert!(remote_in(&all, Path::new("/home/me/cloud")));
+        assert!(remote_in(&all, Path::new("/net/host")));
     }
 
     const SMALL: &str = "/run/gannet-small/space";
