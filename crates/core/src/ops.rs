@@ -2761,6 +2761,20 @@ mod tests {
         }
     }
 
+    /// Waits for the job, answering every conflict, if any come, with Replace for all.
+    fn finish_replacing(rx: &Receiver<Event>) -> Done {
+        let mut errors = Vec::new();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(20)).expect("job should finish") {
+                Event::Error { path, message, .. } => errors.push((path, message)),
+                Event::Conflict(c) => c.reply.send(all(Choice::Replace)).unwrap(),
+                Event::Expands(q) => panic!("unexpected question about {:?}", q.archive),
+                Event::Progress(_) => {}
+                Event::Finished(outcome) => return Done { outcome, errors },
+            }
+        }
+    }
+
     fn answer(choice: Choice) -> Answer {
         Answer { choice, apply_to_all: false }
     }
@@ -5116,8 +5130,10 @@ mod tests {
         megabytes(&s, "data/kept", 1);
         megabytes(&s, "data/new folder", 2);
         e.start(Request::Copy { sources: vec![s.path().join("data")], dest: disk.clone() });
-        // Replace merges the folders, and applies to the files as well.
-        let done = finish(&rx, vec![answer(Choice::Replace), answer(Choice::Replace), all(Choice::Replace)]);
+        // Replace merges the folders, and applies to the files as well. Which clashes come up
+        // before the disk fills depends on the order the folder lists its names in, so every
+        // one is answered, however many there are.
+        let done = finish_replacing(&rx);
         assert_eq!(done.errors, [(PathBuf::new(), "Couldn't copy “data”: there isn't enough space in “merge”. Nothing was copied".to_string())]);
         assert_eq!(contents(&disk.join("data")), ["a.bin", "kept", "old.txt"]);
         assert_eq!(contents(&disk.join("data/kept")), ["inside"]);
@@ -5360,22 +5376,21 @@ mod tests {
     fn stopping_a_merge_on_one_disk_keeps_what_it_renamed() {
         let s = Scratch::new();
         let (e, rx) = engine(&s);
-        // Made in this order, which the scratch disk lists them in, so sub is merged before c asks.
+        // Each folder holds one thing, and the sources go in the order given, so the questions
+        // come in this order on any disk: d, d/sub, then e, where the move is stopped.
         s.file("src/d/sub/b", b"b");
-        s.file("src/d/c", b"new c");
-        let names: Vec<_> = fs::read_dir(s.path().join("src/d")).unwrap().flatten().map(|e| e.file_name()).collect();
-        assert_eq!(names, ["sub", "c"], "this test needs a disk that lists names in the order they were made");
+        s.file("src/e", b"new e");
         s.file("dest/d/sub/old", b"old");
-        s.file("dest/d/c", b"old c");
-        e.start(Request::Move { sources: vec![s.path().join("src/d")], dest: s.path().join("dest") });
-        // Merge d, merge sub, then stop at c.
+        s.file("dest/e", b"old e");
+        e.start(Request::Move { sources: vec![s.path().join("src/d"), s.path().join("src/e")], dest: s.path().join("dest") });
         let done = finish(&rx, vec![answer(Choice::Replace), answer(Choice::Replace), answer(Choice::Cancel)]);
         assert!(done.outcome.cancelled);
         assert_eq!(done.outcome.stopped, None, "something was moved, so it isn't \"Nothing was moved\"");
         assert_eq!(fs::read(s.path().join("dest/d/sub/b")).unwrap(), b"b");
-        assert!(!s.path().join("src/d/sub").exists(), "the emptied folder went");
-        assert_eq!(fs::read(s.path().join("src/d/c")).unwrap(), b"new c");
-        assert_eq!(fs::read(s.path().join("dest/d/c")).unwrap(), b"old c");
+        assert_eq!(fs::read(s.path().join("dest/d/sub/old")).unwrap(), b"old");
+        assert!(!s.path().join("src/d").exists(), "the folders it emptied went");
+        assert_eq!(fs::read(s.path().join("src/e")).unwrap(), b"new e");
+        assert_eq!(fs::read(s.path().join("dest/e")).unwrap(), b"old e");
         assert_eq!(done.outcome.created, [s.path().join("dest/d")], "the folder merged into is selected");
     }
 
