@@ -210,7 +210,7 @@ dependencies = [
 
 [[package]]
 name = "gannet"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "alias-playback",
  "gannet-core",
@@ -227,7 +227,7 @@ dependencies = [
 
 [[package]]
 name = "gannet-core"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "futures-core",
  "libc",
