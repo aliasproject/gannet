@@ -111,6 +111,7 @@ the small SVG itself: keep it, and render the small PNGs from it again when the 
 | Jump to a name | Just type it |
 | Search here and in the folders inside | Ctrl+F |
 | Filter this folder, type a path | `/`, Ctrl+L |
+| In the path bar: complete a folder's name, then step through the folders that fit | Tab, Shift+Tab |
 | Show a search's match in its folder | Alt+Enter |
 | Hidden files | Ctrl+H |
 | Sort by name, size, modified (again to reverse) | Ctrl+1, Ctrl+2, Ctrl+3 |
@@ -122,6 +123,14 @@ the small SVG itself: keep it, and render the small PNGs from it again when the 
 | Stop the newest operation | Ctrl+. |
 | Context menu, of a file or of a pin or drive in the sidebar | Menu key, F10 or Shift+F10 |
 | Reload, new window, close | F5 or Ctrl+R, Ctrl+N, Ctrl+Q or Ctrl+W |
+
+While a path starting with `/` or `~/` is typed, the folders in the folder typed so far that
+start with the name after the last `/` are offered under the path bar, ignoring case, eight at
+a time with a count of the rest. Hidden folders are offered once the name starts with `.`. Tab
+fills in the one that fits, with a `/` after it, or as much as they all share; Tab again steps
+through them, and Escape closes the list. Each folder is read once, on another thread, and only
+while the path bar is open. Folders on network shares aren't read; for an address, the recent
+servers are offered instead (see [Network shares](#network-shares)).
 
 ## Searching
 

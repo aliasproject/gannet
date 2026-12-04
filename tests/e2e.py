@@ -352,6 +352,101 @@ def typed_path_filter_and_type_ahead(h):
     a.close()
 
 
+def suggested(s):
+    """The folders offered under the path bar, if folders are what's offered."""
+    return s["suggest"]["items"] if s["suggest"] and s["suggest"]["folders"] else []
+
+
+@check
+def the_path_bar_suggests_folders_and_tab_completes_them(h):
+    fs = fresh_fs()
+    tree(fs, {"Projects/gannet/x": "", "Programs/p": "", "Public/q": "", "Music/Live/m": "", ".config/c": "", "Pro notes.txt": "", **{f"many/d{i}/f": "" for i in range(20)}})
+    home = SCRATCH / "client/home"
+    (home / "Zebra-stripes").mkdir(parents=True, exist_ok=True)
+    gtk = SCRATCH / "client/config/gtk-4.0"
+    shutil.rmtree(gtk, ignore_errors=True)
+    shutil.rmtree(home / ".local/state/aliasos", ignore_errors=True)
+
+    def path_bar(a, text):
+        a.key("l", mods=["ctrl"])
+        a.wait(lambda s: s["edit"].startswith("path:"), "the path bar")
+        a.key("a", mods=["ctrl"])
+        a.type(text)
+
+    a = App(h, fs)
+    s = a.wait(lambda s: not s["loading"] and s["count"] == 6, "listed")
+    assert s["base"] == 0xfafafa, "light"
+    path_bar(a, f"{fs}/pro")
+    s = a.wait(lambda s: suggested(s) == [f"{fs}/Programs/", f"{fs}/Projects/"], "the folders the typing starts, case ignored")
+    assert s["suggest"]["more"] == 0 and s["suggest"]["at"] == -1, s["suggest"]
+    a.shot("path-suggest-light")
+    # Tab fills what they share, then steps through them.
+    a.key("Tab")
+    a.wait(lambda s: s["edit"] == f"path:{fs}/Pro", "Tab filled what they share")
+    a.key("Tab")
+    a.wait(lambda s: s["edit"] == f"path:{fs}/Programs/" and s["suggest"]["at"] == 0, "a second Tab picked the first")
+    a.shot("path-suggest-picked-light")
+    a.key("Tab")
+    a.wait(lambda s: s["edit"] == f"path:{fs}/Projects/" and s["suggest"]["at"] == 1, "and the next")
+    # One that fits: all of it, and a /, and then what's in it.
+    a.key("a", mods=["ctrl"])
+    a.type(f"{fs}/mu")
+    a.wait(lambda s: suggested(s) == [f"{fs}/Music/"], "one fits")
+    a.key("Tab")
+    a.wait(lambda s: s["edit"] == f"path:{fs}/Music/" and suggested(s) == [f"{fs}/Music/Live/"], "filled with a /, and what's in it offered")
+    # Hidden folders wait for a dot.
+    a.key("a", mods=["ctrl"])
+    a.type(f"{fs}/")
+    a.wait(lambda s: [p.rstrip("/").rsplit("/", 1)[1] for p in suggested(s)] == ["many", "Music", "Programs", "Projects", "Public"], "no hidden folders, no files")
+    a.type(".")
+    a.wait(lambda s: suggested(s) == [f"{fs}/.config/"], "hidden ones after a dot")
+    # Eight at most, and how many more.
+    a.key("a", mods=["ctrl"])
+    a.type(f"{fs}/many/")
+    s = a.wait(lambda s: len(suggested(s)) == 8 and s["suggest"]["more"] == 12, "eight, and 12 more")
+    assert suggested(s)[:3] == [f"{fs}/many/d0/", f"{fs}/many/d1/", f"{fs}/many/d2/"], "in the list's order"
+    a.shot("path-suggest-more-light")
+    # Escape closes the list, then the field.
+    a.key("Escape")
+    a.wait(lambda s: s["suggest"] is None and s["edit"].startswith("path:"), "the list closed")
+    a.key("Escape")
+    a.wait(lambda s: s["edit"] == "none", "then the field")
+    # An address isn't listed.
+    path_bar(a, "smb://nas/")
+    a.wait(lambda s: s["edit"] == "path:smb://nas/", "typed")
+    time.sleep(0.3)
+    assert a.state()["suggest"] is None, "nothing for a network address"
+    # ~ is the home folder.
+    a.key("a", mods=["ctrl"])
+    a.type("~/zeb")
+    a.wait(lambda s: suggested(s) == ["~/Zebra-stripes/"], "~ is home")
+    a.key("Tab", "Return")
+    a.wait(lambda s: s["dir"] == str(home / "Zebra-stripes") and s["edit"] == "none", "Tab and Enter went there")
+    a.close()
+
+    # The same in the dark theme.
+    gtk.mkdir(parents=True, exist_ok=True)
+    try:
+        (gtk / "settings.ini").write_text("[Settings]\ngtk-application-prefer-dark-theme=1\n")
+        a = App(h, fs)
+        s = a.wait(lambda s: not s["loading"] and s["count"] == 6, "listed")
+        assert s["base"] != 0xfafafa and s["base"] < 0x808080, f"dark: {s['base']:06x}"
+        path_bar(a, f"{fs}/pro")
+        a.wait(lambda s: len(suggested(s)) == 2, "offered")
+        a.shot("path-suggest-dark")
+        a.key("Down")
+        a.wait(lambda s: s["suggest"]["at"] == 0, "picked")
+        a.shot("path-suggest-picked-dark")
+        a.key("a", mods=["ctrl"])
+        a.type(f"{fs}/many/")
+        a.wait(lambda s: s["suggest"] and s["suggest"]["more"] == 12, "eight, and 12 more")
+        a.shot("path-suggest-more-dark")
+        a.close()
+    finally:
+        shutil.rmtree(gtk)
+    shutil.rmtree(home / "Zebra-stripes")
+
+
 @check
 def searching_below_finds_opens_and_comes_back(h):
     fs = fresh_fs()

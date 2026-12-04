@@ -254,17 +254,35 @@ pub fn cut(lines: &mut Vec<String>, room: usize, max: f32, mut measure: impl FnM
     }
 }
 
-/// The recent servers offered under the path bar while an address is typed.
+/// What's offered under the path bar: the recent servers while an address is typed, or the
+/// folders while a path is.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Suggest {
+    /// What each one puts in the field: a server's address, or a folder's path as typed, with a
+    /// `/` after it.
     pub items: Vec<String>,
-    /// The one picked with Up or Down, whose address is in the field.
+    /// The one picked with Up, Down or Tab, whose text is in the field.
     pub at: Option<usize>,
     /// What was typed before one was picked, to go back to past the first.
     pub typed: String,
+    pub folders: bool,
+    /// How many more fit what's typed than are offered.
+    pub more: usize,
+}
+
+/// What's said under the folders offered, when more fit than are.
+pub fn more_label(n: usize) -> String {
+    crate::format::count(n, "more folder", "more folders")
 }
 
 impl Suggest {
+    /// What's shown for one: a server's address, or a folder's name.
+    pub fn label(&self, i: usize) -> &str {
+        let item = self.items[i].as_str();
+        if self.folders { item.trim_end_matches('/').rsplit('/').next().unwrap_or(item) } else { item }
+    }
+
+
     /// Steps the pick by `by`, past either end back to what was typed. Returns the text the
     /// field should show.
     pub fn step(&mut self, by: isize) -> String {
@@ -381,11 +399,14 @@ mod tests {
 
     #[test]
     fn up_and_down_go_through_the_suggestions_and_back_to_what_was_typed() {
-        let mut s = Suggest { items: vec!["sftp://a".into(), "smb://b/c".into()], at: None, typed: "s".into() };
+        let mut s = Suggest { items: vec!["sftp://a".into(), "smb://b/c".into()], at: None, typed: "s".into(), folders: false, more: 0 };
         assert_eq!(s.step(1), "sftp://a");
         assert_eq!(s.step(1), "smb://b/c");
         assert_eq!(s.step(1), "s", "past the last, what was typed");
         assert_eq!(s.at, None);
         assert_eq!(s.step(-1), "smb://b/c", "up from the field, the last");
+        assert_eq!(s.label(1), "smb://b/c", "a server shows its address");
+        let s = Suggest { items: vec!["~/Projects/".into()], at: None, typed: "~/P".into(), folders: true, more: 0 };
+        assert_eq!(s.label(0), "Projects", "a folder its name");
     }
 }
