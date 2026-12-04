@@ -482,7 +482,9 @@ partition, which is mounted when it's done. Cancelling at the password prompt, o
 job before the erasing starts, leaves everything as it was and mounts again what was mounted;
 an unlocked encrypted partition stays locked, and Gannet says so. Format is only offered for
 drives that can come out, never for one udisks2 marks as the system's, one the system is
-mounted from or swaps to, or the stick a live or installer system is running from.
+mounted from or swaps to, or the stick a live or installer system is running from (including
+one, like Ventoy's, that it maps without mounting). If erasing fails partway, as when the drive
+is pulled out, Gannet says it may have been erased.
 
 ## Network shares
 

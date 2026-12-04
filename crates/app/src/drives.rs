@@ -133,7 +133,7 @@ pub fn format(hub: Hub, address: String, target: FormatTarget, kind: FsKind, lab
         };
         let result = match Udisks::connect(&address) {
             Ok(udisks) => udisks.format(&target, kind, &label, &mut step),
-            Err(error) => Err(disks::FormatFailed { error, erased: false, left_unmounted: false }),
+            Err(error) => Err(disks::FormatFailed::before_erasing(error)),
         };
         hub.send(Msg::FormatDone { job: job.id, target, kind, result });
     });

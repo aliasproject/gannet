@@ -4117,9 +4117,11 @@ impl App {
     }
 
     /// A format has finished. The drive shows under Devices by its new name as udisks2 says so.
-    /// What's said depends on what it left: nothing erased and all mounted again, nothing erased
-    /// but some of it left unmounted (or locked), or erased with no partition made.
+    /// What's said depends on what it left (`Left`): nothing erased and all mounted again,
+    /// nothing erased but some of it left unmounted (or locked), maybe erased, erased with no
+    /// partition, or partitioned with no filesystem.
     fn format_done(&mut self, id: u64, target: FormatTarget, kind: FsKind, result: Result<Option<PathBuf>, FormatFailed>) {
+        use gannet_core::disks::Left;
         self.drives_busy.retain(|b| *b != target.drive);
         let view = self.jobs.iter().position(|j| j.job.id == id).map(|i| self.jobs.remove(i));
         let stopped = view.as_ref().is_some_and(|v| v.job.is_cancelled());
@@ -4130,7 +4132,11 @@ impl App {
         let name = FormatAsk::new(target).drive_name();
         match result {
             Ok(_) => self.note(format!("Formatted “{name}” as {}", kind.name())),
-            Err(FormatFailed { error, erased: true, .. }) => self.notice(format!("Couldn't format “{name}”: {error}. It was erased, and has no partition now")),
+            Err(FormatFailed { error, left: Left::MaybeErased, .. }) => self.notice(format!("Formatting “{name}” stopped partway, and it may have been erased: {error}")),
+            Err(FormatFailed { error, left: Left::Erased, .. }) => self.notice(format!("Couldn't format “{name}”: {error}. It was erased, and has no partition now")),
+            Err(FormatFailed { error, left: Left::Unformatted, .. }) => self.notice(format!("“{name}” was erased and partitioned, but the new partition couldn't be formatted: {error}")),
+            // Swapped or taken out: what was on it isn't this app's to mount again.
+            Err(FormatFailed { error: DiskError::Changed, .. }) => self.notice(format!("Didn't format “{name}”: {}. Nothing was erased", DiskError::Changed)),
             // Stopped before anything was erased.
             Err(FormatFailed { error: DiskError::Cancelled, left_unmounted: false, .. }) if stopped => self.note(format!("Stopped formatting “{name}”. Nothing was erased")),
             // The user said no at polkit's prompt, knows, and it's as it was.
@@ -12688,9 +12694,9 @@ mod tests {
         // unmounted, it says so.
         let target = FormatTarget { drive: v.drive.clone(), identity: v.identity.clone(), whole: "/b/whole".into(), model: "SanDisk Ultra".into(), size: 16_000_000_000, parts: vec![], missing: vec![], mkfs_args: true };
         let before = r.app.notices.len();
-        r.app.on_msg(Msg::FormatDone { job: 999, target: target.clone(), kind: FsKind::Exfat, result: Err(FormatFailed { error: DiskError::Cancelled, erased: false, left_unmounted: false }) });
+        r.app.on_msg(Msg::FormatDone { job: 999, target: target.clone(), kind: FsKind::Exfat, result: Err(FormatFailed { error: DiskError::Cancelled, left: gannet_core::disks::Left::Untouched, left_unmounted: false }) });
         assert_eq!(r.app.notices.len(), before);
-        r.app.on_msg(Msg::FormatDone { job: 999, target, kind: FsKind::Exfat, result: Err(FormatFailed { error: DiskError::Cancelled, erased: false, left_unmounted: true }) });
+        r.app.on_msg(Msg::FormatDone { job: 999, target, kind: FsKind::Exfat, result: Err(FormatFailed { error: DiskError::Cancelled, left: gannet_core::disks::Left::Untouched, left_unmounted: true }) });
         assert_eq!(r.app.notices.last().map(String::as_str), Some("Didn't format “SanDisk Ultra, 16.0 GB”. Nothing was erased, but it was left unmounted"));
         assert!(r.app.jobs.is_empty() && r.app.drives_busy.is_empty());
         assert!(r.app.notices.contains(&"Formatted “SanDisk Ultra, 16.0 GB” as exFAT".to_string()), "{:?}", r.app.notices);

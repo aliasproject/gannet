@@ -88,6 +88,8 @@ pub struct Block {
     pub device: Option<PathBuf>,
     /// For a loop device, the file it's made from.
     pub loop_file: Option<PathBuf>,
+    /// Its device number, for finding it in /sys.
+    pub devnum: u64,
 }
 
 /// Everything udisks2 knows about drives and the blocks on them, at one moment.
@@ -98,6 +100,9 @@ pub struct Snapshot {
     /// The devices the kernel's command line says the system booted from, as written there:
     /// `UUID=…`, `LABEL=…`, `PARTUUID=…`, `PARTLABEL=…` or a path. See [`boot_devices`].
     pub boot: Vec<String>,
+    /// For each block on a drive, the kernel devices built on it (its holders in /sys), like
+    /// `dm-0`, `loop3` or `md127`. See [`holders_of`].
+    pub holders: BTreeMap<String, Vec<String>>,
 }
 
 /// What makes a drive the one that was picked, more than its path does.
@@ -219,6 +224,7 @@ impl Snapshot {
                         part_name: iface("Partition").map(|p| string_of(p, "Name")).unwrap_or_default(),
                         device: path_of(b, "Device"),
                         loop_file: iface("Loop").and_then(|l| path_of(l, "BackingFile")),
+                        devnum: u64_of(b, "DeviceNumber"),
                     },
                 );
             }
@@ -301,8 +307,11 @@ impl Snapshot {
         if blocks.iter().any(|b| b.hint_system || b.swap || system_mount(b)) {
             return Some("the system uses it");
         }
-        if self.started_from(&blocks) {
-            return Some("the running system started from it");
+        if let Some(why) = self.started_from(&blocks) {
+            return Some(why);
+        }
+        if let Some(why) = self.built_on(&blocks) {
+            return Some(why);
         }
         if blocks.iter().any(|b| b.id_usage == "raid" || b.id_type == "LVM2_member") {
             return Some("it's part of a RAID or LVM set");
@@ -313,14 +322,14 @@ impl Snapshot {
         None
     }
 
-    /// Whether a live or installer system is running from any of `blocks`: one is mounted
-    /// where live systems mount their medium, one holds the file a loop device is made from (a
-    /// live system's squashfs), or one is the device the kernel's command line booted from.
-    fn started_from(&self, blocks: &[&Block]) -> bool {
+    /// Why `blocks` look like what a live or installer system is running from, if they do: one is
+    /// mounted where live systems mount their medium, one is the device the kernel's command
+    /// line booted from, or one holds the file a loop device is made from (as a live system's
+    /// squashfs is). The last can be any file in use as a loop device, which is refused too.
+    fn started_from(&self, blocks: &[&Block]) -> Option<&'static str> {
         const LIVE: [&str; 5] = ["/run/archiso", "/run/initramfs", "/run/live", "/cdrom", "/lib/live/mount"];
         let mounts: Vec<&PathBuf> = blocks.iter().filter_map(|b| b.mount_points.as_ref()).flatten().collect();
         let live = mounts.iter().any(|m| LIVE.iter().any(|l| m.starts_with(l)));
-        let looped = self.blocks.values().filter_map(|b| b.loop_file.as_ref()).any(|f| mounts.iter().any(|m| f.starts_with(m)));
         let booted = blocks.iter().any(|b| {
             self.boot.iter().any(|r| match r.split_once('=') {
                 Some(("UUID", u)) => !u.is_empty() && b.uuid.eq_ignore_ascii_case(u),
@@ -330,7 +339,30 @@ impl Snapshot {
                 _ => b.device.as_ref().is_some_and(|d| std::path::Path::new(r) == d),
             })
         });
-        live || looped || booted
+        if live || booted {
+            return Some("the running system started from it");
+        }
+        let looped = self.blocks.values().filter_map(|b| b.loop_file.as_ref()).any(|f| mounts.iter().any(|m| f.starts_with(m)));
+        looped.then_some("a file on it is in use (as a loop device)")
+    }
+
+    /// Why another kernel device built on one of `blocks` stops it being formatted, if one does:
+    /// a RAID set, or a device-mapper or loop device, as a live system like Ventoy runs from
+    /// without mounting the stick. The unlocked contents of an encrypted partition, as udisks2
+    /// reports them, are fine: they're locked first.
+    fn built_on(&self, blocks: &[&Block]) -> Option<&'static str> {
+        for b in blocks {
+            let cleartext = b.encrypted.clone().flatten().and_then(|c| self.blocks.get(&c)).and_then(|c| c.device.as_ref()).and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned());
+            for h in self.holders.get(&b.path).into_iter().flatten() {
+                if h.starts_with("md") {
+                    return Some("it's part of a RAID or LVM set");
+                }
+                if (h.starts_with("dm-") || h.starts_with("loop")) && cleartext.as_deref() != Some(h.as_str()) {
+                    return Some("another device is built on it, as a live system's can be");
+                }
+            }
+        }
+        None
     }
 
     /// What's on a drive, for the warning before it's formatted: each partition, or the whole
@@ -346,30 +378,93 @@ impl Snapshot {
     }
 }
 
-/// The devices the kernel was told to boot from, from its command line: `root=`, and the
-/// `archisodevice=` and `archisolabel=` of an Arch live or installer system, each as `UUID=…`,
-/// `LABEL=…`, `PARTUUID=…`, `PARTLABEL=…` or a path. A `/dev/disk/by-*/` path becomes the same.
-pub fn boot_devices(cmdline: &str) -> Vec<String> {
+/// The kernel's command line split into its parameters as the kernel splits it: at spaces,
+/// except inside double quotes, which are dropped, so `"root=LABEL=my usb"` and
+/// `root="LABEL=my usb"` are both one parameter.
+fn kernel_params(cmdline: &str) -> Vec<String> {
+    let (mut out, mut word, mut quoted, mut any) = (Vec::new(), String::new(), false, false);
+    for c in cmdline.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                any = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if any || !word.is_empty() {
+                    out.push(std::mem::take(&mut word));
+                }
+                any = false;
+            }
+            c => word.push(c),
+        }
+    }
+    if any || !word.is_empty() {
+        out.push(word);
+    }
+    out
+}
+
+/// A label as /dev/disk/by-label and some command lines write it, with `\x20` for a space and
+/// other bytes the same way.
+fn unescape(s: &str) -> String {
     let mut out = Vec::new();
-    for word in cmdline.split_whitespace() {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && b.get(i + 1) == Some(&b'x') && let Some(n) = s.get(i + 2..i + 4).and_then(|h| u8::from_str_radix(h, 16).ok()) {
+            out.push(n);
+            i += 4;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The devices the kernel was told to boot from, from its command line: `root=`, and the
+/// `archisodevice=`, `archisolabel=`, `archisosearchuuid=` and (when it names a device)
+/// `archisosearchfilename=` of an Arch live or installer system, each as `UUID=…`, `LABEL=…`,
+/// `PARTUUID=…`, `PARTLABEL=…` or a path. A dracut `live:` prefix (`root=live:CDLABEL=…`) is
+/// read through. A `/dev/disk/by-*/` link becomes the same, by its name for UUIDs and labels;
+/// `resolve` follows by-id, by-path and other links to the device they point at.
+pub fn boot_devices(cmdline: &str, resolve: impl Fn(&std::path::Path) -> Option<PathBuf>) -> Vec<String> {
+    let mut out = Vec::new();
+    for word in kernel_params(cmdline) {
         let Some((key, value)) = word.split_once('=') else { continue };
-        let value = value.trim_matches('"');
+        let value = value.strip_prefix("live:").unwrap_or(value);
         let r = match key {
-            "root" | "archisodevice" => match value.strip_prefix("/dev/disk/by-") {
-                Some(by) => match by.split_once('/') {
+            "root" | "archisodevice" => match value.split_once('=') {
+                Some(("CDLABEL" | "LABEL", l)) => format!("LABEL={}", unescape(l)),
+                Some((k @ ("UUID" | "PARTUUID" | "PARTLABEL"), v)) => format!("{k}={}", unescape(v)),
+                _ => match value.strip_prefix("/dev/disk/by-").and_then(|by| by.split_once('/')) {
                     Some(("uuid", v)) => format!("UUID={v}"),
-                    Some(("label", v)) => format!("LABEL={v}"),
+                    Some(("label", v)) => format!("LABEL={}", unescape(v)),
                     Some(("partuuid", v)) => format!("PARTUUID={v}"),
-                    Some(("partlabel", v)) => format!("PARTLABEL={v}"),
-                    _ => value.to_string(),
+                    Some(("partlabel", v)) => format!("PARTLABEL={}", unescape(v)),
+                    Some(_) => match resolve(std::path::Path::new(value)) {
+                        Some(to) => to.to_string_lossy().into_owned(),
+                        None => value.to_string(),
+                    },
+                    None => value.to_string(),
                 },
-                None => value.to_string(),
             },
-            "archisolabel" => format!("LABEL={value}"),
+            "archisolabel" => format!("LABEL={}", unescape(value)),
+            "archisosearchuuid" => format!("UUID={value}"),
+            "archisosearchfilename" if value.starts_with("/dev/") => value.to_string(),
             _ => continue,
         };
         out.push(r);
     }
+    out
+}
+
+/// The kernel devices built on the block device `devnum`, by name, from `sysfs`'s
+/// `dev/block/MAJ:MIN/holders`. Nothing if it can't be read.
+pub fn holders_of(sysfs: &std::path::Path, devnum: u64) -> Vec<String> {
+    let dir = sysfs.join(format!("dev/block/{}:{}/holders", rustix::fs::major(devnum), rustix::fs::minor(devnum)));
+    let mut out: Vec<String> = std::fs::read_dir(dir).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+    out.sort();
     out
 }
 
@@ -457,6 +552,10 @@ impl FsKind {
                 if n > 11 {
                     return Err(format!("FAT32 allows 11 characters. This has {n}."));
                 }
+                // mkfs.fat writes no name at all for this one, as it's what FAT calls a drive with none.
+                if typed.eq_ignore_ascii_case("NO NAME") {
+                    return Err("“NO NAME” means no name on FAT32. Leave the name empty, or choose another.".to_string());
+                }
                 Ok(typed.to_ascii_uppercase())
             }
             FsKind::Ext4 => {
@@ -515,25 +614,43 @@ pub struct FormatTarget {
     pub mkfs_args: bool,
 }
 
-/// Why a format didn't finish, and what that left: whether the drive was erased, and whether
-/// what was mounted on it before is mounted again.
+/// How far a format that didn't finish got, which is what the drive was left as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Left {
+    /// Nothing was erased: it stopped before the erasing, or udisks2 refused it before it began
+    /// (a no at polkit's prompt, or the drive busy).
+    Untouched,
+    /// The erasing failed some other way, like timing out or the drive going: it may have been
+    /// erased. What was mounted isn't mounted again.
+    MaybeErased,
+    /// Erased, with a new, empty partition table.
+    Erased,
+    /// Erased and partitioned, but the new partition couldn't be formatted.
+    Unformatted,
+}
+
+/// Why a format didn't finish, and what that left: how far it got, and whether what was mounted
+/// on it before is mounted again.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FormatFailed {
     pub error: DiskError,
-    pub erased: bool,
+    pub left: Left,
     /// Something that was mounted or unlocked before is no longer. An encrypted volume can't be
     /// unlocked again without its passphrase, so one that was unlocked always counts.
     pub left_unmounted: bool,
 }
 
 impl FormatFailed {
-    fn before_erasing(error: DiskError) -> Self {
-        Self { error, erased: false, left_unmounted: false }
+    pub fn before_erasing(error: DiskError) -> Self {
+        Self { error, left: Left::Untouched, left_unmounted: false }
     }
 }
 
 /// Below this, mkfs.fat picks FAT16 or FAT12 unless told FAT32.
 const FAT32_LEAST: u64 = 512 << 20;
+/// How much smaller the partition made is than the drive: 1 MiB before it, and about as much
+/// after it for the GPT's backup and alignment.
+const PARTITION_SLACK: u64 = 2 << 20;
 
 /// How far a format has got, in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -610,6 +727,8 @@ pub struct Udisks {
     bus: Bus,
     /// The kernel's command line, for the device the system booted from. Test seam: another file.
     cmdline: PathBuf,
+    /// Where sysfs is, for what's built on each block. Test seam: a folder made to look like it.
+    sysfs: PathBuf,
 }
 
 /// Busy filesystems are tried this many times, this far apart: a second in all.
@@ -621,7 +740,13 @@ pub const ACTION_LIMIT: Duration = Duration::from_secs(600);
 
 impl Udisks {
     pub fn new(bus: Bus) -> Self {
-        Self { bus, cmdline: PathBuf::from("/proc/cmdline") }
+        Self { bus, cmdline: PathBuf::from("/proc/cmdline"), sysfs: PathBuf::from("/sys") }
+    }
+
+    /// Test seam: reads what's built on each block from `root`, laid out as /sys, instead.
+    pub fn with_sysfs(mut self, root: PathBuf) -> Self {
+        self.sysfs = root;
+        self
     }
 
     /// Test seam: reads the kernel's command line from `file` instead.
@@ -631,7 +756,12 @@ impl Udisks {
     }
 
     pub fn connect(address: &str) -> Result<Self, DiskError> {
-        Bus::connect_with_limit(address, ACTION_LIMIT).map(Self::new).map_err(|e| disk_error(e, false))
+        Self::connect_with_limit(address, ACTION_LIMIT)
+    }
+
+    /// Test seam: calls that take longer than `limit` fail, as a hung udisks2's would.
+    pub fn connect_with_limit(address: &str, limit: Duration) -> Result<Self, DiskError> {
+        Bus::connect_with_limit(address, limit).map(Self::new).map_err(|e| disk_error(e, false))
     }
 
     pub fn bus(&self) -> &Bus {
@@ -641,7 +771,9 @@ impl Udisks {
     pub fn snapshot(&self) -> Result<Snapshot, DiskError> {
         let objects: Objects = self.bus.call(SERVICE, ROOT, "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", &()).map_err(|e| disk_error(e, false))?;
         let mut s = Snapshot::from_objects(&objects);
-        s.boot = boot_devices(&std::fs::read_to_string(&self.cmdline).unwrap_or_default());
+        s.boot = boot_devices(&std::fs::read_to_string(&self.cmdline).unwrap_or_default(), |p| std::fs::canonicalize(p).ok());
+        // Only blocks on a drive, a handful, and only when udisks2 says something changed.
+        s.holders = s.blocks.values().filter(|b| b.drive != NONE && !b.drive.is_empty() && b.devnum != 0).map(|b| (b.path.clone(), holders_of(&self.sysfs, b.devnum))).filter(|(_, h)| !h.is_empty()).collect();
         Ok(s)
     }
 
@@ -821,7 +953,9 @@ impl Udisks {
         let mut missing: Vec<(FsKind, String)> = FsKind::ALL.into_iter().filter_map(|k| self.missing(k).map(|u| (k, format!("needs the {} package", package_for(&u))))).collect();
         let mkfs_args = self.takes_mkfs_args();
         // Without asking for FAT32, a drive this small would get FAT16.
-        if !mkfs_args && drive.size < FAT32_LEAST && !missing.iter().any(|(k, _)| *k == FsKind::Fat32) {
+        // The partition it makes: from 1 MiB in, short of the GPT's backup at the end.
+        let partition = drive.size.saturating_sub(PARTITION_SLACK);
+        if !mkfs_args && partition < FAT32_LEAST && !missing.iter().any(|(k, _)| *k == FsKind::Fat32) {
             missing.push((FsKind::Fat32, "needs udisks2 2.10 or newer on a drive under 512 MiB".into()));
         }
         Ok(FormatTarget { drive: drive.path.clone(), identity: volume.identity.clone(), whole: whole.path.clone(), model, size: drive.size, parts, missing, mkfs_args })
@@ -861,12 +995,16 @@ impl Udisks {
         let blocks = now.on_drive(&target.drive);
         let mounted: Vec<String> = blocks.iter().filter(|b| b.crypto_backing.is_empty() || b.crypto_backing == NONE).filter(|b| b.mount_points.as_ref().is_some_and(|m| !m.is_empty())).map(|b| b.path.clone()).collect();
         let unlocked = blocks.iter().any(|b| matches!(b.encrypted, Some(Some(_))));
+        // Mounted again only if it's still the same drive and the same blocks on it: after a
+        // stick's been swapped, a block's path can be another stick's.
         let undo = |error: DiskError| {
+            let same = self.snapshot().ok().filter(|s| s.same_drive(&target.drive, &target.identity));
             let mut all = !unlocked;
             for b in &mounted {
-                all &= self.mount_block(b).is_ok();
+                let there = same.as_ref().is_some_and(|s| s.blocks.get(b).is_some_and(|x| x.drive == target.drive));
+                all &= there && self.mount_block(b).is_ok();
             }
-            FormatFailed { error, erased: false, left_unmounted: !all }
+            FormatFailed { error, left: Left::Untouched, left_unmounted: !all }
         };
         self.release(&now, &target.drive).map_err(undo)?;
         // Unmounting can take a while, and the drive can change meanwhile.
@@ -878,7 +1016,12 @@ impl Udisks {
         if !step(FormatStep::Erasing) {
             return Err(undo(DiskError::Cancelled));
         }
-        self.call::<()>(&target.whole, "Block", "Format", &("gpt", options()), false).map_err(undo)?;
+        // Only a refusal before it begins (polkit, or the drive busy) leaves it untouched. Any
+        // other failure, like a timeout or the drive going, can come partway through.
+        self.call::<()>(&target.whole, "Block", "Format", &("gpt", options()), false).map_err(|e| match e {
+            DiskError::Cancelled | DiskError::NotAuthorized | DiskError::Busy => undo(e),
+            error => FormatFailed { error, left: Left::MaybeErased, left_unmounted: true },
+        })?;
         step(FormatStep::Making);
         let mut made = options();
         made.insert("label", Variant::from(label.to_string()));
@@ -893,7 +1036,11 @@ impl Udisks {
         }
         let created: OwnedObjectPath = self
             .call(&target.whole, "PartitionTable", "CreatePartitionAndFormat", &(1u64 << 20, 0u64, kind.partition_type(), "", options(), kind.udisks(), made), false)
-            .map_err(|error| FormatFailed { error, erased: true, left_unmounted: true })?;
+            .map_err(|error| {
+                // The partition can be made and its filesystem then fail, as when mkfs is missing.
+                let partitioned = self.snapshot().is_ok_and(|s| s.blocks.values().any(|b| b.partition_of == target.whole));
+                FormatFailed { error, left: if partitioned { Left::Unformatted } else { Left::Erased }, left_unmounted: true }
+            })?;
         step(FormatStep::Opening);
         // It's formatted. Its filesystem can take a moment to show, and not opening it isn't
         // worth more than saying it's done.
@@ -1065,20 +1212,68 @@ mod tests {
 
     #[test]
     fn the_boot_device_is_read_from_the_command_line() {
-        assert_eq!(boot_devices("BOOT_IMAGE=/vmlinuz root=UUID=abcd rw quiet"), ["UUID=abcd"]);
-        assert_eq!(boot_devices("archisobasedir=arch archisodevice=UUID=2026-01-01 archisolabel=ARCH_202601"), ["UUID=2026-01-01", "LABEL=ARCH_202601"]);
-        assert_eq!(boot_devices("root=/dev/disk/by-partuuid/1234-02 root=/dev/sda2 root=PARTLABEL=linux"), ["PARTUUID=1234-02", "/dev/sda2", "PARTLABEL=linux"]);
-        assert!(boot_devices("rootflags=subvol=@ rootfstype=btrfs").is_empty());
+        let none = |_: &std::path::Path| None;
+        let boot = |c: &str| boot_devices(c, none);
+        assert_eq!(boot("BOOT_IMAGE=/vmlinuz root=UUID=abcd rw quiet"), ["UUID=abcd"]);
+        assert_eq!(boot("archisobasedir=arch archisodevice=UUID=2026-01-01 archisolabel=ARCH_202601"), ["UUID=2026-01-01", "LABEL=ARCH_202601"]);
+        assert_eq!(boot("root=/dev/disk/by-partuuid/1234-02 root=/dev/sda2 root=PARTLABEL=linux"), ["PARTUUID=1234-02", "/dev/sda2", "PARTLABEL=linux"]);
+        assert!(boot("rootflags=subvol=@ rootfstype=btrfs").is_empty());
+        // Arch's search by UUID, and a search file only when it names a device.
+        assert_eq!(boot("archisosearchuuid=2026-01-01-10-00 archisosearchfilename=/boot/x.uuid archisosearchfilename=/dev/sdc1"), ["UUID=2026-01-01-10-00", "/dev/sdc1"]);
+        // Quotes round the whole parameter, or round a value with spaces, as the kernel reads them.
+        assert_eq!(boot("quiet \"root=UUID=x\" splash"), ["UUID=x"]);
+        assert_eq!(boot("root=\"LABEL=my usb\" quiet"), ["LABEL=my usb"]);
+        assert_eq!(kernel_params("a=\"b c\" \"d e\"  f"), ["a=b c", "d e", "f"]);
+        // dracut's live: prefix, and escaped labels.
+        assert_eq!(boot("root=live:CDLABEL=Fedora-WS-Live-41 rd.live.image"), ["LABEL=Fedora-WS-Live-41"]);
+        assert_eq!(boot("root=live:UUID=abcd"), ["UUID=abcd"]);
+        assert_eq!(boot("root=live:LABEL=my\\x20usb root=/dev/disk/by-label/my\\x20usb"), ["LABEL=my usb", "LABEL=my usb"]);
+        // by-id and by-path links are followed to their device.
+        let resolve = |p: &std::path::Path| (p == std::path::Path::new("/dev/disk/by-id/usb-SanDisk_Ultra-0:0-part1")).then(|| PathBuf::from("/dev/sdb1"));
+        assert_eq!(boot_devices("root=/dev/disk/by-id/usb-SanDisk_Ultra-0:0-part1 archisodevice=/dev/disk/by-path/x", resolve), ["/dev/sdb1", "/dev/disk/by-path/x"]);
         // Matched against the blocks on a drive.
         let mut s = Snapshot::from_objects(&machine(false));
         let stick = format!("{ROOT}/drives/Stick");
         s.blocks.get_mut(&format!("{ROOT}/block_devices/sdb1")).unwrap().uuid = "ABCD-1234".into();
-        s.boot = boot_devices("root=UUID=abcd-1234");
+        s.boot = boot("root=UUID=abcd-1234");
         assert_eq!(s.format_refusal(&stick), Some("the running system started from it"), "a UUID in either case");
-        s.boot = boot_devices("archisolabel=SPARE");
+        s.boot = boot("archisolabel=SPARE");
         assert_eq!(s.format_refusal(&stick), Some("the running system started from it"));
-        s.boot = boot_devices("root=UUID=");
+        s.blocks.get_mut(&format!("{ROOT}/block_devices/sdb3")).unwrap().device = Some("/dev/sdb3".into());
+        s.boot = boot_devices("root=/dev/disk/by-id/usb-SanDisk_Ultra-0:0-part3", |_| Some(PathBuf::from("/dev/sdb3")));
+        assert_eq!(s.format_refusal(&stick), Some("the running system started from it"), "a by-id link to it");
+        s.boot = boot("root=UUID=");
         assert_eq!(s.format_refusal(&stick), None, "an empty one matches nothing");
+    }
+
+    #[test]
+    fn a_device_built_on_the_stick_keeps_it_from_being_formatted() {
+        // What's built on each block, read from a sysfs of its own.
+        let sys = crate::testutil::Scratch::new();
+        let dev = rustix::fs::makedev(8, 17);
+        std::fs::create_dir_all(sys.path().join("dev/block/8:17/holders/dm-3")).unwrap();
+        std::fs::create_dir_all(sys.path().join("dev/block/8:17/holders/loop0")).unwrap();
+        assert_eq!(holders_of(sys.path(), dev), ["dm-3", "loop0"]);
+        assert!(holders_of(sys.path(), rustix::fs::makedev(8, 18)).is_empty(), "none");
+        let stick = format!("{ROOT}/drives/Stick");
+        let sdb1 = format!("{ROOT}/block_devices/sdb1");
+        let refusal = |unlocked: bool, holder: &str, on: &str| {
+            let mut s = Snapshot::from_objects(&machine(unlocked));
+            if unlocked {
+                s.blocks.get_mut(&format!("{ROOT}/block_devices/dm_2d1")).unwrap().device = Some("/dev/dm-0".into());
+            }
+            s.holders.insert(on.to_string(), vec![holder.to_string()]);
+            s.format_refusal(&stick)
+        };
+        // Ventoy's device-mapper device over a partition that isn't mounted.
+        assert_eq!(refusal(false, "dm-3", &format!("{ROOT}/block_devices/sdb3")), Some("another device is built on it, as a live system's can be"));
+        assert_eq!(refusal(false, "loop0", &sdb1), Some("another device is built on it, as a live system's can be"));
+        assert_eq!(refusal(false, "md127", &sdb1), Some("it's part of a RAID or LVM set"));
+        // The whole disk mapped, too.
+        assert_eq!(refusal(false, "dm-1", &format!("{ROOT}/block_devices/sdb")), Some("another device is built on it, as a live system's can be"));
+        // An unlocked encrypted partition's own contents are fine: they're locked first.
+        assert_eq!(refusal(true, "dm-0", &format!("{ROOT}/block_devices/sdb2")), None);
+        assert_eq!(refusal(true, "dm-5", &format!("{ROOT}/block_devices/sdb2")), Some("another device is built on it, as a live system's can be"), "another one isn't");
     }
 
     #[test]
@@ -1092,6 +1287,8 @@ mod tests {
         assert_eq!(FsKind::Fat32.label("férias"), Err("FAT32 names can't have “é”. Use A–Z, 0–9, spaces and ! # $ % & ' ( ) - @ ^ _ ` { } ~".into()));
         assert_eq!(FsKind::Fat32.label("a+b"), Err("FAT32 names can't have “+”. Use A–Z, 0–9, spaces and ! # $ % & ' ( ) - @ ^ _ ` { } ~".into()));
         assert_eq!(FsKind::Fat32.label("my-cam_(2)"), Ok("MY-CAM_(2)".into()), "every symbol the rule lists");
+        assert_eq!(FsKind::Fat32.label("no name"), Err("“NO NAME” means no name on FAT32. Leave the name empty, or choose another.".into()));
+        assert_eq!(FsKind::Exfat.label("NO NAME"), Ok("NO NAME".into()), "only FAT32 reads it so");
         for kind in FsKind::ALL {
             assert_eq!(kind.label("   "), Err("Names can't start or end with a space.".into()), "{kind:?}: spaces alone");
             assert_eq!(kind.label(" a"), Err("Names can't start or end with a space.".into()));
@@ -1258,7 +1455,7 @@ mod tests {
         // Stopped before the erasing: nothing's asked of udisks2 but the unmounting, and PHOTOS is
         // mounted again. SECRETS can't be unlocked again without its passphrase, which is said.
         let mut steps = Vec::new();
-        assert_eq!(udisks.format(&target, FsKind::Exfat, "NEW", &mut |s| { steps.push(s); s < FormatStep::Erasing }), Err(FormatFailed { error: DiskError::Cancelled, erased: false, left_unmounted: true }));
+        assert_eq!(udisks.format(&target, FsKind::Exfat, "NEW", &mut |s| { steps.push(s); s < FormatStep::Erasing }), Err(FormatFailed { error: DiskError::Cancelled, left: Left::Untouched, left_unmounted: true }));
         assert_eq!(steps, [FormatStep::Unmounting, FormatStep::Erasing]);
         assert!(standin.asked().is_empty());
         let mounted = |u: &Udisks| u.snapshot().unwrap().volumes().iter().filter(|v| v.mount.is_some()).filter_map(|v| v.label.clone()).collect::<Vec<_>>();
@@ -1266,7 +1463,7 @@ mod tests {
         // A no at polkit's prompt changes nothing: it's all mounted again.
         let target = udisks.look_to_format(&udisks.snapshot().unwrap().volumes()[0]).unwrap();
         standin.say("refuse");
-        assert_eq!(udisks.format(&target, FsKind::Exfat, "NEW", &mut |_| true), Err(FormatFailed { error: DiskError::Cancelled, erased: false, left_unmounted: false }));
+        assert_eq!(udisks.format(&target, FsKind::Exfat, "NEW", &mut |_| true), Err(FormatFailed { error: DiskError::Cancelled, left: Left::Untouched, left_unmounted: false }));
         assert_eq!(udisks.snapshot().unwrap().volumes().len(), 2, "still there");
         assert_eq!(mounted(&udisks), ["PHOTOS"], "mounted again");
         // Formatted: everything was unmounted and locked first, the stand-in refusing otherwise,
@@ -1338,7 +1535,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         standin.say("at sdb2 /boot");
         let failed = formatting.join().unwrap().unwrap_err();
-        assert_eq!(failed, FormatFailed { error: DiskError::Other("the system uses it, which changed while it was being unmounted".into()), erased: false, left_unmounted: false });
+        assert_eq!(failed, FormatFailed { error: DiskError::Other("the system uses it, which changed while it was being unmounted".into()), left: Left::Untouched, left_unmounted: false });
         assert!(standin.asked().is_empty(), "nothing erased");
         assert!(udisks.snapshot().unwrap().volumes().iter().any(|v| v.label.as_deref() == Some("PHOTOS") && v.mount.is_some()), "mounted again");
         // Another stick of the same make put in its place while it unmounts.
@@ -1351,8 +1548,9 @@ mod tests {
         let formatting = format_meanwhile(&standin.bus.address, target);
         std::thread::sleep(Duration::from_millis(200));
         standin.say("swap Card");
-        assert_eq!(formatting.join().unwrap().unwrap_err().error, DiskError::Changed);
+        assert_eq!(formatting.join().unwrap().unwrap_err(), FormatFailed { error: DiskError::Changed, left: Left::Untouched, left_unmounted: true });
         assert!(standin.asked().is_empty(), "nothing erased");
+        assert!(udisks.snapshot().unwrap().volumes().iter().any(|v| v.label.as_deref() == Some("CARD") && v.mount.is_none()), "another card's partition isn't mounted for it");
     }
 
     #[test]
@@ -1377,6 +1575,8 @@ mod tests {
         assert!(offered(&udisks));
         standin.say(&format!("loop loop0 {}/arch/x86_64/airootfs.sfs", at.display()));
         assert!(!offered(&udisks));
+        let v = udisks.snapshot().unwrap().volumes()[0].clone();
+        assert_eq!(udisks.look_to_format(&v), Err(DiskError::Other("a file on it is in use (as a loop device)".into())));
         // The device the kernel's command line booted from, by UUID, label or path.
         standin.say("drive Card SD-1");
         standin.say("fs mmc1 Card LIVE");
@@ -1389,6 +1589,78 @@ mod tests {
         }
         std::fs::write(&cmdline, "root=UUID=0000-1111 archisolabel=OTHER\n").unwrap();
         assert!(card(&udisks), "another device");
+    }
+
+    #[test]
+    fn an_erase_that_fails_partway_may_have_erased_it() {
+        assert!(std::env::var_os("GANNET_TEST_SANDBOX").is_some(), "run tests with scripts/test.sh");
+        let mut standin = StandIn::start();
+        standin.say("drive Stick Kingston-1234");
+        standin.say("fs sdb1 Stick PHOTOS");
+        let udisks = Udisks::connect_with_limit(&standin.bus.address, Duration::from_millis(1500)).unwrap();
+        let photos = udisks.snapshot().unwrap().volumes()[0].clone();
+        let mounted = |u: &Udisks| u.snapshot().unwrap().volumes()[0].mount.is_some();
+        // A plain failure, and one that times out: maybe erased, and not mounted again.
+        for (say, timeout) in [("fail Error wiping device: Input/output error", false), ("hang 3000", true)] {
+            udisks.mount(&photos).unwrap();
+            standin.say(say);
+            let target = udisks.look_to_format(&photos).unwrap();
+            let failed = udisks.format(&target, FsKind::Exfat, "X", &mut |_| true).unwrap_err();
+            assert_eq!((failed.left, failed.left_unmounted), (Left::MaybeErased, true), "{say}: {failed:?}");
+            if timeout {
+                // The stand-in is still busy with it for a moment.
+                std::thread::sleep(Duration::from_millis(2000));
+            } else {
+                assert_eq!(failed.error, DiskError::Other("Error wiping device: Input/output error".into()));
+            }
+            assert!(!mounted(&udisks), "{say}: not mounted again");
+        }
+        // Busy, as udisks2 says before it begins: nothing was erased, and it's mounted again.
+        udisks.mount(&photos).unwrap();
+        standin.say("fail busy");
+        let target = udisks.look_to_format(&photos).unwrap();
+        assert_eq!(udisks.format(&target, FsKind::Exfat, "X", &mut |_| true), Err(FormatFailed { error: DiskError::Busy, left: Left::Untouched, left_unmounted: false }));
+        assert!(mounted(&udisks), "mounted again");
+        // Partitioned, then its filesystem couldn't be made.
+        standin.say("nomkfs");
+        let target = udisks.look_to_format(&photos).unwrap();
+        let failed = udisks.format(&target, FsKind::Fat32, "X", &mut |_| true).unwrap_err();
+        assert_eq!(failed.left, Left::Unformatted, "{failed:?}");
+        assert_eq!(standin.asked().iter().filter(|a| a.starts_with("Format")).count(), 4);
+    }
+
+    #[test]
+    fn fat32_is_offered_on_an_older_udisks_from_512_mib_of_partition() {
+        assert!(std::env::var_os("GANNET_TEST_SANDBOX").is_some(), "run tests with scripts/test.sh");
+        let mut standin = StandIn::start();
+        standin.say("drive Stick Kingston-1234");
+        standin.say("fs sdb1 Stick SMALL");
+        standin.say("version 2.9.5");
+        let udisks = Udisks::connect(&standin.bus.address).unwrap();
+        let fat32 = |u: &Udisks| { let v = u.snapshot().unwrap().volumes()[0].clone(); u.look_to_format(&v).unwrap().missing.into_iter().find(|(k, _)| *k == FsKind::Fat32).map(|(_, why)| why) };
+        // A 514 MiB drive makes a 512 MiB partition; a 513 MiB one, less.
+        standin.say(&format!("size Stick {}", 514u64 << 20));
+        assert_eq!(fat32(&udisks), None);
+        standin.say(&format!("size Stick {}", 513u64 << 20));
+        assert_eq!(fat32(&udisks).as_deref(), Some("needs udisks2 2.10 or newer on a drive under 512 MiB"));
+        standin.say("version 2.10.1");
+        assert_eq!(fat32(&udisks), None, "asked for as FAT32");
+    }
+
+    #[test]
+    fn a_ventoy_style_stick_is_never_formatted() {
+        assert!(std::env::var_os("GANNET_TEST_SANDBOX").is_some(), "run tests with scripts/test.sh");
+        let mut standin = StandIn::start();
+        standin.say("drive Stick Ventoy-1234");
+        standin.say("fs sdb1 Stick Ventoy");
+        let sys = crate::testutil::Scratch::new();
+        let udisks = Udisks::connect(&standin.bus.address).unwrap().with_sysfs(sys.path().to_path_buf());
+        let v = udisks.snapshot().unwrap().volumes()[0].clone();
+        assert!(v.formattable);
+        let dev = udisks.snapshot().unwrap().blocks[&v.block].devnum;
+        std::fs::create_dir_all(sys.path().join(format!("dev/block/{}:{}/holders/dm-0", rustix::fs::major(dev), rustix::fs::minor(dev)))).unwrap();
+        assert!(!udisks.snapshot().unwrap().volumes()[0].formattable);
+        assert_eq!(udisks.look_to_format(&v), Err(DiskError::Other("another device is built on it, as a live system's can be".into())));
     }
 
     #[test]

@@ -24,6 +24,14 @@
 //!   loop NAME FILE        a loop device made from FILE
 //!   container NAME DRIVE  an MBR extended partition on it, holding the logical ones
 //!   version V             what Manager.Version says (2.12.0 to start with)
+//!   fail MESSAGE...       the next Format fails with MESSAGE, as udisks2's own errors do, or
+//!                         with udisks2's DeviceBusy for `fail busy`
+//!   hang MS               the next Format takes MS milliseconds, then fails
+//!   size DRIVE BYTES      the drive's size (16 GB to start with)
+//!   nomkfs                the next CreatePartitionAndFormat makes the partition, then fails to
+//!                         make its filesystem, as with mkfs missing
+//!
+//! Each block's device number is made from its path, for a check's own /sys to name.
 //!   asked                 each Format and CreatePartitionAndFormat asked for, a line each
 //!                         starting `asked `, before the `ok`
 //!
@@ -49,6 +57,7 @@ const ROOT: &str = "/org/freedesktop/UDisks2";
 #[derive(Clone, Default)]
 struct DriveState {
     id: String,
+    size: Option<u64>,
     media_detected: u64,
     vendor: String,
     model: String,
@@ -88,6 +97,9 @@ struct State {
     lacks: HashMap<String, String>,
     refuse: bool,
     version: String,
+    fail: Option<String>,
+    hang: Option<std::time::Duration>,
+    nomkfs: bool,
     /// The formatting calls made, as `asked` lists them.
     asked: Vec<String>,
 }
@@ -117,6 +129,13 @@ fn held_open(dir: &Path) -> bool {
     })
 }
 
+/// A device number for a block, from its path: major 8, as SCSI disks have, and a minor from
+/// the path's bytes.
+fn devnum(at: &str) -> u64 {
+    let minor = at.bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b.into())) % 1_000_000;
+    rustix::fs::makedev(8, minor)
+}
+
 fn path(kind: &str, name: &str) -> String {
     format!("{ROOT}/{kind}/{name}")
 }
@@ -144,7 +163,7 @@ impl DriveIface {
     }
     #[zbus(property)]
     fn size(&self) -> u64 {
-        16_000_000_000
+        self.state.lock().unwrap().drives.get(&self.at).and_then(|d| d.size).unwrap_or(16_000_000_000)
     }
     #[zbus(property)]
     fn vendor(&self) -> String {
@@ -236,6 +255,10 @@ impl BlockIface {
         self.get(|b| b.uuid.clone())
     }
     #[zbus(property)]
+    fn device_number(&self) -> u64 {
+        devnum(&self.at)
+    }
+    #[zbus(property)]
     fn device(&self) -> Vec<u8> {
         [format!("/dev/{}", self.at.rsplit('/').next().unwrap_or("")).as_bytes(), b"\0"].concat()
     }
@@ -247,6 +270,14 @@ impl BlockIface {
             s.asked.push(format!("Format {} {kind} {}", self.at.rsplit('/').next().unwrap_or(""), written(&options)));
             if std::mem::take(&mut s.refuse) {
                 return Err(UdError::NotAuthorizedDismissed("Not authorized to perform operation".into()));
+            }
+            if let Some(why) = s.fail.take() {
+                return Err(if why == "busy" { UdError::DeviceBusy("Error wiping device: Device or resource busy".into()) } else { UdError::Failed(why) });
+            }
+            if let Some(d) = s.hang.take() {
+                drop(s);
+                std::thread::sleep(d);
+                return Err(UdError::Failed("took too long".into()));
             }
             let Some(drive) = s.blocks.get(&self.at).filter(|b| b.table).map(|b| b.drive.clone()) else { return Err(UdError::Failed("not a whole disk".into())) };
             // As with the kernel: nothing on it can be in use.
@@ -447,10 +478,18 @@ impl TableIface {
                 _ => String::new(),
             };
             let made = format!("{}1", self.at);
-            s.blocks.insert(made.clone(), BlockState { drive: whole.drive, label, usage: "filesystem".into(), id_type: format_type, backing: "/".into(), partition_of: Some(self.at.clone()), mounted: Some(None), ..BlockState::default() });
-            made
+            let nomkfs = std::mem::take(&mut s.nomkfs);
+            let (usage, id_type, mounted) = if nomkfs { (String::new(), String::new(), None) } else { ("filesystem".into(), format_type, Some(None)) };
+            s.blocks.insert(made.clone(), BlockState { drive: whole.drive, label, usage, id_type, backing: "/".into(), partition_of: Some(self.at.clone()), mounted, ..BlockState::default() });
+            (made, nomkfs)
         };
+        let (made, nomkfs) = made;
         let server = conn.object_server();
+        if nomkfs {
+            server.at(made.as_str(), BlockIface { at: made.clone(), state: self.state.clone() }).await?;
+            server.at(made.as_str(), PartitionIface { at: made.clone(), state: self.state.clone() }).await?;
+            return Err(UdError::Failed("Error creating file system 'vfat': Executable mkfs.vfat not found".into()));
+        }
         server.at(made.as_str(), BlockIface { at: made.clone(), state: self.state.clone() }).await?;
         server.at(made.as_str(), FilesystemIface { at: made.clone(), state: self.state.clone() }).await?;
         server.at(made.as_str(), PartitionIface { at: made.clone(), state: self.state.clone() }).await?;
@@ -569,6 +608,10 @@ fn command(conn: &Connection, state: &Shared, line: &str) -> Result<(), String> 
             state.lock().unwrap().lacks.insert(kind.to_string(), utility.to_string());
         }
         ["refuse"] => state.lock().unwrap().refuse = true,
+        ["fail", why @ ..] if !why.is_empty() => state.lock().unwrap().fail = Some(why.join(" ")),
+        ["hang", ms] => state.lock().unwrap().hang = Some(std::time::Duration::from_millis(ms.parse().map_err(|_| "not a number")?)),
+        ["nomkfs"] => state.lock().unwrap().nomkfs = true,
+        ["size", drive, bytes] => state.lock().unwrap().drives.get_mut(&path("drives", drive)).ok_or("no such drive")?.size = Some(bytes.parse().map_err(|_| "not a number")?),
         ["slow", name, ms] => state.lock().unwrap().blocks.get_mut(&path("block_devices", name)).ok_or("no such block")?.slow = Some(std::time::Duration::from_millis(ms.parse().map_err(|_| "not a number")?)),
         ["swap", drive] => state.lock().unwrap().drives.get_mut(&path("drives", drive)).ok_or("no such drive")?.media_detected += 1,
         ["uuid", name, uuid] => state.lock().unwrap().blocks.get_mut(&path("block_devices", name)).ok_or("no such block")?.uuid = uuid.to_string(),
