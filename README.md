@@ -749,15 +749,35 @@ bubblewrap (`bench/harness/isolate.py`), with:
 - an empty tmpfs over `/run/user/$UID`, which is also `XDG_RUNTIME_DIR`;
 - an empty `/tmp/.X11-unix`, no `DISPLAY` or `WAYLAND_DISPLAY`, and no network, so nothing
   can reach Xwayland;
-- `DBUS_SESSION_BUS_ADDRESS` pointing nowhere and `AT_SPI_BUS_ADDRESS` unset.
+- `DBUS_SESSION_BUS_ADDRESS` pointing nowhere and `AT_SPI_BUS_ADDRESS` unset;
+- the host's drives and network shares left out: `/mnt`, `/media`, `/run/media` (where a
+  symlink one leads, if it is one), and any other mount outside the system's folders or of
+  a network, FUSE or autofs filesystem, are empty tmpfs, and the system bus's socket is
+  `/dev/null`. The mount holding the checkout stays, even when it's one of its own (a
+  separate home or projects volume, or CI's docker bind), though what's mounted inside it
+  is still hidden. A checkout in a drive place or on a share can't stay: then the
+  harnesses and `scripts/test.sh` refuse to run, and say to move it.
+
+The app, and Orca in the tour, run in a second sandbox inside that one, with the real home
+hidden, the same drives and shares left out and everything but a scratch folder read-only.
+So the sidebar shows only the checks' stand-in drives, whatever is plugged in or mounted,
+and nothing can reach a real disk or share. The folders above those places are rebuilt in
+the sandbox rather than covered with a tmpfs, because a covered mount is still listed in
+`/proc/self/mountinfo`, where the sidebar finds drives. The outer sandbox needs the real
+filesystem for the tools, so the harness itself can still reach the real home, `/tmp`, the
+other system folders, the device nodes the user may open and the rest of `/run`; it only
+writes to its own scratch folders. `bench/run.py` runs Gannet without the second sandbox, to
+time it as it is, so there it sees what the outer one does. The folders above the hidden
+places, `/` and `/run` always among them, are listed once as the sandbox is made: something
+made in one of them during the run stays in the sandbox's copy, and isn't seen outside.
 
 Inside the sandbox, each one checks that the real sockets can't be seen, and refuses to run
 if they can. Outside it, the inode and times of `$XDG_RUNTIME_DIR/bus` and everything in
 `$XDG_RUNTIME_DIR/at-spi` are recorded before the run and checked after it. The run fails
 loudly, with exit code 3 if nothing else failed, when one was replaced, removed or added.
 `scripts/test.sh` does the same check around `cargo test`. Its test binaries already run
-with `/run` covered, but doc-tests and build scripts don't, so for those the check is the
-only guard. To check the guard itself:
+with `/run` covered and the host's drives and shares hidden as above, but doc-tests and
+build scripts don't, so for those the check is the only guard. To check the guard itself:
 
     python3 -B bench/harness/isolate.py --self-test
 
