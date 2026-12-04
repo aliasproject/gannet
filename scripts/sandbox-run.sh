@@ -10,7 +10,7 @@ mkdir -p "$SCRATCH/home" "$SCRATCH/tmp"
 # folders, or of a network, FUSE or autofs filesystem) become empty tmpfs, so a path looked up
 # under them never reaches a real drive or an automounted share. /run, with /run/media, the
 # runtime folder's gvfs and the system bus's socket, is an empty tmpfs already.
-# A share's mount point is taken to be a folder, never looked at.
+# isolate.cover() picks a tmpfs for a folder and /dev/null for a file, never looking at a share.
 hide=()
 while IFS= read -r -d '' arg; do hide+=("$arg"); done < <(python3 -I -B -c '
 import os, sys
@@ -18,8 +18,7 @@ sys.path.insert(0, sys.argv[1])
 import isolate
 kinds = {point: kind for point, kind, _ in isolate.visible_mounts()}
 for p in isolate.host_places(keep=sys.argv[2:4], omit=["/run", "/tmp", "/proc", "/dev", sys.argv[4]]):
-    folder = p in isolate.DRIVE_PLACES or isolate.is_network(kinds.get(p, "")) or os.path.isdir(p)
-    print(*(["--tmpfs", p] if folder else ["--ro-bind", "/dev/null", p]), sep="\0", end="\0")
+    print(*isolate.cover(p, kinds.get(p, "")), sep="\0", end="\0")
 ' "$ROOT/bench/harness" "$ROOT" "$SCRATCH" "$HOME")
 bwrap --die-with-parent --unshare-pid --unshare-net --ro-bind / / --dev /dev --proc /proc --tmpfs /run --tmpfs /run/gannet-tree/mnt --tmpfs "$HOME" \
   "${hide[@]}" \

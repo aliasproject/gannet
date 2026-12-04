@@ -27,7 +27,7 @@ replaced, removed or added, even when every check passed.
 
   python3 -B bench/harness/isolate.py --self-test
 """
-import os, re, shutil, signal, socket, subprocess, sys, tempfile, time
+import os, re, shutil, signal, socket, stat, subprocess, sys, tempfile, time
 from pathlib import Path
 
 MARK = "GANNET_ISOLATED"
@@ -139,7 +139,7 @@ SYSTEM = ("/usr", "/etc", "/var", "/proc", "/sys", "/dev", "/run", "/tmp", "/boo
 SYSTEM_BUS = "/run/dbus/system_bus_socket"
 
 
-def host_places(keep=(), omit=()):
+def host_places(keep=(), omit=(), mounts=None):
     """The host's places to leave out of a sandbox: /mnt, /media, /run/media and the runtime
     folder's gvfs, any other mount outside the system's own folders (SYSTEM), and any network
     or FUSE filesystem wherever it is, so a share mounted somewhere unusual is left out too.
@@ -151,7 +151,8 @@ def host_places(keep=(), omit=()):
     def skip(point):
         return any(within(point, c) for c in [*omit, *hidden]) or any(within(k, point) or within(point, k) for k in keep)
 
-    mounts = visible_mounts()
+    if mounts is None:
+        mounts = visible_mounts()
     for place in DRIVE_PLACES:
         if not skip(place) and os.path.isdir(place):
             hidden.append(place)
@@ -167,6 +168,20 @@ def host_places(keep=(), omit=()):
     return hidden
 
 
+def cover(place, kind):
+    """The bwrap arguments that leave `place`, a mount of type `kind`, empty: a tmpfs over a
+    folder, /dev/null over anything else, since bwrap can't mount a tmpfs on a file. A share
+    or an automount point is taken to be a folder; any other mount point is looked at with
+    lstat, itself only, never anything under it."""
+    if kind and is_network(kind):
+        return ["--tmpfs", place]
+    try:
+        folder = stat.S_ISDIR(os.lstat(place).st_mode)
+    except OSError:
+        folder = True
+    return ["--tmpfs", place] if folder else ["--ro-bind", "/dev/null", place]
+
+
 def host_root(bind="--ro-bind", keep=(), omit=()):
     """bwrap arguments that build the sandbox's / from the host's, in place of `bind / /`, with
     the host's drives and network shares (`host_places`) empty and the system bus's socket
@@ -178,7 +193,9 @@ def host_root(bind="--ro-bind", keep=(), omit=()):
     each place are made afresh, with everything else in them bound one by one, and the place
     itself is never bound. `omit` are places the caller fills itself, like a tmpfs home, left
     out the same way, so nothing mounted under them comes in either."""
-    hidden = host_places(keep, omit)
+    mounts = visible_mounts()
+    kinds = {point: kind for point, kind, _ in mounts}
+    hidden = host_places(keep, omit, mounts)
     nulled = [SYSTEM_BUS] if os.path.lexists(SYSTEM_BUS) and not any(within(SYSTEM_BUS, k) for k in [*omit, *hidden]) else []
     out = []
 
@@ -186,7 +203,7 @@ def host_root(bind="--ro-bind", keep=(), omit=()):
         if path in omit:
             return
         if path in hidden:
-            out.extend(["--tmpfs", path])
+            out.extend(cover(path, kinds.get(path, "")))
         elif path in nulled:
             out.extend(["--ro-bind", "/dev/null", path])
         elif not any(within(h, path) for h in [*omit, *hidden, *nulled]):
@@ -328,6 +345,35 @@ def isolate():
     sys.exit(run_guarded([sys.executable, *sys.orig_argv[1:]]))
 
 
+def cover_self_test(scratch):
+    """Which mounts are left out, and how: a file can't take a tmpfs, so it gets /dev/null."""
+    # Made up, so it's the same on every machine: a stick, a share under /mnt and one
+    # elsewhere, a disk image mounted on a file, the system's own mounts, and the checkout.
+    fake = (b"1 0 0:1 / / rw - btrfs /dev/mapper/root rw\n"
+            b"2 1 0:2 / /home rw - btrfs /dev/mapper/root rw\n"
+            b"3 1 0:3 / /var/lib/docker/x rw - overlay overlay rw\n"
+            b"4 1 0:4 / /mnt/files rw - autofs systemd-1 rw\n"
+            b"5 1 8:1 / /run/media/me/My\\040Stick rw - vfat /dev/sdb1 rw\n"
+            b"6 1 0:5 / /var/nas rw - nfs4 nas:/x rw\n"
+            b"7 1 7:0 / /data/disk.img rw - ext4 /dev/loop0 rw\n"
+            b"8 1 0:6 / /srv/work rw - ext4 /dev/sdc1 rw\n"
+            b"9 1 0:7 / /srv/work/inside rw - ext4 /dev/sdc2 rw\n")
+    places = host_places(keep=["/srv/work/inside/checkout"], mounts=visible_mounts(fake))
+    expect = [p for p in DRIVE_PLACES if os.path.isdir(p)] + ["/data/disk.img", "/var/nas"]
+    assert places == expect, places
+    # A file mount point gets /dev/null, a folder a tmpfs, and a share is a folder unlooked-at.
+    f, d = scratch / "disk.img", scratch / "folder"
+    f.write_bytes(b"")
+    d.mkdir()
+    assert cover(str(f), "ext4") == ["--ro-bind", "/dev/null", str(f)]
+    assert cover(str(d), "ext4") == ["--tmpfs", str(d)]
+    assert cover(str(scratch / "gone/share"), "cifs") == ["--tmpfs", str(scratch / "gone/share")]
+    # And bwrap takes both.
+    r = subprocess.run([shutil.which("bwrap") or "/usr/bin/bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+                        *cover(str(f), "ext4"), *cover(str(d), "ext4"), "stat", "-c", "%F", str(f), str(d)], capture_output=True, text=True)
+    assert r.returncode == 0 and r.stdout.split("\n")[:2] == ["character special file", "directory"], (r.returncode, r.stdout, r.stderr)
+
+
 def self_test():
     """Shows that the guard notices a replaced socket and that the sandbox hides the real ones.
     Writes nothing outside a scratch folder and the sandbox's own tmpfs."""
@@ -380,6 +426,7 @@ def self_test():
                  "b = isolate.SYSTEM_BUS; print(os.path.lexists(b) and stat.S_ISSOCK(os.lstat(b).st_mode))")
         r = subprocess.run(sandbox_command([sys.executable, "-I", "-B", "-c", inner]), capture_output=True, text=True)
         assert r.returncode == 0 and r.stdout.split("\n")[:2] == ["[]", "False"], (r.returncode, r.stdout, r.stderr)
+        cover_self_test(scratch)
         for s in socks:
             s.close()
         print("isolate self-test passed")
