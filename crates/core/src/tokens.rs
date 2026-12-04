@@ -984,10 +984,10 @@ pub mod size {
     /// A dialog's checkbox row (Do the same for the rest, Remember the password).
     pub const CHECK_ROW: f32 = 24.0;
 
-    /// A menu item and a path suggestion: target's 44 px, so larger targets don't grow them. A menu taller than the window scrolls (ALI-2665).
+    /// A menu item and a path suggestion: target's 44 px, so larger targets don't grow them. A menu or the suggestions taller than the window scroll (ALI-2665).
     pub const MENU_ROW: f32 = 44.0;
 
-    /// The strip at a scrolled menu's top or bottom edge with an arrow (icon, in muted on surface) saying there's more that way, and a hairline (border) on its side towards the items. It covers the item under it, which takes no clicks there.
+    /// The strip at a scrolled menu's or the path suggestions' top or bottom edge with an arrow (icon, in muted on surface) saying there's more that way, and a hairline (border) on its side towards the items. It covers the item under it, which takes no clicks there.
     pub const MENU_SCROLL_CUE: f32 = 20.0;
 
     /// A heading row in Open With's list (Recommended, Other apps).

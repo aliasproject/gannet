@@ -4369,7 +4369,7 @@ def dialog_buttons_menus_and_suggestions_are_44_by_default(h):
     items and path suggestions are 44 px tall, in light and dark and at twice the scale. A menu
     taller than the window scrolls, with an arrow at the edge it goes on past."""
     fs = fresh_fs()
-    tree(fs, {"src/a.txt": "A", "dst/a.txt": "B", "Projects/x": "", "Programs/p": "", "notes.md": "# hi"})
+    tree(fs, {"src/a.txt": "A", "dst/a.txt": "B", "Projects/x": "", "Programs/p": "", "notes.md": "# hi", **{f"many/d{i}/f": "" for i in range(20)}})
     share, _ = stand_in_apps()
     shutil.rmtree(SCRATCH / "client/home/.local/state/aliasos", ignore_errors=True)
     gtk = SCRATCH / "client/config/gtk-4.0"
@@ -4432,6 +4432,14 @@ def dialog_buttons_menus_and_suggestions_are_44_by_default(h):
                     a.key("Down")
                     a.wait(lambda s: s["suggest"]["at"] == 0, "picked")
                     a.shot(f"targets-44-suggest-{tag}")
+                    # Eight and the count: at twice the scale, taller than the room, so they
+                    # scroll to keep the one picked in view.
+                    a.key("a", mods=["ctrl"])
+                    a.type(f"{fs}/many/")
+                    a.wait(lambda s: len(suggested(s)) == 8 and s["suggest"]["more"] == 12, "eight, and 12 more")
+                    a.key(*["Down"] * 8)
+                    a.wait(lambda s: s["suggest"]["at"] == 7, "the last picked")
+                    a.shot(f"targets-44-suggest-many-{tag}")
                     a.key("Escape")
                     a.key("Escape")
                     a.wait(lambda s: s["edit"] == "none", "the field put away")
