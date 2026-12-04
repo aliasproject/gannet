@@ -57,6 +57,8 @@ const SMALL_BUTTON: f32 = size::SMALL_BUTTON;
 const DOUBLE_CLICK: Duration = motion::DOUBLE_CLICK;
 const TYPE_AHEAD_RESET: Duration = motion::TYPE_AHEAD_RESET;
 const HOLD_FOR_LOAD: Duration = motion::HOLD_FOR_LOAD;
+/// How long after a counted folder changes it's counted again.
+const RECOUNT_AFTER: Duration = Duration::from_millis(100);
 const JOB_SHOW_AFTER: Duration = motion::JOB_SHOW_AFTER;
 const UNDO_DEPTH: usize = 20;
 pub(crate) const DIALOG_GUARD: Duration = motion::DIALOG_GUARD;
@@ -778,6 +780,11 @@ pub struct App {
     /// from another window. Many compositors keep the keyboard from a window during one.
     pub(crate) has_keyboard: bool,
     pub watch: Option<Arc<Watch>>,
+    /// The watches on folders whose items are counted, which the window polls.
+    pub counts: Option<Arc<gannet_core::counts::Watches>>,
+    /// When the folders that changed are counted again: a moment after the first change, so a
+    /// burst of them is one count.
+    recount_at: Option<Instant>,
     /// A re-sort is on its way, so a lighter request mustn't replace it.
     resort_pending: bool,
     /// A change arrived during a load, so another load follows it.
@@ -981,6 +988,8 @@ impl App {
             mods_now: Mods::default(),
             has_keyboard: false,
             watch: None,
+            counts: None,
+            recount_at: None,
             resort_pending: false,
             reload_after_load: false,
             stater_gen: 0,
@@ -1221,6 +1230,8 @@ impl App {
         self.sorted = c.sorted;
         self.rows = self.choosable(&c.listing, visible_rows(&c.listing, &self.sorted, self.show_hidden, &self.filter));
         self.selected = vec![0; c.listing.len().div_ceil(64)];
+        // Its folders weren't watched while it was away, so each is counted again.
+        c.listing.recount(None);
         self.new_stater(c.listing);
         self.place_pending_cursor(true, false);
         self.request_stats();
@@ -1293,6 +1304,11 @@ impl App {
         if self.hold_paint.is_some_and(|t| t <= now) {
             self.hold_paint = None;
         }
+        if self.recount_at.is_some_and(|t| t <= now) {
+            self.recount_at = None;
+            self.stats_range = (0, 0);
+            self.request_stats();
+        }
         self.band_on_timer(now);
         self.side_scroll_on_timer(now);
         self.preview_on_timer(now);
@@ -1312,7 +1328,7 @@ impl App {
         // A clash takes answers once it has been up a moment. Its buttons look and read the
         // same meanwhile, so the wake-up only ends the guard on time.
         let guard = self.dialog_guard.map(|t| t + DIALOG_GUARD).filter(|&t| t > Instant::now() && self.dialog.is_some());
-        [self.reload_at, self.hold_paint, job, self.preview_deadline(), band, self.side_scroll_at, guard].into_iter().flatten().min()
+        [self.reload_at, self.hold_paint, self.recount_at, job, self.preview_deadline(), band, self.side_scroll_at, guard].into_iter().flatten().min()
     }
 
     fn on_loaded(&mut self, l: Loaded) {
@@ -1425,10 +1441,15 @@ impl App {
         } else if self.req_hidden != self.show_hidden || self.req_filter != self.filter {
             self.rederive(false);
         }
+        self.clamp_scroll();
+        // The folders on screen show what they held until they're counted again.
+        if let Some(o) = old.as_ref().filter(|_| same_dir) {
+            let (from, to) = self.stats_window();
+            l.listing.adopt_counts(o, &self.rows[from..to]);
+        }
         if l.settled && l.listing.complete {
             self.remember(l.listing, l.sort);
         }
-        self.clamp_scroll();
         self.stats_range = (0, 0);
         self.request_stats();
         self.invalidate_all();
@@ -1458,7 +1479,9 @@ impl App {
         let hub = self.hub.clone();
         self.stater_gen += 1;
         let generation = self.stater_gen;
-        self.stater = Stater::new(listing, move || hub.send(Msg::Stats(generation)));
+        // A new listing lets go of the last one's watches on counted folders.
+        let watch = self.counts.as_ref().map(|w| (w.clone(), w.begin()));
+        self.stater = Stater::counting(listing, watch, move || hub.send(Msg::Stats(generation)));
         self.stats_range = (0, 0);
     }
 
@@ -1502,7 +1525,7 @@ impl App {
         let (hub, generation, sort, hidden, filter, cancel, sorted) = (self.hub.clone(), self.derive_gen, self.view_sort(), self.show_hidden, self.filter.clone(), self.derive_cancel.clone(), self.sorted.clone());
         let choosing = self.chooser.as_ref().map(|c| c.rows.clone());
         let spawned = std::thread::Builder::new().name("gannet-derive".into()).spawn(move || {
-            let sorted = if resort { Arc::new(sort_entries(&l, sort, &cancel)) } else { sorted };
+            let sorted = if resort { Arc::new(sort_entries(&l, sort, hidden, &cancel)) } else { sorted };
             let rows = visible_rows(&l, &sorted, hidden, &filter);
             let rows = match &choosing {
                 Some(only) => only.keep_rows(&l, rows),
@@ -1818,19 +1841,40 @@ impl App {
         self.thumbs.as_ref()?.picture(&l.path(id))
     }
 
-    /// Asks for sizes and times of the rows on screen, and a screenful around them.
-    pub fn request_stats(&mut self) {
-        self.request_thumbnails();
-        let (Some(l), Some(st)) = (self.listing.clone(), self.stater.as_ref()) else { return };
+    /// The rows on screen, and half a screenful each side, whose sizes, times and counts are
+    /// wanted.
+    fn stats_window(&self) -> (usize, usize) {
         let row_h = self.layout().row_h.max(1) as f64;
         let cap = self.row_capacity();
         let first = (self.scroll / row_h) as usize;
-        let range = (first.saturating_sub(cap / 2).min(self.rows.len()), (first + cap + cap / 2).min(self.rows.len()));
+        (first.saturating_sub(cap / 2).min(self.rows.len()), (first + cap + cap / 2).min(self.rows.len()))
+    }
+
+    /// Folders whose items were counted changed: each is counted again shortly, showing what it
+    /// had until then.
+    pub fn counts_changed(&mut self) {
+        let Some(w) = self.counts.clone() else { return };
+        let rows = w.drain();
+        if rows.is_empty() {
+            return;
+        }
+        if let Some(l) = &self.listing {
+            l.recount(Some(&rows));
+        }
+        self.recount_at.get_or_insert(Instant::now() + RECOUNT_AFTER);
+    }
+
+    /// Asks for sizes and times of the rows on screen, and a screenful around them, and how
+    /// many items each folder among them holds.
+    pub fn request_stats(&mut self) {
+        self.request_thumbnails();
+        let (Some(l), Some(st)) = (self.listing.clone(), self.stater.as_ref()) else { return };
+        let range = self.stats_window();
         if range == self.stats_range {
             return;
         }
         self.stats_range = range;
-        let ids: Vec<u32> = self.rows[range.0..range.1].iter().copied().filter(|&i| l.stat(i) == Stat::Unknown).collect();
+        let ids: Vec<u32> = self.rows[range.0..range.1].iter().copied().filter(|&i| l.stat(i) == Stat::Unknown || l.wants_count(i)).collect();
         if !ids.is_empty() {
             st.request(ids);
         }
@@ -2354,7 +2398,8 @@ impl App {
             Action::Preview => self.open_preview(),
             Action::ToggleHidden => {
                 self.show_hidden = !self.show_hidden;
-                self.rederive(false);
+                // Folders sorted by size go by the items that show.
+                self.rederive(self.view_sort().key == SortKey::Size);
                 // Hidden folders are only searched when they show.
                 if self.search_query().is_some() {
                     self.start_load();
@@ -12810,6 +12855,94 @@ mod tests {
         app.paint(&mut crate::canvas::Canvas::new(&mut px, app.w, app.h));
     }
 
+    /// What each row's Size cell says, by name, once every folder on screen is counted.
+    fn size_cells(r: &mut Rig) -> Vec<(String, String)> {
+        r.pump_until("counts known", |a| a.listing.as_ref().is_some_and(|l| a.rows.iter().all(|&e| !l.wants_count(e) && l.stat(e) != Stat::Unknown)));
+        let l = r.app.listing.clone().unwrap();
+        r.app.rows.iter().map(|&i| (String::from_utf8_lossy(l.name(i)).into_owned(), crate::format::size_cell(&l, i, r.app.show_hidden))).collect()
+    }
+
+    fn cells(v: &[(&str, &str)]) -> Vec<(String, String)> {
+        v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+    }
+
+    #[test]
+    fn a_folders_size_is_how_many_items_it_holds_following_hidden_files() {
+        let mut r = Rig::new("counts");
+        fs::create_dir(r.work().join("eight")).unwrap();
+        for i in 0..8 {
+            fs::write(r.work().join("eight").join(i.to_string()), "").unwrap();
+        }
+        fs::create_dir_all(r.work().join("one/sub")).unwrap();
+        fs::create_dir(r.work().join("none")).unwrap();
+        fs::create_dir(r.work().join("secret")).unwrap();
+        fs::write(r.work().join("secret/.hidden"), "").unwrap();
+        fs::write(r.work().join("file.txt"), "abc").unwrap();
+        r.open(r.work());
+        assert_eq!(size_cells(&mut r), cells(&[("eight", "8 items"), ("none", "Empty"), ("one", "1 item"), ("secret", "Empty"), ("file.txt", "3 B")]));
+        r.app.action(Action::ToggleHidden);
+        r.pump_until("hidden shown", |a| a.show_hidden);
+        assert_eq!(size_cells(&mut r).iter().find(|(n, _)| n == "secret").unwrap().1, "1 item", "a hidden file counts once hidden files show");
+    }
+
+    #[test]
+    fn sorting_by_size_keeps_folders_first_ordered_by_how_many_items_they_hold() {
+        let mut r = Rig::new("counts-sort");
+        for (dir, n) in [("a", 3), ("b", 1), ("c", 5)] {
+            fs::create_dir(r.work().join(dir)).unwrap();
+            for i in 0..n {
+                fs::write(r.work().join(dir).join(i.to_string()), "").unwrap();
+            }
+        }
+        fs::write(r.work().join("big.bin"), vec![0u8; 5000]).unwrap();
+        fs::write(r.work().join("small.txt"), "x").unwrap();
+        r.open(r.work());
+        r.app.action(Action::SortBy(SortKey::Size));
+        r.pump_until("sorted by size", |a| a.sort.key == SortKey::Size && !a.loading && a.rows.len() == 5 && !a.resort_pending);
+        assert_eq!(r.row_names(), ["c", "a", "b", "big.bin", "small.txt"], "biggest first, folders before files");
+        r.app.action(Action::SortBy(SortKey::Size));
+        r.pump_until("reversed", |a| !a.sort.descending && !a.resort_pending);
+        assert_eq!(r.row_names(), ["b", "a", "c", "small.txt", "big.bin"]);
+    }
+
+    #[test]
+    fn a_change_in_a_counted_folder_counts_it_again_without_reading_the_folder_showing() {
+        let mut r = Rig::new("counts-watch");
+        r.app.counts = Some(Arc::new(gannet_core::counts::Watches::new().unwrap()));
+        fs::create_dir(r.work().join("sub")).unwrap();
+        r.open(r.work());
+        assert_eq!(size_cells(&mut r), cells(&[("sub", "Empty")]));
+        let loads = r.app.loads();
+        fs::write(r.work().join("sub/new.txt"), "").unwrap();
+        // The window polls the watches; here they're drained as it would on hearing from them.
+        let cell = |a: &App| a.listing.as_ref().map(|l| crate::format::size_cell(l, a.rows[0], false)).unwrap_or_default();
+        let end = Instant::now() + Duration::from_secs(10);
+        while cell(&r.app) != "1 item" {
+            assert!(Instant::now() < end, "timed out: counted again");
+            r.app.counts_changed();
+            assert!(!cell(&r.app).is_empty(), "the old count shows until the new one");
+            if let Ok(m) = r.rx.recv_timeout(Duration::from_millis(20)) {
+                r.app.on_msg(m);
+            }
+            r.app.on_timer(Instant::now());
+        }
+        assert_eq!(r.app.loads(), loads, "only the folder that changed is read again");
+    }
+
+    #[test]
+    fn reading_the_folder_again_keeps_its_counts_showing() {
+        let mut r = Rig::new("counts-reload");
+        fs::create_dir(r.work().join("sub")).unwrap();
+        fs::write(r.work().join("sub/x"), "").unwrap();
+        r.open(r.work());
+        assert_eq!(size_cells(&mut r), cells(&[("sub", "1 item")]));
+        let old = r.app.listing.clone().unwrap();
+        r.app.reload();
+        r.pump_until("read again", |a| a.listing.as_ref().is_some_and(|l| !Arc::ptr_eq(l, &old)));
+        let l = r.app.listing.clone().unwrap();
+        assert_eq!(crate::format::size_cell(&l, r.app.rows[0], false), "1 item", "shown from the last reading until it's counted again");
+    }
+
     #[test]
     fn a_screen_reader_reads_the_list_as_a_table_and_sorts_by_its_headings() {
         use crate::a11y::{Act, Column, Role, COLUMN_LOCATION, COLUMN_MODIFIED, COLUMN_NAME, COLUMN_SIZE, FRAME, LIST};
@@ -12817,7 +12950,7 @@ mod tests {
         fs::write(r.work().join("a.txt"), "aaaa").unwrap();
         fs::create_dir(r.work().join("sub")).unwrap();
         r.open(r.work());
-        r.pump_until("sizes known", |a| a.listing.as_ref().is_some_and(|l| a.rows.iter().all(|&e| matches!(l.stat(e), Stat::Known { .. }))));
+        r.pump_until("sizes and counts known", |a| a.listing.as_ref().is_some_and(|l| a.rows.iter().all(|&e| matches!(l.stat(e), Stat::Known { .. }) && !l.wants_count(e))));
         let s = a11y_snapshot(&mut r.app);
         assert_eq!(s.get(LIST).map(|n| n.role), Some(Role::Table));
         assert_eq!(s.get(LIST).unwrap().name, s.get(FRAME).unwrap().name.trim_end_matches(" - Gannet"), "the table is named for its folder");
@@ -12827,16 +12960,16 @@ mod tests {
         let size = s.get(COLUMN_SIZE).unwrap();
         assert_eq!((size.role, size.action.map(|a| a.keys)), (Role::ColumnHeader, Some("<Control>2")));
         assert_eq!(s.rows.sort, (Column::Name, false));
-        // Each row's cells read as the list shows them: a folder has no size.
+        // Each row's cells read as the list shows them: a folder's size is how many items it holds.
         let now = gannet_core::time::now();
         let (sub, a) = (s.rows.entry(0).unwrap(), s.rows.entry(1).unwrap());
         assert_eq!((s.rows.name(a), s.rows.cell(a, Column::Size, now)), ("a.txt".to_string(), "4 B".to_string()));
-        assert_eq!(s.rows.cell(sub, Column::Size, now), "");
+        assert_eq!(s.rows.cell(sub, Column::Size, now), "Empty");
         let date = s.rows.cell(a, Column::Modified, now);
         assert!(!date.is_empty());
         assert_eq!(s.rows.summary(a, now), format!("4 B, {date}"), "the row says its other cells");
         // A folder says so first, as its icon does: its name alone can't tell it from a file.
-        assert_eq!(s.rows.summary(sub, now), format!("folder, {date}"));
+        assert_eq!(s.rows.summary(sub, now), format!("folder, Empty, {date}"));
         // A heading sorts by its column, as a click does, and the new order is news.
         r.app.on_msg(Msg::A11y(Act::Press(COLUMN_SIZE)));
         r.pump_until("sorted by size", |a| a.sort.key == SortKey::Size && !a.rows.is_empty());

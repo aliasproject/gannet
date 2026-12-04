@@ -748,6 +748,53 @@ def live_refresh_keeps_selection(h):
 
 
 @check
+def a_folders_size_says_how_many_items_it_holds(h):
+    fs = fresh_fs()
+    spec = {f"eight/{i}.txt": "" for i in range(8)}
+    spec.update({"one/x.txt": "", "none": None, "secret/.hidden": "", "notes.txt": "abc"})
+    tree(fs, spec)
+    # Past 10,000, counting stops. The long name shows the count fits beside a name cut short.
+    big = fs / "Every photo from the whole trip, from every camera and phone, sorted by day, with the ones from the boat and the hike up the mountain too"
+    big.mkdir()
+    for i in range(10_001):
+        (big / str(i)).touch()
+    sizes = lambda s: dict(zip(s["names"], s["sizes"]))
+    want = {big.name: "10,000+ items", "eight": "8 items", "none": "Empty", "one": "1 item", "secret": "Empty", "notes.txt": "3 B"}
+    # The built-in themes, light then dark, whatever theme an earlier check left.
+    shutil.rmtree(SCRATCH / "client/home/.local/state/aliasos", ignore_errors=True)
+    gtk = SCRATCH / "client/config/gtk-4.0"
+    try:
+        for theme in ("light", "dark"):
+            if theme == "dark":
+                gtk.mkdir(parents=True, exist_ok=True)
+                (gtk / "settings.ini").write_text("[Settings]\ngtk-application-prefer-dark-theme=1\n")
+            a = App(h, fs)
+            s = a.wait(lambda s: sizes(s) == want, "each folder's count")
+            assert (s["base"] == 0xfafafa) == (theme == "light"), f"{theme}: {s['base']:06x}"
+            a.shot(f"folder-counts-{theme}")
+            if theme == "light":
+                # A change in a folder shown counts it again, by itself.
+                (fs / "one/y.txt").write_text("")
+                a.wait(lambda s: sizes(s)["one"] == "2 items", "counted again after a change in it")
+                (fs / "eight/0.txt").unlink()
+                a.wait(lambda s: sizes(s)["eight"] == "7 items", "and after a removal")
+                # Hidden files count once they show.
+                a.key("h", mods=["ctrl"])
+                a.wait(lambda s: s["hidden"] and sizes(s).get("secret") == "1 item", "a hidden file counts once shown")
+                a.key("h", mods=["ctrl"])
+                a.wait(lambda s: not s["hidden"] and sizes(s).get("secret") == "Empty", "and not once hidden again")
+                # Sorted by size, folders stay first, the fullest first.
+                a.key("2", mods=["ctrl"])
+                a.wait(lambda s: s["sort"] == "Size" and s["names"] == [big.name, "eight", "one", "none", "secret", "notes.txt"], "folders by count, before files")
+                a.shot("folder-counts-by-size-light")
+                (fs / "one/y.txt").unlink()
+                (fs / "eight/0.txt").write_text("")
+            a.close()
+    finally:
+        shutil.rmtree(gtk, ignore_errors=True)
+
+
+@check
 def theme_follows_swaps_and_works_without_any(h):
     fs = fresh_fs()
     client = SCRATCH / "client"

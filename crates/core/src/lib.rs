@@ -8,6 +8,7 @@ pub mod bookmarks;
 pub mod bus;
 pub mod cli;
 pub mod clipboard;
+pub mod counts;
 pub mod disks;
 pub mod folder_sorts;
 pub mod foldersize;

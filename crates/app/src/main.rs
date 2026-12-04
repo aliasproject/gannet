@@ -245,6 +245,8 @@ fn main() {
     app.servers_file = Some(d.state.join("gannet/servers"));
     let dir_watch = Watch::threaded().ok().map(Arc::new);
     app.watch = dir_watch.clone();
+    let count_watch = gannet_core::counts::Watches::new().ok().map(Arc::new);
+    app.counts = count_watch.clone();
     app.cache_home = Some(d.cache.clone());
     app.terminal = gannet_core::terminal::Terminal::find(std::env::var_os("PATH").as_deref(), std::env::var_os("XDG_RUNTIME_DIR").as_deref().map(Path::new));
     app.kinds = Arc::new(preview::Kinds::new(d.mime.clone(), language()).with_thumbnailers(d.thumbnailers.clone()));
@@ -458,6 +460,10 @@ fn main() {
             fds.push(PollFd::from_borrowed_fd(w.as_ref().as_fd(), PollFlags::IN));
             fds.len() - 1
         });
+        let counts_at = count_watch.as_ref().map(|w| {
+            fds.push(PollFd::from_borrowed_fd(w.as_ref().as_fd(), PollFlags::IN));
+            fds.len() - 1
+        });
         let theme_at = theme_watch.as_ref().map(|w| {
             fds.push(PollFd::from_borrowed_fd(w.watch.as_fd(), PollFlags::IN));
             fds.len() - 1
@@ -476,6 +482,7 @@ fn main() {
         let wl_hup = fds[0].revents().intersects(PollFlags::HUP | PollFlags::ERR);
         let repeat_ready = repeat_at.is_some_and(ready);
         let dir_ready = dir_at.is_some_and(ready);
+        let counts_ready = counts_at.is_some_and(ready);
         let theme_ready = theme_at.is_some_and(ready);
         let bookmarks_ready = bookmarks_at.is_some_and(ready);
         let settings_ready = settings_at.is_some_and(ready);
@@ -503,6 +510,9 @@ fn main() {
         }
         if dir_ready && dir_watch.as_ref().is_some_and(|w| w.drain()) {
             app.folder_changed();
+        }
+        if counts_ready {
+            app.counts_changed();
         }
         if bookmarks_ready && bookmarks_watch.as_mut().is_some_and(gannet_core::watch::ConfigWatch::changed) {
             app.bookmarks_changed();
@@ -742,6 +752,8 @@ mod bench {
         /// The search results last reported: what for, how many, and whether they were all.
         search_stamped: Option<(String, usize, bool)>,
         thumbs_stamped: (usize, usize),
+        /// How many folders on screen show their count, of how many folders are on screen.
+        counts_stamped: (usize, usize),
     }
 
     pub fn mono_ms() -> f64 {
@@ -761,6 +773,7 @@ mod bench {
                 loads_stamped: 0,
                 search_stamped: None,
                 thumbs_stamped: (0, 0),
+                counts_stamped: (0, 0),
             }
         }
 
@@ -779,6 +792,18 @@ mod bench {
             }
             if !ready {
                 self.rows_stamped = None;
+            }
+            // The folders on screen that show their count, as each paint shows more.
+            if let Some(l) = app.listing.as_ref().filter(|_| self.log.is_some()) {
+                let row_h = app.layout().row_h.max(1);
+                let first = (app.scroll / row_h as f64) as usize;
+                let on_screen = (app.layout().list.h / row_h + 1) as usize;
+                let dirs = app.rows.iter().skip(first).take(on_screen).filter(|&&i| l.kind(i).is_dirlike());
+                let (known, all) = dirs.fold((0, 0), |(k, a), &i| (k + usize::from(l.items(i, app.show_hidden).is_some()), a + 1));
+                if (known, all) != self.counts_stamped {
+                    self.counts_stamped = (known, all);
+                    self.stamp(format!("counts {known} {all} {:.1}", mono_ms()));
+                }
             }
             // Each time the folder is read again, as when a change to it is seen.
             if app.loads() != self.loads_stamped {
@@ -889,11 +914,12 @@ mod bench {
             Edit::NewFolder(f) => format!("newfolder:{}", f.text),
         };
         format!(
-            "{{\"dir\":{},\"loading\":{},\"count\":{},\"names\":{},\"cursor\":{},\"cursor_shown\":{},\"selected\":{},\"filter\":{},\"edit\":{},\"name_error\":{},\"hidden\":{},\"sort\":{},\"desc\":{},\"scroll\":{},\"notices\":{},\"menu\":{},\"menu_items\":{},\"error\":{},\"base\":{},\"can_back\":{},\"can_forward\":{},\"jobs\":{},\"visible_jobs\":{},\"dialog\":{},\"undo\":{},\"redo\":{},\"panel\":{},\"preview\":{},\"previewing\":{},\"drag\":{},\"places\":{},\"headings\":{},\"side_scroll\":{},\"side_max\":{},\"chooser\":{},\"searching\":{},\"found\":{},\"locations\":{},\"status\":{},\"thumbs\":{},\"side_focus\":{},\"server\":{},\"suggest\":{},\"message\":{},\"targets\":{}}}\n",
+            "{{\"dir\":{},\"loading\":{},\"count\":{},\"names\":{},\"sizes\":{},\"cursor\":{},\"cursor_shown\":{},\"selected\":{},\"filter\":{},\"edit\":{},\"name_error\":{},\"hidden\":{},\"sort\":{},\"desc\":{},\"scroll\":{},\"notices\":{},\"menu\":{},\"menu_items\":{},\"error\":{},\"base\":{},\"can_back\":{},\"can_forward\":{},\"jobs\":{},\"visible_jobs\":{},\"dialog\":{},\"undo\":{},\"redo\":{},\"panel\":{},\"preview\":{},\"previewing\":{},\"drag\":{},\"places\":{},\"headings\":{},\"side_scroll\":{},\"side_max\":{},\"chooser\":{},\"searching\":{},\"found\":{},\"locations\":{},\"status\":{},\"thumbs\":{},\"side_focus\":{},\"server\":{},\"suggest\":{},\"message\":{},\"targets\":{}}}\n",
             esc(&a.dir.to_string_lossy()),
             a.loading,
             a.rows.len(),
             list(a.rows.iter().take(300).map(|&i| name(i))),
+            list(a.rows.iter().take(300).map(|&i| a.listing.as_ref().map_or_else(String::new, |l| crate::format::size_cell(l, i, a.show_hidden)))),
             a.cursor,
             a.cursor_shown,
             list(a.selected_ids().into_iter().take(300).map(name)),

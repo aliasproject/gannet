@@ -14,11 +14,13 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{self, AtomicBool, AtomicI64, AtomicU64, AtomicUsize};
-use std::sync::{Arc, mpsc};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use rustix::fs::{AtFlags, FileType, RawDir, StatxFlags, statat, statx};
 
+use crate::counts::{self, Count, Watches};
 use crate::mounts::read_mounts;
 use crate::sort::{natural_cmp, par_sort_by};
 use crate::trash::{self, Info, Root, Trashed};
@@ -81,6 +83,19 @@ pub struct Listing {
     recent: Option<Arc<Vec<PathBuf>>>,
     /// Set for search results, whose rows are anywhere below `dir`.
     search: Option<Arc<SearchRows>>,
+    /// How many items each folder counted so far holds, by row. Only rows on screen are
+    /// counted, so this stays small, and a listing with no folders on screen has none.
+    counts: Mutex<HashMap<u32, Counted>>,
+    /// Where rows may be counted, worked out on the first count.
+    policy: OnceLock<counts::Policy>,
+}
+
+/// A row's count: `None` if it isn't counted, as on a network place, or couldn't be read. A
+/// stale one is shown until it's counted again, so a recount doesn't blank the cell.
+#[derive(Clone, Copy, Debug)]
+struct Counted {
+    count: Option<Count>,
+    stale: bool,
 }
 
 /// What a search found: each row's path, and what was asked.
@@ -308,6 +323,131 @@ impl Listing {
         });
     }
 
+    /// Whether this view's folders are counted: a folder's own listing, not the Trash, Recent
+    /// or search results.
+    fn counts_folders(&self) -> bool {
+        self.fd.is_some() && self.trash.is_none() && self.paths().is_none()
+    }
+
+    /// How many items a folder's row holds, as its Size cell says, by the show-hidden setting:
+    /// up to `counts::CAP`, or more than that. `None` until it's counted, and for good on a
+    /// network place.
+    pub fn items(&self, i: u32, show_hidden: bool) -> Option<u32> {
+        let counts = self.counts.lock().ok()?;
+        Some(counts.get(&i)?.count?.items(show_hidden))
+    }
+
+    /// Whether a row is a folder still to count, or to count again.
+    pub fn wants_count(&self, i: u32) -> bool {
+        self.kind(i).is_dirlike() && self.counts_folders() && self.counts.lock().is_ok_and(|c| c.get(&i).is_none_or(|c| c.stale))
+    }
+
+    /// Where rows may be counted: nowhere on a network place. Where the folder really is comes
+    /// from the kernel's record of the open folder, and what's mounted from its memory too.
+    fn policy(&self) -> &counts::Policy {
+        self.policy.get_or_init(|| {
+            use std::os::fd::AsRawFd;
+            let real = self.fd.as_ref().filter(|_| self.counts_folders()).and_then(|f| std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())).ok());
+            let mounts = if real.is_some() { read_mounts() } else { Vec::new() };
+            counts::Policy::new(real, mounts)
+        })
+    }
+
+    /// Counts a folder's row if it needs it; true if it did. A count is watched for changes
+    /// with `watch`, for the listing of its generation.
+    fn count_one(&self, i: u32, buf: &mut Vec<MaybeUninit<u8>>, watch: Option<(&Watches, u64)>) -> bool {
+        if !self.wants_count(i) {
+            return false;
+        }
+        let Some(fd) = self.fd.as_ref() else { return false };
+        let name = self.name(i);
+        let link = if self.kind(i) == Kind::LinkDir { CString::new(name).ok().and_then(|n| rustix::fs::readlinkat(fd.as_fd(), n.as_c_str(), Vec::new()).ok()) } else { None };
+        let allowed = (self.kind(i) == Kind::Dir || link.is_some()) && self.policy().allows(name, link.as_deref().map(|l| Path::new(OsStr::from_bytes(l.to_bytes()))));
+        let count = if allowed {
+            if buf.is_empty() {
+                buf.resize(READ_BUFFER, MaybeUninit::uninit());
+            }
+            CString::new(name).ok().and_then(|n| counts::count_in(fd.as_fd(), n.as_c_str(), buf, |f| if let Some((w, generation)) = watch { w.add(generation, f, i) }))
+        } else {
+            None
+        };
+        if let Ok(mut counts) = self.counts.lock() {
+            counts.insert(i, Counted { count, stale: false });
+        }
+        true
+    }
+
+    /// Counts the given rows that are folders still to count; true if any were.
+    pub fn count_entries(&self, ids: &[u32], buf: &mut Vec<MaybeUninit<u8>>, watch: Option<(&Watches, u64)>) -> bool {
+        let mut any = false;
+        for &i in ids {
+            any |= self.count_one(i, buf, watch);
+        }
+        any
+    }
+
+    /// Counts every folder, as sorting by size needs, on several threads, with nothing watched.
+    /// Stops early if `cancel` gets set.
+    pub fn count_all(&self, cancel: &AtomicBool) {
+        if !self.counts_folders() {
+            return;
+        }
+        let dirs: Vec<u32> = (0..self.len() as u32).filter(|&i| self.wants_count(i)).collect();
+        let next = AtomicUsize::new(0);
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4).min(dirs.len().div_ceil(64)).max(1);
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    let mut buf = Vec::new();
+                    while !cancel.load(atomic::Ordering::Relaxed) {
+                        let start = next.fetch_add(64, atomic::Ordering::Relaxed);
+                        if start >= dirs.len() {
+                            return;
+                        }
+                        self.count_entries(&dirs[start..(start + 64).min(dirs.len())], &mut buf, None);
+                    }
+                });
+            }
+        });
+    }
+
+    /// Takes the counts of the rows given from the last listing of this folder, by name, as
+    /// stale: each is shown until it's counted again, so reading the folder again doesn't
+    /// blank them.
+    pub fn adopt_counts(&self, old: &Listing, ids: &[u32]) {
+        if !self.counts_folders() {
+            return;
+        }
+        let known: HashMap<&[u8], Option<Count>> = match old.counts.lock() {
+            Ok(c) if !c.is_empty() => c.iter().filter(|(i, _)| (**i as usize) < old.len()).map(|(&i, c)| (old.name(i), c.count)).collect(),
+            _ => return,
+        };
+        let Ok(mut counts) = self.counts.lock() else { return };
+        for &i in ids {
+            if let Some(&count) = known.get(self.name(i))
+                && self.kind(i).is_dirlike()
+            {
+                counts.entry(i).or_insert(Counted { count, stale: true });
+            }
+        }
+    }
+
+    /// Marks the rows given as to count again, or every row counted, keeping what they show
+    /// until then.
+    pub fn recount(&self, ids: Option<&[u32]>) {
+        let Ok(mut counts) = self.counts.lock() else { return };
+        match ids {
+            Some(ids) => {
+                for i in ids {
+                    if let Some(c) = counts.get_mut(i) {
+                        c.stale = true;
+                    }
+                }
+            }
+            None => counts.values_mut().for_each(|c| c.stale = true),
+        }
+    }
+
     fn snapshot(&self) -> Listing {
         Listing {
             dir: self.dir.clone(),
@@ -321,6 +461,8 @@ impl Listing {
             trash: self.trash.clone(),
             recent: self.recent.clone(),
             search: self.search.clone(),
+            counts: Default::default(),
+            policy: OnceLock::new(),
         }
     }
 }
@@ -355,21 +497,28 @@ impl Default for SortSpec {
     }
 }
 
-/// Sorts every entry: folders first, then by the key, with the name breaking ties.
-/// Sorting by size or time stats the whole folder first, so call this off the UI thread.
-pub fn sort_entries(l: &Listing, spec: SortSpec, cancel: &AtomicBool) -> Vec<u32> {
+/// Sorts every entry: folders first, then by the key, with the name breaking ties. Folders
+/// sorted by size go by how many items they hold, by the show-hidden setting.
+/// Sorting by size or time stats the whole folder first, and sorting by size counts every
+/// folder in it, so call this off the UI thread.
+pub fn sort_entries(l: &Listing, spec: SortSpec, show_hidden: bool, cancel: &AtomicBool) -> Vec<u32> {
     if spec.key != SortKey::Name {
         l.stat_all(cancel);
     }
-    sort_known(l, spec)
+    if spec.key == SortKey::Size {
+        l.count_all(cancel);
+    }
+    sort_known(l, spec, show_hidden)
 }
 
 /// Sorts using whatever stats are known right now, without fetching any.
-fn sort_known(l: &Listing, spec: SortSpec) -> Vec<u32> {
+fn sort_known(l: &Listing, spec: SortSpec, show_hidden: bool) -> Vec<u32> {
     // Stats can change while we sort, as other threads fill them in, and a comparator
     // whose answers change breaks the sort. So the keys are copied first.
     let keys: Vec<i128> = match spec.key {
         SortKey::Name => Vec::new(),
+        // A folder's is how many items it holds, and one not counted goes first.
+        SortKey::Size if l.counts_folders() => (0..l.len() as u32).map(|i| if l.kind(i).is_dirlike() { l.items(i, show_hidden).map_or(-1, i128::from) } else { size_of(l, i) as i128 }).collect(),
         SortKey::Size => (0..l.len() as u32).map(|i| size_of(l, i) as i128).collect(),
         SortKey::Modified => (0..l.len() as u32).map(|i| time_of(l, i) as i128).collect(),
     };
@@ -380,8 +529,8 @@ fn sort_known(l: &Listing, spec: SortSpec) -> Vec<u32> {
         db.cmp(&da).then_with(|| {
             let by_key = match spec.key {
                 SortKey::Name => natural_cmp(l.name(a), l.name(b)),
-                // Folder sizes mean nothing, so folders stay in name order.
-                SortKey::Size if da => Ordering::Equal,
+                // Folder sizes mean nothing: those that aren't counted stay in name order.
+                SortKey::Size if da && !l.counts_folders() => Ordering::Equal,
                 _ => keys[a as usize].cmp(&keys[b as usize]),
             };
             let by_key = if spec.descending { by_key.reverse() } else { by_key };
@@ -606,7 +755,7 @@ fn load(req: LoadRequest, watch: Option<&Arc<Watch>>, cancel: &Arc<AtomicBool>, 
             return;
         }
     };
-    let mut l = Listing { dir: req.dir.clone(), fd: Some(file.clone()), names: Vec::new(), slots: Vec::new(), meta: Vec::new(), complete: false, read_error: None, slow_stat: req.slow_stat, trash: None, recent: None, search: None };
+    let mut l = Listing { dir: req.dir.clone(), fd: Some(file.clone()), names: Vec::new(), slots: Vec::new(), meta: Vec::new(), complete: false, read_error: None, slow_stat: req.slow_stat, trash: None, recent: None, search: None, counts: Default::default(), policy: OnceLock::new() };
     // Small enough that a slow disk returns often, and big enough to be cheap on a fast one.
     let mut buf: Vec<MaybeUninit<u8>> = vec![MaybeUninit::uninit(); if req.slow_read.is_some() { 4096 } else { READ_BUFFER }];
     let mut iter = RawDir::new(file.as_fd(), &mut buf);
@@ -752,7 +901,7 @@ fn load_trash(req: LoadRequest, spec: &TrashSpec, watch: Option<&Arc<Watch>>, ca
     if let Some(w) = watch {
         w.want(req.generation, Want::Dirs(vec![home.files()]));
     }
-    let mut l = Listing { dir: req.dir.clone(), fd: None, names: Vec::new(), slots: Vec::new(), meta: Vec::new(), complete: false, read_error: None, slow_stat: req.slow_stat, trash: None, recent: None, search: None };
+    let mut l = Listing { dir: req.dir.clone(), fd: None, names: Vec::new(), slots: Vec::new(), meta: Vec::new(), complete: false, read_error: None, slow_stat: req.slow_stat, trash: None, recent: None, search: None, counts: Default::default(), policy: OnceLock::new() };
     let mut t = TrashRows { roots: Vec::new(), fds: Vec::new(), root_of: Vec::new(), file_names: Vec::new(), info: Vec::new() };
     match read_trash_root(&home, req.slow_read, cancel) {
         Ok((file, entries)) => add_trash_root(&mut l, &mut t, home, file, entries),
@@ -829,7 +978,7 @@ fn load_recent(req: LoadRequest, watch: Option<&Arc<Watch>>, cancel: &Arc<Atomic
     if let (Some(w), Some(parent)) = (watch, req.dir.parent()) {
         w.want(req.generation, Want::Dirs(vec![parent.to_path_buf()]));
     }
-    let mut l = Listing { dir: req.dir.clone(), fd: None, names: Vec::new(), slots: Vec::new(), meta: Vec::new(), complete: false, read_error: None, slow_stat: req.slow_stat, trash: None, recent: None, search: None };
+    let mut l = Listing { dir: req.dir.clone(), fd: None, names: Vec::new(), slots: Vec::new(), meta: Vec::new(), complete: false, read_error: None, slow_stat: req.slow_stat, trash: None, recent: None, search: None, counts: Default::default(), policy: OnceLock::new() };
     let found = match read_list(&req.dir) {
         Ok(bytes) => crate::recent::parse(&bytes),
         // No list yet just means nothing's been used.
@@ -933,7 +1082,7 @@ fn load_search(req: LoadRequest, watch: Option<&Arc<Watch>>, cancel: &Arc<Atomic
 
 /// The results so far as a listing, complete once the walk is `done`.
 fn search_listing(req: &LoadRequest, query: &str, found: &[crate::search::Found], done: Option<crate::search::Walked>) -> Listing {
-    let mut l = Listing { dir: req.dir.clone(), fd: None, names: Vec::new(), slots: Vec::new(), meta: Vec::new(), complete: done.is_some(), read_error: None, slow_stat: None, trash: None, recent: None, search: None };
+    let mut l = Listing { dir: req.dir.clone(), fd: None, names: Vec::new(), slots: Vec::new(), meta: Vec::new(), complete: done.is_some(), read_error: None, slow_stat: None, trash: None, recent: None, search: None, counts: Default::default(), policy: OnceLock::new() };
     let mut paths = Vec::with_capacity(found.len());
     for f in found {
         let Some(name) = f.path.file_name().map(|n| n.as_bytes()) else { continue };
@@ -1028,13 +1177,19 @@ fn publish_partial(l: Listing, req: &LoadRequest, cancel: &Arc<AtomicBool>, sink
 fn publish_final(l: Arc<Listing>, req: &LoadRequest, cancel: &Arc<AtomicBool>, sink: &LoadSink) {
     if req.sort.key != SortKey::Name {
         let (tx, rx) = mpsc::channel();
-        let (l2, c2) = (l.clone(), cancel.clone());
+        let (l2, c2, sort) = (l.clone(), cancel.clone(), req.sort);
         let spawned = std::thread::Builder::new().name("gannet-stat-all".into()).spawn(move || {
             l2.stat_all(&c2);
+            if sort.key == SortKey::Size {
+                l2.count_all(&c2);
+            }
             let _ = tx.send(());
         });
         if spawned.is_err() {
             l.stat_all(cancel);
+            if sort.key == SortKey::Size {
+                l.count_all(cancel);
+            }
         } else if rx.recv_timeout(SORT_STAT_HEAD_START).is_err() {
             emit(l.clone(), SortSpec::default(), req, cancel, false, sink);
             let _ = rx.recv();
@@ -1044,7 +1199,7 @@ fn publish_final(l: Arc<Listing>, req: &LoadRequest, cancel: &Arc<AtomicBool>, s
 }
 
 fn emit(l: Arc<Listing>, order: SortSpec, req: &LoadRequest, cancel: &Arc<AtomicBool>, settled: bool, sink: &LoadSink) {
-    let sorted = sort_known(&l, order);
+    let sorted = sort_known(&l, order, req.show_hidden);
     let rows = visible_rows(&l, &sorted, req.show_hidden, &req.filter);
     let start = req.first_row.min(rows.len());
     let end = (start + req.row_count).min(rows.len());
@@ -1102,11 +1257,19 @@ pub struct Stater {
 impl Stater {
     /// `None` if the system can't start a thread; rows then just keep blank columns.
     pub fn new(listing: Arc<Listing>, on_progress: impl Fn() + Send + 'static) -> Option<Self> {
+        Self::counting(listing, None, on_progress)
+    }
+
+    /// As `new`, also counting the items in each folder asked for, after its stat, and watching
+    /// each with `watch`, for the listing of its generation.
+    pub fn counting(listing: Arc<Listing>, watch: Option<(Arc<Watches>, u64)>, on_progress: impl Fn() + Send + 'static) -> Option<Self> {
         let (tx, rx) = mpsc::channel::<Vec<u32>>();
         std::thread::Builder::new()
             .name("gannet-stat".into())
             .spawn(move || {
                 let mut next = None;
+                // Allocated on the first count, so a folder of files never needs it.
+                let mut buf = Vec::new();
                 loop {
                     let ids = match next.take() {
                         Some(ids) => ids,
@@ -1116,7 +1279,8 @@ impl Stater {
                         },
                     };
                     for chunk in ids.chunks(64) {
-                        if listing.stat_entries(chunk) {
+                        let statted = listing.stat_entries(chunk);
+                        if statted | listing.count_entries(chunk, &mut buf, watch.as_ref().map(|(w, g)| (&**w, *g))) {
                             on_progress();
                         }
                         // Newer requests replace this one: the window moved on.
@@ -1390,6 +1554,62 @@ mod tests {
         st.request(vec![l.rows[50]]);
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(l.listing.stat(l.rows[50]), Stat::Known { size: 3, .. }));
+    }
+
+    #[test]
+    fn stater_counts_the_folders_asked_for_and_only_those() {
+        let s = Scratch::new();
+        s.file("two/a", b"");
+        s.file("two/.b", b"");
+        s.file("two/c", b"");
+        s.file("other/x", b"");
+        s.file("plain", b"abc");
+        let mut r = request(s.path());
+        r.row_count = 0;
+        let l = last(run(r));
+        let id = |n: &str| l.listing.find(n.as_bytes()).unwrap();
+        assert!(l.listing.wants_count(id("two")) && !l.listing.wants_count(id("plain")), "only folders are counted");
+        let (tx, rx) = mpsc::channel();
+        let st = Stater::counting(l.listing.clone(), None, move || {
+            let _ = tx.send(());
+        })
+        .unwrap();
+        st.request(vec![id("two"), id("plain")]);
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!((l.listing.items(id("two"), false), l.listing.items(id("two"), true)), (Some(2), Some(3)));
+        assert_eq!(l.listing.items(id("other"), false), None, "a folder not asked for isn't counted");
+        assert_eq!(l.listing.items(id("plain"), false), None);
+        // Marked to count again, it keeps its count until it is.
+        l.listing.recount(Some(&[id("two")]));
+        assert!(l.listing.wants_count(id("two")));
+        assert_eq!(l.listing.items(id("two"), false), Some(2));
+    }
+
+    #[test]
+    fn sorting_by_size_counts_every_folder_and_orders_them_by_it() {
+        let s = Scratch::new();
+        s.file("few/a", b"");
+        s.file("many/a", b"");
+        s.file("many/b", b"");
+        s.file("many/.c", b"");
+        s.file("lots/.a", b"");
+        s.file("lots/.b", b"");
+        s.file("lots/.c", b"");
+        s.file("lots/.d", b"");
+        s.file("file", b"x");
+        let mut r = request(s.path());
+        r.sort = SortSpec { key: SortKey::Size, descending: true };
+        assert_eq!(row_names(&last(run(r.clone()))), ["many", "few", "lots", "file"], "by the items that show");
+        r.show_hidden = true;
+        assert_eq!(row_names(&last(run(r))), ["lots", "many", "few", "file"], "hidden ones too, when they show");
+    }
+
+    #[test]
+    fn the_trash_recent_and_search_results_dont_count() {
+        let s = Scratch::new();
+        s.file("found/x", b"");
+        let l = last(run(search_request(s.path(), "found")));
+        assert!(!l.listing.wants_count(l.rows[0]));
     }
 
     #[test]

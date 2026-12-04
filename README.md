@@ -153,6 +153,14 @@ always come first. The preview window walks a folder in the order the list shows
 and Save dialogs from other apps read and save the same orders. The orders are kept in
 `$XDG_STATE_HOME/gannet/sorts`, which is `~/.local/state/gannet/sorts` by default.
 
+A folder's Size says how many items it holds: "8 items", "1 item", "Empty", or "10,000+ items",
+where counting stops. Hidden items count only while hidden files show. Only folders on screen
+are counted, on a thread of their own after the rows show, so opening a folder is no slower.
+Each folder counted is watched, so a change in it counts it again. Folders on network places
+(SMB, SFTP, FTP, NFS, WebDAV and other FUSE mounts) aren't counted, as each count would be a
+round trip, and their Size stays blank. Sorting by size counts every folder, and puts the
+fullest first.
+
 ## Dragging
 
 Drag files onto a folder in the list or a place in the sidebar. Dragging one selected item

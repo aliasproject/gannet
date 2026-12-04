@@ -1,5 +1,7 @@
 //! How sizes and dates read.
 
+use gannet_core::counts::CAP;
+use gannet_core::listing::{Listing, Stat};
 use gannet_core::time::{Local, local};
 
 /// Sizes in decimal units. Core has it, as its messages say sizes too.
@@ -24,13 +26,41 @@ fn date_parts(t: Local, now: Local) -> String {
 }
 
 pub fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{} {}", grouped(n), if n == 1 { one } else { many })
+}
+
+/// `12,345`.
+fn grouped(n: usize) -> String {
     let mut digits = n.to_string();
     let mut i = digits.len() as isize - 3;
     while i > 0 {
         digits.insert(i as usize, ',');
         i -= 3;
     }
-    format!("{digits} {}", if n == 1 { one } else { many })
+    digits
+}
+
+/// How many items a folder holds: `Empty`, `1 item`, `8 items`, or `10,000+ items` past the
+/// most that's counted.
+pub fn items(n: u32) -> String {
+    match n {
+        0 => "Empty".into(),
+        n if n > CAP => format!("{}+ items", grouped(CAP as usize)),
+        n => count(n as usize, "item", "items"),
+    }
+}
+
+/// What a row's Size cell says, as the list shows it and a screen reader reads it: a file's
+/// size, or how many items a folder holds, by the show-hidden setting. Empty until it's known,
+/// and for good for a folder on a network place.
+pub fn size_cell(l: &Listing, id: u32, show_hidden: bool) -> String {
+    if l.kind(id).is_dirlike() {
+        return l.items(id, show_hidden).map(items).unwrap_or_default();
+    }
+    match l.stat(id) {
+        Stat::Known { size: bytes, .. } => size(bytes),
+        _ => String::new(),
+    }
 }
 
 #[cfg(test)]
@@ -55,5 +85,15 @@ mod tests {
         assert_eq!(count(100000, "item", "items"), "100,000 items");
         assert_eq!(count(1234567, "x", "xs"), "1,234,567 xs");
         assert_eq!(count(999, "x", "xs"), "999 xs");
+    }
+
+    #[test]
+    fn folder_counts_read_well() {
+        assert_eq!(items(0), "Empty");
+        assert_eq!(items(1), "1 item");
+        assert_eq!(items(8), "8 items");
+        assert_eq!(items(1234), "1,234 items");
+        assert_eq!(items(CAP), "10,000 items");
+        assert_eq!(items(CAP + 1), "10,000+ items");
     }
 }
