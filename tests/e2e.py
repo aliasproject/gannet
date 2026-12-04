@@ -4637,6 +4637,92 @@ def text_and_markdown_show_as_documents(h):
     a.close()
 
 
+# A theme as aliasOS ships it (themes/aliasos/colors.toml), with the keys Gannet reads.
+ALIASOS_THEME = """accent = "#7F96A1"
+foreground = "#D8DDE0"
+background = "#131A1F"
+selection_foreground = "#D8DDE0"
+selection_background = "#1B2328"
+color1 = "#B9827B"
+color2 = "#93A58D"
+color3 = "#C8B893"
+color5 = "#A398AA"
+color8 = "#46525A"
+"""
+
+# Code's colours in each theme, as design/tokens.json has them: comment, string, keyword, number.
+CODE_COLOURS = {"light": (0x696C6F, 0x3A7B37, 0xA626A4, 0x916421), "aliasos": (0x808A90, 0x93A58D, 0xA398AA, 0xC8B893)}
+
+
+def preview_colours(a, name):
+    """Takes a picture of the screen, and gives every colour in the preview window, by how many
+    pixels have it."""
+    a.shot(name)
+    ppm = SCRATCH / f"{name}.ppm"
+    subprocess.run(["grim", "-t", "ppm", str(ppm)], env=a.env, capture_output=True, timeout=10)
+    data = ppm.read_bytes()
+    # P6, then width, height and the most a value can be, then the pixels.
+    fields = data.split(maxsplit=4)
+    w, hgt = int(fields[1]), int(fields[2])
+    px = fields[4]
+    x0, y0, pw, ph = a.preview_window()
+    counts = {}
+    for y in range(max(y0, 0), min(y0 + ph, hgt)):
+        row = px[(y * w + x0) * 3:(y * w + min(x0 + pw, w)) * 3]
+        for i in range(0, len(row), 3):
+            c = row[i] << 16 | row[i + 1] << 8 | row[i + 2]
+            counts[c] = counts.get(c, 0) + 1
+    return counts
+
+
+def drawn_in(seen, colour):
+    """How many pixels are in a colour, or within a step or two of it, as a glyph's solid middle is."""
+    near = lambda c: all(abs((c >> k & 255) - (colour >> k & 255)) <= 6 for k in (16, 8, 0))
+    return sum(n for c, n in seen.items() if near(c))
+
+
+@check
+def code_is_coloured_in_light_and_dark_themes(h):
+    fs = fresh_fs()
+    (fs / "a-main.rs").write_text(
+        "// Quick View colours code.\n/* A block comment\n   over two lines. */\nfn main() {\n"
+        "    let name = \"Gannet\";\n    let count: u32 = 42 + 0x1f;\n"
+        "    if count > 1 {\n        println!(\"{name} {count}\");\n    }\n}\n")
+    (fs / "b-fence.md").write_text(
+        "# Code\n\nA fence that names its language is coloured:\n\n```rust\nfn main() {\n"
+        "    let s = \"Hello from a fenced block\"; // greet whoever reads it\n    return 1_000_000;\n}\n```\n\nOne that doesn't, isn't:\n\n```\nfn plain() {}\n```\n")
+    (fs / "c-page.php").write_text(
+        "<!-- A page -->\n<h1 class=\"<?= $cls ?>\">Hello</h1>\n<?php\n#[Route('/home')]\n"
+        "function home(int $n): string {\n    $html = <<<EOT\n      <p>$n items</p>\n      EOT;\n"
+        "    return $html; # done\n}\n?>\n<p>Bye</p>\n")
+    client = SCRATCH / "client"
+    for theme in ("light", "aliasos"):
+        if client.exists():
+            shutil.rmtree(client)
+        if theme == "aliasos":
+            cur = client / "home/.local/state/aliasos/current/theme"
+            cur.mkdir(parents=True)
+            (cur / "colors.toml").write_text(ALIASOS_THEME)
+        a = App(h, fs)
+        a.wait(lambda s: s["count"] == 3, "listing")
+        a.key("space")
+        comment, string, keyword, number = CODE_COLOURS[theme]
+        a.wait(lambda s: preview_of(s).get("name") == "a-main.rs" and doc_of(s).get("lines", 0) > 0, "the Rust file")
+        seen = preview_colours(a, f"code-rust-{theme}")
+        for what, colour in (("comment", comment), ("string", string), ("keyword", keyword), ("number", number)):
+            assert drawn_in(seen, colour) > 10, f"{theme}: no {what} colour #{colour:06x} in the Rust file"
+        a.key("Down")
+        a.wait(lambda s: preview_of(s).get("name") == "b-fence.md" and preview_of(s)["state"] == "markdown" and doc_of(s).get("lines", 0) > 0, "the Markdown")
+        seen = preview_colours(a, f"code-fence-{theme}")
+        for what, colour in (("comment", comment), ("string", string), ("keyword", keyword), ("number", number)):
+            assert drawn_in(seen, colour) > 3, f"{theme}: no {what} colour #{colour:06x} in the fence"
+        a.key("Down")
+        a.wait(lambda s: preview_of(s).get("name") == "c-page.php" and doc_of(s).get("lines", 0) > 0, "the PHP page")
+        a.shot(f"code-php-{theme}")
+        a.close()
+    shutil.rmtree(client)
+
+
 @check
 def text_in_a_preview_can_be_selected_and_copied(h):
     fs = fresh_fs()
