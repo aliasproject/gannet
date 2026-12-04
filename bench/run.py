@@ -14,7 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "bench/harness"))
 from hl import Headless, cpu_seconds, median, pss_kib, tree
-from isolate import isolate
+from isolate import host_root, isolate
 
 PLAIN = ROOT / "target/release/gannet"
 BENCH = ROOT / "target/bench/release/gannet"
@@ -643,7 +643,8 @@ def nautilus(h, runs):
         first, settled, pss, cpu = [], [], [], []
         for _ in range(runs):
             env = env_for(h, "nautilus", {"GSK_RENDERER": "cairo", "GDK_BACKEND": "wayland", "GIO_USE_VFS": "local", "GSETTINGS_BACKEND": "memory"})
-            cmd = ["bwrap", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", home, "--tmpfs", "/tmp",
+            root, _ = host_root(keep=[str(folder), str(h.root)], omit=[home, "/tmp", "/proc", "/dev"])
+            cmd = ["bwrap", "--die-with-parent", *root, "--dev", "/dev", "--proc", "/proc", "--tmpfs", home, "--tmpfs", "/tmp",
                    "--ro-bind", str(folder), str(folder), "--bind", "/tmp/gnbench-client", "/tmp/gnbench-client", "--bind", str(h.root), str(h.root),
                    "dbus-run-session", "--", "nautilus", "--new-window", str(folder)]
             t0 = time.monotonic()

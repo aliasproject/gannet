@@ -749,7 +749,21 @@ bubblewrap (`bench/harness/isolate.py`), with:
 - an empty tmpfs over `/run/user/$UID`, which is also `XDG_RUNTIME_DIR`;
 - an empty `/tmp/.X11-unix`, no `DISPLAY` or `WAYLAND_DISPLAY`, and no network, so nothing
   can reach Xwayland;
-- `DBUS_SESSION_BUS_ADDRESS` pointing nowhere and `AT_SPI_BUS_ADDRESS` unset.
+- `DBUS_SESSION_BUS_ADDRESS` pointing nowhere and `AT_SPI_BUS_ADDRESS` unset;
+- the host's drives and network shares left out: `/mnt`, `/media`, `/run/media`, and any
+  other mount outside the system's folders or of a network or FUSE filesystem, are empty
+  tmpfs, and the system bus's socket is `/dev/null`.
+
+The app, and Orca in the tour, run in a second sandbox inside that one, with the real home
+hidden, the same drives and shares left out and everything but a scratch folder read-only.
+So the sidebar shows only the checks' stand-in drives, whatever is plugged in or mounted,
+and nothing can reach a real disk or share. The folders above those places are rebuilt in
+the sandbox rather than covered with a tmpfs, because a covered mount is still listed in
+`/proc/self/mountinfo`, where the sidebar finds drives. The outer sandbox needs the real
+filesystem for the tools, so the harness itself can still reach the real home, `/tmp`, the
+other system folders, the device nodes the user may open and the rest of `/run`; it only
+writes to its own scratch folders. `bench/run.py` runs Gannet without the second sandbox, to
+time it as it is, so there it sees what the outer one does.
 
 Inside the sandbox, each one checks that the real sockets can't be seen, and refuses to run
 if they can. Outside it, the inode and times of `$XDG_RUNTIME_DIR/bus` and everything in
