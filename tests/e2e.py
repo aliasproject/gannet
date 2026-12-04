@@ -789,6 +789,12 @@ def a_folders_size_says_how_many_items_it_holds(h):
                 a.shot("folder-counts-by-size-light")
                 (fs / "one/y.txt").unlink()
                 (fs / "eight/0.txt").write_text("")
+            else:
+                # Opened sorted by size, every folder was counted for the sort, and each on
+                # screen is still watched.
+                assert s["sort"] == "Size", s["sort"]
+                (fs / "none/new.txt").write_text("")
+                a.wait(lambda s: sizes(s)["none"] == "1 item", "a folder counted for the sort counted again after a change")
             a.close()
     finally:
         shutil.rmtree(gtk, ignore_errors=True)

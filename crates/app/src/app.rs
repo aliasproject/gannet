@@ -57,8 +57,9 @@ const SMALL_BUTTON: f32 = size::SMALL_BUTTON;
 const DOUBLE_CLICK: Duration = motion::DOUBLE_CLICK;
 const TYPE_AHEAD_RESET: Duration = motion::TYPE_AHEAD_RESET;
 const HOLD_FOR_LOAD: Duration = motion::HOLD_FOR_LOAD;
-/// How long after a counted folder changes it's counted again.
-const RECOUNT_AFTER: Duration = Duration::from_millis(100);
+const RECOUNT_AFTER: Duration = motion::RECOUNT_AFTER;
+const RECOUNT_QUIET: Duration = motion::RECOUNT_QUIET;
+const RECOUNT_MAX_WAIT: Duration = motion::RECOUNT_MAX_WAIT;
 const JOB_SHOW_AFTER: Duration = motion::JOB_SHOW_AFTER;
 const UNDO_DEPTH: usize = 20;
 pub(crate) const DIALOG_GUARD: Duration = motion::DIALOG_GUARD;
@@ -782,9 +783,14 @@ pub struct App {
     pub watch: Option<Arc<Watch>>,
     /// The watches on folders whose items are counted, which the window polls.
     pub counts: Option<Arc<gannet_core::counts::Watches>>,
-    /// When the folders that changed are counted again: a moment after the first change, so a
-    /// burst of them is one count.
+    /// When the soonest folder that changed is counted again.
     recount_at: Option<Instant>,
+    /// Folders that changed, by row, and when each is counted again: a moment after its first
+    /// change, so a burst of them is one count.
+    recount_due: HashMap<u32, Instant>,
+    /// When each folder was last counted again, and how long it waited: one that keeps
+    /// changing waits twice as long each time, up to `RECOUNT_MAX_WAIT`.
+    recounted: HashMap<u32, (Instant, Duration)>,
     /// A re-sort is on its way, so a lighter request mustn't replace it.
     resort_pending: bool,
     /// A change arrived during a load, so another load follows it.
@@ -990,6 +996,8 @@ impl App {
             watch: None,
             counts: None,
             recount_at: None,
+            recount_due: HashMap::new(),
+            recounted: HashMap::new(),
             resort_pending: false,
             reload_after_load: false,
             stater_gen: 0,
@@ -1230,8 +1238,9 @@ impl App {
         self.sorted = c.sorted;
         self.rows = self.choosable(&c.listing, visible_rows(&c.listing, &self.sorted, self.show_hidden, &self.filter));
         self.selected = vec![0; c.listing.len().div_ceil(64)];
-        // Its folders weren't watched while it was away, so each is counted again.
-        c.listing.recount(None);
+        // Its folders weren't watched while it was away: each on screen is watched again, and
+        // read again if it changed.
+        c.listing.forget_watches();
         self.new_stater(c.listing);
         self.place_pending_cursor(true, false);
         self.request_stats();
@@ -1280,6 +1289,9 @@ impl App {
             trash: self.is_trash_view().then(|| TrashSpec { home_trash: self.home_trash(), uid: rustix::process::geteuid().as_raw(), mounts: self.trash_mounts.clone(), disks_give_up: DISKS_GIVE_UP }),
             recent: self.is_recent_view(),
             search: self.req_search.clone(),
+            // Reading the folder again starts from the counts it has, so only folders that
+            // changed are read again.
+            prior: self.listing.clone().filter(|l| l.dir == self.dir && l.search().is_none() && self.req_search.is_none()).map(gannet_core::listing::Prior),
             search_skips_trash: Some((self.home_trash(), rustix::process::geteuid().as_raw())),
         };
         let hub = self.hub.clone();
@@ -1305,7 +1317,12 @@ impl App {
             self.hold_paint = None;
         }
         if self.recount_at.is_some_and(|t| t <= now) {
-            self.recount_at = None;
+            let due: Vec<u32> = self.recount_due.iter().filter(|&(_, &t)| t <= now).map(|(&row, _)| row).collect();
+            self.recount_due.retain(|_, t| *t > now);
+            self.recount_at = self.recount_due.values().min().copied();
+            if let Some(l) = &self.listing {
+                l.recount(Some(&due));
+            }
             self.stats_range = (0, 0);
             self.request_stats();
         }
@@ -1442,11 +1459,6 @@ impl App {
             self.rederive(false);
         }
         self.clamp_scroll();
-        // The folders on screen show what they held until they're counted again.
-        if let Some(o) = old.as_ref().filter(|_| same_dir) {
-            let (from, to) = self.stats_window();
-            l.listing.adopt_counts(o, &self.rows[from..to]);
-        }
         if l.settled && l.listing.complete {
             self.remember(l.listing, l.sort);
         }
@@ -1481,6 +1493,10 @@ impl App {
         let generation = self.stater_gen;
         // A new listing lets go of the last one's watches on counted folders.
         let watch = self.counts.as_ref().map(|w| (w.clone(), w.begin()));
+        // Rows are numbered afresh in each listing.
+        self.recount_due.clear();
+        self.recounted.clear();
+        self.recount_at = None;
         self.stater = Stater::counting(listing, watch, move || hub.send(Msg::Stats(generation)));
         self.stats_range = (0, 0);
     }
@@ -1851,17 +1867,23 @@ impl App {
     }
 
     /// Folders whose items were counted changed: each is counted again shortly, showing what it
-    /// had until then.
+    /// had until then. One counted again less than `RECOUNT_QUIET` ago waits twice as long as
+    /// it did last time, up to `RECOUNT_MAX_WAIT`, so a folder that never stops changing is
+    /// counted at most that often.
     pub fn counts_changed(&mut self) {
         let Some(w) = self.counts.clone() else { return };
-        let rows = w.drain();
-        if rows.is_empty() {
-            return;
+        let now = Instant::now();
+        for row in w.drain() {
+            let wait = match self.recounted.get(&row) {
+                Some(&(last, wait)) if now.duration_since(last) < RECOUNT_QUIET => (wait * 2).min(RECOUNT_MAX_WAIT),
+                _ => RECOUNT_AFTER,
+            };
+            if let std::collections::hash_map::Entry::Vacant(e) = self.recount_due.entry(row) {
+                e.insert(now + wait);
+                self.recounted.insert(row, (now + wait, wait));
+            }
         }
-        if let Some(l) = &self.listing {
-            l.recount(Some(&rows));
-        }
-        self.recount_at.get_or_insert(Instant::now() + RECOUNT_AFTER);
+        self.recount_at = self.recount_due.values().min().copied();
     }
 
     /// Asks for sizes and times of the rows on screen, and a screenful around them, and how
@@ -1874,7 +1896,8 @@ impl App {
             return;
         }
         self.stats_range = range;
-        let ids: Vec<u32> = self.rows[range.0..range.1].iter().copied().filter(|&i| l.stat(i) == Stat::Unknown || l.wants_count(i)).collect();
+        let watching = self.counts.is_some();
+        let ids: Vec<u32> = self.rows[range.0..range.1].iter().copied().filter(|&i| l.stat(i) == Stat::Unknown || l.wants_count(i) || (watching && l.wants_watch(i))).collect();
         if !ids.is_empty() {
             st.request(ids);
         }
@@ -12927,6 +12950,46 @@ mod tests {
             r.app.on_timer(Instant::now());
         }
         assert_eq!(r.app.loads(), loads, "only the folder that changed is read again");
+    }
+
+    #[test]
+    fn a_folder_that_keeps_changing_is_counted_again_less_and_less_often() {
+        let mut r = Rig::new("counts-backoff");
+        r.app.counts = Some(Arc::new(gannet_core::counts::Watches::new().unwrap()));
+        fs::create_dir(r.work().join("busy")).unwrap();
+        r.open(r.work());
+        assert_eq!(size_cells(&mut r), cells(&[("busy", "Empty")]));
+        let row = r.app.rows[0];
+        let mut waits = Vec::new();
+        for n in 1..=6 {
+            fs::write(r.work().join(format!("busy/{n}")), "").unwrap();
+            let end = Instant::now() + Duration::from_secs(10);
+            // Heard, then counted again once its wait is over.
+            while !r.app.recount_due.contains_key(&row) {
+                assert!(Instant::now() < end, "timed out: heard");
+                r.app.counts_changed();
+            }
+            waits.push(r.app.recounted[&row].1);
+            let want = if n == 1 { "1 item".to_string() } else { format!("{n} items") };
+            let cell = |a: &App| a.listing.as_ref().map(|l| crate::format::size_cell(l, a.rows[0], false)).unwrap_or_default();
+            while cell(&r.app) != want {
+                assert!(Instant::now() < end, "timed out: counted again");
+                if let Ok(m) = r.rx.recv_timeout(Duration::from_millis(10)) {
+                    r.app.on_msg(m);
+                }
+                r.app.on_timer(Instant::now());
+            }
+        }
+        assert_eq!(waits, [RECOUNT_AFTER, RECOUNT_AFTER * 2, RECOUNT_AFTER * 4, RECOUNT_AFTER * 8, RECOUNT_AFTER * 16, RECOUNT_MAX_WAIT], "doubling, up to the most");
+        // Quiet for a while, it's back to the first wait.
+        r.app.recounted.insert(row, (Instant::now() - RECOUNT_QUIET, RECOUNT_MAX_WAIT));
+        fs::write(r.work().join("busy/quiet"), "").unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        while !r.app.recount_due.contains_key(&row) {
+            assert!(Instant::now() < end, "timed out: heard after quiet");
+            r.app.counts_changed();
+        }
+        assert_eq!(r.app.recounted[&row].1, RECOUNT_AFTER);
     }
 
     #[test]

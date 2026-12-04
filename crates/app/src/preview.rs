@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use gannet_core::foldersize::{self, Tally};
 use gannet_core::history::Stop;
-use gannet_core::listing::{SortSpec, Stat};
+use gannet_core::listing::{SortKey, SortSpec, Stat};
 use gannet_core::mime::{self, MimeDb};
 use gannet_core::thumbcache;
 use gannet_core::thumbnailers::Thumbnailers;
@@ -2324,7 +2324,8 @@ impl App {
         let name = path.file_name().map(|n| n.as_encoded_bytes().to_vec());
         if name.as_ref().is_some_and(|n| n.first() == Some(&b'.')) && !self.show_hidden {
             self.show_hidden = true;
-            self.rederive(false);
+            // Folders sorted by size go by the items that show.
+            self.rederive(self.view_sort().key == SortKey::Size);
         }
         let dir = path.parent().map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
         let row = self.listing.as_ref().filter(|l| l.dir == dir && !self.loading).and_then(|l| name.as_ref().and_then(|n| self.rows.iter().position(|&i| *l.key(i) == **n)));

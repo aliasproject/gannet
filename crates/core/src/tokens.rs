@@ -1255,6 +1255,15 @@ pub mod motion {
 
     /// Quick View: holding an arrow runs through files; only stopping on one this long starts its preview.
     pub const MOVE_SETTLE: Duration = Duration::from_millis(40);
+
+    /// How long after a folder in the list changes its item count ("8 items") is counted again, so a burst of changes is one count (crates/app/src/app.rs).
+    pub const RECOUNT_AFTER: Duration = Duration::from_millis(100);
+
+    /// A folder counted again sooner than this after its last count waits twice as long as last time for the next one, up to recount-max-wait; one quiet this long goes back to recount-after.
+    pub const RECOUNT_QUIET: Duration = Duration::from_millis(1000);
+
+    /// The longest a folder that keeps changing waits to be counted again, so a busy folder's count updates at most this often.
+    pub const RECOUNT_MAX_WAIT: Duration = Duration::from_millis(2000);
 }
 
 /// Unitless multiples.

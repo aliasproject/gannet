@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use rustix::fs::{AtFlags, FileType, RawDir, StatxFlags, statat, statx};
 
-use crate::counts::{self, Count, Watches};
+use crate::counts::{self, Count, Stamp, Watches};
 use crate::mounts::read_mounts;
 use crate::sort::{natural_cmp, par_sort_by};
 use crate::trash::{self, Info, Root, Trashed};
@@ -92,10 +92,29 @@ pub struct Listing {
 
 /// A row's count: `None` if it isn't counted, as on a network place, or couldn't be read. A
 /// stale one is shown until it's counted again, so a recount doesn't blank the cell.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Counted {
     count: Option<Count>,
     stale: bool,
+    /// Its folder is watched, so a change in it marks it stale.
+    watched: bool,
+    /// Taken from the last listing of this folder: right if the folder's stamp is the same.
+    seeded: bool,
+    /// What the folder was when counted.
+    stamp: Option<Stamp>,
+    /// Goes up each time it's marked to count again, so a count that was reading when that
+    /// happened knows it may have missed the change.
+    dirty: u32,
+}
+
+/// Test seam: what runs between a folder being opened and being read.
+#[cfg(test)]
+type CountHook = Box<dyn Fn(&Listing, u32)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam: runs between a folder being opened and being read, on the thread counting.
+    static DURING_COUNT: std::cell::RefCell<Option<CountHook>> = const { std::cell::RefCell::new(None) };
 }
 
 /// What a search found: each row's path, and what was asked.
@@ -279,9 +298,13 @@ impl Listing {
         // In the Trash, the date column is when the item was trashed.
         let deleted = self.trash.as_ref().and_then(|t| t.info[i as usize].as_ref()).and_then(|inf| inf.deleted);
         let flags = AtFlags::SYMLINK_NOFOLLOW | AtFlags::NO_AUTOMOUNT;
-        let got = std::ffi::CString::new(name).ok().and_then(|n| statx(fd.as_fd(), n.as_c_str(), flags, StatxFlags::SIZE | StatxFlags::MTIME).ok());
+        let got = std::ffi::CString::new(name).ok().and_then(|n| statx(fd.as_fd(), n.as_c_str(), flags, StatxFlags::SIZE | StatxFlags::MTIME | StatxFlags::INO).ok());
         match got {
             Some(st) => {
+                // A folder's count taken from the last listing stands if the folder is as it was.
+                if self.kind(i) == Kind::Dir && self.trash.is_none() {
+                    self.check_seeded(i, Stamp { ino: st.stx_ino, sec: st.stx_mtime.tv_sec, nsec: st.stx_mtime.tv_nsec });
+                }
                 // Release pairs with the Acquire in stat(): a reader that sees the size sees the time.
                 m.mtime.store(deleted.unwrap_or(st.stx_mtime.tv_sec), atomic::Ordering::Relaxed);
                 m.size.store(st.stx_size, atomic::Ordering::Release);
@@ -342,6 +365,12 @@ impl Listing {
         self.kind(i).is_dirlike() && self.counts_folders() && self.counts.lock().is_ok_and(|c| c.get(&i).is_none_or(|c| c.stale))
     }
 
+    /// Whether a row's count is right but its folder isn't watched, as when it was counted for
+    /// a sort, or there was no room for a watch: on screen, it's worth watching.
+    pub fn wants_watch(&self, i: u32) -> bool {
+        self.kind(i).is_dirlike() && self.counts_folders() && self.counts.lock().is_ok_and(|c| c.get(&i).is_some_and(|c| !c.stale && !c.watched && c.count.is_some()))
+    }
+
     /// Where rows may be counted: nowhere on a network place. Where the folder really is comes
     /// from the kernel's record of the open folder, and what's mounted from its memory too.
     fn policy(&self) -> &counts::Policy {
@@ -353,27 +382,49 @@ impl Listing {
         })
     }
 
-    /// Counts a folder's row if it needs it; true if it did. A count is watched for changes
-    /// with `watch`, for the listing of its generation.
+    /// Counts a folder's row if it needs it, or watches it if it needs only that; true if it
+    /// did either. A count is watched for changes with `watch`, for the listing of its
+    /// generation, before the folder is read, and a folder only being watched is read again only
+    /// if it changed since it was counted.
     fn count_one(&self, i: u32, buf: &mut Vec<MaybeUninit<u8>>, watch: Option<(&Watches, u64)>) -> bool {
-        if !self.wants_count(i) {
+        let to_count = self.wants_count(i);
+        if !to_count && !(watch.is_some_and(|(w, _)| w.has_room()) && self.wants_watch(i)) {
             return false;
         }
         let Some(fd) = self.fd.as_ref() else { return false };
+        let (dirty, known) = self.counts.lock().ok().and_then(|c| c.get(&i).map(|c| (c.dirty, c.stamp))).unwrap_or_default();
         let name = self.name(i);
-        let link = if self.kind(i) == Kind::LinkDir { CString::new(name).ok().and_then(|n| rustix::fs::readlinkat(fd.as_fd(), n.as_c_str(), Vec::new()).ok()) } else { None };
-        let allowed = (self.kind(i) == Kind::Dir || link.is_some()) && self.policy().allows(name, link.as_deref().map(|l| Path::new(OsStr::from_bytes(l.to_bytes()))));
-        let count = if allowed {
+        let (mut watched, mut stamp) = (false, None);
+        let got = if self.policy().allows(name) {
             if buf.is_empty() {
                 buf.resize(READ_BUFFER, MaybeUninit::uninit());
             }
-            CString::new(name).ok().and_then(|n| counts::count_in(fd.as_fd(), n.as_c_str(), buf, |f| if let Some((w, generation)) = watch { w.add(generation, f, i) }))
+            CString::new(name).ok().and_then(|n| {
+                counts::count_in(fd.as_fd(), n.as_c_str(), buf, |f| {
+                    watched = watch.is_some_and(|(w, generation)| w.add(generation, f, i));
+                    stamp = Stamp::of(f);
+                    #[cfg(test)]
+                    DURING_COUNT.with(|h| if let Some(h) = h.borrow().as_ref() { h(self, i) });
+                    // Only watching: the count stands if the folder is as it was.
+                    to_count || stamp.is_none() || stamp != known
+                })
+            })
         } else {
             None
         };
-        if let Ok(mut counts) = self.counts.lock() {
-            counts.insert(i, Counted { count, stale: false });
+        let Ok(mut counts) = self.counts.lock() else { return true };
+        let e = counts.entry(i).or_default();
+        // Marked to count again while this was reading: the count may have missed that change.
+        let missed = e.dirty != dirty;
+        match got {
+            Some(counts::Opened::Kept) => {}
+            Some(counts::Opened::Counted(c)) => e.count = Some(c),
+            None => e.count = None,
         }
+        e.stale = missed;
+        e.watched = watched;
+        e.seeded = false;
+        e.stamp = stamp;
         true
     }
 
@@ -386,8 +437,9 @@ impl Listing {
         any
     }
 
-    /// Counts every folder, as sorting by size needs, on several threads, with nothing watched.
-    /// Stops early if `cancel` gets set.
+    /// Counts every folder still to count, as sorting by size needs, on several threads, with
+    /// nothing watched: those that come on screen are watched then. Stops early if `cancel`
+    /// gets set.
     pub fn count_all(&self, cancel: &AtomicBool) {
         if !self.counts_folders() {
             return;
@@ -411,40 +463,62 @@ impl Listing {
         });
     }
 
-    /// Takes the counts of the rows given from the last listing of this folder, by name, as
-    /// stale: each is shown until it's counted again, so reading the folder again doesn't
-    /// blank them.
-    pub fn adopt_counts(&self, old: &Listing, ids: &[u32]) {
+    /// Takes the counts of the last listing of this folder, by name, as seeded: each shows at
+    /// once, and stands once the row's stat finds its folder as it was when counted, so reading
+    /// the folder again neither blanks them nor reads every folder again.
+    pub fn seed_counts(&self, old: &Listing) {
         if !self.counts_folders() {
             return;
         }
-        let known: HashMap<&[u8], Option<Count>> = match old.counts.lock() {
-            Ok(c) if !c.is_empty() => c.iter().filter(|(i, _)| (**i as usize) < old.len()).map(|(&i, c)| (old.name(i), c.count)).collect(),
+        let known: HashMap<&[u8], Counted> = match old.counts.lock() {
+            Ok(c) if !c.is_empty() => c.iter().filter(|(i, c)| (**i as usize) < old.len() && c.count.is_some() && c.stamp.is_some()).map(|(&i, c)| (old.name(i), *c)).collect(),
             _ => return,
         };
+        if known.is_empty() {
+            return;
+        }
         let Ok(mut counts) = self.counts.lock() else { return };
-        for &i in ids {
-            if let Some(&count) = known.get(self.name(i))
-                && self.kind(i).is_dirlike()
+        for i in 0..self.len() as u32 {
+            if self.kind(i).is_dirlike()
+                && let Some(c) = known.get(self.name(i))
             {
-                counts.entry(i).or_insert(Counted { count, stale: true });
+                counts.insert(i, Counted { count: c.count, stale: true, watched: false, seeded: true, stamp: c.stamp, dirty: 0 });
             }
         }
     }
 
+    /// A row's stat found its folder like this: a seeded count stands if the folder is as it was
+    /// when counted, and is counted again if not.
+    fn check_seeded(&self, i: u32, stamp: Stamp) {
+        if let Ok(mut counts) = self.counts.lock()
+            && let Some(c) = counts.get_mut(&i)
+            && c.seeded
+        {
+            c.seeded = false;
+            c.stale = c.stamp != Some(stamp);
+        }
+    }
+
+    /// Its folders aren't watched any more, as when it was put aside for another folder: each
+    /// is checked again when it's on screen, and read again only if it changed.
+    pub fn forget_watches(&self) {
+        if let Ok(mut counts) = self.counts.lock() {
+            counts.values_mut().for_each(|c| c.watched = false);
+        }
+    }
+
     /// Marks the rows given as to count again, or every row counted, keeping what they show
-    /// until then.
+    /// until then. A row being counted right now is counted again after.
     pub fn recount(&self, ids: Option<&[u32]>) {
         let Ok(mut counts) = self.counts.lock() else { return };
+        let mark = |c: &mut Counted| {
+            c.stale = true;
+            c.seeded = false;
+            c.dirty = c.dirty.wrapping_add(1);
+        };
         match ids {
-            Some(ids) => {
-                for i in ids {
-                    if let Some(c) = counts.get_mut(i) {
-                        c.stale = true;
-                    }
-                }
-            }
-            None => counts.values_mut().for_each(|c| c.stale = true),
+            Some(ids) => ids.iter().for_each(|&i| mark(counts.entry(i).or_default())),
+            None => counts.values_mut().for_each(mark),
         }
     }
 
@@ -610,9 +684,21 @@ pub struct LoadRequest {
     pub recent: bool,
     /// Search `dir` and below for names containing this, instead of listing it.
     pub search: Option<String>,
+    /// The last listing of `dir`, whose folders' counts the new one starts from.
+    pub prior: Option<Prior>,
     /// The home Trash (`$XDG_DATA_HOME/Trash`) and the user's id, so that a search leaves out
     /// every Trash folder, whose items have to stay paired with their info files.
     pub search_skips_trash: Option<(PathBuf, u32)>,
+}
+
+/// A listing a new one of the same folder starts its counts from.
+#[derive(Clone)]
+pub struct Prior(pub Arc<Listing>);
+
+impl std::fmt::Debug for Prior {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Prior({:?})", self.0.dir)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -818,6 +904,9 @@ fn load(req: LoadRequest, watch: Option<&Arc<Watch>>, cancel: &Arc<AtomicBool>, 
     l.names.shrink_to_fit();
     l.slots.shrink_to_fit();
     l.meta = l.slots.iter().map(|_| new_meta()).collect();
+    if let Some(Prior(p)) = req.prior.as_ref().filter(|p| p.0.dir == l.dir) {
+        l.seed_counts(p);
+    }
     publish_final(Arc::new(l), &req, cancel, sink);
 }
 
@@ -1278,12 +1367,23 @@ impl Stater {
                             Err(_) => return,
                         },
                     };
-                    for chunk in ids.chunks(64) {
-                        let statted = listing.stat_entries(chunk);
-                        if statted | listing.count_entries(chunk, &mut buf, watch.as_ref().map(|(w, g)| (&**w, *g))) {
+                    'chunks: for chunk in ids.chunks(64) {
+                        let mut any = listing.stat_entries(chunk);
+                        // Newer requests replace this one: the window moved on. Checked between
+                        // folders too, as a big one takes a while to count.
+                        for &i in chunk {
+                            if let Some(newest) = rx.try_iter().last() {
+                                next = Some(newest);
+                                if any {
+                                    on_progress();
+                                }
+                                break 'chunks;
+                            }
+                            any |= listing.count_one(i, &mut buf, watch.as_ref().map(|(w, g)| (&**w, *g)));
+                        }
+                        if any {
                             on_progress();
                         }
-                        // Newer requests replace this one: the window moved on.
                         if let Some(newest) = rx.try_iter().last() {
                             next = Some(newest);
                             break;
@@ -1320,7 +1420,7 @@ mod tests {
     }
 
     fn request(dir: &Path) -> LoadRequest {
-        LoadRequest { dir: dir.into(), generation: 1, sort: SortSpec::default(), show_hidden: false, filter: String::new(), first_row: 0, row_count: 64, slow_read: None, slow_stat: None, trash: None, recent: false, search: None, search_skips_trash: None }
+        LoadRequest { dir: dir.into(), generation: 1, sort: SortSpec::default(), show_hidden: false, filter: String::new(), first_row: 0, row_count: 64, slow_read: None, slow_stat: None, trash: None, recent: false, search: None, search_skips_trash: None, prior: None }
     }
 
     /// Runs a load to completion, returning every event in order.
@@ -1602,6 +1702,106 @@ mod tests {
         assert_eq!(row_names(&last(run(r.clone()))), ["many", "few", "lots", "file"], "by the items that show");
         r.show_hidden = true;
         assert_eq!(row_names(&last(run(r))), ["lots", "many", "few", "file"], "hidden ones too, when they show");
+    }
+
+    fn loaded(dir: &Path, sort: SortSpec, prior: Option<Arc<Listing>>) -> Loaded {
+        let mut r = request(dir);
+        r.sort = sort;
+        r.prior = prior.map(Prior);
+        last(run(r))
+    }
+
+    fn count_now(l: &Listing, name: &str, watch: Option<(&Watches, u64)>) -> bool {
+        let mut buf = Vec::new();
+        l.count_one(l.find(name.as_bytes()).unwrap(), &mut buf, watch)
+    }
+
+    #[test]
+    fn a_change_while_a_folder_is_being_read_counts_it_again() {
+        let s = Scratch::new();
+        s.file("sub/a", b"");
+        let l = loaded(s.path(), SortSpec::default(), None).listing;
+        let i = l.find(b"sub").unwrap();
+        // A change heard between the folder being opened and read: its watch is spent, so the
+        // count mustn't be taken as the last word.
+        DURING_COUNT.with(|h| *h.borrow_mut() = Some(Box::new(|l: &Listing, i| l.recount(Some(&[i])))));
+        assert!(count_now(&l, "sub", None));
+        DURING_COUNT.with(|h| *h.borrow_mut() = None);
+        assert_eq!(l.items(i, false), Some(1));
+        assert!(l.wants_count(i), "still to count again");
+        assert!(count_now(&l, "sub", None));
+        assert!(!l.wants_count(i), "counted after the change");
+    }
+
+    #[test]
+    fn folders_counted_for_a_sort_are_watched_once_on_screen_without_reading_them_again() {
+        let s = Scratch::new();
+        s.file("kept/a", b"");
+        s.file("changed/a", b"");
+        let size = SortSpec { key: SortKey::Size, descending: true };
+        let l = loaded(s.path(), size, None).listing;
+        let (kept, changed) = (l.find(b"kept").unwrap(), l.find(b"changed").unwrap());
+        assert!(!l.wants_count(kept) && l.wants_watch(kept), "counted for the sort, not watched");
+        let w = Watches::new().unwrap();
+        let g = w.begin();
+        s.file("changed/b", b"");
+        assert!(count_now(&l, "kept", Some((&w, g))) && count_now(&l, "changed", Some((&w, g))));
+        assert_eq!(w.len(), 2, "both watched now");
+        assert!(!l.wants_watch(kept) && !l.wants_count(kept));
+        assert_eq!((l.items(kept, false), l.items(changed, false)), (Some(1), Some(2)), "the one that changed since is read again");
+        // A change now is heard.
+        s.file("kept/b", b"");
+        assert_eq!(w.drain(), [kept]);
+    }
+
+    #[test]
+    fn reading_a_folder_again_reads_only_the_folders_that_changed() {
+        let s = Scratch::new();
+        s.file("same/a", b"");
+        s.file("grew/a", b"");
+        let size = SortSpec { key: SortKey::Size, descending: true };
+        let old = loaded(s.path(), size, None).listing;
+        s.file("grew/b", b"");
+        s.file("new/a", b"");
+        // Read by name order here, so the sort's own counting doesn't race the check.
+        let mut r = request(s.path());
+        r.prior = Some(Prior(old));
+        r.row_count = 0;
+        let l = last(run(r)).listing;
+        l.stat_all(&AtomicBool::new(false));
+        // Which folders a count opens, on this thread.
+        let read = Arc::new(Mutex::new(Vec::new()));
+        let r2 = read.clone();
+        DURING_COUNT.with(|h| *h.borrow_mut() = Some(Box::new(move |l: &Listing, i| r2.lock().unwrap().push(String::from_utf8_lossy(l.name(i)).into_owned()))));
+        let mut buf = Vec::new();
+        l.count_entries(&(0..l.len() as u32).collect::<Vec<_>>(), &mut buf, None);
+        DURING_COUNT.with(|h| *h.borrow_mut() = None);
+        let mut read = read.lock().unwrap().clone();
+        read.sort();
+        assert_eq!(read, ["grew", "new"], "the unchanged folder isn't read again");
+        let id = |n: &str| l.find(n.as_bytes()).unwrap();
+        assert_eq!((l.items(id("same"), false), l.items(id("grew"), false), l.items(id("new"), false)), (Some(1), Some(2), Some(1)));
+    }
+
+    #[test]
+    fn a_seeded_count_stands_only_if_its_folder_is_as_it_was() {
+        let s = Scratch::new();
+        s.file("same/a", b"");
+        s.file("grew/a", b"");
+        let old = loaded(s.path(), SortSpec::default(), None).listing;
+        let mut buf = Vec::new();
+        old.count_entries(&(0..old.len() as u32).collect::<Vec<_>>(), &mut buf, None);
+        s.file("grew/b", b"");
+        let mut r = request(s.path());
+        r.prior = Some(Prior(old));
+        r.row_count = 0;
+        let l = last(run(r)).listing;
+        let id = |n: &str| l.find(n.as_bytes()).unwrap();
+        assert_eq!(l.items(id("grew"), false), Some(1), "shown from the last listing at once");
+        assert!(l.wants_count(id("same")) && l.wants_count(id("grew")), "until its stat says");
+        l.stat_entries(&[id("same"), id("grew")]);
+        assert!(!l.wants_count(id("same")), "the same folder, unchanged: its count stands");
+        assert!(l.wants_count(id("grew")), "changed since: read again");
     }
 
     #[test]
