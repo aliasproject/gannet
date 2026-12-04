@@ -9,6 +9,7 @@ mod decode;
 mod doc;
 mod drives;
 mod docview;
+mod syntax;
 mod field;
 mod format;
 mod format_drive;

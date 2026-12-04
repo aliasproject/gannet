@@ -5,12 +5,14 @@
 //! one lays out without measuring a word. Markdown is measured word by word.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
 use gannet_core::tokens::{size, spacing, type_scale};
 
 use crate::canvas::{Canvas, Rect};
 use crate::doc::{self, Align, Block, Doc, Kind, Starts};
+use crate::syntax::{self, Lang, Labels, Span, State, Tok};
 use crate::text::{self, Text};
 
 const BODY_PX: f32 = type_scale::doc::BODY;
@@ -267,9 +269,85 @@ pub struct Layout {
     pub lines: Vec<Line>,
     /// Where the text ends, as an offset: what selecting all of it covers.
     pub total: usize,
+    /// The runs of lines that are code in a language Gannet colours.
+    code: Vec<CodeRun>,
+    /// What's been worked out for colouring them, as lines are drawn.
+    colours: RefCell<Colours>,
+}
+
+/// A plain text file or a code block in a language Gannet colours: its lines, from `first` up
+/// to `end`, and the line each of its own lines (the file's, which may wrap) starts on.
+struct CodeRun {
+    lang: Lang,
+    first: usize,
+    end: usize,
+    starts: Vec<u32>,
+}
+
+/// Source lines past the last one drawn whose start is worked out with it, so scrolling on a
+/// little needs nothing new.
+const STATES_AHEAD: usize = 64;
+
+/// What colouring the code in view needs, kept between frames. Nothing here runs unless a line
+/// is drawn, so there's no work while the window is idle.
+#[derive(Default)]
+struct Colours {
+    /// For each run, the state each of its source lines starts in, as far down as a line has
+    /// been drawn. A jump far down (Ctrl+End) goes on from the last one known.
+    states: Vec<Vec<State>>,
+    labels: Labels,
+    /// The source line whose runs `spans` holds, as (run, line), so the lines it wraps onto
+    /// don't tokenize it again.
+    last: Option<(usize, usize)>,
+    spans: Vec<Span>,
+    /// A source line's text, put together from the lines it wraps onto.
+    text: String,
 }
 
 impl Layout {
+    /// The coloured runs of line `i`'s source line, and where line `i` starts in it, as bytes;
+    /// `None` when the line isn't code Gannet colours.
+    fn colours<'c>(&self, i: usize, c: &'c mut Colours) -> Option<(&'c [Span], usize)> {
+        let r = self.code.partition_point(|r| r.first <= i).checked_sub(1)?;
+        let run = &self.code[r];
+        if i >= run.end {
+            return None;
+        }
+        let s = run.starts.partition_point(|&x| x as usize <= i).checked_sub(1)?;
+        let source = |j: usize, into: &mut String| {
+            let to = run.starts.get(j + 1).map_or(run.end, |&x| x as usize);
+            into.clear();
+            for l in &self.lines[run.starts[j] as usize..to] {
+                l.pieces.iter().for_each(|p| into.push_str(&p.text));
+            }
+        };
+        let Colours { states, labels, last, spans, text } = c;
+        if *last != Some((r, s)) {
+            if states.len() < self.code.len() {
+                states.resize_with(self.code.len(), Vec::new);
+            }
+            let known = &mut states[r];
+            if known.is_empty() {
+                known.push(State::default());
+            }
+            // The start of each line down to this one, and a little past it, from the last known.
+            let want = (s + STATES_AHEAD).min(run.starts.len() - 1);
+            while known.len() <= want {
+                let j = known.len() - 1;
+                source(j, text);
+                spans.clear();
+                let next = syntax::line(run.lang, known[j], text, labels, spans);
+                known.push(next);
+            }
+            source(s, text);
+            spans.clear();
+            syntax::line(run.lang, known[s], text, labels, spans);
+            *last = Some((r, s));
+        }
+        let along = self.lines[run.starts[s] as usize..i].iter().map(Line::len).sum();
+        Some((spans.as_slice(), along))
+    }
+
     /// Whether it still fits a window this wide, set in these fonts.
     pub fn fits(&self, width: i32, fonts: &mut Fonts) -> bool {
         self.width == width && self.generation == fonts.generation()
@@ -694,7 +772,7 @@ pub fn lay_out(doc: &Doc, width: i32, fonts: &mut Fonts) -> Layout {
     let indent_w = fonts.px(spacing::DOC_INDENT);
     let quote_w = fonts.px(spacing::DOC_QUOTE);
     let gap = fonts.body.line_height() as i32;
-    let mut out = Layout { width, generation: fonts.generation(), height: 0, lines: Vec::new(), total: 0 };
+    let mut out = Layout { width, generation: fonts.generation(), height: 0, lines: Vec::new(), total: 0, code: Vec::new(), colours: RefCell::default() };
     let mut y = fonts.px(spacing::SPACE_16);
     let mut i = 0;
     while let Some(block) = doc.blocks.get(i) {
@@ -710,8 +788,12 @@ pub fn lay_out(doc: &Doc, width: i32, fonts: &mut Fonts) -> Layout {
         y += before;
         i += 1;
         match &block.kind {
-            Kind::Plain | Kind::Code => {
-                let code = block.kind == Kind::Code;
+            Kind::Plain | Kind::Code(_) => {
+                let code = matches!(block.kind, Kind::Code(_));
+                let lang = match block.kind {
+                    Kind::Code(lang) => lang,
+                    _ => doc.lang,
+                };
                 let inset = if code { fonts.px(spacing::SPACE_10) } else { 0 };
                 let mono = &mut fonts.mono;
                 let advance = mono.measure("0").max(1.0);
@@ -723,7 +805,14 @@ pub fn lay_out(doc: &Doc, width: i32, fonts: &mut Fonts) -> Layout {
                 }
                 let first = out.lines.len();
                 let ended = text.ends_with('\n');
+                // Text that isn't really in its language, with more than one character in a
+                // hundred not UTF-8 at all, stays plain.
+                let lang = lang.filter(|_| text.matches('\u{fffd}').count() * 100 <= text.len());
+                let mut starts = Vec::new();
                 for source in text.strip_suffix('\n').unwrap_or(&text).split('\n') {
+                    if lang.is_some() {
+                        starts.push(out.lines.len() as u32);
+                    }
                     let pieces = wrap_columns(source, fit);
                     let n = pieces.len();
                     for (k, piece) in pieces.into_iter().enumerate() {
@@ -732,6 +821,9 @@ pub fn lay_out(doc: &Doc, width: i32, fonts: &mut Fonts) -> Layout {
                         out.lines.push(Line { y, h, baseline: ascent, quote: block.quote, mark, marker: None, pieces: vec![Piece { x: (left + inset) as f32, face: Face::Mono, style: doc::CODE, text: piece, col: 0, tabbed: true }], at: 0, end });
                         y += h;
                     }
+                }
+                if let Some(lang) = lang {
+                    out.code.push(CodeRun { lang, first, end: out.lines.len(), starts });
                 }
                 // A file with no line break at its end copies without one, and a code block is
                 // set apart from what follows.
@@ -1035,6 +1127,19 @@ pub struct Ink {
     pub rule: u32,
     pub selection: u32,
     pub on_selection: u32,
+    /// Code's comments, strings, keywords and numbers.
+    pub syntax: [u32; 4],
+}
+
+impl Ink {
+    fn token(&self, tok: Tok) -> u32 {
+        self.syntax[match tok {
+            Tok::Comment => 0,
+            Tok::String => 1,
+            Tok::Keyword => 2,
+            Tok::Number => 3,
+        }]
+    }
 }
 
 /// Draws the lines in view, `scroll` pixels down, inside `area`. `selected` is a range of
@@ -1046,7 +1151,9 @@ pub fn paint(c: &mut Canvas, area: Rect, scroll: i32, layout: &Layout, fonts: &m
     let pad = fonts.px(spacing::DOC_MARGIN);
     let quote_w = fonts.px(spacing::DOC_QUOTE);
     let top = area.y - scroll;
-    for line in &layout.lines[layout.line_at(scroll)..] {
+    let first = layout.line_at(scroll);
+    let mut colours = layout.colours.borrow_mut();
+    for (li, line) in layout.lines.iter().enumerate().skip(first) {
         let y = top + line.y;
         if y >= area.bottom() {
             break;
@@ -1077,6 +1184,8 @@ pub fn paint(c: &mut Canvas, area: Rect, scroll: i32, layout: &Layout, fonts: &m
         }
         let mut at = line.at;
         let mut ends_at = area.x as f32 + line.pieces.first().map_or(pad as f32, |p| p.x);
+        // Code's coloured runs, and where this line starts in its source line.
+        let toks = if layout.code.is_empty() { None } else { layout.colours(li, &mut colours) };
         for piece in &line.pieces {
             let color = if piece.style & doc::LINK != 0 { ink.link } else if line.quote > 0 { ink.muted } else { ink.text };
             let x = area.x as f32 + piece.x;
@@ -1084,7 +1193,13 @@ pub fn paint(c: &mut Canvas, area: Rect, scroll: i32, layout: &Layout, fonts: &m
             let start = at;
             at += piece.text.len();
             let picked = selected.map(|(a, b)| (a.max(start).min(at) - start, b.min(at).max(start) - start)).filter(|(a, b)| a < b);
-            if picked.is_some() || (piece.tabbed && piece.text.contains('\t')) {
+            // The coloured runs over this piece, and where it starts among their bytes.
+            let from = toks.map_or(0, |(_, along)| along + start - line.at);
+            let spans = toks.map_or(&[][..], |(spans, _)| {
+                let (a, b) = (spans.partition_point(|s| s.to as usize <= from), spans.partition_point(|s| (s.from as usize) < from + piece.text.len()));
+                &spans[a..b.max(a)]
+            });
+            if picked.is_some() || (piece.tabbed && piece.text.contains('\t')) || !spans.is_empty() {
                 // Before the code box below: the box goes under the selection.
                 let t = fonts.get(piece.face);
                 let among = !matches!(line.mark, Mark::Code(..)) && (matches!(line.mark, Mark::Table { .. }) || line.pieces.len() > 1);
@@ -1101,22 +1216,12 @@ pub fn paint(c: &mut Canvas, area: Rect, scroll: i32, layout: &Layout, fonts: &m
                     let (l, r) = (x + x_of(a), x + x_of(b));
                     c.fill(Rect::new(l.floor() as i32, y, (r.ceil() - l.floor()) as i32, line.h), ink.selection);
                 }
-                // Drawn in runs between tabs and the selection's ends, each where it starts.
+                // Drawn in runs, each where it starts.
                 let t = fonts.get(piece.face);
-                let mut run = 0;
-                for (k, &(byte, _)) in stops.iter().enumerate().skip(1) {
-                    let tab = piece.tabbed && piece.text[stops[k - 1].0..byte] == *"\t";
-                    let edge = picked.is_some_and(|(a, b)| byte == a || byte == b);
-                    let last = k + 1 == stops.len();
-                    if tab || edge || last {
-                        let to = if tab { stops[k - 1].0 } else { byte };
-                        if run < to {
-                            let inside = picked.is_some_and(|(a, b)| run >= a && to <= b);
-                            t.draw_str(c, &piece.text[run..to], x + x_of(run), baseline, if inside { ink.on_selection } else { color });
-                        }
-                        run = byte;
-                    }
-                }
+                piece_runs(piece, picked, spans, from, &ink, color, |a, b, colour| {
+                    let ax = stops[stops.partition_point(|s| s.0 < a)].1;
+                    t.draw_str(c, &piece.text[a..b], x + ax, baseline, colour);
+                });
                 if piece.style & (doc::STRUCK | doc::LINK) != 0 {
                     let w = t.measure(piece.text.trim_end_matches(' ')).ceil() as i32;
                     let at = if piece.style & doc::STRUCK != 0 { baseline - (t.ascent * 0.3).round() as i32 } else { baseline + 2 };
@@ -1170,6 +1275,34 @@ pub fn paint(c: &mut Canvas, area: Rect, scroll: i32, layout: &Layout, fonts: &m
         let y = area.y + fonts.px(spacing::SPACE_4) + ((track - thumb) as f64 * along.clamp(0.0, 1.0)) as i32;
         let w = fonts.px(size::DOC_SCROLLBAR).max(2);
         c.rrect(Rect::new(area.right() - w - fonts.px(spacing::SPACE_3), y, w, thumb), w / 2, ink.rule);
+    }
+}
+
+/// The runs a piece is drawn in, as (from, to, colour) by its bytes: split at its tabs (which
+/// are left out, as they're only room), at the selection's ends (`picked`) and at the ends of
+/// code's coloured runs (`spans`, by bytes from `from` before the piece). Selected text is in
+/// the selection's text colour whatever it is; the rest in its token's colour, or `color`.
+fn piece_runs(piece: &Piece, picked: Option<(usize, usize)>, spans: &[Span], from: usize, ink: &Ink, color: u32, mut draw: impl FnMut(usize, usize, u32)) {
+    let text = piece.text.as_str();
+    let mut run = 0;
+    let mut cuts = spans.iter().flat_map(|s| [s.from as usize, s.to as usize]).map(|b| b.saturating_sub(from)).filter(|&b| b > 0).peekable();
+    let tok_at = |b: usize| spans.iter().find(|s| (s.from as usize) <= from + b && from + b < s.to as usize).map(|s| s.tok);
+    let mut prev = 0;
+    for byte in text.char_indices().map(|(i, _)| i).skip(1).chain(std::iter::once(text.len())) {
+        let tab = piece.tabbed && &text[prev..byte] == "\t";
+        let mut edge = picked.is_some_and(|(a, b)| byte == a || byte == b);
+        while cuts.peek().is_some_and(|&b| b <= byte) {
+            edge |= cuts.next() == Some(byte);
+        }
+        if tab || edge || byte == text.len() {
+            let to = if tab { prev } else { byte };
+            if run < to {
+                let inside = picked.is_some_and(|(a, b)| run >= a && to <= b);
+                draw(run, to, if inside { ink.on_selection } else { tok_at(run).map_or(color, |tok| ink.token(tok)) });
+            }
+            run = byte;
+        }
+        prev = byte;
     }
 }
 
@@ -1461,7 +1594,7 @@ mod tests {
         assert_eq!(layout.lines.len(), 1, "an empty row is still a row");
         assert!(layout.lines[0].h > 0);
         let cell = |starts| Block { kind: Kind::Cell { starts, align: doc::Align::Center }, quote: 0, indent: 0, spans: vec![doc::Span { style: 0, text: "x".into() }] };
-        let odd = Doc { blocks: vec![cell(Starts::Nothing), cell(Starts::Row), cell(Starts::Nothing), cell(Starts::Nothing), cell(Starts::Table)], cut: false };
+        let odd = Doc { blocks: vec![cell(Starts::Nothing), cell(Starts::Row), cell(Starts::Nothing), cell(Starts::Nothing), cell(Starts::Table)], cut: false, lang: None };
         let layout = lay_out(&odd, 10, &mut fonts);
         assert_eq!(layout.lines.len(), 3, "two tables, the first of two rows");
     }
@@ -1596,7 +1729,7 @@ mod tests {
         let quoted = layout.lines.iter().position(|l| l.quote > 0).unwrap();
         let q = &layout.lines[quoted];
         let empty = Line { y: q.y, h: q.h, baseline: q.baseline, quote: q.quote, mark: Mark::None, marker: None, pieces: Vec::new(), at: 0, end: q.end };
-        let alone = Layout { width: 800, generation: 0, height: 100, lines: vec![empty], total: 0 };
+        let alone = Layout { width: 800, generation: 0, height: 100, lines: vec![empty], total: 0, code: Vec::new(), colours: RefCell::default() };
         let inside = layout.caret_x(layout.line_start(quoted), &mut fonts).0;
         assert!((alone.caret_x(Caret { at: 0, line: 0 }, &mut fonts).0 - inside).abs() < 1.0, "inside the quote");
     }
@@ -1616,5 +1749,125 @@ mod tests {
         assert_eq!(face_for(&Kind::Paragraph, doc::BOLD | doc::ITALIC), Face::Bold);
         assert_eq!(face_for(&Kind::Paragraph, doc::ITALIC | doc::LINK), Face::Italic);
         assert_eq!(face_for(&Kind::Item("•".into()), 0), Face::Body);
+    }
+
+    /// Each line's coloured runs as (text, kind), worked out in the order `order` draws them.
+    fn coloured(layout: &Layout, order: impl Iterator<Item = usize>) -> Vec<(usize, Vec<(String, Tok)>)> {
+        let mut c = layout.colours.borrow_mut();
+        let mut out = Vec::new();
+        for i in order {
+            let line = &layout.lines[i];
+            let text: String = line.pieces.iter().map(|p| p.text.as_str()).collect();
+            let runs = layout.colours(i, &mut c).map(|(spans, along)| {
+                spans.iter().filter_map(|s| {
+                    let (a, b) = ((s.from as usize).max(along) - along, (s.to as usize).min(along + text.len()).saturating_sub(along));
+                    (a < b).then(|| (text[a..b].to_string(), s.tok))
+                }).collect()
+            });
+            out.push((i, runs.unwrap_or_default()));
+        }
+        out
+    }
+
+    #[test]
+    fn code_is_coloured_from_the_line_start_state_however_far_down_it_starts() {
+        let Some(mut fonts) = fonts() else { return };
+        let mut text = String::from("/* a comment\n");
+        text += &"   still the comment\n".repeat(300);
+        text += "*/ fn main() { let s = \"one\n";
+        text += &"string\n".repeat(100);
+        text += "\"; }\n";
+        let mut doc = doc::plain(text.clone(), false);
+        doc.lang = Some(Lang::Rust);
+        let layout = lay_out(&doc, 2000, &mut fonts);
+        let n = layout.lines.len();
+        // Jumping to the end first (Ctrl+End), then to the middle, then the top, as scrolling does.
+        let got = coloured(&layout, [n - 1, 150, 301, 302, 0].into_iter());
+        assert_eq!(got[0].1, [("\"".to_string(), Tok::String)], "the string's close, far below where it opened");
+        assert_eq!(got[1].1, [("   still the comment".to_string(), Tok::Comment)]);
+        assert_eq!(got[2].1, [("*/".to_string(), Tok::Comment), ("fn".to_string(), Tok::Keyword), ("let".to_string(), Tok::Keyword), ("\"one".to_string(), Tok::String)]);
+        assert_eq!(got[3].1, [("string".to_string(), Tok::String)]);
+        assert_eq!(got[4].1, [("/* a comment".to_string(), Tok::Comment)]);
+        let known: usize = layout.colours.borrow().states.iter().map(Vec::len).sum();
+        assert!(known <= n + 1, "each line start is worked out once: {known}");
+        // Colour changes nothing a selection or a screen reader sees.
+        let plain = lay_out(&doc::plain(text.clone(), false), 2000, &mut fonts);
+        assert_eq!(layout.text(0, layout.total), text);
+        assert_eq!(layout.lines, plain.lines);
+        assert_eq!(layout.line_for_reading(301, 0, None), plain.line_for_reading(301, 0, None));
+    }
+
+    #[test]
+    fn only_lines_near_those_drawn_are_worked_out() {
+        let Some(mut fonts) = fonts() else { return };
+        let mut doc = doc::plain("let x = 1;\n".repeat(10_000), false);
+        doc.lang = Some(Lang::Rust);
+        let layout = lay_out(&doc, 2000, &mut fonts);
+        coloured(&layout, 0..40);
+        let known = layout.colours.borrow().states[0].len();
+        assert!(known <= 40 + STATES_AHEAD + 1, "{known} line starts worked out for 40 lines drawn");
+    }
+
+    #[test]
+    fn a_wrapped_line_keeps_its_colours_on_the_lines_it_wraps_onto() {
+        let Some(mut fonts) = fonts() else { return };
+        let long = format!("let s = \"{}\"; // done", "x".repeat(300));
+        let mut doc = doc::plain(long.clone(), false);
+        doc.lang = Some(Lang::Rust);
+        let layout = lay_out(&doc, 400, &mut fonts);
+        assert!(layout.lines.len() > 2, "it wrapped");
+        let got = coloured(&layout, 0..layout.lines.len());
+        assert_eq!(got[1].1.len(), 1);
+        assert!(got[1].1[0].1 == Tok::String && got[1].1[0].0.chars().all(|c| c == 'x'), "{:?}", got[1]);
+        assert_eq!(got.last().unwrap().1.last().unwrap(), &("// done".to_string(), Tok::Comment));
+    }
+
+    #[test]
+    fn a_markdown_fence_naming_a_language_is_coloured_and_others_are_not() {
+        let Some(mut fonts) = fonts() else { return };
+        let doc = doc::markdown("Some `fn` words.\n\n```rust\nfn main() {} // hi\n```\n\n```\nfn plain() {}\n```\n\n```php\n<b><?php echo 1; ?></b>\n```\n", false);
+        let layout = lay_out(&doc, 2000, &mut fonts);
+        let got = coloured(&layout, 0..layout.lines.len());
+        let runs: Vec<Vec<(String, Tok)>> = got.into_iter().map(|(_, r)| r).filter(|r| !r.is_empty()).collect();
+        let s = |t: &str, k| (t.to_string(), k);
+        assert_eq!(runs, [vec![s("fn", Tok::Keyword), s("// hi", Tok::Comment)], vec![s("<b><?php", Tok::Keyword), s("echo", Tok::Keyword), s("1", Tok::Number), s("?></b>", Tok::Keyword)]]);
+    }
+
+    /// What colouring and a selection make of a piece, with no fonts needed, so it runs anywhere.
+    #[test]
+    fn selected_code_is_drawn_in_the_selections_text_colour_and_the_rest_in_its_tokens() {
+        let ink = Ink { text: 1, muted: 2, link: 3, code: 0, rule: 0, selection: 0, on_selection: 9, syntax: [10, 11, 12, 13] };
+        let piece = Piece { x: 0.0, face: Face::Mono, style: doc::CODE, text: "fn x\t\"s\" 7".into(), col: 0, tabbed: true };
+        // As tokenized from the source line's start, with this piece 3 bytes into it.
+        let spans = [Span { from: 3, to: 5, tok: Tok::Keyword }, Span { from: 8, to: 11, tok: Tok::String }, Span { from: 12, to: 13, tok: Tok::Number }];
+        let runs = |picked| {
+            let mut out = Vec::new();
+            piece_runs(&piece, picked, &spans, 3, &ink, ink.text, |a, b, c| out.push((&piece.text[a..b], c)));
+            out
+        };
+        assert_eq!(runs(None), [("fn", 12), (" x", 1), ("\"s\"", 11), (" ", 1), ("7", 13)], "the tab is room, not drawn");
+        assert_eq!(runs(Some((1, 7))), [("f", 12), ("n", 9), (" x", 9), ("\"s", 9), ("\"", 11), (" ", 1), ("7", 13)], "selected, every kind is in the selection's text colour");
+        assert!(runs(Some((0, piece.text.len()))).iter().all(|r| r.1 == 9), "all of it selected");
+    }
+
+    #[test]
+    fn selected_code_keeps_the_selections_text_colour() {
+        let Some(mut fonts) = fonts() else { return };
+        let mut doc = doc::plain("fn fn fn fn\n".into(), false);
+        doc.lang = Some(Lang::Rust);
+        let layout = lay_out(&doc, 600, &mut fonts);
+        let ink = Ink { text: 0x0000ff, muted: 0x0000ff, link: 0x0000ff, code: 0xffffff, rule: 0xffffff, selection: 0x000000, on_selection: 0x00ff00, syntax: [0xff00ff, 0xff00ff, 0xff0000, 0xff00ff] };
+        let (w, h) = (600, 80);
+        let draw = |selected: Option<(usize, usize)>, fonts: &mut Fonts| {
+            let mut px = vec![0xffffffu32; (w * h) as usize];
+            let mut c = Canvas::new(&mut px, w, h);
+            paint(&mut c, Rect::new(0, 0, w, h), 0, &layout, fonts, ink, selected, None);
+            px
+        };
+        let has = |px: &[u32], colour: u32| px.iter().any(|&p| p & 0xffffff == colour);
+        let px = draw(None, &mut fonts);
+        assert!(has(&px, 0xff0000) && !has(&px, 0x0000ff), "the keywords are in the keyword colour");
+        let px = draw(Some((0, layout.total)), &mut fonts);
+        assert!(has(&px, 0x00ff00) && !has(&px, 0xff0000), "selected, they're in the selection's text colour");
     }
 }

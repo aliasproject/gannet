@@ -99,6 +99,19 @@ pub struct Colors {
     /// Behind a notice that only tells, such as a finished or stopped job, with its text readable on it.
     pub info_tint: Rgb,
     pub warning: Rgb,
+    /// Quick View's code colours: comments, strings, keywords and numbers. Each is the theme's
+    /// own terminal colour for it (bright black, green, magenta and yellow), moved toward the
+    /// text until it reads at 4.5:1 on the window and on a code block's background.
+    pub syntax: Syntax,
+}
+
+/// The colours code is drawn in, as `Colors::syntax` has them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Syntax {
+    pub comment: Rgb,
+    pub string: Rgb,
+    pub keyword: Rgb,
+    pub number: Rgb,
 }
 
 /// Parses `colors.toml` by hand: only `key = "#rrggbb"` lines matter, and this file is
@@ -142,6 +155,16 @@ pub fn parse_colors(text: &str) -> Option<Colors> {
     let danger = toward(danger, fg, |d| on_all(d, &[bg, surface, hover], TEXT_CONTRAST));
     let muted = toward(blend(fg, bg, 0.40), fg, |m| on_all(m, &[bg, surface, hover], TEXT_CONTRAST));
     let accent_mark = toward(accent, fg, |a| on_all(a, &[bg, surface, hover], GRAPHIC_CONTRAST));
+    let warning = get("color3").or_else(|| get("yellow")).unwrap_or(if luminance(bg) < 0.4 { 0xe5c07b } else { 0xb7791f });
+    // Code is drawn on the window (a text file) and on a code block's background (Markdown).
+    let code = |seed: Rgb| toward(seed, fg, |c| on_all(c, &[bg, surface], TEXT_CONTRAST));
+    let dark_bg = luminance(bg) < 0.4;
+    let syntax = Syntax {
+        comment: code(get("color8").or_else(|| get("bright_black")).unwrap_or_else(|| blend(fg, bg, 0.45))),
+        string: code(get("color2").or_else(|| get("green")).unwrap_or(if dark_bg { 0x98c379 } else { 0x3f8a3a })),
+        keyword: code(get("color5").or_else(|| get("magenta")).unwrap_or(if dark_bg { 0xc678dd } else { 0xa626a4 })),
+        number: code(warning),
+    };
     Some(Colors {
         dark,
         base: bg,
@@ -171,7 +194,8 @@ pub fn parse_colors(text: &str) -> Option<Colors> {
         on_danger: readable_on(danger),
         danger_tint: toward(blend(surface, danger, 0.16), surface, |t| on_all(t, &[fg, muted, danger], TEXT_CONTRAST)),
         info_tint: toward(blend(surface, accent, 0.10), surface, |t| on_all(t, &[fg, muted], TEXT_CONTRAST)),
-        warning: get("color3").or_else(|| get("yellow")).unwrap_or(if luminance(bg) < 0.4 { 0xe5c07b } else { 0xb7791f }),
+        warning,
+        syntax,
     })
 }
 
@@ -370,7 +394,7 @@ mod tests {
     /// A shipped theme's `colors.toml`, with only the keys read here, from design/tokens.json's
     /// `shipped-themes` table (aliasOS's themes/*/colors.toml).
     fn shipped_toml(row: &tokens::shipped_themes::Row) -> String {
-        let keys = [("background", row.background), ("foreground", row.foreground), ("accent", row.accent), ("selection_background", row.selection), ("selection_foreground", row.selection_foreground), ("color1", row.danger), ("color3", row.warning), ("mode", row.mode)];
+        let keys = [("background", row.background), ("foreground", row.foreground), ("accent", row.accent), ("selection_background", row.selection), ("selection_foreground", row.selection_foreground), ("color1", row.danger), ("color3", row.warning), ("color2", row.string), ("color5", row.keyword), ("color8", row.comment), ("mode", row.mode)];
         keys.iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| format!("{k} = \"{v}\"\n")).collect()
     }
 
@@ -412,6 +436,11 @@ mod tests {
         check("quieter text beside a rename's problem", c.muted, c.danger_tint, TEXT_CONTRAST);
         check("a link", c.link, c.base, TEXT_CONTRAST);
         check("a link on the bars", c.link, c.surface, TEXT_CONTRAST);
+        let s = c.syntax;
+        for (what, colour) in [("a comment", s.comment), ("a string", s.string), ("a keyword", s.keyword), ("a number", s.number)] {
+            check(&format!("{what} in a text file"), colour, c.base, TEXT_CONTRAST);
+            check(&format!("{what} in a code block"), colour, c.surface, TEXT_CONTRAST);
+        }
         if check_accent {
             // The theme's own accent, kept as it is: the shipped themes' meet 3:1 unchanged.
             check("the shipped accent", c.accent, c.base, GRAPHIC_CONTRAST);
@@ -448,9 +477,9 @@ mod tests {
         macro_rules! check {
             ($name:expr, $c:expr, $m:ident) => {{
                 let c: Colors = $c;
-                let got = [c.base, c.surface, c.hover, c.border, c.control_border, c.foreground, c.muted, c.accent, c.on_accent, c.accent_mark, c.accent_hover, c.link, c.selection, c.on_selection, c.on_selection_muted, c.selection_mark, c.drop_target, c.danger, c.on_danger, c.danger_tint, c.info_tint, c.warning, c.button_hover()];
+                let got = [c.base, c.surface, c.hover, c.border, c.control_border, c.foreground, c.muted, c.accent, c.on_accent, c.accent_mark, c.accent_hover, c.link, c.selection, c.on_selection, c.on_selection_muted, c.selection_mark, c.drop_target, c.danger, c.on_danger, c.danger_tint, c.info_tint, c.warning, c.button_hover(), c.syntax.comment, c.syntax.string, c.syntax.keyword, c.syntax.number];
                 use crate::tokens::$m as t;
-                let want = [t::BASE, t::SURFACE, t::HOVER, t::BORDER, t::CONTROL_BORDER, t::FOREGROUND, t::MUTED, t::ACCENT, t::ON_ACCENT, t::ACCENT_MARK, t::ACCENT_HOVER, t::LINK, t::SELECTION, t::ON_SELECTION, t::ON_SELECTION_MUTED, t::SELECTION_MARK, t::DROP_TARGET, t::DANGER, t::ON_DANGER, t::DANGER_TINT, t::INFO_TINT, t::WARNING, t::BUTTON_HOVER];
+                let want = [t::BASE, t::SURFACE, t::HOVER, t::BORDER, t::CONTROL_BORDER, t::FOREGROUND, t::MUTED, t::ACCENT, t::ON_ACCENT, t::ACCENT_MARK, t::ACCENT_HOVER, t::LINK, t::SELECTION, t::ON_SELECTION, t::ON_SELECTION_MUTED, t::SELECTION_MARK, t::DROP_TARGET, t::DANGER, t::ON_DANGER, t::DANGER_TINT, t::INFO_TINT, t::WARNING, t::BUTTON_HOVER, t::SYNTAX_COMMENT, t::SYNTAX_STRING, t::SYNTAX_KEYWORD, t::SYNTAX_NUMBER];
                 assert_eq!(got.map(|v| format!("{v:06x}")), want.map(|v| format!("{v:06x}")), "{}: design/tokens.json differs from what Gannet derives", $name);
             }};
         }
