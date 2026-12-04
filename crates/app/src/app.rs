@@ -4116,6 +4116,9 @@ impl App {
         }
         let text = f.text.clone();
         let at_end = !f.has_selection() && f.caret == f.text.len();
+        if self.tab_pending.as_ref().is_some_and(|t| *t != text) {
+            self.tab_pending = None;
+        }
         let new = if self.suggest_closed.as_ref() == Some(&text) {
             None
         } else if let Some((parent, typed)) = complete::split(&text) {
@@ -4140,6 +4143,7 @@ impl App {
         let dir = clean(&expand_home(parent, self.places.first().map(|p| p.path.as_path())));
         match &self.path_folders {
             Some(f) if f.parent == dir => {
+                self.path_wanted = Some(dir.clone());
                 let m = f.matches(typed, SUGGESTIONS);
                 let items: Vec<String> = m.first.iter().map(|name| format!("{parent}{name}/")).collect();
                 (!items.is_empty()).then(|| Suggest { more: m.count - items.len(), items, at: None, typed: format!("{parent}{typed}"), folders: true })
@@ -4161,10 +4165,24 @@ impl App {
             return;
         }
         self.path_listing = true;
-        let hub = self.hub.clone();
+        /// Answers however the thread ends: with what was listed, or, after a panic, with none,
+        /// so another listing can start.
+        struct Answer {
+            hub: Hub,
+            dir: PathBuf,
+            folders: Option<Folders>,
+        }
+        impl Drop for Answer {
+            fn drop(&mut self) {
+                let folders = self.folders.take().unwrap_or_else(|| Folders::none(std::mem::take(&mut self.dir)));
+                self.hub.send(Msg::PathFolders(Box::new(folders)));
+            }
+        }
+        let mut answer = Answer { hub: self.hub.clone(), dir, folders: None };
         let started = std::thread::Builder::new().name("gannet-complete".into()).spawn(move || {
             let mounts = gannet_core::mounts::read_mounts();
-            hub.send(Msg::PathFolders(Box::new(Folders::list(&dir, &mounts))));
+            let listed = Folders::list(&answer.dir, &mounts);
+            answer.folders.replace(listed);
         });
         if started.is_err() {
             self.path_listing = false;
@@ -4193,7 +4211,7 @@ impl App {
                 self.update_suggestions();
                 self.invalidate_all();
             }
-        } else {
+        } else if self.path_folders.as_ref().is_none_or(|f| f.parent != wanted) {
             self.list_folders(wanted);
         }
     }
@@ -4218,13 +4236,16 @@ impl App {
             && !m.shift
             && !m.ctrl
             && !m.alt
-            && self.path_wanted.is_some()
-            && self.path_listing
             && let Edit::Path(f) = &self.edit
-            && complete::split(&f.text).is_some()
+            && let Some((parent, _)) = complete::split(&f.text)
         {
-            self.tab_pending = Some(f.text.clone());
-            return true;
+            // Only while the folder typed is the one waiting to be listed.
+            let dir = clean(&expand_home(parent, self.places.first().map(|p| p.path.as_path())));
+            let waiting = self.path_wanted.as_ref() == Some(&dir) && self.path_folders.as_ref().is_none_or(|l| l.parent != dir);
+            if waiting {
+                self.tab_pending = Some(f.text.clone());
+                return true;
+            }
         }
         let Some(s) = self.suggest.as_mut() else { return false };
         match sym {
@@ -13740,6 +13761,24 @@ mod tests {
         r.pump_until("Projects listed", |a| !a.path_listing && a.path_folders.as_ref().is_some_and(|f| f.parent.ends_with("Projects")));
         assert_eq!(path_text(&r), format!("{}/home/Projects/gx", r.root.display()), "the Tab was for what was there then");
         assert!(r.app.tab_pending.is_none());
+    }
+
+    #[test]
+    fn a_tab_waits_only_for_the_folder_typed() {
+        let mut r = folders_rig("folders-tab-other");
+        r.type_text("~/");
+        r.pump_until("home listed", |a| a.suggest.is_some());
+        r.ctrl(k::KEY_a);
+        r.type_text("/etc/x");
+        assert!(r.app.path_listing, "/etc being listed");
+        r.ctrl(k::KEY_a);
+        r.type_text("~/zz");
+        assert_eq!(r.app.path_wanted, Some(r.root.join("home")), "home is wanted now, and is listed already");
+        r.key(k::KEY_Tab, "");
+        assert!(r.app.tab_pending.is_none(), "the Tab isn't held for /etc");
+        r.pump_until("/etc back", |a| !a.path_listing);
+        assert_eq!(path_text(&r), "~/zz");
+        assert_eq!(r.app.path_folders.as_ref().map(|f| f.parent.clone()), Some(r.root.join("home")), "home kept, not listed again");
     }
 
     #[test]

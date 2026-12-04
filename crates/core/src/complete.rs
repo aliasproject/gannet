@@ -35,15 +35,26 @@ pub fn split(typed: &str) -> Option<(&str, &str)> {
 
 /// Whether a folder on this kind of filesystem is never looked into for suggestions: a network
 /// share, where each listing is a round trip; anything through FUSE, such as GVfs's folders for
-/// its connections or sshfs; and autofs, where a look inside mounts a share, perhaps one on a
-/// NAS that has to wake up.
+/// its connections or sshfs, but not `fuseblk`, a local NTFS or exFAT drive; and autofs, where a
+/// look inside mounts a share, perhaps one on a NAS that has to wake up.
 pub fn avoided_fs(fs_type: &str) -> bool {
-    ["nfs", "nfs4", "cifs", "smb3", "smbfs", "sshfs", "afs", "ceph", "glusterfs", "davfs", "9p", "autofs"].contains(&fs_type) || fs_type.starts_with("fuse")
+    ["nfs", "nfs4", "cifs", "smb3", "smbfs", "sshfs", "afs", "ceph", "glusterfs", "davfs", "9p", "autofs"].contains(&fs_type) || (fs_type.starts_with("fuse") && fs_type != "fuseblk")
 }
 
-/// Whether `path` is on, or is, a mount that's never looked into, by the mount table alone.
-fn avoided(mounts: &[Mount], path: &Path) -> bool {
-    mounts.iter().filter(|m| path.starts_with(&m.point)).max_by_key(|m| m.point.as_os_str().len()).is_some_and(|m| avoided_fs(&m.fs_type))
+/// The mount points never looked into, picked out of the mount table once for a listing. `/` is
+/// never one, even as a container's fuse-overlayfs root. A mount inside one of them is avoided
+/// too.
+pub struct Avoid(Vec<PathBuf>);
+
+impl Avoid {
+    pub fn new(mounts: &[Mount]) -> Self {
+        Self(mounts.iter().filter(|m| avoided_fs(&m.fs_type) && m.point != Path::new("/")).map(|m| m.point.clone()).collect())
+    }
+
+    /// Whether `path` is, or is inside, one of them.
+    fn has(&self, path: &Path) -> bool {
+        self.0.iter().any(|p| path.starts_with(p))
+    }
 }
 
 /// What a path is, without following a link.
@@ -106,33 +117,38 @@ fn kind_of(t: std::fs::FileType) -> Kind {
 /// How many links are followed for one path before giving up, as the kernel does (ELOOP).
 const MAX_LINKS: usize = 40;
 
+/// A path's parts, `..` as None.
+fn parts(p: &Path) -> Vec<Option<std::ffi::OsString>> {
+    use std::path::Component;
+    p.components()
+        .filter_map(|c| match c {
+            Component::Normal(n) => Some(Some(n.to_os_string())),
+            Component::ParentDir => Some(None),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Where `path` really is, and what's there, followed one part at a time: each link is read and
 /// followed, at most 40 of them, and each path is checked against the mount table before it's
 /// looked up, so nothing inside a mount that's avoided is ever touched. None if the path leads
 /// into one, or isn't there.
 pub fn resolve(path: &Path, mounts: &[Mount], look: &impl Look) -> Option<(PathBuf, Kind)> {
-    use std::path::Component;
-    let parts = |p: &Path| -> Vec<Option<std::ffi::OsString>> {
-        p.components()
-            .filter_map(|c| match c {
-                Component::Normal(n) => Some(Some(n.to_os_string())),
-                Component::ParentDir => Some(None),
-                _ => None,
-            })
-            .collect()
-    };
     if !path.is_absolute() {
         return None;
     }
-    let mut todo = parts(path);
-    todo.reverse();
-    let mut cur = PathBuf::from("/");
+    walk(PathBuf::from("/"), parts(path), 0, &Avoid::new(mounts), look)
+}
+
+/// Goes on from `cur`, a folder with no links in its path, through `todo`, having followed
+/// `links` links so far.
+fn walk(mut cur: PathBuf, mut todo: Vec<Option<std::ffi::OsString>>, mut links: usize, avoid: &Avoid, look: &impl Look) -> Option<(PathBuf, Kind)> {
     let mut kind = Kind::Folder;
-    let mut links = 0;
-    if avoided(mounts, &cur) {
+    if avoid.has(&cur) {
         return None;
     }
     // `todo` is backwards, so the next part is popped off its end.
+    todo.reverse();
     while let Some(part) = todo.pop() {
         if kind != Kind::Folder {
             return None;
@@ -143,7 +159,7 @@ pub fn resolve(path: &Path, mounts: &[Mount], look: &impl Look) -> Option<(PathB
             continue;
         };
         let next = cur.join(&name);
-        if avoided(mounts, &next) {
+        if avoid.has(&next) {
             return None;
         }
         match look.kind(&next)? {
@@ -179,15 +195,26 @@ impl Folders {
 
     pub fn list_with(parent: &Path, mounts: &[Mount], look: &impl Look) -> Self {
         let mut out = Self { parent: parent.to_path_buf(), ..Self::default() };
-        let Some((real, Kind::Folder)) = resolve(parent, mounts, look) else { return out };
-        let skip = |p: &Path| avoided(mounts, p);
+        if !parent.is_absolute() {
+            return out;
+        }
+        let avoid = Avoid::new(mounts);
+        let Some((real, Kind::Folder)) = walk(PathBuf::from("/"), parts(parent), 0, &avoid, look) else { return out };
+        let skip = |p: &Path| avoid.has(p);
         let Some(entries) = look.entries(&real, &skip) else { return out };
+        // A link in the folder is followed from the folder, which is already where it really is,
+        // or from / for one that starts there.
+        let is_folder = |name: &std::ffi::OsStr| {
+            let target = look.read_link(&real.join(name))?;
+            let from = if target.is_absolute() { PathBuf::from("/") } else { real.clone() };
+            walk(from, parts(&target), 1, &avoid, look)
+        };
         let mut names: Vec<String> = entries
             .into_iter()
             .filter(|(name, kind)| match kind {
                 Some(Kind::Folder) => true,
                 // A link to a folder counts, unless it leads into a mount that's avoided.
-                Some(Kind::Link) => matches!(resolve(&real.join(name), mounts, look), Some((_, Kind::Folder))),
+                Some(Kind::Link) => matches!(is_folder(name), Some((_, Kind::Folder))),
                 Some(Kind::Other) => false,
                 // An avoided mount point, which is a folder, offered by its name alone.
                 None => true,
@@ -245,6 +272,11 @@ impl Folders {
             return Some(format!("{first}/"));
         }
         Some(first.chars().take(common).collect())
+    }
+
+    /// None listed: what a listing that went wrong gives.
+    pub fn none(parent: PathBuf) -> Self {
+        Self { parent, ..Self::default() }
     }
 
     pub fn len(&self) -> usize {
@@ -330,7 +362,8 @@ mod tests {
         std::fs::create_dir_all(root.join("share/docs")).unwrap();
         let mount = |fs_type: &str| vec![Mount { point: "/".into(), fs_type: "ext4".into(), source: String::new() }, Mount { point: root.join("share"), fs_type: fs_type.into(), source: String::new() }];
         assert_eq!(Folders::list(&root.join("share"), &mount("ext4")).len(), 1);
-        for fs_type in ["fuse.gvfsd-fuse", "cifs", "nfs4", "fuse.sshfs", "fuseblk", "autofs"] {
+        assert_eq!(Folders::list(&root.join("share"), &mount("fuseblk")).len(), 1, "a local NTFS or exFAT drive is listed");
+        for fs_type in ["fuse.gvfsd-fuse", "cifs", "nfs4", "fuse.sshfs", "autofs"] {
             assert!(Folders::list(&root.join("share"), &mount(fs_type)).is_empty(), "{fs_type}");
         }
         assert_eq!(Folders::list(&root, &mount("cifs")).len(), 1, "the folder holding a share is still listed");
@@ -433,7 +466,10 @@ mod tests {
         // Where the autofs mount holds the shares, as an indirect map does.
         let m = mounts(&[("/", "ext4"), ("/mnt", "autofs")]);
         assert!(Folders::list_with(Path::new("/mnt"), &m, &fake).is_empty());
-        assert!(avoided_fs("fuseblk") && avoided_fs("fuse.rclone") && avoided_fs("autofs") && !avoided_fs("btrfs"));
+        assert!(!avoided_fs("fuseblk") && avoided_fs("fuse.rclone") && avoided_fs("autofs") && !avoided_fs("btrfs"));
+        // A container's root through fuse-overlayfs is still looked into.
+        let m = mounts(&[("/", "fuse.fuse-overlayfs")]);
+        assert_eq!(Folders::list_with(Path::new("/mnt"), &m, &fake).names, ["nas", "usb"]);
     }
 
     #[test]

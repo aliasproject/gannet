@@ -111,7 +111,7 @@ the small SVG itself: keep it, and render the small PNGs from it again when the 
 | Jump to a name | Just type it |
 | Search here and in the folders inside | Ctrl+F |
 | Filter this folder, type a path | `/`, Ctrl+L |
-| In the path bar: complete a folder's name, then step through the folders that fit | Tab, Shift+Tab |
+| In the path bar: complete a folder's name, then step through the folders or recent servers offered | Tab, Shift+Tab |
 | Show a search's match in its folder | Alt+Enter |
 | Hidden files | Ctrl+H |
 | Sort by name, size, modified (again to reverse) | Ctrl+1, Ctrl+2, Ctrl+3 |
@@ -130,9 +130,10 @@ a time with a count of the rest. Hidden folders are offered once the name starts
 fills in the one that fits, with a `/` after it, or as much as they all share; Tab again steps
 through them, and Escape closes the list. Each folder is read once, on another thread, and only
 while the path bar is open, so a folder made meanwhile shows the next time the path bar opens.
-Nothing on a network share, through FUSE (such as GVfs or sshfs) or on an autofs mount is read,
-and links are followed only as far as such a mount, so typing a path never wakes a NAS. For an
-address, the recent servers are offered instead (see [Network shares](#network-shares)).
+Nothing on a network share, through FUSE (such as GVfs or sshfs, but not a local NTFS or
+exFAT drive) or on an autofs mount is read, and links are followed only as far as such a mount,
+so typing a path never wakes a NAS. For an address, the recent servers are offered instead (see
+[Network shares](#network-shares)).
 
 ## Searching
 
@@ -501,9 +502,10 @@ dialog, where a password can be pasted. "Remember password" keeps it in the keyr
 GVfs, where one is running. A password typed into an address is never kept or shown.
 
 The servers you've connected to are offered under the path bar as you type an address, newest
-first: Up and Down pick one, Enter connects, and Shift+Delete forgets the one picked. They're
-kept in `$XDG_STATE_HOME/gannet/servers`, without passwords. There's no list of computers found
-on the network: that needs Avahi running all the time and never shows servers reached over a VPN.
+first: Up and Down, or Tab and Shift+Tab, pick one, Enter connects, and Shift+Delete forgets
+the one picked. They're kept in `$XDG_STATE_HOME/gannet/servers`, without passwords. There's no
+list of computers found on the network: that needs Avahi running all the time and never shows
+servers reached over a VPN.
 
 Shares you've connected to, such as an SFTP server or a NAS's SMB share, show in the sidebar
 under Network, after the drives. Each is called by its share's name, like `photos`, or by the
