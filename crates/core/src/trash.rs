@@ -421,9 +421,10 @@ pub fn trashed_holding(home_trash: &Path, uid: u32, now_at: &Path) -> Option<(Tr
 /// The item in the home Trash, or the Trash at the top of the disk `top`, that `was_at` was
 /// in when it was trashed: `was_at` itself, or a folder above it, with the rest of the way
 /// down, which has to be in the item still. For a folder not held open, so known only by
-/// where it was. The newest such item wins. Each info file is read, but nothing is statted
-/// but the one found.
-pub fn trashed_from(home_trash: &Path, uid: u32, top: Option<&Path>, was_at: &Path) -> Option<(Trashed, PathBuf)> {
+/// where it was. Only an item trashed at or after `since`, when the folder last showed, counts,
+/// so an older one that once held a folder of the same path isn't taken for it. The newest
+/// such item wins. Each info file is read, but nothing is statted but the one found.
+pub fn trashed_from(home_trash: &Path, uid: u32, top: Option<&Path>, was_at: &Path, since: i64) -> Option<(Trashed, PathBuf)> {
     let mut roots = vec![(home_trash.to_path_buf(), None)];
     if let Some(top) = top {
         let admin = top.join(".Trash");
@@ -444,7 +445,7 @@ pub fn trashed_from(home_trash: &Path, uid: u32, top: Option<&Path>, was_at: &Pa
             let Some(parsed) = fs::read(e.path()).ok().and_then(|t| parse_info(&t, relative_to.as_deref())) else { continue };
             let Ok(rest) = was_at.strip_prefix(&parsed.original) else { continue };
             let file = root.join("files").join(OsStr::from_bytes(item));
-            let deleted = parsed.deleted.unwrap_or(i64::MIN);
+            let Some(deleted) = parsed.deleted.filter(|&d| d >= since) else { continue };
             if best.as_ref().is_some_and(|b| b.0 >= deleted) || !file.join(rest).is_dir() {
                 continue;
             }
@@ -844,8 +845,11 @@ mod tests {
         // Same second: the newer is told apart by its date only if it's later, so make it so.
         let text = fs::read_to_string(&older.info).unwrap().replace("DeletionDate=20", "DeletionDate=19");
         fs::write(&older.info, text).unwrap();
-        assert_eq!(trashed_from(&c.home_trash, 1000, None, &was_at), Some((newer, PathBuf::from("2026"))));
-        assert_eq!(trashed_from(&c.home_trash, 1000, None, &was_at.join("never")), None, "the rest of the way down isn't in it");
+        let shown = crate::time::now() - 60;
+        assert_eq!(trashed_from(&c.home_trash, 1000, None, &was_at, shown), Some((newer, PathBuf::from("2026"))));
+        assert_eq!(trashed_from(&c.home_trash, 1000, None, &was_at.join("never"), shown), None, "the rest of the way down isn't in it");
+        // Both were trashed before it last showed, so neither is it.
+        assert_eq!(trashed_from(&c.home_trash, 1000, None, &was_at, crate::time::now() + 60), None);
     }
 
     #[test]

@@ -570,8 +570,8 @@ fn nearest_folder(dir: &Path) -> Option<PathBuf> {
     dir.ancestors().skip(1).find(|a| a.is_dir()).map(Path::to_path_buf)
 }
 
-/// Opens the folder. When it isn't there, the watch moves to the nearest folder above it, so
-/// it coming back is noticed, and the folder is tried once more, as it could have come back
+/// Opens the folder. When it isn't there, the watch moves to the nearest folder above it, for
+/// the way down appearing, so it coming back is noticed, and the folder is tried once more, as it could have come back
 /// before that watch was in place.
 fn open_or_watch_above(dir: &Path, watch: Option<&Arc<Watch>>, stale: impl Fn() -> bool) -> Result<File, (std::io::Error, Option<PathBuf>)> {
     let e = match open_dir(dir) {
@@ -581,8 +581,11 @@ fn open_or_watch_above(dir: &Path, watch: Option<&Arc<Watch>>, stale: impl Fn() 
     };
     let above = nearest_folder(dir);
     let Some(w) = watch else { return Err((e, above)) };
-    if let Some(up) = &above {
-        w.set_dirs_unless(std::slice::from_ref(up), &stale);
+    // Only the next name down appearing there, or that folder going, counts.
+    if let Some(up) = &above
+        && let Some(name) = dir.strip_prefix(up).ok().and_then(|rest| rest.iter().next())
+    {
+        w.set_awaiting_unless(up, name, &stale);
     }
     match open_dir(dir) {
         Ok(f) => {

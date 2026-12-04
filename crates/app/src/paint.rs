@@ -178,7 +178,17 @@ impl App {
             // Drawn at a control's height inside the 44 px it takes clicks across.
             let h = self.target(size::CONTROL_HEIGHT).min(r.h);
             let pill = Rect::new(r.x, r.y + (r.h - h) / 2, r.w, h);
-            c.rrect(pill, self.px(radius::CONTROL), bg);
+            // The hover fill is too faint against the list to show the button's shape, so Go to
+            // has a control's outline, drawn as the rounded shape under the fill. Restore's accent
+            // fill is 3:1 on its own.
+            let r_px = self.px(radius::CONTROL);
+            if b == GoneButton::GoTo {
+                c.rrect(pill, r_px, co.control_border);
+                let inner = Rect::new(pill.x + HAIRLINE, pill.y + HAIRLINE, pill.w - 2 * HAIRLINE, pill.h - 2 * HAIRLINE);
+                c.rrect(inner, (r_px - HAIRLINE).max(0), bg);
+            } else {
+                c.rrect(pill, r_px, bg);
+            }
             // A long name is cut short only when the window is too narrow for all of it.
             let room = (r.w - self.px(spacing::SPACE_14 * 2.0)) as f32 + 1.0;
             let w = self.text.measure(&label).min(room);

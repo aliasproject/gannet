@@ -1038,7 +1038,9 @@ def a_screen_reader_hears_once_that_the_open_folder_went_and_reaches_its_buttons
         # Anything else said about it would come with the change: wait a moment for it.
         time.sleep(0.5)
         heard += sr.ask("events")
-        assert announced(heard) == ["This folder was moved to the Trash"], heard
+        # Said at once, and again when the Trash's answer changes what it says, unless both came
+        # before the screen reader was told, when only the last is.
+        assert announced(heard) in (["This folder was moved to the Trash"], ["This folder was deleted or moved", "This folder was moved to the Trash"]), heard
         assert not any(x["type"] == "object:property-change:accessible-description" and x["source"] == "Projects" for x in heard), "said twice"
         assert sr.until("tree", lambda t: t["files_description"] == "This folder was moved to the Trash", "the list says it too")
         w = sr.until('dump ["Projects"]', lambda w: a11y_find(w, "Restore", "button"), "the buttons")

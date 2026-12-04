@@ -13,10 +13,9 @@ use rustix::io::Errno;
 /// mount, so that happens with no lock held; `drain` only reads the fd.
 pub struct Watch {
     fd: OwnedFd,
-    /// Each folder watched, its watch, and whether it's watched for every change in it.
-    current: Mutex<Vec<(PathBuf, i32, bool)>>,
-    /// The folders above a folder, watched only for going themselves: each watch, and for the
-    /// folder's parent, the name of the folder, whose deletion or replacement there counts too.
+    /// Each folder watched, its watch, and what it's watched for.
+    current: Mutex<Vec<(PathBuf, i32, WatchFlags)>>,
+    /// The watches that count only some events: a folder going, and a name in it, if one's given.
     named: Mutex<Vec<(i32, Option<OsString>)>>,
 }
 
@@ -31,15 +30,37 @@ const FULL: WatchFlags = WatchFlags::CREATE
     .union(WatchFlags::MOVE_SELF)
     .union(WatchFlags::ONLYDIR);
 
-/// A folder above: only it being moved, renamed or moved to a Trash, or deleted. Nothing beside
-/// it reaches the window, so changes in busy folders like /tmp or ~/.cache cost nothing.
-const SELF_ONLY: WatchFlags = WatchFlags::DELETE_SELF.union(WatchFlags::MOVE_SELF).union(WatchFlags::ONLYDIR);
+/// What a folder is watched for, other than everything in it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Role {
+    /// A folder above: only it being moved, renamed or moved to a Trash, or deleted. Nothing
+    /// beside it reaches the window, so changes in busy folders like /tmp or ~/.cache cost
+    /// nothing.
+    Above,
+    /// The folder's parent, also for the folder deleted or replaced. A folder held open, as a
+    /// listing's is, is told nothing when it's deleted, nor are the folders above it while it's
+    /// open: their inodes stay until it's closed. Deleting any of them deletes it first, which
+    /// shows here as its name deleted. Its own watch sees it moved.
+    Parent,
+    /// The folder holding a link on the way to the folder, for the link deleted or replaced.
+    LinkParent,
+    /// The nearest folder there, above one that's gone, for the next name down appearing.
+    Awaiting,
+}
 
-/// The folder's parent, also for the folder deleted or replaced. A folder held open, as a
-/// listing's is, is told nothing when it's deleted, nor are the folders above it while it's
-/// open: their inodes stay until it's closed. Deleting any of them deletes it first, which
-/// shows here as its name deleted. Its own watch sees it moved.
-const PARENT: WatchFlags = SELF_ONLY.union(WatchFlags::DELETE).union(WatchFlags::MOVED_TO);
+impl Role {
+    fn mask(self) -> WatchFlags {
+        let own = WatchFlags::DELETE_SELF | WatchFlags::MOVE_SELF | WatchFlags::ONLYDIR;
+        match self {
+            Role::Above => own,
+            Role::Parent => own | WatchFlags::DELETE | WatchFlags::MOVED_TO,
+            Role::LinkParent => own | WatchFlags::DELETE | WatchFlags::MOVED_FROM | WatchFlags::MOVED_TO,
+            Role::Awaiting => own | WatchFlags::CREATE | WatchFlags::MOVED_TO,
+        }
+    }
+}
+
+type Extra = (PathBuf, Role, Option<OsString>);
 
 impl Watch {
     pub fn new() -> rustix::io::Result<Self> {
@@ -57,21 +78,36 @@ impl Watch {
     /// As `set_dirs`, but does nothing further if `stale` says this request has been
     /// overtaken while the lookups ran.
     pub fn set_dirs_unless<P: AsRef<Path>>(&self, dirs: &[P], stale: impl Fn() -> bool) {
-        self.set(dirs, &[], stale);
+        self.set(dirs, Vec::new(), stale);
     }
 
     /// Watches one folder, as `set_dirs_unless` does, and also notices it going, or any folder
     /// above it going, up to the top of its disk: each folder above for itself being moved or
     /// deleted, and the parent also for the folder's name being deleted or replaced. The
     /// folders above are where the folder really is, with links resolved, so a real folder
-    /// renamed behind a link is noticed too.
+    /// renamed behind a link is noticed. A link on the path as typed is watched for too, in the
+    /// folder that holds it, with the folders above that.
     pub fn set_folder_unless(&self, dir: &Path, stale: impl Fn() -> bool) {
         let real = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-        self.set(&[dir], &Self::above(&real), stale);
+        let mut extra = Self::above(&real, true);
+        for link in dir.ancestors().filter(|a| std::fs::symlink_metadata(a).is_ok_and(|m| m.file_type().is_symlink())) {
+            let (Some(holder), Some(name)) = (link.parent(), link.file_name()) else { continue };
+            let holder = std::fs::canonicalize(holder).unwrap_or_else(|_| holder.to_path_buf());
+            extra.push((holder.clone(), Role::LinkParent, Some(name.to_os_string())));
+            extra.extend(Self::above(&holder, false));
+        }
+        self.set(&[dir], extra, stale);
     }
 
-    /// Each folder above `dir` on the same disk, the parent with the name of `dir`.
-    fn above(dir: &Path) -> Vec<(&Path, Option<&OsStr>)> {
+    /// While a folder is gone, watches the nearest folder there above it, `up`, for the next
+    /// name down appearing, and for `up` itself going, and nothing else.
+    pub fn set_awaiting_unless(&self, up: &Path, name: &OsStr, stale: impl Fn() -> bool) {
+        self.set::<&Path>(&[], vec![(up.to_path_buf(), Role::Awaiting, Some(name.to_os_string()))], stale);
+    }
+
+    /// Each folder above `dir` on the same disk. With `parent`, the first is watched as the
+    /// parent of `dir`, for its name.
+    fn above(dir: &Path, parent: bool) -> Vec<Extra> {
         use std::os::unix::fs::MetadataExt;
         let dev = |p: &Path| std::fs::metadata(p).ok().map(|m| m.dev());
         let Some(disk) = dev(dir) else { return Vec::new() };
@@ -80,33 +116,39 @@ impl Watch {
             if dev(a) != Some(disk) {
                 break;
             }
-            out.push((a, if out.is_empty() { dir.file_name() } else { None }));
+            let role = if parent && out.is_empty() { Role::Parent } else { Role::Above };
+            out.push((a.to_path_buf(), role, if role == Role::Parent { dir.file_name().map(OsStr::to_os_string) } else { None }));
         }
         out
     }
 
-    fn set<P: AsRef<Path>>(&self, dirs: &[P], above: &[(&Path, Option<&OsStr>)], stale: impl Fn() -> bool) {
+    fn set<P: AsRef<Path>>(&self, dirs: &[P], extra: Vec<Extra>, stale: impl Fn() -> bool) {
         // Adding is idempotent: the same inode gets the same watch back, and a replaced
         // folder gets a new one. Adds come before removes so nothing goes unwatched.
-        let mut next: Vec<(PathBuf, i32, bool)> = Vec::with_capacity(dirs.len() + above.len());
+        let mut next: Vec<(PathBuf, i32, WatchFlags)> = Vec::with_capacity(dirs.len() + extra.len());
+        let add = |next: &mut Vec<(PathBuf, i32, WatchFlags)>, p: &Path, wd: i32, mask: WatchFlags| match next.iter_mut().find(|e| e.1 == wd) {
+            // One folder in two roles, as a link's folder can be a folder above too.
+            Some(e) => e.2 |= mask,
+            None => next.push((p.to_path_buf(), wd, mask)),
+        };
         for d in dirs {
             let d = d.as_ref();
             if let Ok(wd) = inotify::add_watch(&self.fd, d, FULL) {
-                next.push((d.to_path_buf(), wd, true));
+                add(&mut next, d, wd, FULL);
             }
         }
-        // Added to whatever a folder above is already watched for, never in place of it: a load
-        // overtaken while it ran mustn't narrow the watch of the folder showing, which can be one
-        // of these. Ones this request finds watched in full are narrowed once it's the latest.
-        let mask = |name: Option<&OsStr>| if name.is_some() { PARENT } else { SELF_ONLY };
-        let mut named = Vec::with_capacity(above.len());
-        for (p, name) in above {
-            if let Ok(wd) = inotify::add_watch(&self.fd, *p, mask(*name) | WatchFlags::MASK_ADD) {
-                next.push((p.to_path_buf(), wd, false));
-                named.push((wd, name.map(OsStr::to_os_string)));
+        // Added to whatever a folder is already watched for, never in place of it: a load
+        // overtaken while it ran mustn't narrow the watch of the folder showing, which can be
+        // one of these. What this request finds watched for more is narrowed once it's the
+        // latest.
+        let mut named = Vec::with_capacity(extra.len());
+        for (p, role, name) in extra {
+            if let Ok(wd) = inotify::add_watch(&self.fd, &p, role.mask() | WatchFlags::MASK_ADD) {
+                add(&mut next, &p, wd, role.mask());
+                named.push((wd, name));
             }
         }
-        let narrow: Vec<(PathBuf, WatchFlags)> = {
+        let narrow: Vec<(PathBuf, i32, WatchFlags)> = {
             let (Ok(mut current), Ok(mut was_named)) = (self.current.lock(), self.named.lock()) else { return };
             if stale() {
                 // A newer request owns the list now. Anything only this one added has to go.
@@ -117,7 +159,7 @@ impl Watch {
                 }
                 return;
             }
-            let narrow = next.iter().filter(|(_, wd, full)| !full && current.iter().any(|(_, w, f)| w == wd && *f)).filter_map(|(p, wd, _)| named.iter().find(|(w, _)| w == wd).map(|(_, n)| (p.clone(), mask(n.as_deref())))).collect();
+            let narrow = next.iter().filter(|(_, wd, mask)| current.iter().any(|(_, w, was)| w == wd && !mask.contains(*was))).cloned().collect();
             let old = std::mem::replace(&mut *current, next);
             *was_named = named;
             for (_, wd, _) in old {
@@ -127,16 +169,26 @@ impl Watch {
             }
             narrow
         };
-        // A folder that showed and is now above the one showing, as on opening a folder in it,
-        // needn't wake the window for every change in it any more. If a newer request started
-        // meanwhile, it may want that folder in full again, so it's widened back to be safe.
-        for (p, m) in narrow {
+        // A folder watched for more than it's wanted for now, as one that showed and is now
+        // above the one showing, or the parent once a folder in the folder is opened, needn't
+        // wake the window for changes in it any more. Narrowing goes by path, so a path that's
+        // another folder by now gets a watch of its own, which is let go of at once: the old
+        // one's folder moved, which its watch hears. If a newer request started meanwhile, it
+        // may want the folder for more, so it's widened back to be safe.
+        let again = |p: &Path, wd: i32, mask: WatchFlags| {
+            if let Ok(got) = inotify::add_watch(&self.fd, p, mask)
+                && got != wd
+            {
+                let _ = inotify::remove_watch(&self.fd, got);
+            }
+        };
+        for (p, wd, mask) in narrow {
             if stale() {
                 break;
             }
-            let _ = inotify::add_watch(&self.fd, &p, m);
+            again(&p, wd, mask);
             if stale() {
-                let _ = inotify::add_watch(&self.fd, &p, FULL | WatchFlags::MASK_ADD);
+                again(&p, wd, FULL | WatchFlags::MASK_ADD);
             }
         }
     }
@@ -148,7 +200,7 @@ impl Watch {
 
     /// Reads everything pending; true if anything changed. Removing a watch queues an
     /// "ignored" event, which isn't a change and doesn't count, and nor does anything in a
-    /// folder above a folder but it going, or the folder's name going from its parent, or
+    /// folder watched for less than everything but it going or the name it's watched for, or
     /// anything a watch let go of had queued.
     pub fn drain(&self) -> bool {
         let (Ok(current), Ok(named)) = (self.current.lock(), self.named.lock()) else { return false };
@@ -160,10 +212,14 @@ impl Watch {
             if ev.events().contains(ReadFlags::QUEUE_OVERFLOW) {
                 return true;
             }
-            match named.iter().find(|(wd, _)| *wd == ev.wd()) {
-                Some((_, name)) => ev.events().intersects(ReadFlags::DELETE_SELF | ReadFlags::MOVE_SELF) || name.as_ref().is_some_and(|name| ev.file_name().is_some_and(|n| n.to_bytes() == name.as_bytes())),
+            match current.iter().find(|(_, wd, _)| *wd == ev.wd()) {
                 // Queued by a watch since let go of, which isn't about anything showing now.
-                None => current.iter().any(|(_, wd, _)| *wd == ev.wd()),
+                None => false,
+                Some((_, _, mask)) if mask.contains(FULL) => true,
+                Some(_) => {
+                    ev.events().intersects(ReadFlags::DELETE_SELF | ReadFlags::MOVE_SELF)
+                        || named.iter().filter(|(wd, _)| *wd == ev.wd()).any(|(_, name)| name.as_ref().is_some_and(|name| ev.file_name().is_some_and(|n| n.to_bytes() == name.as_bytes())))
+                }
             }
         };
         let mut any = false;
@@ -413,6 +469,78 @@ mod tests {
         w.drain();
         s.file("a/b/c/new", b"written");
         assert!(!queued(&w), "the folder above, once the one showing, still wakes the window");
+        drop(held);
+    }
+
+    #[test]
+    fn walking_three_folders_down_leaves_nothing_above_waking_the_window() {
+        let s = Scratch::new();
+        let w = Watch::new().unwrap();
+        let mut held = Vec::new();
+        for d in ["a", "a/b", "a/b/c"] {
+            let d = s.dir(d);
+            held.push(std::fs::File::open(&d).unwrap());
+            w.set_folder_unless(&d, || false);
+        }
+        w.drain();
+        // In every folder above: the top, a, and b, the parent, beside the way down.
+        for at in ["", "a", "a/b"] {
+            let f = s.path().join(at).join("unrelated");
+            std::fs::write(&f, b"x").unwrap();
+            std::fs::rename(&f, s.path().join(at).join("renamed")).unwrap();
+            std::fs::remove_file(s.path().join(at).join("renamed")).unwrap();
+            std::fs::create_dir(&f).unwrap();
+            std::fs::remove_dir(&f).unwrap();
+            // The parent hears a delete or a move beside the folder, but drops it.
+            if at == "a/b" {
+                assert!(!w.drain(), "a change beside the folder in its parent counted");
+            } else {
+                assert!(!queued(&w), "a change in {at:?}, above the parent, woke the window");
+            }
+        }
+    }
+
+    #[test]
+    fn a_gone_folders_nearest_folder_wakes_the_window_only_for_its_name() {
+        let s = Scratch::new();
+        let w = Watch::new().unwrap();
+        w.set_awaiting_unless(s.path(), OsStr::new("Projects"), || false);
+        s.file("other", b"x");
+        std::fs::rename(s.path().join("other"), s.path().join("moved")).unwrap();
+        std::fs::remove_file(s.path().join("moved")).unwrap();
+        assert!(!w.drain(), "an unrelated change counted");
+        s.dir("Projects");
+        assert!(w.drain(), "the folder made again");
+        let (a, b) = (Scratch::new(), Scratch::new());
+        let x = b.dir("x");
+        let w = Watch::new().unwrap();
+        w.set_awaiting_unless(a.path(), OsStr::new("Projects"), || false);
+        std::fs::rename(&x, a.path().join("Projects")).unwrap();
+        assert!(w.drain(), "a folder moved in under the name");
+        // Only the folder's own name and it going wake it at all: creating a file there does.
+        let w = Watch::new().unwrap();
+        w.set_awaiting_unless(a.path(), OsStr::new("Other"), || false);
+        a.file("new", b"x");
+        assert!(queued(&w), "a create beside it does wake the window: it's watched for CREATE");
+    }
+
+    #[test]
+    fn a_link_on_the_path_as_typed_deleted_is_noticed() {
+        let s = Scratch::new();
+        s.dir("real/inside");
+        let link = s.path().join("home/link");
+        std::fs::create_dir(s.path().join("home")).unwrap();
+        std::os::unix::fs::symlink(s.path().join("real"), &link).unwrap();
+        let shown = link.join("inside");
+        let held = std::fs::File::open(&shown).unwrap();
+        let w = Watch::new().unwrap();
+        w.set_folder_unless(&shown, || false);
+        w.drain();
+        s.file("home/beside", b"x");
+        std::fs::remove_file(s.path().join("home/beside")).unwrap();
+        assert!(!w.drain(), "a change beside the link counted");
+        std::fs::remove_file(&link).unwrap();
+        assert!(w.drain(), "the link deleted");
         drop(held);
     }
 
