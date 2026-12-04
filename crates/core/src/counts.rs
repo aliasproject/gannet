@@ -147,12 +147,12 @@ fn count_open(fd: &OwnedFd, buf: &mut [MaybeUninit<u8>], ceiling: u32) -> Result
     Ok(c)
 }
 
-/// Whether folders on this kind of filesystem go uncounted: network shares, where each count
-/// is a round trip, and anything through FUSE but a local disk's (`fuseblk`, as ntfs-3g is),
-/// as GVfs, sshfs and rclone are all FUSE. An automount point that isn't mounted yet is
-/// `autofs`, and counting it would mount it.
+/// Whether folders on this kind of filesystem go uncounted: the same ones the path bar's
+/// suggestions never look into (`complete::avoided_fs`): network shares, where each count is a
+/// round trip, anything through FUSE but a local disk's (`fuseblk`), and autofs, where a look
+/// inside mounts a share.
 pub fn uncounted(fs_type: &str) -> bool {
-    fs_type == "autofs" || (crate::mounts::inodes_may_change(fs_type) && fs_type != "fuseblk")
+    crate::complete::avoided_fs(fs_type)
 }
 
 /// Where a folder's rows may be counted: the folder's real path and what's mounted, read once
@@ -165,7 +165,7 @@ pub struct Policy {
 
 impl Policy {
     pub fn new(real: Option<PathBuf>, mounts: Vec<Mount>) -> Self {
-        let real = real.filter(|r| fs_type_of(&mounts, r).is_none_or(|t| !uncounted(t)));
+        let real = real.filter(|r| counted_in(&mounts, r));
         Self { real, mounts }
     }
 
@@ -179,7 +179,7 @@ impl Policy {
     }
 
     fn counted(&self, path: &Path) -> bool {
-        fs_type_of(&self.mounts, path).is_none_or(|t| !uncounted(t))
+        counted_in(&self.mounts, path)
     }
 
     /// Where `rest` leads from the folder `base`, links followed, or `None` if the way passes
@@ -237,9 +237,12 @@ fn push_components(todo: &mut Vec<OsString>, base: &mut PathBuf, path: &Path) {
     todo.extend(parts.into_iter().rev());
 }
 
-fn fs_type_of<'a>(mounts: &'a [Mount], path: &Path) -> Option<&'a str> {
-    mounts.iter().filter(|m| path.starts_with(&m.point)).max_by_key(|m| m.point.as_os_str().len()).map(|m| m.fs_type.as_str())
+/// Whether `path` is on a filesystem that's counted. `/` always is, even as a container's
+/// fuse-overlayfs root, as the path bar's suggestions treat it.
+fn counted_in(mounts: &[Mount], path: &Path) -> bool {
+    mounts.iter().filter(|m| path.starts_with(&m.point)).max_by_key(|m| m.point.as_os_str().len()).is_none_or(|m| m.point == Path::new("/") || !uncounted(&m.fs_type))
 }
+
 
 /// How many folders one listing watches at most. Scrolling through a folder of more folders
 /// than this still counts each, but those past it aren't kept up to date until they're on screen
@@ -489,6 +492,9 @@ mod tests {
         assert!(Policy::new(Some(root.join("win")), mounts.clone()).allows(b"x"), "a local disk through FUSE");
         assert!(!Policy::new(Some(root.clone()), mounts.clone()).allows(b"auto"), "an automount that isn't mounted yet");
         assert!(!Policy::new(None, mounts).allows(b"x"), "a folder with no real path");
+        // The same kinds the path bar's suggestions avoid, and never the root.
+        assert!(uncounted("sshfs") && uncounted("afs") && uncounted("fuse.rclone") && !uncounted("fuseblk") && !uncounted("ext4"));
+        assert!(Policy::new(Some(root.join("home")), vec![mount("/", "fuse.fuse-overlayfs")]).allows(b"Documents"), "a container's root through FUSE is still counted");
     }
 
     #[test]
