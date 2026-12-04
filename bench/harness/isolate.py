@@ -147,6 +147,16 @@ class HiddenKeepPath(Exception):
     """A path the sandbox needs, like the checkout, is inside a place it hides."""
 
 
+# The kernel's own mounts of a type `is_network` would catch, by type and, for the automount
+# point, by its exact place. Nothing else is let off: a share mounted under /dev or /sys is
+# still hidden.
+KERNEL_MOUNTS = {("fusectl", None), ("autofs", "/proc/sys/fs/binfmt_misc")}
+
+
+def kernel_mount(point, kind):
+    return (kind, None) in KERNEL_MOUNTS or (kind, point) in KERNEL_MOUNTS
+
+
 def host_places(keep=(), omit=(), mounts=None, lexists=os.path.lexists, realpath=os.path.realpath):
     """The host's places to leave out of a sandbox, each with its mount type ("" for a plain
     folder): /mnt, /media, /run/media and the runtime folder's gvfs, any other mount outside
@@ -154,8 +164,11 @@ def host_places(keep=(), omit=(), mounts=None, lexists=os.path.lexists, realpath
     so a share mounted somewhere unusual is left out too. Nothing under `omit`, which the
     caller replaces itself, is listed.
 
-    A `keep` path, like the checkout, has to stay in the sandbox. One inside a hidden place
-    can't, so that raises HiddenKeepPath: the run refuses to start.
+    `keep` paths, like the checkout, the home and the program run, have to stay in the
+    sandbox, so a mount that holds one isn't hidden: a checkout that's a bind mount of its
+    own, as in CI's docker, a home that's a filesystem of its own, a separate ~/Projects
+    volume. Mounts inside it still are. A keep path in a drive place, or on a network, FUSE
+    or autofs mount, can't stay, so that raises HiddenKeepPath: the run refuses to start.
 
     A drive place that's a symlink, as /mnt is on Fedora Atomic, is hidden where it leads.
     Mount points come from mountinfo, and the places are only looked at themselves, with
@@ -165,17 +178,28 @@ def host_places(keep=(), omit=(), mounts=None, lexists=os.path.lexists, realpath
     if mounts is None:
         mounts = visible_mounts()
     kinds = {point: kind for point, kind, _ in mounts}
-    found = {}
+    drives = {}
     for place in DRIVE_PLACES:
         if lexists(place):
             target = realpath(place)
             if target != "/":
-                found.setdefault(target, kinds.get(target, ""))
+                drives.setdefault(target, kinds.get(target, ""))
     gvfs = f"/run/user/{os.geteuid()}/gvfs"
     if gvfs in kinds:
-        found[gvfs] = kinds[gvfs]
+        drives[gvfs] = kinds[gvfs]
+    kept = set()
+    for k in keep:
+        for d in drives:
+            if within(k, d):
+                raise HiddenKeepPath(f"{k} is under {d}, which the sandbox hides from the tests; move it elsewhere to run them")
+        for point, kind, _ in mounts:
+            if within(k, point):
+                if is_network(kind):
+                    raise HiddenKeepPath(f"{k} is on {point}, a {kind} mount, which the sandbox hides from the tests; move it elsewhere to run them")
+                kept.add(point)
+    found = dict(drives)
     for point, kind, _ in mounts:
-        if point == "/" or any(within(point, p) for p in ("/proc", "/sys", "/dev")):
+        if point == "/" or point in kept or kernel_mount(point, kind):
             continue
         if is_network(kind) or not (point == "/home" or any(within(point, p) for p in SYSTEM)):
             found.setdefault(point, kind)
@@ -184,10 +208,6 @@ def host_places(keep=(), omit=(), mounts=None, lexists=os.path.lexists, realpath
     for p, k in sorted(found.items()):
         if not any(within(p, o) for o in omit) and not any(within(p, q) for q, _ in hidden):
             hidden.append((p, k))
-    for k in keep:
-        for h, _ in hidden:
-            if within(k, h):
-                raise HiddenKeepPath(f"{k} is under {h}, which the sandbox hides from the tests; move it elsewhere to run them")
     return hidden
 
 
@@ -257,6 +277,15 @@ def host_root(bind="--ro-bind", keep=(), omit=(), mounts=None, listdir=os.listdi
     return out, list(hidden)
 
 
+def host_root_or_exit(*args, **kwargs):
+    """`host_root`, for a harness: a keep path that can't stay stops the run with why, not a
+    traceback."""
+    try:
+        return host_root(*args, **kwargs)
+    except HiddenKeepPath as e:
+        sys.exit(f"refusing to run: {e}")
+
+
 def sandbox_command(argv):
     uid = os.geteuid()
     if not os.path.isdir(f"/run/user/{uid}"):
@@ -270,10 +299,7 @@ def sandbox_command(argv):
     # The tools need the real filesystem, but not the host's drives, shares or system bus. The
     # harnesses run from the checkout, so it can't be in a place that's hidden. The folder the
     # run started in doesn't matter: they use absolute paths only.
-    try:
-        root, _ = host_root("--dev-bind", keep=[str(Path(__file__).resolve().parents[2])], omit=["/proc", f"/run/user/{uid}"])
-    except HiddenKeepPath as e:
-        sys.exit(f"refusing to run: {e}")
+    root, _ = host_root_or_exit("--dev-bind", keep=[str(Path(__file__).resolve().parents[2])], omit=["/proc", f"/run/user/{uid}"])
     return [bwrap, "--die-with-parent", "--unshare-pid", "--unshare-net", *root, "--proc", "/proc",
             "--perms", "0700", "--tmpfs", f"/run/user/{uid}", *x11,
             "--setenv", MARK, "1", "--setenv", "XDG_RUNTIME_DIR", f"/run/user/{uid}",
@@ -404,16 +430,35 @@ def cover_self_test(scratch):
 
     everything = ["/data/disk.img", "/home/u/nas", "/mnt", "/run/media", "/srv/work", "/var/nas", "/var/ntfs"]
     assert places() == everything, places()
-    # A keep path never stops anything being hidden: not /, nor a home with a share in it.
+    # A keep path doesn't stop anything else being hidden: not /, nor a home with a share in it.
     assert places(keep=["/"]) == everything, places(keep=["/"])
     assert places(keep=["/home/u"]) == everything, places(keep=["/home/u"])
-    # One inside a hidden place, like a checkout under /mnt or on a disk of its own, refuses.
-    for keep in ("/mnt/disk/repo", "/srv/work/repo"):
+    # The mount holding a keep path stays, when it's a disk: a checkout on a disk of its own.
+    assert places(keep=["/srv/work/repo"]) == [p for p in everything if p != "/srv/work"], places(keep=["/srv/work/repo"])
+    # In a drive place or on a share, it refuses: a checkout under /mnt, on cifs, on NFS.
+    for keep in ("/mnt/disk/repo", "/home/u/nas/repo", "/var/nas/repo"):
         try:
             places(keep=[keep])
             raise AssertionError(f"{keep} didn't refuse")
         except HiddenKeepPath as e:
             assert "move it" in str(e), e
+    # As in CI, where docker binds the checkout in as a mount of its own: it runs, with /mnt
+    # hidden, and a share mounted inside the checkout is still hidden.
+    ci = visible_mounts(b"1 0 0:1 / / rw - overlay overlay rw\n"
+                        b"2 1 8:1 /work/x/x /home/runner/work/x/x rw - ext4 /dev/sda1 rw\n"
+                        b"3 2 0:2 / /home/runner/work/x/x/share rw - cifs //nas/s rw\n")
+    got = host_places(keep=["/home/runner/work/x/x", "/home/runner/work/x/x/target/test/sandbox.1"], mounts=ci,
+                      lexists=lambda q: q == "/mnt", realpath=lambda q: q)
+    assert [h for h, _ in got] == ["/home/runner/work/x/x/share", "/mnt"], got
+    # A home that's a filesystem of its own stays.
+    home = visible_mounts(b"1 0 0:1 / / rw - btrfs /dev/vda3 rw\n2 1 8:2 / /home/u rw - ext4 /dev/vdb1 rw\n")
+    got = host_places(keep=["/home/u/repo", "/home/u"], mounts=home, lexists=lambda q: False, realpath=lambda q: q)
+    assert got == [], got
+    # The kernel's own fusectl and binfmt_misc automount aren't shares; a share under /dev is.
+    kernel = visible_mounts(b"1 0 0:1 / / rw - btrfs /dev/vda3 rw\n2 1 0:2 / /sys/fs/fuse/connections rw - fusectl fusectl rw\n"
+                            b"3 1 0:3 / /proc/sys/fs/binfmt_misc rw - autofs systemd-1 rw\n4 1 0:4 / /dev/nas rw - cifs //nas/d rw\n")
+    got = host_places(mounts=kernel, lexists=lambda q: False, realpath=lambda q: q)
+    assert got == [("/dev/nas", "cifs")], got
     # A /mnt that's a symlink, as on Fedora Atomic, is hidden where it leads, with the share
     # mounted there.
     atomic = visible_mounts(b"1 0 0:1 / / rw - btrfs /dev/vda3 rw\n2 1 0:2 / /var rw - btrfs /dev/vda3 rw\n"
@@ -527,7 +572,7 @@ def self_test():
         # Nothing of the host's drives or shares is mounted in the sandbox, not even covered,
         # and the system bus's socket is /dev/null. Read from mountinfo, never by looking.
         inner = (f"import os, stat, sys; sys.path.insert(0, {str(Path(__file__).parent)!r}); import isolate; "
-                 "print([m for m in isolate.mount_entries() if isolate.is_network(m[1]) and not any(isolate.within(m[0], s) for s in ('/proc', '/sys', '/dev')) "
+                 "print([m for m in isolate.mount_entries() if isolate.is_network(m[1]) and not isolate.kernel_mount(m[0], m[1]) "
                  "or any(isolate.within(m[0], p) and (m[0] != p or m[1] != 'tmpfs') for p in isolate.DRIVE_PLACES)]); "
                  "b = isolate.SYSTEM_BUS; print(os.path.lexists(b) and stat.S_ISSOCK(os.lstat(b).st_mode))")
         r = subprocess.run(sandbox_command([sys.executable, "-I", "-B", "-c", inner]), capture_output=True, text=True)

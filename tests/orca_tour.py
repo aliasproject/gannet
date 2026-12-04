@@ -20,7 +20,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import e2e  # noqa: E402
-from isolate import host_root, isolate  # noqa: E402
+from isolate import host_root_or_exit, isolate  # noqa: E402
 from e2e import (ROOT, ROW_X, SCRATCH, App, Headless, ScreenReader, StandIn, bookmarks_file, click_place, fresh_fs, go_to,  # noqa: E402
                  holding, place_flags, png_bytes, row_y, sandboxed, stand_in_apps, tree)
 
@@ -51,7 +51,7 @@ class Orca:
         # is covered), and no speech-dispatcher to start: Orca finds no speech server and only
         # logs what it would say.
         # Nor the host's drives, network shares or system bus.
-        root, _ = host_root(keep=[str(SCRATCH), str(h.root)], omit=[home, f"/run/user/{uid}", "/proc", "/dev"])
+        root, _ = host_root_or_exit(keep=[str(SCRATCH), str(h.root)], omit=[home, f"/run/user/{uid}", "/proc", "/dev"])
         cmd = ["bwrap", "--die-with-parent", "--unshare-pid", *root, "--dev", "/dev", "--proc", "/proc", "--tmpfs", home,
                "--tmpfs", f"/run/user/{uid}", "--ro-bind", "/dev/null", "/usr/bin/speech-dispatcher", "--bind", str(SCRATCH), str(SCRATCH),
                "--bind", str(h.root), str(h.root), ORCA, "--debug-file", str(self.log)]

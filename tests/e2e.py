@@ -13,7 +13,7 @@ from urllib.parse import quote
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "bench/harness"))
 from hl import Headless, Ipc, tree as hl_tree
-from isolate import host_root, is_network, isolate, mount_entries, visible_mounts, within
+from isolate import host_root_or_exit, is_network, isolate, kernel_mount, mount_entries, visible_mounts, within
 
 BIN = ROOT / "target/bench/release/gannet"
 PREVIEW_APP_ID = "com.aliasproject.Gannet.Preview"
@@ -154,7 +154,7 @@ def sandboxed(args, bwrap_extra=(), die_with_parent=True):
     """The command that runs Gannet with the real home hidden and only the scratch folder writable."""
     home = os.path.expanduser("~")
     # The host's drives and network shares, and its system bus, are left out too.
-    root, hidden = host_root(keep=[str(SCRATCH)], omit=[home, "/proc", "/dev"])
+    root, hidden = host_root_or_exit(keep=[str(SCRATCH), str(BIN)], omit=[home, "/proc", "/dev"])
     # A full path, because D-Bus starts services without searching PATH.
     return [shutil.which("bwrap") or "/usr/bin/bwrap", *(["--die-with-parent"] if die_with_parent else []), *root, "--dev", "/dev", "--proc", "/proc", "--tmpfs", home,
             *hide_real_trash(hidden), "--ro-bind", str(BIN), str(BIN), "--bind", str(SCRATCH), str(SCRATCH), *bwrap_extra, str(BIN), *args]
@@ -1714,7 +1714,7 @@ def the_sidebar_shows_only_the_tests_drives(h):
         for point, kind, source in mount_entries(Path(f"/proc/{pid}/mountinfo").read_bytes()):
             for place in drive_places:
                 assert not within(point, place) or (point == place and kind == "tmpfs"), f"{point} ({kind} from {source}) is in the app's sandbox"
-            assert not is_network(kind) or any(within(point, p) for p in ("/proc", "/sys", "/dev")), f"{point} ({kind} from {source}) is in the app's sandbox"
+            assert not is_network(kind) or kernel_mount(point, kind), f"{point} ({kind} from {source}) is in the app's sandbox"
         bus = Path(f"/proc/{pid}/root/run/dbus/system_bus_socket")
         assert not (os.path.lexists(bus) and stat.S_ISSOCK(os.lstat(bus).st_mode)), "the real system bus's socket is visible in the app's sandbox"
         a.close()
@@ -1833,7 +1833,7 @@ Subsystem sftp internal-sftp
 AllowUsers {os.environ.get("USER") or subprocess.run(["id", "-un"], capture_output=True, text=True).stdout.strip()}
 """)
         home = os.path.expanduser("~")
-        hidden = [*host_root(keep=[str(SCRATCH)], omit=[home, "/proc", "/dev"])[0], "--dev", "/dev", "--proc", "/proc", "--tmpfs", home, "--bind", str(SCRATCH), str(SCRATCH)]
+        hidden = [*host_root_or_exit(keep=[str(SCRATCH)], omit=[home, "/proc", "/dev"])[0], "--dev", "/dev", "--proc", "/proc", "--tmpfs", home, "--bind", str(SCRATCH), str(SCRATCH)]
         log = open(SCRATCH / "stderr.log", "a")
         self.sshd = subprocess.Popen(["bwrap", "--die-with-parent", *hidden, "/usr/bin/sshd", "-D", "-e", "-f", str(conf)], stdout=log, stderr=log)
         self.bus = PrivateBus(name="sftp-bus")
