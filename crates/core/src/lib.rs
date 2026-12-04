@@ -26,6 +26,7 @@ pub mod search;
 pub mod servers;
 pub mod settings;
 pub mod sort;
+pub mod space;
 pub mod terminal;
 pub mod theme;
 pub mod thumbcache;

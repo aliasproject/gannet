@@ -3471,6 +3471,126 @@ def long_copies_show_progress_and_cancel(h):
     a.close()
 
 
+def AppWithSmallDisk(h, start, disk, extra_env=None):
+    """A window with a 4 MiB disk of its own at `disk`, which the test can't see from outside."""
+    disk.mkdir(exist_ok=True)
+    return App(h, start, extra_env=extra_env, bwrap_extra=("--size", str(4 << 20), "--tmpfs", str(disk)))
+
+
+def megabytes(fs, folder, n):
+    """`n` files of 1 MiB in `folder`, so a few of them fill the small disk."""
+    for i in range(n):
+        p = fs / folder / f"part{i}.bin"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(os.urandom(1 << 20))
+
+
+def paste_into(a, folder, copy=True):
+    a.key("a", mods=["ctrl"])
+    a.key("c" if copy else "x", mods=["ctrl"])
+    time.sleep(0.1)
+    a.key("l", mods=["ctrl"])
+    a.type(str(folder))
+    a.key("Return")
+    a.wait(lambda s: s["dir"] == str(folder) and not s["loading"], f"at {folder}")
+    a.key("v", mods=["ctrl"])
+
+
+@check
+def a_copy_too_big_for_the_disk_never_starts(h):
+    fs = fresh_fs()
+    disk = SCRATCH / "smalldisk"
+    megabytes(fs, "src/Life Is Strange", 6)
+    a = AppWithSmallDisk(h, fs / "src", disk)
+    a.wait(lambda s: s["count"] == 1)
+    paste_into(a, disk)
+    s = a.wait(lambda s: s["jobs"] == 0 and s["notices"], "refused")
+    a.shot("copy-wont-fit")
+    assert len(s["notices"]) == 1, s["notices"]
+    assert re.fullmatch(r"“Life Is Strange” needs 6\.3 MB, but “smalldisk” only has [0-9.]+ [kM]B free", s["notices"][0]), s["notices"]
+    time.sleep(0.3)
+    assert a.state()["names"] == [], "nothing was started"
+    a.close()
+
+
+@check
+def a_copy_that_fills_the_disk_is_undone_even_in_a_merge(h):
+    fs = fresh_fs()
+    disk = SCRATCH / "smalldisk"
+    tree(fs, {"old/data/old.txt": "was here", "old/data/kept/inside.txt": "also here"})
+    megabytes(fs, "new/data", 3)
+    megabytes(fs, "new/data/kept", 1)
+    megabytes(fs, "new/data/new folder", 2)
+    megabytes(fs, "big/Big Folder", 6)
+    # Skips the check before starting, so the copies fill the disk partway.
+    a = AppWithSmallDisk(h, fs / "big", disk, extra_env={"GANNET_SKIP_SPACE_CHECK": "1"})
+    a.wait(lambda s: s["count"] == 1)
+    paste_into(a, disk)
+    s = a.wait(lambda s: s["jobs"] == 0 and s["notices"], "filled and undone")
+    a.shot("copy-filled")
+    assert s["notices"] == ["Couldn't copy “Big Folder”: there isn't enough space in “smalldisk”. Nothing was copied"], s["notices"]
+    assert s["names"] == [], s["names"]
+    a.key("Escape")
+    a.wait(lambda s: not s["notices"])
+    # A folder that was there before keeps everything it had.
+    a.key("l", mods=["ctrl"])
+    a.type(str(fs / "old"))
+    a.key("Return")
+    a.wait(lambda s: s["dir"] == str(fs / "old") and s["count"] == 1)
+    paste_into(a, disk)
+    a.wait(lambda s: s["jobs"] == 0 and s["names"] == ["data"], "the folder that will be merged into")
+    a.key("l", mods=["ctrl"])
+    a.type(str(fs / "new"))
+    a.key("Return")
+    a.wait(lambda s: s["dir"] == str(fs / "new") and s["count"] == 1)
+    paste_into(a, disk)
+    a.wait(lambda s: s["dialog"] == "conflict", "asks about the folder")
+    time.sleep(0.45)  # A new conflict ignores input for a moment.
+    a.type("a")  # For every folder: "kept" clashes too.
+    a.key("Left")
+    a.key("Return")  # Merge.
+    s = a.wait(lambda s: s["jobs"] == 0 and s["notices"], "merge filled and undone")
+    assert s["notices"] == ["Couldn't copy “data”: there isn't enough space in “smalldisk”. Nothing was copied"], s["notices"]
+    a.key("Escape")
+    a.key("l", mods=["ctrl"])
+    a.type(str(disk / "data"))
+    a.key("Return")
+    s = a.wait(lambda s: s["dir"] == str(disk / "data") and not s["loading"], "in the merged folder")
+    assert sorted(s["names"]) == ["kept", "old.txt"], s["names"]
+    a.key("l", mods=["ctrl"])
+    a.type(str(disk / "data/kept"))
+    a.key("Return")
+    s = a.wait(lambda s: s["dir"] == str(disk / "data/kept") and not s["loading"], "in the folder inside")
+    assert s["names"] == ["inside.txt"], s["names"]
+    a.close()
+
+
+@check
+def a_move_that_fills_the_other_disk_leaves_the_originals(h):
+    fs = fresh_fs()
+    disk = SCRATCH / "smalldisk"
+    megabytes(fs, "src/Life/maps", 3)
+    megabytes(fs, "src/Life", 3)
+    before = sorted(str(p.relative_to(fs)) for p in (fs / "src").rglob("*"))
+    a = AppWithSmallDisk(h, fs / "src", disk, extra_env={"GANNET_SKIP_SPACE_CHECK": "1"})
+    a.wait(lambda s: s["count"] == 1)
+    paste_into(a, disk, copy=False)
+    s = a.wait(lambda s: s["jobs"] == 0 and s["notices"], "filled and undone")
+    a.shot("move-filled")
+    assert s["notices"] == ["Couldn't move “Life”: there isn't enough space in “smalldisk”. Nothing was moved"], s["notices"]
+    assert s["names"] == [], s["names"]
+    assert sorted(str(p.relative_to(fs)) for p in (fs / "src").rglob("*")) == before, "the originals are all there"
+    # Without the skip, the same move is refused before it starts.
+    a.close()
+    a = AppWithSmallDisk(h, fs / "src", disk)
+    a.wait(lambda s: s["count"] == 1)
+    paste_into(a, disk, copy=False)
+    s = a.wait(lambda s: s["jobs"] == 0 and s["notices"], "refused")
+    assert s["notices"][0].startswith("“Life” needs 6.3 MB, but “smalldisk” only has "), s["notices"]
+    assert sorted(str(p.relative_to(fs)) for p in (fs / "src").rglob("*")) == before
+    a.close()
+
+
 @check
 def failures_are_visible(h):
     fs = fresh_fs()
@@ -3489,7 +3609,7 @@ def failures_are_visible(h):
     a.key("v", mods=["ctrl"])
     s = a.wait(lambda s: s["jobs"] == 0 and len(s["notices"]) >= 2, "each failure reported")
     a.shot("failures")
-    assert any("denied" in n for n in s["notices"]), s["notices"]
+    assert any("You don't have permission" in n for n in s["notices"]), s["notices"]
     assert [p.name for p in (fs / "ro").iterdir()] == ["x"]
     # They stay until dismissed.
     time.sleep(0.5)

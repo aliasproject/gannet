@@ -6,10 +6,14 @@
 //! - Nothing gets overwritten. Replace first moves the item already there to the Trash,
 //!   and if it can't go there, both stay as they were.
 //! - Symlinks are copied and moved as symlinks, never followed.
-//! - One item failing doesn't stop the others. Each failure gets reported. Renaming several
-//!   items at once is the exception: it's all or nothing, so the names never end up half
-//!   changed.
-//! - A move across disks removes each source only after its copy succeeded.
+//! - One item failing doesn't stop the others. Each failure gets reported, once per job for
+//!   items that failed the same way. Renaming several items at once is the exception: it's all
+//!   or nothing, so the names never end up half changed.
+//! - A full destination is the other exception. A copy or move stops at the first "no space",
+//!   and everything the job made is taken away again, never anything that was there before.
+//!   A copy to another disk is checked for room before it starts, when that's cheap.
+//! - A move across disks removes the sources only once all of it has been copied, and each
+//!   source only if its copy succeeded.
 //! - Folders never get replaced wholesale. Replace on two folders means merge.
 //! - Delete and cross-disk move stop at mount points inside a folder: another disk's
 //!   contents are never removed because it happens to be mounted there.
@@ -32,7 +36,8 @@ use std::time::{Duration, Instant};
 use rustix::fs::{AtFlags, CWD, RenameFlags, StatxAttributes, StatxFlags, Timespec, Timestamps, XattrFlags, copy_file_range, fgetxattr, flistxattr, fsetxattr, futimens, renameat_with, sendfile, statx, syncfs};
 use rustix::io::Errno;
 
-use crate::listing::describe;
+use crate::listing::{describe, size};
+use crate::space;
 use crate::trash::{self, MountCache, TrashConfig, TrashError, Trashed};
 
 #[derive(Clone, Debug)]
@@ -257,6 +262,8 @@ pub struct Engine {
     pub force_sync_error: bool,
     /// Test seam: copy with read and write, as on a kernel that refuses `sendfile`.
     pub force_no_sendfile: bool,
+    /// Test seam: don't check for room before a copy, so one can fill its destination partway.
+    pub skip_space_check: bool,
     /// Test seam: wait this long between a file's chunks as `copy_file_range` copies it, so a
     /// copy lasts long enough to follow its progress without writing gigabytes. The `sendfile`
     /// and read-and-write fallbacks don't wait.
@@ -269,7 +276,7 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(trash: TrashConfig, sink: Sink) -> Self {
-        Self { trash, sink, next_id: Arc::new(AtomicU64::new(1)), force_exdev: false, force_sync_error: false, force_no_sendfile: false, slow_copy: None, extractor: crate::archive::BSDTAR.into(), extract_limits: crate::archive::Limits::default() }
+        Self { trash, sink, next_id: Arc::new(AtomicU64::new(1)), force_exdev: false, force_sync_error: false, force_no_sendfile: false, skip_space_check: false, slow_copy: None, extractor: crate::archive::BSDTAR.into(), extract_limits: crate::archive::Limits::default() }
     }
 
     pub fn start(&self, request: Request) -> Job {
@@ -283,11 +290,13 @@ impl Engine {
             force_exdev: self.force_exdev,
             force_sync_error: self.force_sync_error,
             force_no_sendfile: self.force_no_sendfile,
+            skip_space_check: self.skip_space_check,
             slow_copy: self.slow_copy,
             extractor: self.extractor.clone(),
             extract_limits: self.extract_limits,
             asked_expands: false,
             errors: 0,
+            failures: Vec::new(),
             noted_leftovers: 0,
             private_seen: false,
             sticky_files: None,
@@ -295,6 +304,12 @@ impl Engine {
             last_merged: false,
             last_replaced: None,
             top_dev: 0,
+            need: 0,
+            measured: Default::default(),
+            full: false,
+            made: Vec::new(),
+            inside_new: false,
+            to_delete: Vec::new(),
             steps: Vec::new(),
             trashed: Vec::new(),
             mounts: MountCache::default(),
@@ -311,6 +326,7 @@ impl Engine {
                 run.execute(request);
                 let trashed = std::mem::take(&mut run.trashed);
                 run.sync_trash(&trashed);
+                run.tell_failures();
                 let steps = std::mem::take(&mut run.steps);
                 let outcome = Outcome {
                     job: run.job.id,
@@ -487,6 +503,158 @@ enum Flow {
     Stop,
 }
 
+/// Which side of a change an error came from, so its reason names the right thing.
+#[derive(Clone, Copy)]
+enum Side<'a> {
+    /// Reading the item.
+    Read,
+    /// Writing in this folder.
+    Write(&'a Path),
+    /// Changing the item where it is, as renaming or deleting it does.
+    Change,
+}
+
+/// Which file of a copy an error came from.
+enum End {
+    Source,
+    Copy,
+}
+
+/// What went wrong, in plain words. `one` follows a single item's name, and `many` follows a
+/// count of items that failed the same way. Failures with the same `key` are told as one.
+#[derive(Debug, PartialEq)]
+struct Reason {
+    key: String,
+    one: String,
+    many: String,
+}
+
+impl Reason {
+    fn same(text: String) -> Reason {
+        Reason { key: text.clone(), one: text.clone(), many: text }
+    }
+}
+
+/// `“name”`, for a path in a message.
+fn quoted(p: &Path) -> String {
+    format!("“{}”", p.file_name().unwrap_or(p.as_os_str()).to_string_lossy())
+}
+
+/// Says why `item` failed, by the kind of error rather than the system's words for it, which
+/// stay for kinds not listed here.
+fn reason(e: &io::Error, item: &Path, side: Side) -> Reason {
+    let folder = match side {
+        Side::Read => None,
+        Side::Write(f) => Some(f),
+        Side::Change => item.parent().filter(|p| !p.as_os_str().is_empty()),
+    };
+    let kind = e.raw_os_error().map(Errno::from_raw_os_error);
+    let fixed = |key: &str, one: &str, many: &str| Reason { key: key.into(), one: one.into(), many: many.into() };
+    match (kind, folder) {
+        (Some(Errno::NOSPC | Errno::DQUOT), Some(f)) => {
+            let short = format!("There isn't enough space in {}", quoted(f));
+            let text = match space::free(f) {
+                Some(free) => format!("{short}, which has {} free", size(free)),
+                None => short.clone(),
+            };
+            Reason { key: short, one: text.clone(), many: text }
+        }
+        (Some(Errno::ACCESS | Errno::PERM), Some(f)) => Reason::same(format!("You don't have permission to change {}", quoted(f))),
+        (Some(Errno::ACCESS | Errno::PERM), None) => fixed("read permission", "You don't have permission to read it", "You don't have permission to read them"),
+        (Some(Errno::ROFS), Some(f)) => Reason::same(format!("{} is on a read-only drive", quoted(f))),
+        (Some(Errno::NAMETOOLONG), Some(f)) => Reason { key: format!("too long {}", f.display()), one: format!("The name is too long for {}", quoted(f)), many: format!("The names are too long for {}", quoted(f)) },
+        (Some(Errno::IO), _) => Reason {
+            key: "io".into(),
+            one: format!("The drive couldn't read or write {}. It may be failing or have been unplugged", quoted(item)),
+            many: "The drive couldn't read or write them. It may be failing or have been unplugged".into(),
+        },
+        // The folder being written in has gone.
+        (Some(Errno::NOENT), Some(f)) if matches!(side, Side::Write(_)) => Reason::same(format!("{} is no longer there", quoted(f))),
+        (Some(Errno::NOENT), _) => Reason { key: "gone".into(), one: format!("{} is no longer there", quoted(item)), many: "They're no longer there".into() },
+        _ => Reason::same(describe(e)),
+    }
+}
+
+/// Whether an error means the destination has no room left, on the disk or in the user's quota.
+fn is_full(e: &io::Error) -> bool {
+    matches!(e.raw_os_error().map(Errno::from_raw_os_error), Some(Errno::NOSPC | Errno::DQUOT))
+}
+
+/// `20000` as `20,000`.
+fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// One failure, told when the job ends, together with any others that failed the same way.
+struct Failure {
+    path: PathBuf,
+    reason: Reason,
+}
+
+/// The failures to tell, in the order they happened: one message for each reason. A reason
+/// only one item had keeps the item's name first; several items with the same reason are
+/// counted instead of named.
+fn told(failures: Vec<Failure>) -> Vec<(PathBuf, String)> {
+    let mut groups: Vec<Vec<Failure>> = Vec::new();
+    let mut by_key: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for f in failures {
+        match by_key.get(&f.reason.key) {
+            Some(&i) => groups[i].push(f),
+            None => {
+                by_key.insert(f.reason.key.clone(), groups.len());
+                groups.push(vec![f]);
+            }
+        }
+    }
+    groups
+        .into_iter()
+        .map(|mut g| {
+            if g.len() == 1 {
+                let f = g.remove(0);
+                return (f.path, f.reason.one);
+            }
+            let folders = g.iter().any(|f| fs::symlink_metadata(&f.path).is_ok_and(|m| m.is_dir()));
+            let noun = if folders { "items" } else { "files" };
+            // The newest words, as how much space is free changes as a job goes on.
+            let last = g.pop().map(|f| f.reason.many).unwrap_or_default();
+            (PathBuf::new(), format!("{} {noun}: {last}", thousands(g.len() + 1)))
+        })
+        .collect()
+}
+
+/// A top-level item placed by a copy or move, noted once the job settles.
+struct Top {
+    src: PathBuf,
+    target: Option<PathBuf>,
+    merged: bool,
+    replaced: Option<bool>,
+}
+
+/// What a copy or move made, so a full destination can take it away again.
+enum Made {
+    /// A file, link or folder that wasn't there before. A folder is taken away with
+    /// everything in it, which this job put there.
+    Item(PathBuf),
+    /// What a Replace moved to the Trash, to put back.
+    Replaced(Trashed),
+}
+
+/// A source a move across disks has copied, removed once everything has been.
+enum Moved {
+    /// With what it was when it was copied, so a file changed since is kept.
+    File { src: PathBuf, ino: u64, len: u64, mtime: (i64, i64) },
+    /// Removed once empty. `clean` if nothing in it failed or was left on purpose.
+    Folder { src: PathBuf, clean: bool },
+}
+
 struct Run {
     job: Job,
     sink: Sink,
@@ -501,6 +669,8 @@ struct Run {
     /// once: Keep going covers the rest of the job's archives too.
     asked_expands: bool,
     errors: usize,
+    /// What went wrong, told when the job ends. See [`told`].
+    failures: Vec<Failure>,
     /// Items left in place on purpose, so a folder that won't empty isn't a surprise.
     noted_leftovers: usize,
     /// Whether `scan` met anything other users can't read.
@@ -515,6 +685,19 @@ struct Run {
     /// a hard link of the same file can be what it replaces.
     last_replaced: Option<bool>,
     top_dev: u64,
+    /// What the scanned files will take on a disk.
+    need: u64,
+    /// Sources scanned before a move, so they aren't again when the move turns out to cross disks.
+    measured: std::collections::HashSet<PathBuf>,
+    /// The destination filled up, so the copy or move stops and is undone.
+    full: bool,
+    /// What this copy or move made, outside the folders it made. See [`Made`].
+    made: Vec<Made>,
+    /// Inside a folder this job made, whose contents go with it.
+    inside_new: bool,
+    /// What a move across disks has copied, for removing once it all has.
+    to_delete: Vec<Moved>,
+    skip_space_check: bool,
     /// What this job changed, for its undo.
     steps: Vec<Step>,
     /// Everything this job moved to the Trash, to save to disk at the end.
@@ -534,12 +717,21 @@ impl Run {
     fn execute(&mut self, request: Request) {
         match request {
             Request::Copy { sources, dest } => {
-                self.scan(&sources);
-                self.place_all(&sources, &dest, Mode::Copy);
+                let need = self.measure(&sources, &dest);
+                if self.room_for(&sources, &dest, need) {
+                    self.place_all(&sources, &dest, Mode::Copy);
+                }
             }
             Request::Move { sources, dest } => {
                 self.job.progress.total_items.store(sources.len() as u64, Ordering::Relaxed);
-                self.place_all(&sources, &dest, Mode::Move);
+                // What goes to another disk is copied, so it's measured first, as a copy is.
+                let dest_dev = fs::metadata(&dest).map(|m| m.dev()).ok();
+                let away: Vec<PathBuf> = sources.iter().filter(|s| self.force_exdev || fs::symlink_metadata(s).is_ok_and(|m| Some(m.dev()) != dest_dev)).cloned().collect();
+                let need = self.measure(&away, &dest);
+                self.measured = away.into_iter().collect();
+                if self.room_for(&sources, &dest, need) {
+                    self.place_all(&sources, &dest, Mode::Move);
+                }
             }
             Request::Link { sources, dest } => {
                 self.job.progress.total_items.store(sources.len() as u64, Ordering::Relaxed);
@@ -637,7 +829,7 @@ impl Run {
         let Some(parent) = archive.parent() else { return };
         let file = match File::open(archive) {
             Ok(f) => f,
-            Err(e) => return self.fail(archive, &e),
+            Err(e) => return self.fail_as(archive, &e, Side::Read),
         };
         let tmp = temp_name(archive);
         if let Err(e) = fs::create_dir(&tmp) {
@@ -1093,7 +1285,9 @@ impl Run {
             Step::Moved { from, to } => {
                 self.last_target = None;
                 let flow = self.place(&to.path, from.clone(), Mode::Move);
-                self.record_top_level(&to.path, Mode::Move);
+                let top = self.top(&to.path);
+                let back_in = from.parent().unwrap_or(&from).to_path_buf();
+                self.settle(vec![top], std::slice::from_ref(&to.path), &back_in, Mode::Move);
                 self.touch_parent(&from);
                 self.touch_parent(&to.path);
                 return flow;
@@ -1153,12 +1347,37 @@ impl Run {
     }
 
     fn fail(&mut self, path: &Path, e: &io::Error) {
-        self.report(path, describe(e));
+        self.fail_as(path, e, Side::Change);
     }
 
+    fn fail_as(&mut self, path: &Path, e: &io::Error, side: Side) {
+        self.errors += 1;
+        self.failures.push(Failure { path: path.to_path_buf(), reason: reason(e, path, side) });
+    }
+
+    /// Notes a failure, told when the job ends. An empty path is a message about no one item.
     fn report(&mut self, path: &Path, message: String) {
         self.errors += 1;
-        (self.sink)(Event::Error { job: self.job.id, path: path.to_path_buf(), message });
+        self.failures.push(Failure { path: path.to_path_buf(), reason: Reason::same(message) });
+    }
+
+    /// Tells the job's failures, one message for each reason, so a folder of files that all
+    /// failed the same way gives one notice and one announcement, not one for each file.
+    fn tell_failures(&mut self) {
+        for (path, message) in told(std::mem::take(&mut self.failures)) {
+            (self.sink)(Event::Error { job: self.job.id, path, message });
+        }
+    }
+
+    /// A copy failed. A full destination stops the whole job, which is then undone, and says
+    /// so once; anything else is reported and the job goes on.
+    fn copy_failed(&mut self, item: &Path, e: &io::Error, side: Side) -> Flow {
+        if is_full(e) {
+            self.full = true;
+            return Flow::Stop;
+        }
+        self.fail_as(item, e, side);
+        Flow::Go
     }
 
     fn tick(&mut self) {
@@ -1172,6 +1391,39 @@ impl Run {
         if let Ok(mut c) = self.job.progress.current.lock() {
             *c = p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned();
         }
+    }
+
+    /// Scans the sources for progress, and says what those on another disk than `dest` will
+    /// take there. On the same disk a copy can share the blocks, so it isn't counted.
+    fn measure(&mut self, sources: &[PathBuf], dest: &Path) -> u64 {
+        let dest_dev = fs::metadata(dest).map(|m| m.dev()).ok();
+        let mut need = 0;
+        for src in sources {
+            let before = self.need;
+            self.scan(std::slice::from_ref(src));
+            if fs::symlink_metadata(src).is_ok_and(|m| Some(m.dev()) != dest_dev) {
+                need += self.need - before;
+            }
+        }
+        need
+    }
+
+    /// Whether `dest` has room for what's about to go there. If not, says so and nothing starts.
+    /// Skipped on a network share, where asking costs a round trip.
+    fn room_for(&mut self, sources: &[PathBuf], dest: &Path, need: u64) -> bool {
+        if need == 0 || self.skip_space_check || self.job.is_cancelled() || space::is_remote(dest) {
+            return true;
+        }
+        let Some(free) = space::free(dest) else { return true };
+        if need <= free {
+            return true;
+        }
+        let what = match sources {
+            [one] => format!("{} needs", quoted(one)),
+            many => format!("These {} items need", thousands(many.len())),
+        };
+        self.report(Path::new(""), format!("{what} {}, but {} only has {} free", size(need), quoted(dest), size(free)));
+        false
     }
 
     /// Adds up the bytes and items so progress has totals.
@@ -1194,6 +1446,9 @@ impl Run {
                 }
             } else {
                 progress.total_bytes.fetch_add(m.len(), Ordering::Relaxed);
+                if m.is_file() {
+                    self.need += space::on_disk(m.len());
+                }
             }
             self.tick();
         }
@@ -1262,9 +1517,10 @@ impl Run {
     }
 
     fn place_all(&mut self, sources: &[PathBuf], dest: &Path, mode: Mode) {
+        let mut tops = Vec::with_capacity(sources.len());
         for src in sources {
             if self.job.is_cancelled() {
-                return;
+                break;
             }
             let Some(name) = src.file_name() else {
                 self.report(src, "This can't be copied or moved".into());
@@ -1277,7 +1533,7 @@ impl Run {
             let target = dest.join(name);
             self.last_target = None;
             let flow = self.place(src, target, mode);
-            self.record_top_level(src, mode);
+            tops.push(self.top(src));
             if mode == Mode::Move {
                 self.touch_parent(src);
                 self.job.progress.done_items.fetch_add(1, Ordering::Relaxed);
@@ -1287,26 +1543,122 @@ impl Run {
             }
             self.tick();
             if let Flow::Stop = flow {
-                return;
+                break;
+            }
+        }
+        self.settle(tops, sources, dest, mode);
+    }
+
+    /// What `place` noted about the top-level item it just placed.
+    fn top(&mut self, src: &Path) -> Top {
+        Top { src: src.to_path_buf(), target: self.last_target.take(), merged: std::mem::take(&mut self.last_merged), replaced: self.last_replaced.take() }
+    }
+
+    /// Ends a copy or move. If the destination filled up, everything the job made is taken away
+    /// and the sources are left as they were. If not, the sources of what was copied to another
+    /// disk are removed, now that all of it is there.
+    fn settle(&mut self, tops: Vec<Top>, sources: &[PathBuf], dest: &Path, mode: Mode) {
+        if !std::mem::take(&mut self.full) {
+            self.made.clear();
+            self.delete_moved();
+            for top in tops {
+                self.record_top_level(top, mode);
+            }
+            return;
+        }
+        self.undo_made();
+        self.to_delete.clear();
+        // Renamed on the same disk, so they took no room and have gone where they were asked to.
+        let mut moved = 0;
+        for top in tops {
+            if mode == Mode::Move && fs::symlink_metadata(&top.src).is_err() {
+                self.record_top_level(top, mode);
+                moved += 1;
+            }
+        }
+        let what = match sources {
+            [one] => quoted(one),
+            many => format!("{} items", thousands(many.len())),
+        };
+        let (verb, done) = if mode == Mode::Copy { ("copy", "copied") } else { ("move", "moved") };
+        let rest = match moved {
+            0 => format!("Nothing was {done}"),
+            n => format!("{n} on the same drive were {done}, and the rest were left where they were"),
+        };
+        self.report(Path::new(""), format!("Couldn't {verb} {what}: there isn't enough space in {}. {rest}", quoted(dest)));
+    }
+
+    /// Takes away what this copy or move made, newest first, and puts back what it replaced.
+    fn undo_made(&mut self) {
+        for m in std::mem::take(&mut self.made).into_iter().rev() {
+            match m {
+                Made::Item(p) => {
+                    remove_partial(&p);
+                    self.touch_parent(&p);
+                }
+                Made::Replaced(t) => {
+                    self.steps.retain(|s| !matches!(s, Step::Trashed { item, .. } if *item == t));
+                    self.trashed.retain(|x| *x != t);
+                    self.touch_parent(&t.original);
+                    self.put_back(t);
+                }
+            }
+        }
+    }
+
+    /// Removes the sources a move across disks copied, last first, so each folder is empty by
+    /// the time it's reached. A file that changed since it was copied stays, as does anything
+    /// that couldn't be removed, and the folders holding them.
+    fn delete_moved(&mut self) {
+        let mut kept: Vec<PathBuf> = Vec::new();
+        for m in std::mem::take(&mut self.to_delete) {
+            match m {
+                Moved::File { src, ino, len, mtime } => match fs::symlink_metadata(&src) {
+                    Ok(now) if now.ino() == ino && now.len() == len && (now.mtime(), now.mtime_nsec()) == mtime => {
+                        if let Err(e) = fs::remove_file(&src) {
+                            self.fail(&src, &e);
+                            kept.push(src);
+                        }
+                    }
+                    Ok(_) => {
+                        self.report(&src, "This changed while it was being moved, so the original was kept as well".into());
+                        kept.push(src);
+                    }
+                    // Gone already, which is what was wanted.
+                    Err(_) => {}
+                },
+                Moved::Folder { src, clean } => match fs::remove_dir(&src) {
+                    Ok(()) => {}
+                    // Expected if something in it stayed. If not, something new appeared while
+                    // the move went on, and that deserves a mention.
+                    Err(e) if e.raw_os_error() == Some(Errno::NOTEMPTY.raw_os_error()) => {
+                        if clean && !kept.iter().any(|k| k.starts_with(&src)) {
+                            self.report(&src, "Something new appeared here during the move, so the folder was kept".into());
+                        }
+                        kept.push(src);
+                    }
+                    Err(e) => {
+                        self.fail(&src, &e);
+                        kept.push(src);
+                    }
+                },
             }
         }
     }
 
     /// Notes where a top-level item ended up. Only top-level items are steps and things to
     /// select: undoing a folder's move or copy takes its contents with it.
-    fn record_top_level(&mut self, src: &Path, mode: Mode) {
-        let merged = std::mem::take(&mut self.last_merged);
-        let replaced = self.last_replaced.take();
-        let Some(target) = self.last_target.take() else { return };
+    fn record_top_level(&mut self, top: Top, mode: Mode) {
+        let Some(target) = top.target else { return };
         let Some(stamp) = Stamp::of(&target) else { return };
-        if replaced == Some(false) {
+        if top.replaced == Some(false) {
             return;
         }
         // Undoing a merge would also take what was in the destination before, so it has no undo.
-        if !merged {
+        if !top.merged {
             match mode {
                 // A move that left its source behind went only partway, and isn't undone as a whole.
-                Mode::Move if fs::symlink_metadata(src).is_err() => self.steps.push(Step::Moved { from: src.to_path_buf(), to: stamp }),
+                Mode::Move if fs::symlink_metadata(&top.src).is_err() => self.steps.push(Step::Moved { from: top.src, to: stamp }),
                 Mode::Move => {}
                 Mode::Copy => self.steps.push(Step::Made(stamp)),
             }
@@ -1323,7 +1675,7 @@ impl Run {
         let smeta = match fs::symlink_metadata(src) {
             Ok(m) => m,
             Err(e) => {
-                self.fail(src, &e);
+                self.fail_as(src, &e, Side::Read);
                 return Flow::Go;
             }
         };
@@ -1403,7 +1755,7 @@ impl Run {
                     }
                     // Across disks: copy then remove, measuring what's about to move. The
                     // top item's scan covers everything below it.
-                    if self.depth == 0 {
+                    if self.depth == 0 && !self.measured.contains(src) {
                         self.scan(&[src.to_path_buf()]);
                     }
                 }
@@ -1411,18 +1763,21 @@ impl Run {
                     if let Some(t) = old {
                         self.put_back(t);
                     }
-                    self.fail(src, &e);
+                    // A move changes both folders, so name the one it can't write in.
+                    let into = parent_of(&target);
+                    let side = if rustix::fs::access(into, rustix::fs::Access::WRITE_OK).is_err() { Side::Write(into) } else { Side::Change };
+                    self.fail_as(src, &e, side);
                     return Flow::Go;
                 }
             }
-        } else if mode == Mode::Move && !merge && self.depth == 0 {
+        } else if mode == Mode::Move && !merge && self.depth == 0 && !self.measured.contains(src) {
             self.scan(&[src.to_path_buf()]);
         }
         let ft = smeta.file_type();
         if ft.is_dir() {
             self.copy_dir(src, &target, &smeta, mode, merge)
         } else if ft.is_symlink() {
-            self.copy_symlink(src, &target, replace, mode)
+            self.copy_symlink(src, &target, &smeta, replace, mode)
         } else if ft.is_file() {
             self.copy_file(src, &target, &smeta, replace, mode)
         } else {
@@ -1515,119 +1870,133 @@ impl Run {
             let mut b = fs::DirBuilder::new();
             b.mode(smeta.permissions().mode() & 0o7777 | 0o700);
             if let Err(e) = b.create(target) {
-                self.fail(target, &e);
-                return Flow::Go;
+                return self.copy_failed(target, &e, Side::Write(parent_of(target)));
             }
             created = true;
+            if !self.inside_new {
+                self.made.push(Made::Item(target.to_path_buf()));
+            }
         }
         let entries = match fs::read_dir(src) {
             Ok(rd) => rd,
             Err(e) => {
-                self.fail(src, &e);
+                self.fail_as(src, &e, Side::Read);
                 // Nothing went in, and an empty folder would look like a successful copy.
                 if created {
                     let _ = fs::remove_dir(target);
+                    if !self.inside_new {
+                        self.made.pop();
+                    }
                 }
                 return Flow::Go;
             }
         };
         let leftovers_before = self.errors + self.noted_leftovers;
+        // What goes in a folder this job made goes with it, so it needn't be noted one by one.
+        let outer = self.inside_new;
+        self.inside_new |= created;
+        let mut flow = Flow::Go;
         for e in entries {
             let e = match e {
                 Ok(e) => e,
                 Err(err) => {
-                    self.fail(src, &err);
+                    self.fail_as(src, &err, Side::Read);
                     continue;
                 }
             };
             self.depth += 1;
-            let flow = self.place(&e.path(), target.join(e.file_name()), mode);
+            flow = self.place(&e.path(), target.join(e.file_name()), mode);
             self.depth -= 1;
             if let Flow::Stop = flow {
-                if created {
-                    finish_folder(target, smeta);
-                }
-                return Flow::Stop;
+                break;
             }
         }
+        self.inside_new = outer;
         if created {
             finish_folder(target, smeta);
         }
+        if let Flow::Stop = flow {
+            return Flow::Stop;
+        }
         if mode == Mode::Move {
-            // Fails only if something stayed behind (skipped or errored). That's right: it stays.
-            match fs::remove_dir(src) {
-                Ok(()) => {}
-                // Expected if something below was skipped or failed. If not, something
-                // new appeared while we worked, and that deserves a mention.
-                Err(e) if e.raw_os_error() == Some(Errno::NOTEMPTY.raw_os_error()) => {
-                    if self.errors + self.noted_leftovers == leftovers_before {
-                        self.report(src, "Something new appeared here during the move, so the folder was kept".into());
-                    }
-                }
-                Err(e) => self.fail(src, &e),
-            }
+            // Removed once the whole move has been copied. It stays if anything in it was
+            // skipped or failed, which is right.
+            self.to_delete.push(Moved::Folder { src: src.to_path_buf(), clean: self.errors + self.noted_leftovers == leftovers_before });
         }
         self.job.progress.done_items.fetch_add(u64::from(mode == Mode::Copy), Ordering::Relaxed);
         self.tick();
         Flow::Go
     }
 
-    fn copy_symlink(&mut self, src: &Path, target: &Path, replace: bool, mode: Mode) -> Flow {
+    fn copy_symlink(&mut self, src: &Path, target: &Path, smeta: &Metadata, replace: bool, mode: Mode) -> Flow {
+        let points_to = match fs::read_link(src) {
+            Ok(p) => p,
+            Err(e) => {
+                self.fail_as(src, &e, Side::Read);
+                return Flow::Go;
+            }
+        };
         let tmp = temp_name(target);
-        if let Err(e) = fs::read_link(src).and_then(|dest| std::os::unix::fs::symlink(&dest, &tmp)) {
-            self.fail(target, &e);
-            return Flow::Go;
+        if let Err(e) = std::os::unix::fs::symlink(&points_to, &tmp) {
+            return self.copy_failed(target, &e, Side::Write(parent_of(target)));
         }
-        self.put_in_place(src, &tmp, target, replace, mode);
-        Flow::Go
+        self.put_in_place(src, &tmp, target, smeta, replace, mode)
     }
 
     /// Renames a finished copy at `tmp` to `target`, first moving what's there to the Trash
     /// if it replaces it. Whatever goes wrong, the copy is removed and the rest is left as it was.
-    fn put_in_place(&mut self, src: &Path, tmp: &Path, target: &Path, replace: bool, mode: Mode) {
+    fn put_in_place(&mut self, src: &Path, tmp: &Path, target: &Path, smeta: &Metadata, replace: bool, mode: Mode) -> Flow {
         let old = match replace {
             true => match self.trash_replaced(src, target) {
                 Some(t) => Some(t),
                 None => {
                     let _ = fs::remove_file(tmp);
-                    return;
+                    return Flow::Go;
                 }
             },
             false => None,
         };
         match rename_noreplace(tmp, target) {
             Ok(()) => {
+                // Noted before the copy, so undoing them puts the copy away first.
                 if let Some(t) = old {
+                    self.made.push(Made::Replaced(t.clone()));
                     self.kept_replaced(t);
                 }
-                self.finish_item(src, target, mode);
+                if !self.inside_new {
+                    self.made.push(Made::Item(target.to_path_buf()));
+                }
+                self.finish_item(src, target, smeta, mode)
             }
             Err(e) => {
                 let _ = fs::remove_file(tmp);
                 if let Some(t) = old {
                     self.put_back(t);
                 }
-                self.fail(target, &e);
+                self.copy_failed(target, &e, Side::Write(parent_of(target)))
             }
         }
     }
 
     /// Bookkeeping once something is fully in place.
-    fn finish_item(&mut self, src: &Path, target: &Path, mode: Mode) {
+    fn finish_item(&mut self, src: &Path, target: &Path, smeta: &Metadata, mode: Mode) -> Flow {
         if mode == Mode::Move {
             // The name must be on disk too before the only other copy goes away.
             let synced = target.parent().map_or(Ok(()), |p| File::open(p).and_then(|d| self.sync_for_move(&d)));
             if let Err(e) = synced {
+                if is_full(&e) {
+                    self.full = true;
+                    return Flow::Stop;
+                }
                 self.report(src, format!("Copied, but couldn't confirm it reached the disk, so the original stays: {}", describe(&e)));
-                return;
+                return Flow::Go;
             }
-            if let Err(e) = fs::remove_file(src) {
-                self.fail(src, &e);
-            }
+            self.to_delete.push(Moved::File { src: src.to_path_buf(), ino: smeta.ino(), len: smeta.len(), mtime: (smeta.mtime(), smeta.mtime_nsec()) });
         } else {
             self.job.progress.done_items.fetch_add(1, Ordering::Relaxed);
         }
         self.tick();
+        Flow::Go
     }
 
     fn copy_file(&mut self, src: &Path, target: &Path, smeta: &Metadata, replace: bool, mode: Mode) -> Flow {
@@ -1638,20 +2007,24 @@ impl Run {
                 let _ = fs::remove_file(&tmp);
                 return Flow::Stop;
             }
-            Err(e) => {
+            Err((e, end)) => {
+                // The part copied so far goes too, full destination or not.
                 let _ = fs::remove_file(&tmp);
-                self.fail(src, &e);
-                return Flow::Go;
+                let side = match end {
+                    End::Source => Side::Read,
+                    End::Copy => Side::Write(parent_of(target)),
+                };
+                return self.copy_failed(src, &e, side);
             }
         }
-        self.put_in_place(src, &tmp, target, replace, mode);
-        Flow::Go
+        self.put_in_place(src, &tmp, target, smeta, replace, mode)
     }
 
-    /// Copies bytes and metadata to `tmp`. `Ok(false)` means cancelled.
-    fn copy_contents(&mut self, src: &Path, tmp: &Path, smeta: &Metadata, mode: Mode) -> io::Result<bool> {
-        let input = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(src)?;
-        let output = OpenOptions::new().write(true).create_new(true).mode(0o600).open(tmp)?;
+    /// Copies bytes and metadata to `tmp`. `Ok(false)` means cancelled. An error says which
+    /// file it came from.
+    fn copy_contents(&mut self, src: &Path, tmp: &Path, smeta: &Metadata, mode: Mode) -> Result<bool, (io::Error, End)> {
+        let input = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(src).map_err(|e| (e, End::Source))?;
+        let output = OpenOptions::new().write(true).create_new(true).mode(0o600).open(tmp).map_err(|e| (e, End::Copy))?;
         let mut copied = 0u64;
         let mut fallback = false;
         const CHUNK: usize = 8 * 1024 * 1024;
@@ -1675,7 +2048,7 @@ impl Run {
                     break;
                 }
                 Err(Errno::INTR) => continue,
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err((e.into(), End::Copy)),
             }
         }
         // Some pseudo filesystems report no bytes from copy_file_range but have data.
@@ -1686,7 +2059,8 @@ impl Run {
                     progress.done_bytes.fetch_add(n, Ordering::Relaxed);
                     self.tick();
                     !self.job.is_cancelled()
-                })?;
+                })
+                .map_err(|e| (e, End::Copy))?;
                 match sent {
                     Sent::Cancelled => return Ok(false),
                     Sent::Complete(n) => {
@@ -1707,12 +2081,12 @@ impl Run {
                     let n = match input.read(&mut buf) {
                         Ok(n) => n,
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(e) => return Err(e),
+                        Err(e) => return Err((e, End::Source)),
                     };
                     if n == 0 {
                         break;
                     }
-                    out.write_all(&buf[..n])?;
+                    out.write_all(&buf[..n]).map_err(|e| (e, End::Copy))?;
                     copied += n as u64;
                     progress.done_bytes.fetch_add(n as u64, Ordering::Relaxed);
                     self.tick();
@@ -1720,20 +2094,20 @@ impl Run {
             }
         }
         if copied < smeta.len() {
-            return Err(io::Error::other("The file got shorter while it was being copied"));
+            return Err((io::Error::other("The file got shorter while it was being copied"), End::Source));
         }
         copy_xattrs(&input, &output);
         // Setuid and setgid are dropped: the copy belongs to whoever made it. Some
         // filesystems (FAT, some FUSE) refuse chmod, and that's no reason to fail.
         match output.set_permissions(fs::Permissions::from_mode(smeta.permissions().mode() & 0o777)) {
-            Err(e) if !matches!(e.raw_os_error().map(Errno::from_raw_os_error), Some(Errno::PERM | Errno::OPNOTSUPP)) => return Err(e),
+            Err(e) if !matches!(e.raw_os_error().map(Errno::from_raw_os_error), Some(Errno::PERM | Errno::OPNOTSUPP)) => return Err((e, End::Copy)),
             _ => {}
         }
         let _ = set_mtime(&output, smeta);
         if mode == Mode::Move {
-            self.sync_for_move(&output)?;
+            self.sync_for_move(&output).map_err(|e| (e, End::Copy))?;
         }
-        close_checked(output)?;
+        close_checked(output).map_err(|e| (e, End::Copy))?;
         Ok(true)
     }
 
@@ -1752,7 +2126,7 @@ impl Run {
         let meta = match fs::symlink_metadata(path) {
             Ok(m) => m,
             Err(e) => {
-                self.fail(path, &e);
+                self.fail_as(path, &e, Side::Read);
                 return;
             }
         };
@@ -1767,12 +2141,12 @@ impl Run {
                     for e in rd {
                         match e {
                             Ok(e) => self.delete_tree(&e.path()),
-                            Err(err) => self.fail(path, &err),
+                            Err(err) => self.fail_as(path, &err, Side::Read),
                         }
                     }
                 }
                 Err(e) => {
-                    self.fail(path, &e);
+                    self.fail_as(path, &e, Side::Read);
                     return;
                 }
             }
@@ -1796,6 +2170,11 @@ impl Run {
         self.job.progress.done_items.fetch_add(1, Ordering::Relaxed);
         self.tick();
     }
+}
+
+/// The folder `path` is in, for saying where something couldn't be written.
+fn parent_of(path: &Path) -> &Path {
+    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(path)
 }
 
 /// True if `path`, a folder below a top-level item on device `top_dev`, is a mount point.
@@ -1912,8 +2291,8 @@ fn only_folder(dir: &Path) -> Option<OsString> {
     Some(one.file_name())
 }
 
-/// Removes what a failed or cancelled extract left, whatever the job's cancel says. It never
-/// follows a link, and stays on the disk it started on.
+/// Removes what a failed or cancelled extract left, or a copy that filled its destination,
+/// whatever the job's cancel says. It never follows a link, and stays on the disk it started on.
 fn remove_partial(path: &Path) {
     fn go(path: &Path, dev: u64) {
         let Ok(m) = fs::symlink_metadata(path) else { return };
@@ -2365,7 +2744,7 @@ mod tests {
         let done = finish(&rx, vec![]);
         fs::set_permissions(&bad, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(done.errors.len(), 1, "{:?}", done.errors);
-        assert!(done.errors[0].1.contains("denied"));
+        assert_eq!(done.errors[0], (bad.clone(), "You don't have permission to read it".to_string()));
         assert!(s.path().join("dest/good").exists());
         assert!(!s.path().join("dest/bad").exists());
         no_partials(&s.path().join("dest"));
@@ -3453,8 +3832,9 @@ mod tests {
         crafted_tar(&links, &[("ln", b"", Some("../..")), ("ln/through.txt", b"bad", None)]);
         e.start(Request::Extract { archives: vec![evil, links] });
         let done = finish(&rx, vec![]);
-        assert_eq!(done.errors.len(), 2, "{:?}", done.errors);
-        assert!(done.errors.iter().all(|(_, m)| m.contains("outside its folder")), "{:?}", done.errors);
+        // Told once for both.
+        assert_eq!(done.errors, [(PathBuf::new(), "2 files: It holds items that would land outside its folder, so nothing was extracted".to_string())]);
+        assert_eq!(done.outcome.errors, 2);
         assert!(done.outcome.created.is_empty() && done.outcome.undo.is_none());
         assert!(!s.path().join("escaped.txt").exists() && !s.path().join("through.txt").exists());
         assert_eq!(names_in(&work), ["evil.tar", "links.tar"]);
@@ -3474,8 +3854,7 @@ mod tests {
         crafted_tar(&dot, &[("x", b"", Some(".")), ("y", b"", Some("x/.."))]);
         e.start(Request::Extract { archives: vec![up, absolute, dot] });
         let done = finish(&rx, vec![]);
-        assert_eq!(done.errors.len(), 3, "{:?}", done.errors);
-        assert!(done.errors.iter().all(|(_, m)| m.contains("outside its folder")), "{:?}", done.errors);
+        assert_eq!(done.errors, [(PathBuf::new(), "3 files: It holds items that would land outside its folder, so nothing was extracted".to_string())]);
         assert!(done.outcome.created.is_empty() && done.outcome.undo.is_none());
         assert_eq!(names_in(&work), ["absolute.tar", "dot.tar", "up.tar"]);
 
@@ -3501,8 +3880,7 @@ mod tests {
         crafted_tar(&sib, &[("proj/a.txt", b"a", None), ("proj/sib", b"", Some("../sib"))]);
         e.start(Request::Extract { archives: vec![up, sib] });
         let done = finish(&rx, vec![]);
-        assert_eq!(done.errors.len(), 2, "{:?}", done.errors);
-        assert!(done.errors.iter().all(|(_, m)| m.contains("outside its folder")), "{:?}", done.errors);
+        assert_eq!(done.errors, [(PathBuf::new(), "2 files: It holds items that would land outside its folder, so nothing was extracted".to_string())]);
         assert_eq!(names_in(&work), ["sib.tar", "up.tar"]);
 
         let fine = work.join("fine.tar");
@@ -3608,9 +3986,10 @@ mod tests {
         e.start(Request::Extract { archives: vec![garbage, truncated, locked] });
         let done = finish(&rx, vec![]);
         let messages: Vec<&str> = done.errors.iter().map(|(_, m)| m.as_str()).collect();
-        assert_eq!(messages.len(), 3, "{messages:?}");
-        assert!(messages[0].contains("damaged") && messages[1].contains("damaged"), "{messages:?}");
-        assert!(messages[2].contains("password"), "{messages:?}");
+        // The two damaged ones are told together.
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(messages[0].starts_with("2 files: ") && messages[0].contains("damaged"), "{messages:?}");
+        assert!(messages[1].contains("password"), "{messages:?}");
         assert!(done.outcome.created.is_empty());
         assert_eq!(names_in(&work), ["broken.zip", "locked.zip", "truncated.zip"]);
     }
@@ -4298,4 +4677,209 @@ mod tests {
         assert_eq!(done.outcome.undo, None, "nothing is left to undo");
         assert!(done.outcome.created.is_empty());
     }
+
+    fn errno(e: Errno) -> io::Error {
+        io::Error::from_raw_os_error(e.raw_os_error())
+    }
+
+    #[test]
+    fn each_kind_of_failure_has_plain_words() {
+        let s = Scratch::new();
+        let folder = s.dir("Backups");
+        let item = folder.join("photo.jpg");
+        let one = |e: Errno, side: Side| reason(&errno(e), &item, side).one;
+        let many = |e: Errno, side: Side| reason(&errno(e), &item, side).many;
+        let w = Side::Write(&folder);
+        for full in [Errno::NOSPC, Errno::DQUOT] {
+            let said = one(full, w);
+            assert!(said.starts_with("There isn't enough space in “Backups”, which has ") && said.ends_with(" free"), "{said}");
+        }
+        assert_eq!(one(Errno::ACCESS, w), "You don't have permission to change “Backups”");
+        assert_eq!(one(Errno::PERM, w), "You don't have permission to change “Backups”");
+        assert_eq!(one(Errno::ACCESS, Side::Read), "You don't have permission to read it");
+        assert_eq!(many(Errno::PERM, Side::Read), "You don't have permission to read them");
+        assert_eq!(one(Errno::ROFS, w), "“Backups” is on a read-only drive");
+        assert_eq!(one(Errno::NAMETOOLONG, w), "The name is too long for “Backups”");
+        assert_eq!(many(Errno::NAMETOOLONG, w), "The names are too long for “Backups”");
+        assert_eq!(one(Errno::IO, w), "The drive couldn't read or write “photo.jpg”. It may be failing or have been unplugged");
+        assert_eq!(many(Errno::IO, Side::Read), "The drive couldn't read or write them. It may be failing or have been unplugged");
+        assert_eq!(one(Errno::NOENT, Side::Read), "“photo.jpg” is no longer there");
+        assert_eq!(many(Errno::NOENT, Side::Read), "They're no longer there");
+        assert_eq!(one(Errno::NOENT, w), "“Backups” is no longer there", "the folder being written in went");
+        // Changing an item where it is names its folder.
+        assert_eq!(one(Errno::ACCESS, Side::Change), "You don't have permission to change “Backups”");
+        assert_eq!(one(Errno::NOENT, Side::Change), "“photo.jpg” is no longer there");
+        // Anything else keeps the system's words.
+        assert_eq!(one(Errno::BUSY, w), "Device or resource busy");
+    }
+
+    fn failure(path: &str, e: Errno, side: Side) -> Failure {
+        Failure { path: PathBuf::from(path), reason: reason(&errno(e), Path::new(path), side) }
+    }
+
+    #[test]
+    fn one_failure_keeps_its_name_and_repeats_are_counted() {
+        let one = told(vec![failure("/x/a.txt", Errno::ACCESS, Side::Read)]);
+        assert_eq!(one, [(PathBuf::from("/x/a.txt"), "You don't have permission to read it".to_string())]);
+        let mut many: Vec<Failure> = (0..12).map(|i| failure(&format!("/x/{i}.txt"), Errno::ACCESS, Side::Read)).collect();
+        many.insert(3, failure("/x/gone.txt", Errno::NOENT, Side::Read));
+        assert_eq!(
+            told(many),
+            [(PathBuf::new(), "12 files: You don't have permission to read them".to_string()), (PathBuf::from("/x/gone.txt"), "“gone.txt” is no longer there".to_string())],
+            "a group is told where its first failure was"
+        );
+        let same_text: Vec<Failure> = (0..2).map(|i| Failure { path: PathBuf::from(format!("/x/{i}")), reason: Reason::same("Special files like sockets and devices aren't copied".into()) }).collect();
+        assert_eq!(told(same_text)[0].1, "2 files: Special files like sockets and devices aren't copied");
+        assert_eq!(thousands(20000), "20,000");
+        assert_eq!(thousands(999), "999");
+        assert_eq!(thousands(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn a_folder_among_the_failures_counts_them_as_items() {
+        let s = Scratch::new();
+        let d = s.dir("d");
+        let f = s.file("f", b"");
+        let both = vec![Failure { path: d, reason: Reason::same("x".into()) }, Failure { path: f, reason: Reason::same("x".into()) }];
+        assert_eq!(told(both)[0].1, "2 items: x");
+    }
+
+    #[test]
+    fn a_job_with_many_unreadable_files_tells_them_once() {
+        let s = Scratch::new();
+        let (e, rx) = engine(&s);
+        for i in 0..5 {
+            let f = s.file(&format!("src/locked{i}"), b"x");
+            fs::set_permissions(&f, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        s.file("src/fine", b"y");
+        e.start(Request::Copy { sources: vec![s.path().join("src")], dest: s.dir("dest") });
+        let done = finish(&rx, vec![]);
+        for i in 0..5 {
+            fs::set_permissions(s.path().join(format!("src/locked{i}")), fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert_eq!(done.errors, [(PathBuf::new(), "5 files: You don't have permission to read them".to_string())]);
+        assert_eq!(done.outcome.errors, 5);
+        assert!(s.path().join("dest/src/fine").exists());
+    }
+
+    /// A tiny disk of its own, 4 MiB, that scripts/sandbox-run.sh mounts for this test alone.
+    fn small_disk(name: &str) -> PathBuf {
+        let d = Path::new("/run/gannet-small").join(name);
+        assert!(fs::metadata(&d).is_ok(), "run tests with scripts/test.sh");
+        d
+    }
+
+    /// `n` files of 1 MiB in `dir`, more than a small disk holds.
+    fn megabytes(s: &Scratch, dir: &str, n: usize) {
+        for i in 0..n {
+            s.file(&format!("{dir}/part{i}.bin"), &patterned(1 << 20));
+        }
+    }
+
+    fn contents(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_copy_that_wont_fit_doesnt_start() {
+        let s = Scratch::new();
+        let (e, rx) = engine(&s);
+        megabytes(&s, "Big Folder", 6);
+        let disk = small_disk("refuse");
+        e.start(Request::Copy { sources: vec![s.path().join("Big Folder")], dest: disk.clone() });
+        let done = finish(&rx, vec![]);
+        assert_eq!(done.errors.len(), 1, "{:?}", done.errors);
+        let (path, said) = &done.errors[0];
+        assert_eq!(path, Path::new(""));
+        assert!(said.starts_with("“Big Folder” needs 6.3 MB, but “refuse” only has ") && said.ends_with(" free"), "{said}");
+        assert!(contents(&disk).is_empty(), "nothing was started");
+        assert_eq!(done.outcome.undo, None);
+    }
+
+    #[test]
+    fn a_copy_that_fills_its_disk_partway_is_taken_away() {
+        let s = Scratch::new();
+        let (mut e, rx) = engine(&s);
+        e.skip_space_check = true;
+        megabytes(&s, "Big Folder/inner", 6);
+        let disk = small_disk("fill");
+        let job = e.start(Request::Copy { sources: vec![s.path().join("Big Folder")], dest: disk.clone() });
+        let done = finish(&rx, vec![]);
+        assert_eq!(done.errors, [(PathBuf::new(), "Couldn't copy “Big Folder”: there isn't enough space in “fill”. Nothing was copied".to_string())]);
+        assert!(contents(&disk).is_empty(), "{:?}", contents(&disk));
+        assert_eq!(done.outcome.undo, None);
+        assert!(done.outcome.created.is_empty());
+        assert!(job.progress.done_bytes.load(Ordering::Relaxed) > 0, "it did start");
+    }
+
+    #[test]
+    fn a_full_merge_takes_away_only_what_it_added() {
+        let s = Scratch::new();
+        let (mut e, rx) = engine(&s);
+        e.skip_space_check = true;
+        let disk = small_disk("merge");
+        let top = disk.clone();
+        // Replace sends what it replaces to that disk's own Trash.
+        e.trash.mount_of = Arc::new(move |p| p.starts_with(&top).then(|| top.clone()));
+        fs::create_dir_all(disk.join("data/kept")).unwrap();
+        fs::write(disk.join("data/old.txt"), b"was here").unwrap();
+        fs::write(disk.join("data/kept/inside"), b"also here").unwrap();
+        fs::write(disk.join("data/a.bin"), b"old a").unwrap();
+        s.file("data/a.bin", b"new a");
+        megabytes(&s, "data", 3);
+        megabytes(&s, "data/kept", 1);
+        megabytes(&s, "data/new folder", 2);
+        e.start(Request::Copy { sources: vec![s.path().join("data")], dest: disk.clone() });
+        // Replace merges the folders, and applies to the files as well.
+        let done = finish(&rx, vec![answer(Choice::Replace), answer(Choice::Replace), all(Choice::Replace)]);
+        assert_eq!(done.errors, [(PathBuf::new(), "Couldn't copy “data”: there isn't enough space in “merge”. Nothing was copied".to_string())]);
+        assert_eq!(contents(&disk.join("data")), ["a.bin", "kept", "old.txt"]);
+        assert_eq!(contents(&disk.join("data/kept")), ["inside"]);
+        assert_eq!(fs::read(disk.join("data/old.txt")).unwrap(), b"was here");
+        assert_eq!(fs::read(disk.join("data/a.bin")).unwrap(), b"old a", "what a Replace sent to the Trash is back");
+        no_partials(&disk);
+    }
+
+    #[test]
+    fn a_move_to_a_disk_that_fills_leaves_the_originals() {
+        let s = Scratch::new();
+        let (mut e, rx) = engine(&s);
+        e.skip_space_check = true;
+        megabytes(&s, "src/Life/maps", 3);
+        megabytes(&s, "src/Life", 3);
+        s.file("src/notes.txt", b"small");
+        let before = contents(&s.path().join("src/Life"));
+        let disk = small_disk("move");
+        e.start(Request::Move { sources: vec![s.path().join("src/notes.txt"), s.path().join("src/Life")], dest: disk.clone() });
+        let done = finish(&rx, vec![]);
+        assert_eq!(done.errors, [(PathBuf::new(), "Couldn't move 2 items: there isn't enough space in “move”. Nothing was moved".to_string())]);
+        assert!(contents(&disk).is_empty(), "{:?}", contents(&disk));
+        assert_eq!(contents(&s.path().join("src/Life")), before);
+        assert_eq!(contents(&s.path().join("src/Life/maps")).len(), 3);
+        assert_eq!(fs::read(s.path().join("src/notes.txt")).unwrap(), b"small", "moved first, and still kept");
+        assert_eq!(done.outcome.undo, None);
+    }
+
+    #[test]
+    fn a_move_across_disks_keeps_a_file_changed_while_it_was_copied() {
+        let s = Scratch::new();
+        let (mut e, rx) = engine(&s);
+        e.force_exdev = true;
+        // Two chunks, with a pause between them.
+        e.slow_copy = Some(Duration::from_millis(500));
+        let f = s.file("src/d/a", &patterned(CHUNK_FOR_TESTS));
+        let d = s.dir("dest");
+        e.start(Request::Move { sources: vec![s.path().join("src/d")], dest: d.clone() });
+        std::thread::sleep(Duration::from_millis(150));
+        fs::OpenOptions::new().append(true).open(&f).unwrap().write_all(b"more").unwrap();
+        let done = finish(&rx, vec![]);
+        assert_eq!(done.errors, [(f.clone(), "This changed while it was being moved, so the original was kept as well".to_string())]);
+        assert_eq!(fs::read(&f).unwrap().len(), CHUNK_FOR_TESTS + 4);
+        assert_eq!(done.outcome.undo, None);
+    }
+
+    const CHUNK_FOR_TESTS: usize = 8 * 1024 * 1024 + 1;
 }
