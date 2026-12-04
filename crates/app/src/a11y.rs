@@ -1234,22 +1234,26 @@ fn sidebar(app: &App, l: &Layout, mut places: Vec<Node>) -> (Vec<u64>, Vec<Node>
     (side, places)
 }
 
-/// The recent servers offered under the path bar while it's typed in: a list, and each server in
-/// it, with the one picked by Up or Down selected. Picking one puts it in the field, which is
-/// what a screen reader hears; the list says what else there is.
+/// The recent servers or folders offered under the path bar while it's typed in: a list, and
+/// each one in it, with the one picked by Up, Down or Tab selected. Picking one puts it in the
+/// field, which is what a screen reader hears; the list says what else there is.
 fn suggestions(app: &mut App) -> Vec<Node> {
     let Some((r, row)) = app.suggestions_rect() else { return Vec::new() };
     let Some(s) = app.suggest.as_ref() else { return Vec::new() };
-    let items: Vec<Node> = s
-        .items
-        .iter()
-        .enumerate()
-        .map(|(i, uri)| {
+    let action = if s.folders { "Go to it" } else { "Connect to it" };
+    let items: Vec<Node> = (0..s.items.len())
+        .map(|i| {
             let rect = Rect::new(r.x, r.y + app.px(spacing::SPACE_4) + i as i32 * row, r.w, row);
-            Node::new(SUGGESTION0 + i as u64, Role::ListItem, uri.clone(), rect, SUGGESTIONS).selected(s.at == Some(i)).showing(rect.bottom() <= r.bottom()).doing(click("Connect to it", ""))
+            Node::new(SUGGESTION0 + i as u64, Role::ListItem, s.label(i).to_string(), rect, SUGGESTIONS).selected(s.at == Some(i)).showing(rect.bottom() <= r.bottom()).doing(click(action, ""))
         })
         .collect();
-    let mut out = vec![Node::new(SUGGESTIONS, Role::List, "Recent servers", r, FRAME).described("Up and Down pick one, Shift+Delete forgets it").with_children(items.iter().map(|n| n.id).collect())];
+    let list = if s.folders {
+        let more = if s.more > 0 { format!("{}. ", crate::connect::more_label(s.more)) } else { String::new() };
+        Node::new(SUGGESTIONS, Role::List, "Folders", r, FRAME).described(format!("{more}Tab completes the name, Up and Down pick one"))
+    } else {
+        Node::new(SUGGESTIONS, Role::List, "Recent servers", r, FRAME).described("Up and Down pick one, Shift+Delete forgets it")
+    };
+    let mut out = vec![list.with_children(items.iter().map(|n| n.id).collect())];
     out.extend(items);
     out
 }
