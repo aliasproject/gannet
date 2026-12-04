@@ -993,6 +993,27 @@ def a_folder_above_the_open_one_trashed_or_deleted_is_noticed(h):
     s = a.wait(lambda s: s["message"] == "This folder was deleted or moved" and gone_buttons(s), "the message")
     assert [b[0] for b in gone_buttons(s)] == ["Go to “New Folder”"], gone_buttons(s)
     assert s["dir"] == str(deepest)
+    deepest.mkdir(parents=True)
+    a.wait(lambda s: s["message"] == "This folder is empty" and not gone_buttons(s), "made again, and back by itself")
+
+    # Renamed with mv, three folders up, and back.
+    top = fs / "tmp-gone/New Folder"
+    os.rename(top, fs / "tmp-gone/Renamed")
+    s = a.wait(lambda s: s["message"] == "This folder was deleted or moved" and gone_buttons(s), "renamed above")
+    assert [b[0] for b in gone_buttons(s)] == ["Go to “tmp-gone”"], gone_buttons(s)
+    os.rename(fs / "tmp-gone/Renamed", top)
+    a.wait(lambda s: s["message"] == "This folder is empty" and not gone_buttons(s), "renamed back")
+
+    # The open folder itself, empty, removed: it's held open, so only its parent hears it.
+    deepest.rmdir()
+    a.wait(lambda s: s["message"] == "This folder was deleted or moved" and gone_buttons(s), "rmdir")
+    deepest.mkdir()
+    a.wait(lambda s: s["message"] == "This folder is empty", "back")
+
+    # Another folder moved over it.
+    tree(fs, {"tmp-gone/other/marker.txt": "x"})
+    os.rename(fs / "tmp-gone/other", deepest)
+    a.wait(lambda s: s["names"] == ["marker.txt"] and not gone_buttons(s), "the folder put in its place shows")
     a.close()
 
 
