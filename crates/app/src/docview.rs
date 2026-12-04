@@ -1185,7 +1185,7 @@ pub fn paint(c: &mut Canvas, area: Rect, scroll: i32, layout: &Layout, fonts: &m
         let mut at = line.at;
         let mut ends_at = area.x as f32 + line.pieces.first().map_or(pad as f32, |p| p.x);
         // Code's coloured runs, and where this line starts in its source line.
-        let toks = if layout.code.is_empty() { None } else { layout.colours(li, &mut *colours) };
+        let toks = if layout.code.is_empty() { None } else { layout.colours(li, &mut colours) };
         for piece in &line.pieces {
             let color = if piece.style & doc::LINK != 0 { ink.link } else if line.quote > 0 { ink.muted } else { ink.text };
             let x = area.x as f32 + piece.x;
