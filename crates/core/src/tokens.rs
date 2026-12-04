@@ -60,7 +60,7 @@ pub mod aliasos {
     /// Errors: a name that can't be used, a failed job's bar, an error notice's bar, Quick View's muted speaker. The theme's color1 (or red), moved toward the text until it has 4.5:1 on base, surface and hover.
     pub const DANGER: u32 = 0xB9827B;
 
-    /// The label of a focused Delete or Empty Trash button on its danger fill: black or white, whichever has more contrast.
+    /// The label of a focused Delete, Empty Trash or Erase and Format button on its danger fill: black or white, whichever has more contrast.
     pub const ON_DANGER: u32 = 0x000000;
 
     /// Behind an error notice and a rename's problem: surface blended 16% toward danger, held so text, quieter text and danger stay at 4.5:1 on it.
@@ -132,7 +132,7 @@ pub mod aliasos_amber {
     /// Errors: a name that can't be used, a failed job's bar, an error notice's bar, Quick View's muted speaker. The theme's color1 (or red), moved toward the text until it has 4.5:1 on base, surface and hover.
     pub const DANGER: u32 = 0xC97B72;
 
-    /// The label of a focused Delete or Empty Trash button on its danger fill: black or white, whichever has more contrast.
+    /// The label of a focused Delete, Empty Trash or Erase and Format button on its danger fill: black or white, whichever has more contrast.
     pub const ON_DANGER: u32 = 0x000000;
 
     /// Behind an error notice and a rename's problem: surface blended 16% toward danger, held so text, quieter text and danger stay at 4.5:1 on it.
@@ -204,7 +204,7 @@ pub mod aliasos_azure {
     /// Errors: a name that can't be used, a failed job's bar, an error notice's bar, Quick View's muted speaker. The theme's color1 (or red), moved toward the text until it has 4.5:1 on base, surface and hover.
     pub const DANGER: u32 = 0xC97B72;
 
-    /// The label of a focused Delete or Empty Trash button on its danger fill: black or white, whichever has more contrast.
+    /// The label of a focused Delete, Empty Trash or Erase and Format button on its danger fill: black or white, whichever has more contrast.
     pub const ON_DANGER: u32 = 0x000000;
 
     /// Behind an error notice and a rename's problem: surface blended 16% toward danger, held so text, quieter text and danger stay at 4.5:1 on it.
@@ -276,7 +276,7 @@ pub mod aliasos_teal {
     /// Errors: a name that can't be used, a failed job's bar, an error notice's bar, Quick View's muted speaker. The theme's color1 (or red), moved toward the text until it has 4.5:1 on base, surface and hover.
     pub const DANGER: u32 = 0xC97B72;
 
-    /// The label of a focused Delete or Empty Trash button on its danger fill: black or white, whichever has more contrast.
+    /// The label of a focused Delete, Empty Trash or Erase and Format button on its danger fill: black or white, whichever has more contrast.
     pub const ON_DANGER: u32 = 0x000000;
 
     /// Behind an error notice and a rename's problem: surface blended 16% toward danger, held so text, quieter text and danger stay at 4.5:1 on it.
@@ -348,7 +348,7 @@ pub mod ayu_dark {
     /// Errors: a name that can't be used, a failed job's bar, an error notice's bar, Quick View's muted speaker. The theme's color1 (or red), moved toward the text until it has 4.5:1 on base, surface and hover.
     pub const DANGER: u32 = 0xEA6C73;
 
-    /// The label of a focused Delete or Empty Trash button on its danger fill: black or white, whichever has more contrast.
+    /// The label of a focused Delete, Empty Trash or Erase and Format button on its danger fill: black or white, whichever has more contrast.
     pub const ON_DANGER: u32 = 0x000000;
 
     /// Behind an error notice and a rename's problem: surface blended 16% toward danger, held so text, quieter text and danger stay at 4.5:1 on it.
@@ -420,7 +420,7 @@ pub mod last_horizon {
     /// Errors: a name that can't be used, a failed job's bar, an error notice's bar, Quick View's muted speaker. The theme's color1 (or red), moved toward the text until it has 4.5:1 on base, surface and hover.
     pub const DANGER: u32 = 0xC38B7B;
 
-    /// The label of a focused Delete or Empty Trash button on its danger fill: black or white, whichever has more contrast.
+    /// The label of a focused Delete, Empty Trash or Erase and Format button on its danger fill: black or white, whichever has more contrast.
     pub const ON_DANGER: u32 = 0x000000;
 
     /// Behind an error notice and a rename's problem: surface blended 16% toward danger, held so text, quieter text and danger stay at 4.5:1 on it.
@@ -492,7 +492,7 @@ pub mod matte_black {
     /// Errors: a name that can't be used, a failed job's bar, an error notice's bar, Quick View's muted speaker. The theme's color1 (or red), moved toward the text until it has 4.5:1 on base, surface and hover.
     pub const DANGER: u32 = 0xD16969;
 
-    /// The label of a focused Delete or Empty Trash button on its danger fill: black or white, whichever has more contrast.
+    /// The label of a focused Delete, Empty Trash or Erase and Format button on its danger fill: black or white, whichever has more contrast.
     pub const ON_DANGER: u32 = 0x000000;
 
     /// Behind an error notice and a rename's problem: surface blended 16% toward danger, held so text, quieter text and danger stay at 4.5:1 on it.
@@ -564,7 +564,7 @@ pub mod osaka_jade {
     /// Errors: a name that can't be used, a failed job's bar, an error notice's bar, Quick View's muted speaker. The theme's color1 (or red), moved toward the text until it has 4.5:1 on base, surface and hover.
     pub const DANGER: u32 = 0xFF5345;
 
-    /// The label of a focused Delete or Empty Trash button on its danger fill: black or white, whichever has more contrast.
+    /// The label of a focused Delete, Empty Trash or Erase and Format button on its danger fill: black or white, whichever has more contrast.
     pub const ON_DANGER: u32 = 0x000000;
 
     /// Behind an error notice and a rename's problem: surface blended 16% toward danger, held so text, quieter text and danger stay at 4.5:1 on it.
@@ -636,7 +636,7 @@ pub mod retro_82 {
     /// Errors: a name that can't be used, a failed job's bar, an error notice's bar, Quick View's muted speaker. The theme's color1 (or red), moved toward the text until it has 4.5:1 on base, surface and hover.
     pub const DANGER: u32 = 0xF85525;
 
-    /// The label of a focused Delete or Empty Trash button on its danger fill: black or white, whichever has more contrast.
+    /// The label of a focused Delete, Empty Trash or Erase and Format button on its danger fill: black or white, whichever has more contrast.
     pub const ON_DANGER: u32 = 0x000000;
 
     /// Behind an error notice and a rename's problem: surface blended 16% toward danger, held so text, quieter text and danger stay at 4.5:1 on it.
@@ -708,7 +708,7 @@ pub mod light {
     /// Errors: a name that can't be used, a failed job's bar, an error notice's bar, Quick View's muted speaker. The theme's color1 (or red), moved toward the text until it has 4.5:1 on base, surface and hover.
     pub const DANGER: u32 = 0xB8382B;
 
-    /// The label of a focused Delete or Empty Trash button on its danger fill: black or white, whichever has more contrast.
+    /// The label of a focused Delete, Empty Trash or Erase and Format button on its danger fill: black or white, whichever has more contrast.
     pub const ON_DANGER: u32 = 0xFFFFFF;
 
     /// Behind an error notice and a rename's problem: surface blended 16% toward danger, held so text, quieter text and danger stay at 4.5:1 on it.
@@ -780,7 +780,7 @@ pub mod dark {
     /// Errors: a name that can't be used, a failed job's bar, an error notice's bar, Quick View's muted speaker. The theme's color1 (or red), moved toward the text until it has 4.5:1 on base, surface and hover.
     pub const DANGER: u32 = 0xE0727A;
 
-    /// The label of a focused Delete or Empty Trash button on its danger fill: black or white, whichever has more contrast.
+    /// The label of a focused Delete, Empty Trash or Erase and Format button on its danger fill: black or white, whichever has more contrast.
     pub const ON_DANGER: u32 = 0x000000;
 
     /// Behind an error notice and a rename's problem: surface blended 16% toward danger, held so text, quieter text and danger stay at 4.5:1 on it.
@@ -1062,6 +1062,12 @@ pub mod size {
     /// A checkbox's box.
     pub const CHECKBOX: f32 = 14.0;
 
+    /// A choice's round button among others, like the format dialog's formats: its outline.
+    pub const RADIO: f32 = 14.0;
+
+    /// The dot in the round button of the choice picked.
+    pub const RADIO_DOT: f32 = 6.0;
+
     /// The small mark on a file's icon (a link).
     pub const EMBLEM: f32 = 12.0;
 
@@ -1130,6 +1136,12 @@ pub mod size {
 
     /// A dialog's field label column (Find, Replace with, User, Password).
     pub const FORM_LABEL: f32 = 104.0;
+
+    /// The Format dialog's width (crates/app/src/format_drive.rs).
+    pub const FORMAT_DIALOG_WIDTH: f32 = 560.0;
+
+    /// A format's row in the Format dialog: its name, and what it's for under it. A 44 px target.
+    pub const FORMAT_OPTION_ROW: f32 = 44.0;
 
     /// The Rename many dialog's width.
     pub const RENAME_MANY_WIDTH: f32 = 680.0;

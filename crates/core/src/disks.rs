@@ -1,6 +1,6 @@
-//! Drives through udisks2: which volumes there are, and mounting, unmounting, unlocking and
-//! ejecting them. udisks2 does the work on the system bus, and polkit decides what's allowed,
-//! asking for a password if the system says to.
+//! Drives through udisks2: which volumes there are, and mounting, unmounting, unlocking,
+//! ejecting and formatting them. udisks2 does the work on the system bus, and polkit decides
+//! what's allowed, asking for a password if the system says to.
 //!
 //! What udisks2 reports is read into a plain model first (`Snapshot`), so the rules for which
 //! volumes show in the sidebar (`volumes`) are tested without a bus.
@@ -19,6 +19,7 @@ use crate::bus::Bus;
 
 pub const SERVICE: &str = "org.freedesktop.UDisks2";
 pub const ROOT: &str = "/org/freedesktop/UDisks2";
+const MANAGER: &str = "/org/freedesktop/UDisks2/Manager";
 const PREFIX: &str = "org.freedesktop.UDisks2.";
 /// udisks2's way of saying "none" for an object path.
 const NONE: &str = "/";
@@ -32,6 +33,9 @@ pub struct Drive {
     pub path: String,
     /// Make, model and serial, as one string.
     pub id: String,
+    /// Who made it and what it's called, like "SanDisk" and "Ultra", when udisks2 knows.
+    pub vendor: String,
+    pub model: String,
     pub size: u64,
     pub removable: bool,
     pub ejectable: bool,
@@ -68,6 +72,12 @@ pub struct Block {
     pub mount_points: Option<Vec<PathBuf>>,
     /// For an encrypted block, its unlocked contents, or `None` while it's locked.
     pub encrypted: Option<Option<String>>,
+    /// It holds a partition table: it's a whole disk.
+    pub table: bool,
+    /// For a partition, the block whose table it's in. Empty for anything else.
+    pub partition_of: String,
+    /// It's swap, in use.
+    pub swap: bool,
 }
 
 /// Everything udisks2 knows about drives and the blocks on them, at one moment.
@@ -100,6 +110,8 @@ pub struct Volume {
     pub unlocked: bool,
     /// Whether the drive can be taken out, so it gets an eject button.
     pub removable: bool,
+    /// Whether its drive can be offered for formatting. See [`Snapshot::format_refusal`].
+    pub formattable: bool,
     pub identity: Identity,
 }
 
@@ -150,6 +162,8 @@ impl Snapshot {
                     Drive {
                         path: path.clone(),
                         id: string_of(d, "Id"),
+                        vendor: string_of(d, "Vendor").trim().to_string(),
+                        model: string_of(d, "Model").trim().to_string(),
                         size: u64_of(d, "Size"),
                         removable: bool_of(d, "Removable") || bool_of(d, "MediaRemovable"),
                         ejectable: bool_of(d, "Ejectable"),
@@ -177,6 +191,9 @@ impl Snapshot {
                         crypto_backing: string_of(b, "CryptoBackingDevice"),
                         mount_points,
                         encrypted,
+                        table: iface("PartitionTable").is_some(),
+                        partition_of: iface("Partition").map(|p| string_of(p, "Table")).filter(|t| t != NONE).unwrap_or_default(),
+                        swap: iface("Swapspace").is_some_and(|w| bool_of(w, "Active")),
                     },
                 );
             }
@@ -198,6 +215,7 @@ impl Snapshot {
     /// shows as what's inside it.
     pub fn volumes(&self) -> Vec<Volume> {
         let mut out = Vec::new();
+        let mut formattable: HashMap<&str, bool> = HashMap::new();
         for block in self.blocks.values() {
             let underlying = self.underlying(block);
             let Some(drive) = self.drives.get(&underlying.drive) else { continue };
@@ -220,6 +238,7 @@ impl Snapshot {
                 locked,
                 unlocked: block.crypto_backing != NONE && !block.crypto_backing.is_empty(),
                 removable: drive.can_come_out(),
+                formattable: *formattable.entry(drive.path.as_str()).or_insert_with(|| self.format_refusal(&drive.path).is_none()),
                 identity: Identity { id: drive.id.clone(), size: drive.size, media_detected: drive.media_detected },
             });
         }
@@ -235,6 +254,187 @@ impl Snapshot {
     fn on_drive(&self, drive: &str) -> Vec<&Block> {
         self.blocks.values().filter(|b| self.underlying(b).drive == drive).collect()
     }
+
+    /// The block that's the whole of a drive: the one with the partition table, or the only
+    /// block on it that isn't a partition, as on a card with no table.
+    pub fn whole_disk(&self, drive: &str) -> Option<&Block> {
+        let whole: Vec<&Block> = self.blocks.values().filter(|b| b.drive == drive && b.partition_of.is_empty() && (b.crypto_backing.is_empty() || b.crypto_backing == NONE)).collect();
+        whole.iter().find(|b| b.table).or(if whole.len() == 1 { whole.first() } else { None }).copied()
+    }
+
+    /// Why the drive at `drive` can't be formatted, if it can't. Only a drive meant to come
+    /// out can be: removable, or on USB or a card slot. Never one udisks2 says is the system's,
+    /// one with the system mounted from it or swap in use on it, or one that's part of a RAID or
+    /// LVM set.
+    pub fn format_refusal(&self, drive: &str) -> Option<&'static str> {
+        let Some(d) = self.drives.get(drive) else { return Some("it's been taken out") };
+        if !(d.removable || ["usb", "sdio", "ieee1394"].contains(&d.connection.as_str())) {
+            return Some("it isn't a removable drive");
+        }
+        let blocks = self.on_drive(drive);
+        let system_mount = |b: &Block| b.mount_points.as_ref().is_some_and(|m| m.iter().any(|p| is_system_path(p)));
+        if blocks.iter().any(|b| b.hint_system || b.swap || system_mount(b)) {
+            return Some("the system uses it");
+        }
+        if blocks.iter().any(|b| b.id_usage == "raid" || b.id_type == "LVM2_member") {
+            return Some("it's part of a RAID or LVM set");
+        }
+        if self.whole_disk(drive).is_none() {
+            return Some("udisks2 doesn't show the whole drive");
+        }
+        None
+    }
+
+    /// What's on a drive, for the warning before it's formatted: each partition, or the whole
+    /// disk's own filesystem when it has no partitions. An unlocked partition is told by what's
+    /// inside it.
+    fn parts(&self, drive: &str) -> Vec<(&Block, Option<&Block>)> {
+        let Some(whole) = self.whole_disk(drive) else { return Vec::new() };
+        let mut parts: Vec<&Block> = self.blocks.values().filter(|b| b.partition_of == whole.path).collect();
+        if parts.is_empty() && !whole.id_usage.is_empty() {
+            parts.push(whole);
+        }
+        parts.into_iter().map(|p| (p, p.encrypted.clone().flatten().and_then(|c| self.blocks.get(&c)))).collect()
+    }
+}
+
+/// Where the running system's own filesystems are mounted. A drive with one of them mounted from
+/// it is never formatted.
+fn is_system_path(p: &std::path::Path) -> bool {
+    const AT: [&str; 11] = ["/", "/boot", "/efi", "/home", "/usr", "/var", "/opt", "/srv", "/nix", "/root", "/etc"];
+    AT.iter().any(|a| p == std::path::Path::new(a)) || ["/boot/", "/efi/", "/usr/", "/var/"].iter().any(|a| p.to_str().is_some_and(|p| p.starts_with(a)))
+}
+
+/// A filesystem a drive can be formatted with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FsKind {
+    Exfat,
+    Fat32,
+    Ext4,
+}
+
+impl FsKind {
+    /// In the order they're offered, the one for most drives first.
+    pub const ALL: [FsKind; 3] = [FsKind::Exfat, FsKind::Fat32, FsKind::Ext4];
+
+    /// What it's called.
+    pub fn name(self) -> &'static str {
+        match self {
+            FsKind::Exfat => "exFAT",
+            FsKind::Fat32 => "FAT32",
+            FsKind::Ext4 => "ext4",
+        }
+    }
+
+    /// What udisks2 calls it.
+    pub fn udisks(self) -> &'static str {
+        match self {
+            FsKind::Exfat => "exfat",
+            FsKind::Fat32 => "vfat",
+            FsKind::Ext4 => "ext4",
+        }
+    }
+
+    /// Its partition's type in a GPT: Microsoft basic data for the two that Windows and macOS
+    /// read, Linux filesystem data for ext4.
+    fn partition_type(self) -> &'static str {
+        match self {
+            FsKind::Exfat | FsKind::Fat32 => "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7",
+            FsKind::Ext4 => "0fc63daf-8483-4772-8e79-3d69d8477de4",
+        }
+    }
+
+    /// What its names can be, in a few words, for under the name field.
+    pub fn label_rule(self) -> &'static str {
+        match self {
+            FsKind::Exfat => "Up to 15 characters.",
+            FsKind::Fat32 => "Up to 11 letters and numbers, in capitals.",
+            FsKind::Ext4 => "Up to 16 bytes: accented letters take 2 or more.",
+        }
+    }
+
+    /// The name as it'll be written, or why it can't be. FAT32 keeps names in capitals, and its
+    /// names are plain ASCII without the characters FAT reserves. None can have a slash, as the
+    /// name becomes the folder it's mounted at. An empty name is allowed: the drive then has none.
+    pub fn label(self, typed: &str) -> Result<String, String> {
+        if let Some(c) = typed.chars().find(|c| c.is_control() || *c == '/') {
+            return Err(if c == '/' { "Names can't have “/” in them.".to_string() } else { "Names can't have control characters.".to_string() });
+        }
+        match self {
+            FsKind::Exfat => {
+                let n = typed.encode_utf16().count();
+                if n > 15 {
+                    return Err(format!("exFAT allows 15 characters. This has {n}."));
+                }
+                Ok(typed.to_string())
+            }
+            FsKind::Fat32 => {
+                if let Some(c) = typed.chars().find(|c| !c.is_ascii() || "\"*+,./:;<=>?[\\]|".contains(*c)) {
+                    return Err(format!("FAT32 names can't have “{c}”. Use A–Z, 0–9 and spaces."));
+                }
+                let n = typed.len();
+                if n > 11 {
+                    return Err(format!("FAT32 allows 11 characters. This has {n}."));
+                }
+                Ok(typed.to_ascii_uppercase())
+            }
+            FsKind::Ext4 => {
+                let n = typed.len();
+                if n > 16 {
+                    return Err(format!("ext4 allows 16 bytes. This has {n}."));
+                }
+                Ok(typed.to_string())
+            }
+        }
+    }
+}
+
+/// The package that has a program udisks2 needs to make a filesystem, as Arch names it, or the
+/// program itself when it's one this doesn't know.
+pub fn package_for(utility: &str) -> String {
+    match utility {
+        "mkfs.exfat" | "mkexfatfs" => "exfatprogs",
+        "mkfs.vfat" | "mkfs.fat" | "mkdosfs" => "dosfstools",
+        "mkfs.ext4" | "mke2fs" => "e2fsprogs",
+        other => other,
+    }
+    .to_string()
+}
+
+/// One partition on a drive about to be formatted, as the warning tells it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Part {
+    pub label: Option<String>,
+    pub size: u64,
+    /// How much is stored on it, when it's mounted and that can be asked.
+    pub stored: Option<u64>,
+    /// It's encrypted and locked, so what's on it can't be seen.
+    pub locked: bool,
+}
+
+/// A drive picked to be formatted, and what's on it now.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FormatTarget {
+    pub drive: String,
+    pub identity: Identity,
+    /// The block that's the whole drive, which gets the new partition table.
+    pub whole: String,
+    /// Its maker and model, like "SanDisk Ultra", or empty when udisks2 doesn't say.
+    pub model: String,
+    pub size: u64,
+    pub parts: Vec<Part>,
+    /// The formats that can't be made here, each with the package it needs.
+    pub missing: Vec<(FsKind, String)>,
+}
+
+/// How far a format has got, in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FormatStep {
+    Unmounting,
+    /// Writing a new, empty partition table. From here it can't be stopped.
+    Erasing,
+    Making,
+    Opening,
 }
 
 /// Why something couldn't be done, in words the window can show.
@@ -416,14 +616,12 @@ impl Udisks {
         Ok(())
     }
 
-    /// Unmounts everything on the volume's drive, locks what's encrypted, then ejects the media
-    /// if the drive can, and powers the drive off if it can, so it's safe to pull out.
-    pub fn eject(&self, volume: &Volume) -> Result<(), DiskError> {
-        let now = self.checked(volume)?;
-        let blocks = now.on_drive(&volume.drive);
+    /// Unmounts everything on a drive and locks what's encrypted.
+    fn release(&self, now: &Snapshot, drive: &str) -> Result<(), DiskError> {
+        let blocks = now.on_drive(drive);
         // What's inside an encrypted volume comes out first, then the volume can be locked.
         let mut order: Vec<&Block> = blocks.clone();
-        order.sort_by_key(|b| b.crypto_backing == NONE);
+        order.sort_by_key(|b| b.crypto_backing == NONE || b.crypto_backing.is_empty());
         for b in &order {
             if b.mount_points.as_ref().is_some_and(|m| !m.is_empty()) {
                 self.unmount_block(&b.path)?;
@@ -434,6 +632,14 @@ impl Udisks {
                 self.call::<()>(&b.path, "Encrypted", "Lock", &(options(),), false)?;
             }
         }
+        Ok(())
+    }
+
+    /// Unmounts everything on the volume's drive, locks what's encrypted, then ejects the media
+    /// if the drive can, and powers the drive off if it can, so it's safe to pull out.
+    pub fn eject(&self, volume: &Volume) -> Result<(), DiskError> {
+        let now = self.checked(volume)?;
+        self.release(&now, &volume.drive)?;
         let Some(drive) = now.drives.get(&volume.drive) else { return Err(DiskError::Changed) };
         // Ejecting opens a tray or lets a card go. Powering off then makes it safe to pull out,
         // and a drive that can be powered off doesn't need its eject to have worked.
@@ -455,6 +661,81 @@ impl Udisks {
             }
         }
         Ok(())
+    }
+
+    /// The program udisks2 is missing to make `kind`, if it is. A udisks2 too old to say is
+    /// taken at its word when it formats.
+    fn missing(&self, kind: FsKind) -> Option<String> {
+        match self.call::<(bool, String)>(MANAGER, "Manager", "CanFormat", &(kind.udisks(),), false) {
+            Ok((false, utility)) => Some(utility),
+            _ => None,
+        }
+    }
+
+    /// The volume's drive, and what's on it, once it's been checked that it can be formatted.
+    pub fn look_to_format(&self, volume: &Volume) -> Result<FormatTarget, DiskError> {
+        let now = self.checked(volume)?;
+        if let Some(why) = now.format_refusal(&volume.drive) {
+            return Err(DiskError::Other(why.to_string()));
+        }
+        let (Some(drive), Some(whole)) = (now.drives.get(&volume.drive), now.whole_disk(&volume.drive)) else { return Err(DiskError::Changed) };
+        let parts = now
+            .parts(&volume.drive)
+            .into_iter()
+            .map(|(p, inside)| {
+                let shown = inside.unwrap_or(p);
+                let label = [&shown.label, &shown.hint_name, &p.label, &p.hint_name].into_iter().find(|l| !l.is_empty()).cloned();
+                // What's stored, as the filesystem says, when it's mounted to ask.
+                let stored = shown.mount_points.as_ref().and_then(|m| m.first()).and_then(|at| rustix::fs::statvfs(at).ok()).map(|s| (s.f_blocks - s.f_bfree.min(s.f_blocks)).saturating_mul(s.f_frsize));
+                Part { label, size: p.size, stored, locked: p.encrypted == Some(None) }
+            })
+            .collect();
+        let model = [drive.vendor.as_str(), drive.model.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+        let missing = FsKind::ALL.into_iter().filter_map(|k| self.missing(k).map(|u| (k, package_for(&u)))).collect();
+        Ok(FormatTarget { drive: drive.path.clone(), identity: volume.identity.clone(), whole: whole.path.clone(), model, size: drive.size, parts, missing })
+    }
+
+    /// Erases the whole drive and makes one partition of `kind` filling it, named `label` (as
+    /// `FsKind::label` gives it), then mounts it and says where. It unmounts and locks what's
+    /// on the drive first, writes a new GPT partition table, then makes the partition from 1 MiB
+    /// in. `step` hears each step as it starts, and saying no before the erasing stops it there;
+    /// after that it can't be stopped. A drive that's changed, or can't be formatted now, is left
+    /// alone. polkit asks once, at the erasing.
+    pub fn format(&self, target: &FormatTarget, kind: FsKind, label: &str, step: &mut dyn FnMut(FormatStep) -> bool) -> Result<Option<PathBuf>, DiskError> {
+        let now = self.snapshot()?;
+        if !now.same_drive(&target.drive, &target.identity) || now.whole_disk(&target.drive).map(|b| b.path.as_str()) != Some(target.whole.as_str()) {
+            return Err(DiskError::Changed);
+        }
+        if let Some(why) = now.format_refusal(&target.drive) {
+            return Err(DiskError::Other(why.to_string()));
+        }
+        if !step(FormatStep::Unmounting) {
+            return Err(DiskError::Cancelled);
+        }
+        self.release(&now, &target.drive)?;
+        if !step(FormatStep::Erasing) {
+            return Err(DiskError::Cancelled);
+        }
+        self.call::<()>(&target.whole, "Block", "Format", &("gpt", options()), false)?;
+        step(FormatStep::Making);
+        let mut made = options();
+        made.insert("label", Variant::from(label.to_string()));
+        // On ext4, the drive's top folder is made the user's, or nothing could be put on it.
+        if kind == FsKind::Ext4 {
+            made.insert("take-ownership", Variant::from(true));
+        }
+        let created: OwnedObjectPath = self.call(&target.whole, "PartitionTable", "CreatePartitionAndFormat", &(1u64 << 20, 0u64, kind.partition_type(), "", options(), kind.udisks(), made), false)?;
+        step(FormatStep::Opening);
+        // It's formatted. Its filesystem can take a moment to show, and not opening it isn't
+        // worth more than saying it's done.
+        for _ in 0..20 {
+            match self.mount_block(created.as_str()) {
+                Ok(at) => return Ok(Some(at)),
+                Err(DiskError::Changed) => std::thread::sleep(Duration::from_millis(50)),
+                Err(_) => break,
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -493,6 +774,10 @@ mod tests {
         ])
     }
 
+    fn partition_of(table: &str) -> Properties {
+        props(vec![("Table", v(Variant::from(OwnedObjectPath::try_from(format!("{ROOT}/block_devices/{table}")).unwrap())))])
+    }
+
     fn mounts(points: &[&str]) -> Properties {
         let list: Vec<Vec<u8>> = points.iter().map(|p| [p.as_bytes(), b"\0"].concat()).collect();
         props(vec![("MountPoints", v(Variant::from(list)))])
@@ -506,10 +791,10 @@ mod tests {
         drive(&mut o, "Stick", "Kingston-DataTraveler-1234", true);
         object(&mut o, "block_devices/nvme0n1p1", vec![("Block", block("nvme0n1p1", "Internal", "", "filesystem", true)), ("Filesystem", mounts(&["/boot"]))]);
         object(&mut o, "block_devices/sdb", vec![("Block", block("sdb", "Stick", "", "", false)), ("PartitionTable", props(vec![]))]);
-        object(&mut o, "block_devices/sdb1", vec![("Block", block("sdb1", "Stick", "PHOTOS", "filesystem", false)), ("Filesystem", mounts(&["/run/media/me/PHOTOS"]))]);
+        object(&mut o, "block_devices/sdb1", vec![("Block", block("sdb1", "Stick", "PHOTOS", "filesystem", false)), ("Filesystem", mounts(&["/run/media/me/PHOTOS"])), ("Partition", partition_of("sdb"))]);
         let cleartext = if unlocked { format!("{ROOT}/block_devices/dm_2d1") } else { "/".to_string() };
-        object(&mut o, "block_devices/sdb2", vec![("Block", block("sdb2", "Stick", "", "crypto", false)), ("Encrypted", props(vec![("CleartextDevice", v(Variant::from(OwnedObjectPath::try_from(cleartext).unwrap())))]))]);
-        object(&mut o, "block_devices/sdb3", vec![("Block", block("sdb3", "Stick", "SPARE", "filesystem", false)), ("Filesystem", mounts(&[]))]);
+        object(&mut o, "block_devices/sdb2", vec![("Block", block("sdb2", "Stick", "", "crypto", false)), ("Encrypted", props(vec![("CleartextDevice", v(Variant::from(OwnedObjectPath::try_from(cleartext).unwrap())))])), ("Partition", partition_of("sdb"))]);
+        object(&mut o, "block_devices/sdb3", vec![("Block", block("sdb3", "Stick", "SPARE", "filesystem", false)), ("Filesystem", mounts(&[])), ("Partition", partition_of("sdb"))]);
         if unlocked {
             object(&mut o, "block_devices/dm_2d1", vec![("Block", block("dm_2d1", "/", "SECRETS", "filesystem", false)), ("Filesystem", mounts(&["/run/media/me/SECRETS"]))]);
         }
@@ -566,6 +851,58 @@ mod tests {
     }
 
     #[test]
+    fn only_a_removable_drive_the_system_does_not_use_can_be_formatted() {
+        let stick = format!("{ROOT}/drives/Stick");
+        let s = Snapshot::from_objects(&machine(true));
+        assert_eq!(s.format_refusal(&stick), None);
+        assert!(s.volumes().iter().all(|v| v.formattable), "the stick's volumes offer it");
+        assert_eq!(s.whole_disk(&stick).map(|b| b.path.as_str()), Some(format!("{ROOT}/block_devices/sdb").as_str()));
+        let parts: Vec<(&str, bool)> = s.parts(&stick).iter().map(|(p, inside)| (inside.map_or(p.label.as_str(), |i| i.label.as_str()), p.encrypted.is_some())).collect();
+        assert_eq!(parts, [("PHOTOS", false), ("SECRETS", true), ("SPARE", false)], "each partition, an unlocked one by what's inside");
+        assert_eq!(s.format_refusal(&format!("{ROOT}/drives/Internal")), Some("it isn't a removable drive"));
+        // An internal disk udisks2 doesn't call the system's still shows, but isn't offered.
+        let mut o = machine(false);
+        drive(&mut o, "Data", "WD-Blue", false);
+        object(&mut o, "block_devices/sdc1", vec![("Block", block("sdc1", "Data", "DATA", "filesystem", false)), ("Filesystem", mounts(&["/run/media/me/DATA"]))]);
+        let data = Snapshot::from_objects(&o).volumes().into_iter().find(|v| v.label.as_deref() == Some("DATA")).unwrap();
+        assert!(!data.formattable);
+        // A stick with anything of the system's on it: marked so, holding /boot, or swap.
+        for (what, iface) in [("system", None), ("boot", Some(("Filesystem", mounts(&["/boot"])))), ("efi", Some(("Filesystem", mounts(&["/boot/efi"])))), ("swap", Some(("Swapspace", props(vec![("Active", v(Variant::Bool(true)))]))))] {
+            let mut o = machine(false);
+            let mut parts = vec![("Block", block("sdb4", "Stick", "X", "other", what == "system")), ("Partition", partition_of("sdb"))];
+            parts.extend(iface);
+            object(&mut o, "block_devices/sdb4", parts);
+            let s = Snapshot::from_objects(&o);
+            assert_eq!(s.format_refusal(&stick), Some("the system uses it"), "{what}");
+            assert!(s.volumes().iter().all(|v| !v.formattable), "{what}: no volume on it offers it");
+        }
+        // Part of an LVM set.
+        let mut o = machine(false);
+        let mut pv = block("sdb4", "Stick", "", "raid", false);
+        pv.insert("IdType".into(), v(Variant::from("LVM2_member".to_string())));
+        object(&mut o, "block_devices/sdb4", vec![("Block", pv)]);
+        assert_eq!(Snapshot::from_objects(&o).format_refusal(&stick), Some("it's part of a RAID or LVM set"));
+    }
+
+    #[test]
+    fn names_fit_the_format() {
+        assert_eq!(FsKind::Exfat.label("Holiday photos"), Ok("Holiday photos".into()));
+        assert_eq!(FsKind::Exfat.label("Fotos de férias!"), Err("exFAT allows 15 characters. This has 16.".into()));
+        assert_eq!(FsKind::Exfat.label("Fotos de féria"), Ok("Fotos de féria".into()), "characters, not bytes");
+        assert_eq!(FsKind::Fat32.label("photos 2026"), Ok("PHOTOS 2026".into()), "in capitals");
+        assert_eq!(FsKind::Fat32.label("photos 20266"), Err("FAT32 allows 11 characters. This has 12.".into()));
+        assert_eq!(FsKind::Fat32.label("fotos.old"), Err("FAT32 names can't have “.”. Use A–Z, 0–9 and spaces.".into()));
+        assert_eq!(FsKind::Fat32.label("férias"), Err("FAT32 names can't have “é”. Use A–Z, 0–9 and spaces.".into()));
+        assert_eq!(FsKind::Ext4.label("sixteen-letters!"), Ok("sixteen-letters!".into()));
+        assert_eq!(FsKind::Ext4.label("dezasseis-férias"), Err("ext4 allows 16 bytes. This has 17.".into()));
+        assert_eq!(FsKind::Ext4.label("a/b"), Err("Names can't have “/” in them.".into()));
+        assert_eq!(FsKind::Fat32.label(""), Ok(String::new()), "no name at all is fine");
+        assert_eq!(package_for("mkfs.exfat"), "exfatprogs");
+        assert_eq!(package_for("mkfs.vfat"), "dosfstools");
+        assert_eq!(package_for("mkfs.ext4"), "e2fsprogs");
+    }
+
+    #[test]
     fn udisks_errors_become_words() {
         let err = |name: &str, message: &str| zbus::Error::MethodError(name.try_into().unwrap(), Some(message.to_string()), zbus::message::Message::method_call("/", "x").build(&()).unwrap());
         assert_eq!(disk_error(err("org.freedesktop.UDisks2.Error.NotAuthorizedCanObtain", ""), false), DiskError::NotAuthorized);
@@ -611,6 +948,22 @@ mod tests {
             let mut line = String::new();
             self.output.read_line(&mut line).unwrap();
             assert_eq!(line.trim(), "ok", "{command}");
+        }
+
+        /// The formatting calls it was asked to make.
+        fn asked(&mut self) -> Vec<String> {
+            use std::io::{BufRead, Write};
+            writeln!(self.input, "asked").unwrap();
+            let mut out = Vec::new();
+            loop {
+                let mut line = String::new();
+                self.output.read_line(&mut line).unwrap();
+                match line.trim().strip_prefix("asked ") {
+                    Some(a) => out.push(a.to_string()),
+                    None => break assert_eq!(line.trim(), "ok"),
+                }
+            }
+            out
         }
     }
 
@@ -673,6 +1026,74 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(udisks.snapshot().unwrap().volumes().is_empty(), "powered off and gone");
+    }
+
+    #[test]
+    fn formatting_a_drive_through_udisks() {
+        assert!(std::env::var_os("GANNET_TEST_SANDBOX").is_some(), "run tests with scripts/test.sh");
+        let mut standin = StandIn::start();
+        standin.say("drive Stick Kingston-1234");
+        standin.say("model Stick SanDisk Ultra");
+        standin.say("fs sdb1 Stick PHOTOS");
+        standin.say("luks sdb2 Stick hunter2 SECRETS");
+        let udisks = Udisks::connect(&standin.bus.address).unwrap();
+        let photos = udisks.snapshot().unwrap().volumes()[0].clone();
+        assert!(photos.formattable);
+        udisks.mount(&photos).unwrap();
+        let secret = udisks.snapshot().unwrap().volumes().into_iter().find(|v| v.locked).unwrap();
+        udisks.unlock(&secret, "hunter2").unwrap();
+        standin.say("lacks ext4 mkfs.ext4");
+        let target = udisks.look_to_format(&photos).unwrap();
+        assert_eq!(target.model, "SanDisk Ultra");
+        assert_eq!(target.whole, format!("{ROOT}/block_devices/Stick"));
+        let parts: Vec<(Option<&str>, bool, bool)> = target.parts.iter().map(|p| (p.label.as_deref(), p.stored.is_some(), p.locked)).collect();
+        assert_eq!(parts, [(Some("PHOTOS"), true, false), (Some("SECRETS"), true, false)], "what's on it, and how much is stored where it's mounted");
+        assert_eq!(target.missing, [(FsKind::Ext4, "e2fsprogs".to_string())]);
+        // Stopped before the erasing: nothing's asked of udisks2 but the unmounting.
+        let mut steps = Vec::new();
+        assert_eq!(udisks.format(&target, FsKind::Exfat, "NEW", &mut |s| { steps.push(s); s < FormatStep::Erasing }), Err(DiskError::Cancelled));
+        assert_eq!(steps, [FormatStep::Unmounting, FormatStep::Erasing]);
+        assert!(standin.asked().is_empty());
+        // A no at polkit's prompt changes nothing.
+        let target = udisks.look_to_format(&udisks.snapshot().unwrap().volumes()[0]).unwrap();
+        standin.say("refuse");
+        assert_eq!(udisks.format(&target, FsKind::Exfat, "NEW", &mut |_| true), Err(DiskError::Cancelled));
+        assert_eq!(udisks.snapshot().unwrap().volumes().len(), 2, "still there");
+        // Formatted: everything was unmounted and locked first, the stand-in refusing otherwise,
+        // then a new table and one partition, which is mounted.
+        let mut steps = Vec::new();
+        let at = udisks.format(&target, FsKind::Exfat, "Holiday", &mut |s| { steps.push(s); true }).unwrap();
+        assert_eq!(steps, [FormatStep::Unmounting, FormatStep::Erasing, FormatStep::Making, FormatStep::Opening]);
+        assert_eq!(at, Some(standin.root.path().join("Holiday")));
+        let now = udisks.snapshot().unwrap().volumes();
+        let shown: Vec<(Option<&str>, bool)> = now.iter().map(|v| (v.label.as_deref(), v.mount.is_some())).collect();
+        assert_eq!(shown, [(Some("Holiday"), true)]);
+        assert_eq!(standin.asked(), [
+            "Format Stick gpt auth.no_user_interaction=false",
+            "Format Stick gpt auth.no_user_interaction=false",
+            "CreatePartitionAndFormat Stick 1048576 0 ebd0a0a2-b9e5-4433-87c0-68b6b72699c7 \"\" exfat auth.no_user_interaction=false label=Holiday",
+        ]);
+        // ext4's top folder is made the user's.
+        let target = udisks.look_to_format(&now[0]).unwrap();
+        udisks.format(&target, FsKind::Ext4, "linux", &mut |_| true).unwrap();
+        assert!(standin.asked().last().unwrap().ends_with("0fc63daf-8483-4772-8e79-3d69d8477de4 \"\" ext4 auth.no_user_interaction=false label=linux take-ownership=true"));
+        // Another stick in its place is left alone.
+        standin.say("unplug Stick");
+        std::thread::sleep(Duration::from_millis(100));
+        standin.say("drive Stick SanDisk-9999");
+        standin.say("fs sdb1 Stick OTHER");
+        assert_eq!(udisks.format(&target, FsKind::Exfat, "X", &mut |_| true), Err(DiskError::Changed));
+        // A drive that isn't removable, or that the system uses, is never formatted.
+        standin.say("internal Disk WD-1");
+        standin.say("fs sdc1 Disk DATA");
+        let data = udisks.snapshot().unwrap().volumes().into_iter().find(|v| v.label.as_deref() == Some("DATA")).unwrap();
+        assert!(!data.formattable);
+        assert_eq!(udisks.look_to_format(&data), Err(DiskError::Other("it isn't a removable drive".into())));
+        let other = udisks.snapshot().unwrap().volumes().into_iter().find(|v| v.label.as_deref() == Some("OTHER")).unwrap();
+        let target = udisks.look_to_format(&other).unwrap();
+        standin.say("at sdb1 /boot");
+        assert_eq!(udisks.format(&target, FsKind::Exfat, "X", &mut |_| true), Err(DiskError::Other("the system uses it".into())));
+        assert_eq!(standin.asked().len(), 5, "nothing more was asked");
     }
 
     #[test]

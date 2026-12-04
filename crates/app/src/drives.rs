@@ -1,14 +1,17 @@
 //! The sidebar's drives, from udisks2 (see `gannet_core::disks`). One thread follows udisks2's
 //! signals and sends the window the volumes again after each burst of changes, so nothing runs
-//! while nothing changes. Mounting, unlocking, unmounting and ejecting each get a thread of their
-//! own, as polkit may keep one waiting on a person.
+//! while nothing changes. Mounting, unlocking, unmounting, ejecting and formatting each get a
+//! thread of their own, as polkit may keep one waiting on a person.
 
 use std::path::PathBuf;
 use std::sync::mpsc::channel;
 use std::time::Duration;
 
 use gannet_core::bus::{Bus, zbus};
-use gannet_core::disks::{self, DiskError, Udisks, Volume};
+use std::sync::atomic::Ordering;
+
+use gannet_core::disks::{self, DiskError, FormatStep, FormatTarget, FsKind, Udisks, Volume};
+use gannet_core::ops::Job;
 
 use crate::app::{Hub, Msg};
 
@@ -105,5 +108,30 @@ pub fn act(hub: Hub, address: String, volume: Volume, doing: Doing) {
         // The passphrase isn't kept: only what was done goes back.
         let doing = if let Doing::Unlock(_) = doing { Doing::Unlock(String::new()) } else { doing };
         hub.send(Msg::DiskDone { volume, doing, result });
+    });
+}
+
+/// Looks at the volume's drive to format it: whether it can be, what's on it, and which formats
+/// can be made. Sends `Msg::FormatLooked`.
+pub fn look_to_format(hub: Hub, address: String, volume: Volume) {
+    let _ = std::thread::Builder::new().name("gannet-drive".into()).spawn(move || {
+        let result = Udisks::connect(&address).and_then(|udisks| udisks.look_to_format(&volume));
+        hub.send(Msg::FormatLooked { volume, result });
+    });
+}
+
+/// Formats the drive as `kind`, named `label`, keeping `job`'s progress: one step of four as
+/// each starts. A stop asked for before the erasing begins stops it. Sends `Msg::FormatDone`.
+pub fn format(hub: Hub, address: String, target: FormatTarget, kind: FsKind, label: String, job: Job) {
+    let _ = std::thread::Builder::new().name("gannet-format".into()).spawn(move || {
+        let p = job.progress.clone();
+        p.total_items.store(4, Ordering::Relaxed);
+        let mut step = |s: FormatStep| {
+            p.done_items.store(s as u64, Ordering::Relaxed);
+            hub.send(Msg::Op(gannet_core::ops::Event::Progress(job.id)));
+            !(job.is_cancelled() && s <= FormatStep::Erasing)
+        };
+        let result = Udisks::connect(&address).and_then(|udisks| udisks.format(&target, kind, &label, &mut step));
+        hub.send(Msg::FormatDone { job: job.id, target, kind, result });
     });
 }

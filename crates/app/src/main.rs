@@ -11,6 +11,7 @@ mod drives;
 mod docview;
 mod field;
 mod format;
+mod format_drive;
 mod icons;
 mod media;
 mod network;
@@ -889,7 +890,7 @@ mod bench {
             Edit::NewFolder(f) => format!("newfolder:{}", f.text),
         };
         format!(
-            "{{\"dir\":{},\"loading\":{},\"count\":{},\"names\":{},\"cursor\":{},\"cursor_shown\":{},\"selected\":{},\"filter\":{},\"edit\":{},\"name_error\":{},\"hidden\":{},\"sort\":{},\"desc\":{},\"scroll\":{},\"notices\":{},\"menu\":{},\"menu_items\":{},\"error\":{},\"base\":{},\"can_back\":{},\"can_forward\":{},\"jobs\":{},\"visible_jobs\":{},\"dialog\":{},\"undo\":{},\"redo\":{},\"panel\":{},\"preview\":{},\"previewing\":{},\"drag\":{},\"places\":{},\"headings\":{},\"side_scroll\":{},\"side_max\":{},\"chooser\":{},\"searching\":{},\"found\":{},\"locations\":{},\"status\":{},\"thumbs\":{},\"side_focus\":{},\"server\":{},\"suggest\":{},\"message\":{},\"targets\":{}}}\n",
+            "{{\"dir\":{},\"loading\":{},\"count\":{},\"names\":{},\"cursor\":{},\"cursor_shown\":{},\"selected\":{},\"filter\":{},\"edit\":{},\"name_error\":{},\"hidden\":{},\"sort\":{},\"desc\":{},\"scroll\":{},\"notices\":{},\"menu\":{},\"menu_items\":{},\"error\":{},\"base\":{},\"can_back\":{},\"can_forward\":{},\"jobs\":{},\"visible_jobs\":{},\"dialog\":{},\"undo\":{},\"redo\":{},\"panel\":{},\"preview\":{},\"previewing\":{},\"drag\":{},\"places\":{},\"headings\":{},\"side_scroll\":{},\"side_max\":{},\"chooser\":{},\"searching\":{},\"found\":{},\"locations\":{},\"status\":{},\"thumbs\":{},\"side_focus\":{},\"server\":{},\"format\":{},\"suggest\":{},\"message\":{},\"targets\":{}}}\n",
             esc(&a.dir.to_string_lossy()),
             a.loading,
             a.rows.len(),
@@ -928,6 +929,7 @@ mod bench {
                 Some(crate::app::Dialog::RenameMany(_)) => "rename-many",
                 Some(crate::app::Dialog::Server(a)) if a.is_login() => "server-login",
                 Some(crate::app::Dialog::Server(_)) => "server-question",
+                Some(crate::app::Dialog::Format(_)) => "format",
             }),
             a.undo.len(),
             a.redo.len(),
@@ -947,6 +949,7 @@ mod bench {
             thumbs(a),
             a.side_focus().map_or(-1, |i| i as i64),
             server(a),
+            format_dialog(a),
             suggest(a),
             a.list_message().map_or_else(|| "null".to_string(), |m| esc(&m.0)),
             targets,
@@ -971,6 +974,26 @@ mod bench {
             esc(&format!("{:?}", d.focus)),
             d.saving(),
             d.can_save()
+        )
+    }
+
+    /// The format dialog's title, warning, name and the line under it, the formats (each with
+    /// whether it can be made and what it says), the one picked, which part has the keyboard, and
+    /// whether Erase and Format can go ahead.
+    fn format_dialog(a: &App) -> String {
+        let Some(crate::app::Dialog::Format(d)) = &a.dialog else { return "null".to_string() };
+        let kinds: Vec<String> = gannet_core::disks::FsKind::ALL.iter().map(|k| format!("[{},{},{}]", esc(k.name()), d.missing(*k).is_none(), esc(&d.note(*k)))).collect();
+        format!(
+            "{{\"title\":{},\"warning\":{},\"name\":{},\"line\":{},\"error\":{},\"kinds\":[{}],\"kind\":{},\"focus\":{},\"ready\":{}}}",
+            esc(&d.title()),
+            esc(&d.warning()),
+            esc(&d.name.text),
+            esc(&d.name_line()),
+            d.name.error.is_some(),
+            kinds.join(","),
+            esc(d.kind.name()),
+            esc(&format!("{:?}", d.focus)),
+            d.ready().is_some()
         )
     }
 
