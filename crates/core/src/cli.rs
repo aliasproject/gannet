@@ -342,9 +342,11 @@ fn trash_record(cfg: &TrashConfig, path: &Path) -> Option<Option<Info>> {
 /// Runs one job in the operations engine, as the window would, and waits for it.
 fn run_job(env: &Env, request: Request, report: &mut Report) -> Option<Outcome> {
     let (tx, rx) = mpsc::channel();
-    let engine = Engine::new(env.trash.clone(), Arc::new(move |e| {
+    let mut engine = Engine::new(env.trash.clone(), Arc::new(move |e| {
         let _ = tx.send(e);
     }));
+    // Each path given gets its own result, not one message for all that failed alike.
+    engine.tell_each = true;
     engine.start(request);
     // Only the job's thread can send now, so a job that dies ends the wait instead of hanging it.
     drop(engine);
@@ -359,7 +361,7 @@ fn run_job(env: &Env, request: Request, report: &mut Report) -> Option<Outcome> 
                 let _ = q.reply.send(false);
             }
             // The window's advice about Shift+Delete means nothing here.
-            Event::Error { path, message, .. } => report.fail(Some(&path), message.trim_end_matches(" Shift+Delete deletes for good.")),
+            Event::Error { path, message, .. } => report.fail(Some(path.as_path()).filter(|p| !p.as_os_str().is_empty()), message.trim_end_matches(" Shift+Delete deletes for good.")),
             Event::Finished(o) => return Some(o),
         }
     }

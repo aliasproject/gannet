@@ -3279,8 +3279,8 @@ impl App {
                 if o.cancelled
                     && let Some(v) = &view
                 {
-                    // The user asked for it, so it only tells.
-                    self.note(format!("Stopped: {}", v.job.label));
+                    // The user asked for it, so it only tells. A move taken back says so.
+                    self.note(o.stopped.clone().unwrap_or_else(|| format!("Stopped: {}", v.job.label)));
                 }
                 if let (Some(v), [made]) = (&view, o.created.as_slice())
                     && v.say_made

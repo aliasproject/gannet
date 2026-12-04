@@ -43,22 +43,26 @@ fn remote_in(all: &[mounts::Mount], folder: &Path) -> bool {
     all.iter().any(|m| complete::avoided_fs(&m.fs_type) && m.point != Path::new("/") && folder.starts_with(&m.point))
 }
 
-/// What a file of `len` bytes takes on a disk with 4 KiB blocks, which most use.
-pub fn on_disk(len: u64) -> u64 {
-    len.div_ceil(4096).saturating_mul(4096)
+/// Whether a check for room in `folder` would give a clear answer: not on a share or FUSE
+/// (see [`is_remote`]), and not on btrfs, zfs or bcachefs, which can compress what's written,
+/// share blocks between subvolumes of one pool, or dedupe, so the source's size says little
+/// about what the copy will take.
+pub fn worth_checking(folder: &Path) -> bool {
+    worth_checking_in(&mounts::read_mounts(), folder)
+}
+
+fn worth_checking_in(all: &[mounts::Mount], folder: &Path) -> bool {
+    if remote_in(all, folder) {
+        return false;
+    }
+    let point = mounts::mount_point_of(all, folder);
+    let fs_type = all.iter().rev().find(|m| Some(&m.point) == point.as_ref()).map(|m| m.fs_type.as_str());
+    !matches!(fs_type, Some("btrfs" | "zfs" | "bcachefs"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_file_takes_whole_blocks() {
-        assert_eq!(on_disk(0), 0);
-        assert_eq!(on_disk(1), 4096);
-        assert_eq!(on_disk(4096), 4096);
-        assert_eq!(on_disk(4097), 8192);
-    }
 
     #[test]
     fn free_space_is_never_more_than_the_disk_has() {
@@ -73,7 +77,7 @@ mod tests {
         // scripts/sandbox-run.sh mounts these, 4 MiB each.
         let free = free(Path::new(SMALL)).unwrap();
         assert!(free <= 4 << 20 && free > 0, "{free}");
-        assert!(!is_remote(Path::new(SMALL)));
+        assert!(!is_remote(Path::new(SMALL)) && worth_checking(Path::new(SMALL)));
     }
 
     #[test]
@@ -86,6 +90,17 @@ mod tests {
         assert!(!remote_in(&all, Path::new("/run/media/me/USB/x")));
         assert!(remote_in(&all, Path::new("/home/me/cloud")));
         assert!(remote_in(&all, Path::new("/net/host")));
+    }
+
+    #[test]
+    fn copy_on_write_disks_are_never_checked() {
+        let m = |point: &str, fs_type: &str| mounts::Mount { point: point.into(), fs_type: fs_type.into(), source: String::new() };
+        let all = [m("/", "ext4"), m("/home", "btrfs"), m("/tank", "zfs"), m("/pool", "bcachefs"), m("/tmp", "tmpfs"), m("/mnt/nas", "nfs4")];
+        assert!(worth_checking_in(&all, Path::new("/srv")));
+        assert!(worth_checking_in(&all, Path::new("/tmp/x")));
+        for no in ["/home/me", "/tank/a", "/pool", "/mnt/nas/a"] {
+            assert!(!worth_checking_in(&all, Path::new(no)), "{no}");
+        }
     }
 
     const SMALL: &str = "/run/gannet-small/space";

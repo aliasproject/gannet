@@ -11,13 +11,18 @@
 //!   or nothing, so the names never end up half changed.
 //! - A full destination is the other exception. A copy or move stops at the first "no space",
 //!   and everything the job made is taken away again, never anything that was there before.
-//!   A copy to another disk is checked for room before it starts, when that's cheap.
+//!   A copy to another disk is checked for room before it starts, when that's cheap and the
+//!   answer is clear. A move across disks that is stopped is taken back the same way.
 //! - A move across disks removes the sources only once all of it has been copied, and each
 //!   source only if its copy succeeded.
 //! - Folders never get replaced wholesale. Replace on two folders means merge.
 //! - Delete and cross-disk move stop at mount points inside a folder: another disk's
 //!   contents are never removed because it happens to be mounted there.
 //! - A cross-disk move syncs each copy to disk before removing its source.
+//! - Two known limits of taking a copy back. A move across disks notes each source it copied
+//!   until the end, so a tree of millions of files holds millions of paths for a while. And a
+//!   folder the job made goes with everything in it, which includes anything another program
+//!   put there while the job ran.
 //! - Undo and redo act only on the item a change left behind, told apart by its disk,
 //!   inode, birth time and inode generation, never on something else that has since taken
 //!   its name. Neither ever deletes anything but an empty folder that the change made.
@@ -238,6 +243,8 @@ pub struct Outcome {
     pub created: Vec<PathBuf>,
     /// Folders that changed, so the UI can refresh them if inotify can't see them.
     pub touched: Vec<PathBuf>,
+    /// For a cancelled job that was taken back, what to say instead of that it stopped.
+    pub stopped: Option<String>,
 }
 
 pub enum Event {
@@ -245,7 +252,10 @@ pub enum Event {
     Progress(u64),
     Conflict(Conflict),
     Expands(Expands),
-    Error { job: u64, path: PathBuf, message: String },
+    /// Something went wrong, told when the job ends, one message for each reason. `path` is
+    /// the item when only one failed this way, and empty when the message counts several or is
+    /// about no one item. `paths` holds the first few that failed this way, of `count` in all.
+    Error { job: u64, path: PathBuf, message: String, paths: Vec<PathBuf>, count: usize },
     Finished(Outcome),
 }
 
@@ -264,6 +274,9 @@ pub struct Engine {
     pub force_no_sendfile: bool,
     /// Test seam: don't check for room before a copy, so one can fill its destination partway.
     pub skip_space_check: bool,
+    /// Tell each failure as it happens, with its own path, rather than once per reason at the
+    /// end. For the command line, which reports each path it was given.
+    pub tell_each: bool,
     /// Test seam: wait this long between a file's chunks as `copy_file_range` copies it, so a
     /// copy lasts long enough to follow its progress without writing gigabytes. The `sendfile`
     /// and read-and-write fallbacks don't wait.
@@ -276,7 +289,7 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(trash: TrashConfig, sink: Sink) -> Self {
-        Self { trash, sink, next_id: Arc::new(AtomicU64::new(1)), force_exdev: false, force_sync_error: false, force_no_sendfile: false, skip_space_check: false, slow_copy: None, extractor: crate::archive::BSDTAR.into(), extract_limits: crate::archive::Limits::default() }
+        Self { trash, sink, next_id: Arc::new(AtomicU64::new(1)), force_exdev: false, force_sync_error: false, force_no_sendfile: false, skip_space_check: false, tell_each: false, slow_copy: None, extractor: crate::archive::BSDTAR.into(), extract_limits: crate::archive::Limits::default() }
     }
 
     /// A job for work done somewhere else, like formatting a drive, so it shows and can be
@@ -304,7 +317,9 @@ impl Engine {
             extract_limits: self.extract_limits,
             asked_expands: false,
             errors: 0,
-            failures: Vec::new(),
+            failures: Failures::default(),
+            tell_each: self.tell_each,
+            stopped: None,
             noted_leftovers: 0,
             private_seen: false,
             sticky_files: None,
@@ -345,6 +360,7 @@ impl Engine {
                     reversed: run.reversed,
                     created: std::mem::take(&mut run.created),
                     touched: std::mem::take(&mut run.touched),
+                    stopped: run.stopped.take(),
                 };
                 (run.sink)(Event::Finished(outcome));
             })
@@ -561,11 +577,13 @@ fn reason(e: &io::Error, item: &Path, side: Side) -> Reason {
     match (kind, folder) {
         (Some(Errno::NOSPC | Errno::DQUOT), Some(f)) => {
             let short = format!("There isn't enough space in {}", quoted(f));
-            let text = match space::free(f) {
+            // Asking a share costs a round trip that can hang.
+            let free = if space::is_remote(f) { None } else { space::free(f) };
+            let text = match free {
                 Some(free) => format!("{short}, which has {} free", size(free)),
-                None => short.clone(),
+                None => short,
             };
-            Reason { key: short, one: text.clone(), many: text }
+            Reason { key: format!("no space {}", f.display()), one: text.clone(), many: text }
         }
         (Some(Errno::ACCESS | Errno::PERM), Some(f)) => Reason::same(format!("You don't have permission to change {}", quoted(f))),
         (Some(Errno::ACCESS | Errno::PERM), None) => fixed("read permission", "You don't have permission to read it", "You don't have permission to read them"),
@@ -573,12 +591,12 @@ fn reason(e: &io::Error, item: &Path, side: Side) -> Reason {
         (Some(Errno::NAMETOOLONG), Some(f)) => Reason { key: format!("too long {}", f.display()), one: format!("The name is too long for {}", quoted(f)), many: format!("The names are too long for {}", quoted(f)) },
         (Some(Errno::IO), _) => Reason {
             key: "io".into(),
-            one: format!("The drive couldn't read or write {}. It may be failing or have been unplugged", quoted(item)),
+            one: "The drive couldn't read or write it. It may be failing or have been unplugged".into(),
             many: "The drive couldn't read or write them. It may be failing or have been unplugged".into(),
         },
         // The folder being written in has gone.
         (Some(Errno::NOENT), Some(f)) if matches!(side, Side::Write(_)) => Reason::same(format!("{} is no longer there", quoted(f))),
-        (Some(Errno::NOENT), _) => Reason { key: "gone".into(), one: format!("{} is no longer there", quoted(item)), many: "They're no longer there".into() },
+        (Some(Errno::NOENT), _) => fixed("gone", "It's no longer there", "They're no longer there"),
         _ => Reason::same(describe(e)),
     }
 }
@@ -601,41 +619,70 @@ fn thousands(n: usize) -> String {
     out
 }
 
-/// One failure, told when the job ends, together with any others that failed the same way.
-struct Failure {
-    path: PathBuf,
-    reason: Reason,
+/// How many of a group's paths are kept to tell, however many failed.
+const NAMED: usize = 5;
+
+/// Failures with one reason, told together when the job ends. Only the first few paths are
+/// kept, so a job where every file fails holds a count, not a list of them all.
+struct Group {
+    one: String,
+    many: String,
+    paths: Vec<PathBuf>,
+    count: usize,
+    folders: bool,
 }
 
-/// The failures to tell, in the order they happened: one message for each reason. A reason
-/// only one item had keeps the item's name first; several items with the same reason are
-/// counted instead of named.
-fn told(failures: Vec<Failure>) -> Vec<(PathBuf, String)> {
-    let mut groups: Vec<Vec<Failure>> = Vec::new();
-    let mut by_key: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for f in failures {
-        match by_key.get(&f.reason.key) {
-            Some(&i) => groups[i].push(f),
+/// What a job has failed at so far, by reason, in the order each reason first came up.
+#[derive(Default)]
+struct Failures {
+    groups: Vec<Group>,
+    by_key: std::collections::HashMap<String, usize>,
+}
+
+impl Failures {
+    fn add(&mut self, path: &Path, reason: Reason) {
+        let i = match self.by_key.get(&reason.key) {
+            Some(&i) => i,
             None => {
-                by_key.insert(f.reason.key.clone(), groups.len());
-                groups.push(vec![f]);
+                self.by_key.insert(reason.key.clone(), self.groups.len());
+                self.groups.push(Group { one: reason.one.clone(), many: String::new(), paths: Vec::new(), count: 0, folders: false });
+                self.groups.len() - 1
             }
+        };
+        let g = &mut self.groups[i];
+        g.count += 1;
+        // The newest words, as how much space is free changes as a job goes on.
+        g.many = reason.many;
+        if g.paths.len() < NAMED {
+            g.folders |= fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
+            g.paths.push(path.to_path_buf());
         }
     }
-    groups
-        .into_iter()
-        .map(|mut g| {
-            if g.len() == 1 {
-                let f = g.remove(0);
-                return (f.path, f.reason.one);
-            }
-            let folders = g.iter().any(|f| fs::symlink_metadata(&f.path).is_ok_and(|m| m.is_dir()));
-            let noun = if folders { "items" } else { "files" };
-            // The newest words, as how much space is free changes as a job goes on.
-            let last = g.pop().map(|f| f.reason.many).unwrap_or_default();
-            (PathBuf::new(), format!("{} {noun}: {last}", thousands(g.len() + 1)))
-        })
-        .collect()
+
+    /// One message for each reason. A reason only one item had keeps the item's name first;
+    /// several items with the same reason are counted instead of named, and the first few
+    /// of them go with the message.
+    fn told(self) -> Vec<Told> {
+        self.groups
+            .into_iter()
+            .map(|g| {
+                if g.count == 1 {
+                    return Told { path: g.paths[0].clone(), message: g.one, paths: g.paths, count: 1 };
+                }
+                let noun = if g.folders { "items" } else { "files" };
+                Told { path: PathBuf::new(), message: format!("{} {noun}: {}", thousands(g.count), g.many), paths: g.paths, count: g.count }
+            })
+            .collect()
+    }
+}
+
+/// One message about a job's failures. See [`Event::Error`].
+#[derive(Debug, PartialEq)]
+struct Told {
+    path: PathBuf,
+    message: String,
+    paths: Vec<PathBuf>,
+    count: usize,
 }
 
 /// A top-level item placed by a copy or move, noted once the job settles.
@@ -677,8 +724,11 @@ struct Run {
     /// once: Keep going covers the rest of the job's archives too.
     asked_expands: bool,
     errors: usize,
-    /// What went wrong, told when the job ends. See [`told`].
-    failures: Vec<Failure>,
+    /// What went wrong, told when the job ends. See [`Failures`].
+    failures: Failures,
+    tell_each: bool,
+    /// Said instead of "Stopped" when a cancelled move was taken back.
+    stopped: Option<String>,
     /// Items left in place on purpose, so a folder that won't empty isn't a surprise.
     noted_leftovers: usize,
     /// Whether `scan` met anything other users can't read.
@@ -725,8 +775,8 @@ impl Run {
     fn execute(&mut self, request: Request) {
         match request {
             Request::Copy { sources, dest } => {
-                let need = self.measure(&sources, &dest);
-                if self.room_for(&sources, &dest, need) {
+                let (need, away) = self.measure(&sources, &dest);
+                if self.room_for(&away, &dest, need) {
                     self.place_all(&sources, &dest, Mode::Copy);
                 }
             }
@@ -734,10 +784,10 @@ impl Run {
                 self.job.progress.total_items.store(sources.len() as u64, Ordering::Relaxed);
                 // What goes to another disk is copied, so it's measured first, as a copy is.
                 let dest_dev = fs::metadata(&dest).map(|m| m.dev()).ok();
-                let away: Vec<PathBuf> = sources.iter().filter(|s| self.force_exdev || fs::symlink_metadata(s).is_ok_and(|m| Some(m.dev()) != dest_dev)).cloned().collect();
-                let need = self.measure(&away, &dest);
-                self.measured = away.into_iter().collect();
-                if self.room_for(&sources, &dest, need) {
+                let copied: Vec<PathBuf> = sources.iter().filter(|s| self.force_exdev || fs::symlink_metadata(s).is_ok_and(|m| Some(m.dev()) != dest_dev)).cloned().collect();
+                let (need, away) = self.measure(&copied, &dest);
+                self.measured = copied.into_iter().collect();
+                if self.room_for(&away, &dest, need) {
                     self.place_all(&sources, &dest, Mode::Move);
                 }
             }
@@ -1359,21 +1409,29 @@ impl Run {
     }
 
     fn fail_as(&mut self, path: &Path, e: &io::Error, side: Side) {
-        self.errors += 1;
-        self.failures.push(Failure { path: path.to_path_buf(), reason: reason(e, path, side) });
+        let r = reason(e, path, side);
+        self.note_failure(path, r);
     }
 
     /// Notes a failure, told when the job ends. An empty path is a message about no one item.
     fn report(&mut self, path: &Path, message: String) {
+        self.note_failure(path, Reason::same(message));
+    }
+
+    fn note_failure(&mut self, path: &Path, reason: Reason) {
         self.errors += 1;
-        self.failures.push(Failure { path: path.to_path_buf(), reason: Reason::same(message) });
+        if self.tell_each {
+            (self.sink)(Event::Error { job: self.job.id, path: path.to_path_buf(), message: reason.one, paths: vec![path.to_path_buf()], count: 1 });
+        } else {
+            self.failures.add(path, reason);
+        }
     }
 
     /// Tells the job's failures, one message for each reason, so a folder of files that all
     /// failed the same way gives one notice and one announcement, not one for each file.
     fn tell_failures(&mut self) {
-        for (path, message) in told(std::mem::take(&mut self.failures)) {
-            (self.sink)(Event::Error { job: self.job.id, path, message });
+        for t in std::mem::take(&mut self.failures).told() {
+            (self.sink)(Event::Error { job: self.job.id, path: t.path, message: t.message, paths: t.paths, count: t.count });
         }
     }
 
@@ -1401,32 +1459,45 @@ impl Run {
         }
     }
 
-    /// Scans the sources for progress, and says what those on another disk than `dest` will
-    /// take there. On the same disk a copy can share the blocks, so it isn't counted.
-    fn measure(&mut self, sources: &[PathBuf], dest: &Path) -> u64 {
+    /// Scans the sources for progress, and says which are on another device than `dest` and
+    /// what they take: the blocks allocated to them on their own disk, so a sparse file counts
+    /// only what it holds. Sources on the same device as `dest` aren't counted. A copy there
+    /// shares blocks only on a filesystem with reflinks, but a disk that fills is caught as the
+    /// copy goes, and the copy is taken back.
+    fn measure(&mut self, sources: &[PathBuf], dest: &Path) -> (u64, Vec<PathBuf>) {
         let dest_dev = fs::metadata(dest).map(|m| m.dev()).ok();
         let mut need = 0;
+        let mut away = Vec::new();
         for src in sources {
             let before = self.need;
             self.scan(std::slice::from_ref(src));
             if fs::symlink_metadata(src).is_ok_and(|m| Some(m.dev()) != dest_dev) {
                 need += self.need - before;
+                away.push(src.clone());
             }
         }
-        need
+        (need, away)
     }
 
-    /// Whether `dest` has room for what's about to go there. If not, says so and nothing starts.
-    /// Skipped on a network share, where asking costs a round trip.
-    fn room_for(&mut self, sources: &[PathBuf], dest: &Path, need: u64) -> bool {
-        if need == 0 || self.skip_space_check || self.job.is_cancelled() || space::is_remote(dest) {
+    /// Whether `dest` has room for `away`, the sources from other devices, which take `need`.
+    /// If clearly not, says so and nothing starts. Anything that makes the need unclear skips
+    /// the check, and a disk that fills anyway is caught as the copy goes:
+    /// - something with a source's name is already in `dest`, to be merged into or asked about;
+    /// - `dest` is on a network share or FUSE, where asking costs a round trip;
+    /// - `dest` is on btrfs, zfs or bcachefs, which can compress, share blocks with other
+    ///   subvolumes of one pool, or dedupe. See [`space::worth_checking`].
+    fn room_for(&mut self, away: &[PathBuf], dest: &Path, need: u64) -> bool {
+        if need == 0 || self.skip_space_check || self.job.is_cancelled() {
+            return true;
+        }
+        if away.iter().any(|s| s.file_name().is_some_and(|n| fs::symlink_metadata(dest.join(n)).is_ok())) || !space::worth_checking(dest) {
             return true;
         }
         let Some(free) = space::free(dest) else { return true };
         if need <= free {
             return true;
         }
-        let what = match sources {
+        let what = match away {
             [one] => format!("{} needs", quoted(one)),
             many => format!("These {} items need", thousands(many.len())),
         };
@@ -1454,9 +1525,7 @@ impl Run {
                 }
             } else {
                 progress.total_bytes.fetch_add(m.len(), Ordering::Relaxed);
-                if m.is_file() {
-                    self.need += space::on_disk(m.len());
-                }
+                self.need += m.blocks() * 512;
             }
             self.tick();
         }
@@ -1566,7 +1635,11 @@ impl Run {
     /// and the sources are left as they were. If not, the sources of what was copied to another
     /// disk are removed, now that all of it is there.
     fn settle(&mut self, tops: Vec<Top>, sources: &[PathBuf], dest: &Path, mode: Mode) {
-        if !std::mem::take(&mut self.full) {
+        let full = std::mem::take(&mut self.full);
+        // A move stopped partway across disks is taken back too, so nothing is half moved:
+        // no original goes until all of it has arrived.
+        let stopped = mode == Mode::Move && self.job.is_cancelled() && !(self.made.is_empty() && self.to_delete.is_empty());
+        if !full && !stopped {
             self.made.clear();
             self.delete_moved();
             for top in tops {
@@ -1579,7 +1652,7 @@ impl Run {
         // Renamed on the same disk, so they took no room and have gone where they were asked to.
         let mut moved = 0;
         for top in tops {
-            if mode == Mode::Move && fs::symlink_metadata(&top.src).is_err() {
+            if mode == Mode::Move && is_gone(&top.src) {
                 self.record_top_level(top, mode);
                 moved += 1;
             }
@@ -1591,9 +1664,14 @@ impl Run {
         let (verb, done) = if mode == Mode::Copy { ("copy", "copied") } else { ("move", "moved") };
         let rest = match moved {
             0 => format!("Nothing was {done}"),
-            n => format!("{n} on the same drive were {done}, and the rest were left where they were"),
+            1 => format!("1 on the same drive was {done}, and the rest were left where they were"),
+            n => format!("{} on the same drive were {done}, and the rest were left where they were", thousands(n)),
         };
-        self.report(Path::new(""), format!("Couldn't {verb} {what}: there isn't enough space in {}. {rest}", quoted(dest)));
+        if full {
+            self.report(Path::new(""), format!("Couldn't {verb} {what}: there isn't enough space in {}. {rest}", quoted(dest)));
+        } else {
+            self.stopped = Some(format!("Stopped moving {what}. {rest}"));
+        }
     }
 
     /// Takes away what this copy or move made, newest first, and puts back what it replaced.
@@ -1614,9 +1692,10 @@ impl Run {
         }
     }
 
-    /// Removes the sources a move across disks copied, last first, so each folder is empty by
-    /// the time it's reached. A file that changed since it was copied stays, as does anything
-    /// that couldn't be removed, and the folders holding them.
+    /// Removes the sources a move across disks copied, in the order they were noted: each
+    /// folder after everything in it, so it's empty by the time it's reached. A file that changed
+    /// since it was copied stays, as does anything that couldn't be checked or removed, and the
+    /// folders holding them.
     fn delete_moved(&mut self) {
         let mut kept: Vec<PathBuf> = Vec::new();
         for m in std::mem::take(&mut self.to_delete) {
@@ -1633,7 +1712,11 @@ impl Run {
                         kept.push(src);
                     }
                     // Gone already, which is what was wanted.
-                    Err(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        self.fail_as(&src, &e, Side::Read);
+                        kept.push(src);
+                    }
                 },
                 Moved::Folder { src, clean } => match fs::remove_dir(&src) {
                     Ok(()) => {}
@@ -1666,7 +1749,7 @@ impl Run {
         if !top.merged {
             match mode {
                 // A move that left its source behind went only partway, and isn't undone as a whole.
-                Mode::Move if fs::symlink_metadata(&top.src).is_err() => self.steps.push(Step::Moved { from: top.src, to: stamp }),
+                Mode::Move if is_gone(&top.src) => self.steps.push(Step::Moved { from: top.src, to: stamp }),
                 Mode::Move => {}
                 Mode::Copy => self.steps.push(Step::Made(stamp)),
             }
@@ -1771,8 +1854,12 @@ impl Run {
                     if let Some(t) = old {
                         self.put_back(t);
                     }
-                    // A move changes both folders, so name the one it can't write in.
                     let into = parent_of(&target);
+                    // Renaming can need room for the name, which is the destination's.
+                    if is_full(&e) {
+                        return self.copy_failed(src, &e, Side::Write(into));
+                    }
+                    // A move changes both folders, so name the one it can't write in.
                     let side = if rustix::fs::access(into, rustix::fs::Access::WRITE_OK).is_err() { Side::Write(into) } else { Side::Change };
                     self.fail_as(src, &e, side);
                     return Flow::Go;
@@ -2178,6 +2265,12 @@ impl Run {
         self.job.progress.done_items.fetch_add(1, Ordering::Relaxed);
         self.tick();
     }
+}
+
+/// Whether nothing is at `path` now. An error other than "not found", as from a folder that
+/// can't be read, doesn't say it's gone.
+fn is_gone(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
 }
 
 /// The folder `path` is in, for saying where something couldn't be written.
@@ -4709,38 +4802,69 @@ mod tests {
         assert_eq!(one(Errno::ROFS, w), "“Backups” is on a read-only drive");
         assert_eq!(one(Errno::NAMETOOLONG, w), "The name is too long for “Backups”");
         assert_eq!(many(Errno::NAMETOOLONG, w), "The names are too long for “Backups”");
-        assert_eq!(one(Errno::IO, w), "The drive couldn't read or write “photo.jpg”. It may be failing or have been unplugged");
+        assert_eq!(one(Errno::IO, w), "The drive couldn't read or write it. It may be failing or have been unplugged");
         assert_eq!(many(Errno::IO, Side::Read), "The drive couldn't read or write them. It may be failing or have been unplugged");
-        assert_eq!(one(Errno::NOENT, Side::Read), "“photo.jpg” is no longer there");
+        assert_eq!(one(Errno::NOENT, Side::Read), "It's no longer there");
         assert_eq!(many(Errno::NOENT, Side::Read), "They're no longer there");
         assert_eq!(one(Errno::NOENT, w), "“Backups” is no longer there", "the folder being written in went");
         // Changing an item where it is names its folder.
         assert_eq!(one(Errno::ACCESS, Side::Change), "You don't have permission to change “Backups”");
-        assert_eq!(one(Errno::NOENT, Side::Change), "“photo.jpg” is no longer there");
+        assert_eq!(one(Errno::NOENT, Side::Change), "It's no longer there");
         // Anything else keeps the system's words.
         assert_eq!(one(Errno::BUSY, w), "Device or resource busy");
     }
 
-    fn failure(path: &str, e: Errno, side: Side) -> Failure {
-        Failure { path: PathBuf::from(path), reason: reason(&errno(e), Path::new(path), side) }
+    fn told_of(failures: &[(&str, Reason)]) -> Vec<Told> {
+        let mut f = Failures::default();
+        for (path, r) in failures {
+            f.add(Path::new(path), Reason { key: r.key.clone(), one: r.one.clone(), many: r.many.clone() });
+        }
+        f.told()
+    }
+
+    fn because(path: &str, e: Errno, side: Side) -> Reason {
+        reason(&errno(e), Path::new(path), side)
     }
 
     #[test]
     fn one_failure_keeps_its_name_and_repeats_are_counted() {
-        let one = told(vec![failure("/x/a.txt", Errno::ACCESS, Side::Read)]);
-        assert_eq!(one, [(PathBuf::from("/x/a.txt"), "You don't have permission to read it".to_string())]);
-        let mut many: Vec<Failure> = (0..12).map(|i| failure(&format!("/x/{i}.txt"), Errno::ACCESS, Side::Read)).collect();
-        many.insert(3, failure("/x/gone.txt", Errno::NOENT, Side::Read));
-        assert_eq!(
-            told(many),
-            [(PathBuf::new(), "12 files: You don't have permission to read them".to_string()), (PathBuf::from("/x/gone.txt"), "“gone.txt” is no longer there".to_string())],
-            "a group is told where its first failure was"
-        );
-        let same_text: Vec<Failure> = (0..2).map(|i| Failure { path: PathBuf::from(format!("/x/{i}")), reason: Reason::same("Special files like sockets and devices aren't copied".into()) }).collect();
-        assert_eq!(told(same_text)[0].1, "2 files: Special files like sockets and devices aren't copied");
+        let one = told_of(&[("/x/a.txt", because("/x/a.txt", Errno::ACCESS, Side::Read))]);
+        assert_eq!(one, [Told { path: "/x/a.txt".into(), message: "You don't have permission to read it".into(), paths: vec!["/x/a.txt".into()], count: 1 }]);
+        let names: Vec<String> = (0..12).map(|i| format!("/x/{i}.txt")).collect();
+        let mut many: Vec<(&str, Reason)> = names.iter().map(|n| (n.as_str(), because(n, Errno::ACCESS, Side::Read))).collect();
+        many.insert(3, ("/x/gone.txt", because("/x/gone.txt", Errno::NOENT, Side::Read)));
+        let told = told_of(&many);
+        assert_eq!(told.len(), 2, "a group is told where its first failure was");
+        assert_eq!((told[0].path.as_os_str(), told[0].message.as_str(), told[0].count), ("".as_ref(), "12 files: You don't have permission to read them", 12));
+        // Only the first few names are kept, however many failed.
+        assert_eq!(told[0].paths, names[..NAMED].iter().map(PathBuf::from).collect::<Vec<_>>());
+        assert_eq!((told[1].path.as_os_str(), told[1].message.as_str()), ("/x/gone.txt".as_ref(), "It's no longer there"));
+        let same = Reason::same("Special files like sockets and devices aren't copied".into());
+        assert_eq!(told_of(&[("/x/0", Reason::same(same.one.clone())), ("/x/1", same)])[0].message, "2 files: Special files like sockets and devices aren't copied");
         assert_eq!(thousands(20000), "20,000");
         assert_eq!(thousands(999), "999");
         assert_eq!(thousands(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn a_hundred_thousand_failures_keep_five_names() {
+        let mut f = Failures::default();
+        for i in 0..100_000 {
+            f.add(Path::new(&format!("/x/{i}")), Reason::same("x".into()));
+        }
+        assert_eq!(f.groups.len(), 1);
+        assert_eq!(f.groups[0].paths.len(), NAMED);
+        assert_eq!(f.told()[0].message, "100,000 files: x");
+    }
+
+    #[test]
+    fn no_space_in_two_folders_with_one_name_is_told_apart() {
+        let s = Scratch::new();
+        let (a, b) = (s.dir("a/Backups"), s.dir("b/Backups"));
+        let ra = reason(&errno(Errno::NOSPC), &a.join("f"), Side::Write(&a));
+        let rb = reason(&errno(Errno::NOSPC), &b.join("f"), Side::Write(&b));
+        assert_ne!(ra.key, rb.key);
+        assert!(ra.one.starts_with("There isn't enough space in “Backups”"), "{}", ra.one);
     }
 
     #[test]
@@ -4748,8 +4872,10 @@ mod tests {
         let s = Scratch::new();
         let d = s.dir("d");
         let f = s.file("f", b"");
-        let both = vec![Failure { path: d, reason: Reason::same("x".into()) }, Failure { path: f, reason: Reason::same("x".into()) }];
-        assert_eq!(told(both)[0].1, "2 items: x");
+        let mut all = Failures::default();
+        all.add(&d, Reason::same("x".into()));
+        all.add(&f, Reason::same("x".into()));
+        assert_eq!(all.told()[0].message, "2 items: x");
     }
 
     #[test]
@@ -4887,6 +5013,125 @@ mod tests {
         assert_eq!(done.errors, [(f.clone(), "This changed while it was being moved, so the original was kept as well".to_string())]);
         assert_eq!(fs::read(&f).unwrap().len(), CHUNK_FOR_TESTS + 4);
         assert_eq!(done.outcome.undo, None);
+    }
+
+    #[test]
+    fn a_name_already_there_skips_the_check_and_a_full_disk_still_takes_it_back() {
+        let s = Scratch::new();
+        let (e, rx) = engine(&s);
+        megabytes(&s, "Big Folder", 6);
+        let disk = small_disk("named");
+        fs::create_dir(disk.join("Big Folder")).unwrap();
+        fs::write(disk.join("Big Folder/mine.txt"), b"mine").unwrap();
+        e.start(Request::Copy { sources: vec![s.path().join("Big Folder")], dest: disk.clone() });
+        // Merged, so the check can't tell what it will take, and the copy starts.
+        let done = finish(&rx, vec![answer(Choice::Replace)]);
+        assert_eq!(done.errors, [(PathBuf::new(), "Couldn't copy “Big Folder”: there isn't enough space in “named”. Nothing was copied".to_string())]);
+        assert_eq!(contents(&disk.join("Big Folder")), ["mine.txt"]);
+    }
+
+    #[test]
+    fn a_sparse_file_counts_only_what_it_holds() {
+        let s = Scratch::new();
+        let (e, rx) = engine(&s);
+        // 8 MiB long, nothing written: the check lets it start, and the copy writes the zeros.
+        let f = s.path().join("sparse.img");
+        File::create(&f).unwrap().set_len(8 << 20).unwrap();
+        let disk = small_disk("sparse");
+        e.start(Request::Copy { sources: vec![f], dest: disk.clone() });
+        let done = finish(&rx, vec![]);
+        assert_eq!(done.errors, [(PathBuf::new(), "Couldn't copy “sparse.img”: there isn't enough space in “sparse”. Nothing was copied".to_string())]);
+        assert!(contents(&disk).is_empty());
+    }
+
+    /// A bind mount shows the same device at another path, as a folder on one disk does, and
+    /// what's on one device isn't measured: it fills as it goes, and is taken back.
+    #[test]
+    fn a_copy_within_one_device_isnt_checked() {
+        let s = Scratch::new();
+        let (e, rx) = engine(&s);
+        let disk = small_disk("one");
+        fs::create_dir(disk.join("src")).unwrap();
+        for i in 0..3 {
+            fs::write(disk.join(format!("src/part{i}.bin")), patterned(1 << 20)).unwrap();
+        }
+        let other = disk.join("other");
+        fs::create_dir(&other).unwrap();
+        e.start(Request::Copy { sources: vec![disk.join("src")], dest: other.clone() });
+        let done = finish(&rx, vec![]);
+        assert_eq!(done.errors, [(PathBuf::new(), "Couldn't copy “src”: there isn't enough space in “other”. Nothing was copied".to_string())]);
+        assert!(contents(&other).is_empty());
+        assert_eq!(contents(&disk.join("src")).len(), 3);
+    }
+
+    #[test]
+    fn a_move_that_fills_says_what_was_renamed_on_the_same_drive() {
+        let s = Scratch::new();
+        let (mut e, rx) = engine(&s);
+        e.skip_space_check = true;
+        let disk = small_disk("mixed");
+        fs::write(disk.join("here.txt"), b"same drive").unwrap();
+        let dest = disk.join("dest");
+        fs::create_dir(&dest).unwrap();
+        megabytes(&s, "Big", 6);
+        e.start(Request::Move { sources: vec![disk.join("here.txt"), s.path().join("Big")], dest: dest.clone() });
+        let done = finish(&rx, vec![]);
+        assert_eq!(done.errors, [(PathBuf::new(), "Couldn't move 2 items: there isn't enough space in “dest”. 1 on the same drive was moved, and the rest were left where they were".to_string())]);
+        assert_eq!(contents(&dest), ["here.txt"]);
+        assert_eq!(contents(&s.path().join("Big")).len(), 6);
+        let Some(Undo(steps)) = &done.outcome.undo else { panic!("the rename can be undone") };
+        assert!(matches!(&steps[..], [Step::Moved { .. }]), "{steps:?}");
+    }
+
+    #[test]
+    fn stopping_a_move_across_disks_takes_it_back() {
+        let s = Scratch::new();
+        let (mut e, rx) = engine(&s);
+        e.force_exdev = true;
+        // Each file copies in two chunks with a pause between, so the stop lands partway.
+        e.slow_copy = Some(Duration::from_millis(20));
+        let sources: Vec<PathBuf> = (0..50)
+            .map(|i| {
+                let f = s.path().join(format!("src/f{i:02}"));
+                fs::create_dir_all(f.parent().unwrap()).unwrap();
+                File::create(&f).unwrap().set_len(CHUNK_FOR_TESTS as u64).unwrap();
+                f
+            })
+            .collect();
+        let d = s.dir("dest");
+        let job = e.start(Request::Move { sources: sources.clone(), dest: d.clone() });
+        let started = Instant::now();
+        while job.progress.done_items.load(Ordering::Relaxed) < 30 {
+            assert!(started.elapsed() < Duration::from_secs(20), "the move never got to 30");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        job.cancel();
+        let done = finish(&rx, vec![]);
+        assert!(done.outcome.cancelled);
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        assert_eq!(done.outcome.stopped.as_deref(), Some("Stopped moving 50 items. Nothing was moved"));
+        assert!(sources.iter().all(|f| f.exists()), "every original is there");
+        assert!(contents(&d).is_empty(), "no copy is left: {:?}", contents(&d));
+        assert_eq!(done.outcome.undo, None);
+    }
+
+    #[test]
+    fn a_source_that_cant_be_checked_after_its_copy_stays() {
+        let s = Scratch::new();
+        let (mut e, rx) = engine(&s);
+        e.force_exdev = true;
+        e.slow_copy = Some(Duration::from_millis(500));
+        let f = s.file("src/d/a", &patterned(CHUNK_FOR_TESTS));
+        let d = s.dir("dest");
+        e.start(Request::Move { sources: vec![s.path().join("src/d")], dest: d.clone() });
+        std::thread::sleep(Duration::from_millis(150));
+        // Its folder can't be searched any more, so whether it's still the file copied can't be told.
+        fs::set_permissions(s.path().join("src/d"), fs::Permissions::from_mode(0o600)).unwrap();
+        let done = finish(&rx, vec![]);
+        fs::set_permissions(s.path().join("src/d"), fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(done.errors, [(f.clone(), "You don't have permission to read it".to_string())]);
+        assert_eq!(fs::read(&f).unwrap().len(), CHUNK_FOR_TESTS);
+        assert_eq!(done.outcome.undo, None, "not moved, as the original is still there");
     }
 
     const CHUNK_FOR_TESTS: usize = 8 * 1024 * 1024 + 1;
