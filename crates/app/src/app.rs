@@ -2391,6 +2391,8 @@ impl App {
             // Search results come from many folders, so there's no one folder to add to.
             Action::Paste if self.search_query().is_some() => self.notice("Clear the search to paste into this folder".into()),
             Action::NewFolder if self.search_query().is_some() => self.notice("Clear the search to make a folder here".into()),
+            // Its name field and the gone folder's buttons would both want the keyboard.
+            Action::NewFolder if self.gone.is_some() => self.notice("This folder is gone, so nothing can be made in it".into()),
             Action::Cut if self.in_trash() => self.trash_is_read_only(),
             Action::Cut => self.put_on_clipboard(true),
             Action::Copy => self.put_on_clipboard(false),
@@ -4863,7 +4865,7 @@ impl App {
             MenuItem { label: "Rename", keys: "F2", action: Action::Rename, enabled: any },
             MenuItem { label: "Move to Trash", keys: "Delete", action: Action::Trash, enabled: any },
             MenuItem { label: "Delete for good", keys: "Shift+Delete", action: Action::DeleteForGood, enabled: any },
-            MenuItem { label: "New folder", keys: "Ctrl+Shift+N", action: Action::NewFolder, enabled: true },
+            MenuItem { label: "New folder", keys: "Ctrl+Shift+N", action: Action::NewFolder, enabled: self.gone.is_none() },
             MenuItem { label: "Undo", keys: "Ctrl+Z", action: Action::Undo, enabled: !self.undo.is_empty() },
             MenuItem { label: "Redo", keys: "Ctrl+Shift+Z", action: Action::Redo, enabled: !self.redo.is_empty() },
             MenuItem { label: if self.show_hidden { "Hide hidden files" } else { "Show hidden files" }, keys: "Ctrl+H", action: Action::ToggleHidden, enabled: true },
@@ -14376,5 +14378,24 @@ mod tests {
         r.app.button(BTN_LEFT, true);
         r.app.button(BTN_LEFT, false);
         assert!(r.app.gone.as_ref().is_none_or(|g| g.focus.is_none()));
+    }
+
+    #[test]
+    fn no_new_folder_in_a_folder_thats_gone() {
+        let mut r = Rig::new("gone-no-new-folder");
+        let dir = r.work().join("d");
+        fs::create_dir(&dir).unwrap();
+        r.open(dir.clone());
+        fs::remove_dir(&dir).unwrap();
+        r.app.reload();
+        r.pump_until("found gone", gone_looked);
+        r.app.key(k::KEY_N, "", CTRL_SHIFT);
+        assert!(matches!(r.app.edit, Edit::None), "no name field beside the gone buttons");
+        assert_eq!(r.app.notices, ["This folder is gone, so nothing can be made in it"]);
+        assert_eq!(r.gone_labels(), ["Go to “work”"]);
+        // Nor from the menu.
+        r.app.keyboard_menu();
+        let item = r.app.menu.as_ref().and_then(|m| m.items.iter().find(|i| i.action == Action::NewFolder)).map(|i| i.enabled);
+        assert_ne!(item, Some(true), "New folder offered in a folder that's gone");
     }
 }

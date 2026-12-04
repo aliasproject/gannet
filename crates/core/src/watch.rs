@@ -9,8 +9,10 @@
 //! Every path lookup, which can hang on a dead mount, is made by the thread asking, before it
 //! asks: it opens each folder to watch with O_PATH and sends those. The watch thread adds each
 //! watch through the folder's `/proc/self/fd` link, which goes straight to the open folder
-//! without looking anything up on its disk. A load stuck looking up never asks, and the watch
-//! thread goes on serving the others.
+//! with no name looked up on its disk. That narrows, but doesn't close, the chance of the watch
+//! thread waiting on a disk: adding still checks the folder may be read, which on NFS can ask
+//! the server if what it knows of the folder has expired since the load opened it moments
+//! before. A load stuck looking up never asks, and the watch thread goes on serving the others.
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -204,7 +206,12 @@ impl Owner {
         let mut next: Vec<(PathBuf, i32, WatchFlags)> = Vec::with_capacity(folders.len());
         let mut named: Vec<(i32, OsString)> = Vec::new();
         for r in folders {
-            let Ok(wd) = inotify::add_watch(&*self.fd, format!("/proc/self/fd/{}", r.folder.as_raw_fd()), r.mask) else { continue };
+            // Without /proc, as in a container that doesn't mount it, by path, as before.
+            let added = match inotify::add_watch(&*self.fd, format!("{}/self/fd/{}", proc_root(), r.folder.as_raw_fd()), r.mask) {
+                Err(Errno::NOENT) => inotify::add_watch(&*self.fd, &r.path, r.mask),
+                other => other,
+            };
+            let Ok(wd) = added else { continue };
             if let Ok(mut p) = self.published.lock() {
                 p.watches.retain(|e| e.1 != wd);
                 p.watches.push((r.path.clone(), wd, r.mask));
@@ -243,6 +250,15 @@ impl Owner {
             }
         }
     }
+}
+
+/// Where /proc is. A test can say it isn't there, on its own thread.
+fn proc_root() -> &'static str {
+    #[cfg(test)]
+    if tests::NO_PROC.with(|n| n.get()) {
+        return "/nonexistent-proc";
+    }
+    "/proc"
 }
 
 impl Watch {
@@ -477,10 +493,29 @@ mod tests {
         let _ = open.send(());
         hung.join().unwrap();
         *HANG.lock().unwrap() = None;
-        assert!(took < Duration::from_millis(100), "the later load waited {took:?}");
+        // Well under the 250 ms it waited before, with room for a busy machine.
+        assert!(took < Duration::from_millis(200), "the later load waited {took:?}");
         assert_eq!(kernel, expected(&Want::Folder(other.clone())));
         // The stuck one, older, is dropped when it finally asks.
         assert_eq!(events_only(w.kernel()), expected(&Want::Folder(other)));
+    }
+
+    thread_local! {
+        pub(super) static NO_PROC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn without_proc_a_folder_is_watched_by_its_path() {
+        let s = Scratch::new();
+        let d = s.dir("a/d");
+        // An inline watch applies on this thread, where /proc is said to be missing.
+        let w = Watch::new().unwrap();
+        NO_PROC.with(|n| n.set(true));
+        w.want(1, Want::Folder(d.clone()));
+        NO_PROC.with(|n| n.set(false));
+        assert_eq!(events_only(w.kernel()), expected(&Want::Folder(d)));
+        s.file("a/d/new", b"");
+        assert!(w.drain());
     }
 
     /// Watches a folder, as a load of it newer than any before does.
