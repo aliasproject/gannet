@@ -458,8 +458,15 @@ fn fetch(at: &Place, slow: Option<Duration>, video_size: (i32, i32), cancel: &Ow
     {
         // A zero byte past the part that was looked at means it isn't text after all.
         return match (status.code(), read_doc(&helper.output)) {
-            (Some(0), Some(doc)) => match describe(at, &meta, head.as_deref(), Some(None), cancel) {
-                Found::Info(info) => Some(Found::Doc { doc, info }),
+            (Some(0), Some(mut doc)) => match describe(at, &meta, head.as_deref(), Some(None), cancel) {
+                Found::Info(info) => {
+                    // A text file in a language Gannet colours, by its name or its shebang.
+                    if let [doc::Block { kind: doc::Kind::Plain, spans, .. }] = doc.blocks.as_slice() {
+                        let text = spans.first().map_or("", |s| s.text.as_str());
+                        doc.lang = crate::syntax::Lang::for_file(&String::from_utf8_lossy(file_name(at.path)), text);
+                    }
+                    Some(Found::Doc { doc, info })
+                }
                 other => Some(other),
             },
             (Some(decode::EXIT_UNSUPPORTED), _) => unsupported(),
@@ -2211,7 +2218,8 @@ impl App {
         let Some(layout) = &p.doc_layout else { return };
         p.scroll = p.scroll.clamp(0.0, (layout.height - area.h).max(0) as f64);
         let co = self.colors;
-        let ink = docview::Ink { text: co.foreground, muted: co.muted, link: co.link, code: co.surface, rule: co.border, selection: co.selection, on_selection: co.on_selection };
+        let sx = co.syntax;
+        let ink = docview::Ink { text: co.foreground, muted: co.muted, link: co.link, code: co.surface, rule: co.border, selection: co.selection, on_selection: co.on_selection, syntax: [sx.comment, sx.string, sx.keyword, sx.number] };
         let selected = p.text_sel.map(|s| s.range);
         let caret = p.caret.map(|c| c.caret);
         App::with_clip(c, area, |c| docview::paint(c, area, p.scroll as i32, layout, fonts, ink, selected, caret));

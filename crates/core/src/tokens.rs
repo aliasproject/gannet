@@ -74,6 +74,18 @@ pub mod aliasos {
 
     /// A plain button under the pointer (Cancel, Empty Trash, the chooser's filter): hover blended 8% toward the text (Colors::button_hover).
     pub const BUTTON_HOVER: u32 = 0x31383C;
+
+    /// Comments in Quick View's code: a text file in a language Gannet knows, or a Markdown code block that names one. The theme's bright black (color8), moved toward foreground until it reads at 4.5:1 on base and surface; without one, foreground blended 45% toward base, moved the same way.
+    pub const SYNTAX_COMMENT: u32 = 0x808A90;
+
+    /// Strings (and characters, raw strings, heredocs) in Quick View's code. The theme's green (color2), moved toward foreground until it reads at 4.5:1 on base and surface.
+    pub const SYNTAX_STRING: u32 = 0x93A58D;
+
+    /// Keywords in Quick View's code. The theme's magenta (color5), moved toward foreground until it reads at 4.5:1 on base and surface.
+    pub const SYNTAX_KEYWORD: u32 = 0xA398AA;
+
+    /// Numbers in Quick View's code. The theme's yellow (color3, as warning), moved toward foreground until it reads at 4.5:1 on base and surface.
+    pub const SYNTAX_NUMBER: u32 = 0xC8B893;
 }
 
 /// The aliasOS Amber theme's colours.
@@ -146,6 +158,18 @@ pub mod aliasos_amber {
 
     /// A plain button under the pointer (Cancel, Empty Trash, the chooser's filter): hover blended 8% toward the text (Colors::button_hover).
     pub const BUTTON_HOVER: u32 = 0x34302B;
+
+    /// Comments in Quick View's code: a text file in a language Gannet knows, or a Markdown code block that names one. The theme's bright black (color8), moved toward foreground until it reads at 4.5:1 on base and surface; without one, foreground blended 45% toward base, moved the same way.
+    pub const SYNTAX_COMMENT: u32 = 0x8B7F70;
+
+    /// Strings (and characters, raw strings, heredocs) in Quick View's code. The theme's green (color2), moved toward foreground until it reads at 4.5:1 on base and surface.
+    pub const SYNTAX_STRING: u32 = 0x93A986;
+
+    /// Keywords in Quick View's code. The theme's magenta (color5), moved toward foreground until it reads at 4.5:1 on base and surface.
+    pub const SYNTAX_KEYWORD: u32 = 0xAC9BB0;
+
+    /// Numbers in Quick View's code. The theme's yellow (color3, as warning), moved toward foreground until it reads at 4.5:1 on base and surface.
+    pub const SYNTAX_NUMBER: u32 = 0xD3BD8E;
 }
 
 /// The aliasOS Azure theme's colours.
@@ -218,6 +242,18 @@ pub mod aliasos_azure {
 
     /// A plain button under the pointer (Cancel, Empty Trash, the chooser's filter): hover blended 8% toward the text (Colors::button_hover).
     pub const BUTTON_HOVER: u32 = 0x273239;
+
+    /// Comments in Quick View's code: a text file in a language Gannet knows, or a Markdown code block that names one. The theme's bright black (color8), moved toward foreground until it reads at 4.5:1 on base and surface; without one, foreground blended 45% toward base, moved the same way.
+    pub const SYNTAX_COMMENT: u32 = 0x768692;
+
+    /// Strings (and characters, raw strings, heredocs) in Quick View's code. The theme's green (color2), moved toward foreground until it reads at 4.5:1 on base and surface.
+    pub const SYNTAX_STRING: u32 = 0x93A986;
+
+    /// Keywords in Quick View's code. The theme's magenta (color5), moved toward foreground until it reads at 4.5:1 on base and surface.
+    pub const SYNTAX_KEYWORD: u32 = 0xAC9BB0;
+
+    /// Numbers in Quick View's code. The theme's yellow (color3, as warning), moved toward foreground until it reads at 4.5:1 on base and surface.
+    pub const SYNTAX_NUMBER: u32 = 0xD3BD8E;
 }
 
 /// The aliasOS Teal theme's colours.
@@ -290,6 +326,18 @@ pub mod aliasos_teal {
 
     /// A plain button under the pointer (Cancel, Empty Trash, the chooser's filter): hover blended 8% toward the text (Colors::button_hover).
     pub const BUTTON_HOVER: u32 = 0x273539;
+
+    /// Comments in Quick View's code: a text file in a language Gannet knows, or a Markdown code block that names one. The theme's bright black (color8), moved toward foreground until it reads at 4.5:1 on base and surface; without one, foreground blended 45% toward base, moved the same way.
+    pub const SYNTAX_COMMENT: u32 = 0x768A92;
+
+    /// Strings (and characters, raw strings, heredocs) in Quick View's code. The theme's green (color2), moved toward foreground until it reads at 4.5:1 on base and surface.
+    pub const SYNTAX_STRING: u32 = 0x93A986;
+
+    /// Keywords in Quick View's code. The theme's magenta (color5), moved toward foreground until it reads at 4.5:1 on base and surface.
+    pub const SYNTAX_KEYWORD: u32 = 0xAC9BB0;
+
+    /// Numbers in Quick View's code. The theme's yellow (color3, as warning), moved toward foreground until it reads at 4.5:1 on base and surface.
+    pub const SYNTAX_NUMBER: u32 = 0xD3BD8E;
 }
 
 /// The Ayu Dark theme's colours.
@@ -362,6 +410,18 @@ pub mod ayu_dark {
 
     /// A plain button under the pointer (Cancel, Empty Trash, the chooser's filter): hover blended 8% toward the text (Colors::button_hover).
     pub const BUTTON_HOVER: u32 = 0x26292D;
+
+    /// Comments in Quick View's code: a text file in a language Gannet knows, or a Markdown code block that names one. The theme's bright black (color8), moved toward foreground until it reads at 4.5:1 on base and surface; without one, foreground blended 45% toward base, moved the same way.
+    pub const SYNTAX_COMMENT: u32 = 0x82827F;
+
+    /// Strings (and characters, raw strings, heredocs) in Quick View's code. The theme's green (color2), moved toward foreground until it reads at 4.5:1 on base and surface.
+    pub const SYNTAX_STRING: u32 = 0x7FD962;
+
+    /// Keywords in Quick View's code. The theme's magenta (color5), moved toward foreground until it reads at 4.5:1 on base and surface.
+    pub const SYNTAX_KEYWORD: u32 = 0xCDA1FA;
+
+    /// Numbers in Quick View's code. The theme's yellow (color3, as warning), moved toward foreground until it reads at 4.5:1 on base and surface.
+    pub const SYNTAX_NUMBER: u32 = 0xF9AF4F;
 }
 
 /// The Last Horizon theme's colours.
@@ -434,6 +494,18 @@ pub mod last_horizon {
 
     /// A plain button under the pointer (Cancel, Empty Trash, the chooser's filter): hover blended 8% toward the text (Colors::button_hover).
     pub const BUTTON_HOVER: u32 = 0x313031;
+
+    /// Comments in Quick View's code: a text file in a language Gannet knows, or a Markdown code block that names one. The theme's bright black (color8), moved toward foreground until it reads at 4.5:1 on base and surface; without one, foreground blended 45% toward base, moved the same way.
+    pub const SYNTAX_COMMENT: u32 = 0x8F908F;
+
+    /// Strings (and characters, raw strings, heredocs) in Quick View's code. The theme's green (color2), moved toward foreground until it reads at 4.5:1 on base and surface.
+    pub const SYNTAX_STRING: u32 = 0x87A9B0;
+
+    /// Keywords in Quick View's code. The theme's magenta (color5), moved toward foreground until it reads at 4.5:1 on base and surface.
+    pub const SYNTAX_KEYWORD: u32 = 0xC4D8E2;
+
+    /// Numbers in Quick View's code. The theme's yellow (color3, as warning), moved toward foreground until it reads at 4.5:1 on base and surface.
+    pub const SYNTAX_NUMBER: u32 = 0x887E8E;
 }
 
 /// The Matte Black theme's colours.
@@ -506,6 +578,18 @@ pub mod matte_black {
 
     /// A plain button under the pointer (Cancel, Empty Trash, the chooser's filter): hover blended 8% toward the text (Colors::button_hover).
     pub const BUTTON_HOVER: u32 = 0x2D2D2D;
+
+    /// Comments in Quick View's code: a text file in a language Gannet knows, or a Markdown code block that names one. The theme's bright black (color8), moved toward foreground until it reads at 4.5:1 on base and surface; without one, foreground blended 45% toward base, moved the same way.
+    pub const SYNTAX_COMMENT: u32 = 0x8A8A8D;
+
+    /// Strings (and characters, raw strings, heredocs) in Quick View's code. The theme's green (color2), moved toward foreground until it reads at 4.5:1 on base and surface.
+    pub const SYNTAX_STRING: u32 = 0xFFC107;
+
+    /// Keywords in Quick View's code. The theme's magenta (color5), moved toward foreground until it reads at 4.5:1 on base and surface.
+    pub const SYNTAX_KEYWORD: u32 = 0xD35F5F;
+
+    /// Numbers in Quick View's code. The theme's yellow (color3, as warning), moved toward foreground until it reads at 4.5:1 on base and surface.
+    pub const SYNTAX_NUMBER: u32 = 0xBC6D6D;
 }
 
 /// The Osaka Jade theme's colours.
@@ -578,6 +662,18 @@ pub mod osaka_jade {
 
     /// A plain button under the pointer (Cancel, Empty Trash, the chooser's filter): hover blended 8% toward the text (Colors::button_hover).
     pub const BUTTON_HOVER: u32 = 0x2C352B;
+
+    /// Comments in Quick View's code: a text file in a language Gannet knows, or a Markdown code block that names one. The theme's bright black (color8), moved toward foreground until it reads at 4.5:1 on base and surface; without one, foreground blended 45% toward base, moved the same way.
+    pub const SYNTAX_COMMENT: u32 = 0x7F8D73;
+
+    /// Strings (and characters, raw strings, heredocs) in Quick View's code. The theme's green (color2), moved toward foreground until it reads at 4.5:1 on base and surface.
+    pub const SYNTAX_STRING: u32 = 0x549E6A;
+
+    /// Keywords in Quick View's code. The theme's magenta (color5), moved toward foreground until it reads at 4.5:1 on base and surface.
+    pub const SYNTAX_KEYWORD: u32 = 0xD2689C;
+
+    /// Numbers in Quick View's code. The theme's yellow (color3, as warning), moved toward foreground until it reads at 4.5:1 on base and surface.
+    pub const SYNTAX_NUMBER: u32 = 0x519958;
 }
 
 /// The Retro 82 theme's colours.
@@ -650,6 +746,18 @@ pub mod retro_82 {
 
     /// A plain button under the pointer (Cancel, Empty Trash, the chooser's filter): hover blended 8% toward the text (Colors::button_hover).
     pub const BUTTON_HOVER: u32 = 0x2A3641;
+
+    /// Comments in Quick View's code: a text file in a language Gannet knows, or a Markdown code block that names one. The theme's bright black (color8), moved toward foreground until it reads at 4.5:1 on base and surface; without one, foreground blended 45% toward base, moved the same way.
+    pub const SYNTAX_COMMENT: u32 = 0x8F8876;
+
+    /// Strings (and characters, raw strings, heredocs) in Quick View's code. The theme's green (color2), moved toward foreground until it reads at 4.5:1 on base and surface.
+    pub const SYNTAX_STRING: u32 = 0x339596;
+
+    /// Keywords in Quick View's code. The theme's magenta (color5), moved toward foreground until it reads at 4.5:1 on base and surface.
+    pub const SYNTAX_KEYWORD: u32 = 0x48938C;
+
+    /// Numbers in Quick View's code. The theme's yellow (color3, as warning), moved toward foreground until it reads at 4.5:1 on base and surface.
+    pub const SYNTAX_NUMBER: u32 = 0xE97B3C;
 }
 
 /// The Built-in light (no aliasOS theme) theme's colours.
@@ -722,6 +830,18 @@ pub mod light {
 
     /// A plain button under the pointer (Cancel, Empty Trash, the chooser's filter): hover blended 8% toward the text (Colors::button_hover).
     pub const BUTTON_HOVER: u32 = 0xD8D9DA;
+
+    /// Comments in Quick View's code: a text file in a language Gannet knows, or a Markdown code block that names one. The theme's bright black (color8), moved toward foreground until it reads at 4.5:1 on base and surface; without one, foreground blended 45% toward base, moved the same way.
+    pub const SYNTAX_COMMENT: u32 = 0x696C6F;
+
+    /// Strings (and characters, raw strings, heredocs) in Quick View's code. The theme's green (color2), moved toward foreground until it reads at 4.5:1 on base and surface.
+    pub const SYNTAX_STRING: u32 = 0x3A7B37;
+
+    /// Keywords in Quick View's code. The theme's magenta (color5), moved toward foreground until it reads at 4.5:1 on base and surface.
+    pub const SYNTAX_KEYWORD: u32 = 0xA626A4;
+
+    /// Numbers in Quick View's code. The theme's yellow (color3, as warning), moved toward foreground until it reads at 4.5:1 on base and surface.
+    pub const SYNTAX_NUMBER: u32 = 0x916421;
 }
 
 /// The Built-in dark (no aliasOS theme) theme's colours.
@@ -794,6 +914,18 @@ pub mod dark {
 
     /// A plain button under the pointer (Cancel, Empty Trash, the chooser's filter): hover blended 8% toward the text (Colors::button_hover).
     pub const BUTTON_HOVER: u32 = 0x383A3E;
+
+    /// Comments in Quick View's code: a text file in a language Gannet knows, or a Markdown code block that names one. The theme's bright black (color8), moved toward foreground until it reads at 4.5:1 on base and surface; without one, foreground blended 45% toward base, moved the same way.
+    pub const SYNTAX_COMMENT: u32 = 0x8C8F93;
+
+    /// Strings (and characters, raw strings, heredocs) in Quick View's code. The theme's green (color2), moved toward foreground until it reads at 4.5:1 on base and surface.
+    pub const SYNTAX_STRING: u32 = 0x98C379;
+
+    /// Keywords in Quick View's code. The theme's magenta (color5), moved toward foreground until it reads at 4.5:1 on base and surface.
+    pub const SYNTAX_KEYWORD: u32 = 0xC678DD;
+
+    /// Numbers in Quick View's code. The theme's yellow (color3, as warning), moved toward foreground until it reads at 4.5:1 on base and surface.
+    pub const SYNTAX_NUMBER: u32 = 0xE5C07B;
 }
 
 /// Every word Gannet draws apart from a document's own fonts. Not a font name: fontconfig's monospace alias, the desktop's monospace font, which aliasOS's font menu (aliasos-font-set) sets, so Gannet matches the terminal, the bar and the launcher (crates/app/src/text.rs UI_FONT). Drawn unhinted.
@@ -1299,6 +1431,12 @@ pub mod shipped_themes {
         pub danger: &'static str,
         /// color3, or yellow where the theme names its colours.
         pub warning: &'static str,
+        /// color2, or green where the theme names its colours: the seed for syntax-string.
+        pub string: &'static str,
+        /// color5, or magenta where the theme names its colours: the seed for syntax-keyword.
+        pub keyword: &'static str,
+        /// color8, or bright_black where the theme names its colours: the seed for syntax-comment. Empty where the theme gives none.
+        pub comment: &'static str,
         /// mode = "dark" or "light" where the theme says outright. Empty where it doesn't.
         pub mode: &'static str,
     }
@@ -1313,6 +1451,9 @@ pub mod shipped_themes {
         selection_foreground: "#D8DDE0",
         danger: "#B9827B",
         warning: "#C8B893",
+        string: "#93A58D",
+        keyword: "#A398AA",
+        comment: "#46525A",
         mode: "",
     };
 
@@ -1326,6 +1467,9 @@ pub mod shipped_themes {
         selection_foreground: "#E6DFD3",
         danger: "#C97B72",
         warning: "#D3BD8E",
+        string: "#93A986",
+        keyword: "#AC9BB0",
+        comment: "#5A4B3A",
         mode: "",
     };
 
@@ -1339,6 +1483,9 @@ pub mod shipped_themes {
         selection_foreground: "#DCE2E6",
         danger: "#C97B72",
         warning: "#D3BD8E",
+        string: "#93A986",
+        keyword: "#AC9BB0",
+        comment: "#32485A",
         mode: "",
     };
 
@@ -1352,6 +1499,9 @@ pub mod shipped_themes {
         selection_foreground: "#DCE2E6",
         danger: "#C97B72",
         warning: "#D3BD8E",
+        string: "#93A986",
+        keyword: "#AC9BB0",
+        comment: "#32505A",
         mode: "",
     };
 
@@ -1365,6 +1515,9 @@ pub mod shipped_themes {
         selection_foreground: "",
         danger: "#ea6c73",
         warning: "#f9af4f",
+        string: "#7fd962",
+        keyword: "#cda1fa",
+        comment: "#686868",
         mode: "",
     };
 
@@ -1378,6 +1531,9 @@ pub mod shipped_themes {
         selection_foreground: "",
         danger: "#c38b7b",
         warning: "#6B5E73",
+        string: "#87a9b0",
+        keyword: "#c4d8e2",
+        comment: "",
         mode: "dark",
     };
 
@@ -1391,6 +1547,9 @@ pub mod shipped_themes {
         selection_foreground: "#bebebe",
         danger: "#D35F5F",
         warning: "#b91c1c",
+        string: "#FFC107",
+        keyword: "#D35F5F",
+        comment: "#8a8a8d",
         mode: "",
     };
 
@@ -1404,6 +1563,9 @@ pub mod shipped_themes {
         selection_foreground: "#111C18",
         danger: "#FF5345",
         warning: "#459451",
+        string: "#549e6a",
+        keyword: "#D2689C",
+        comment: "#53685B",
         mode: "",
     };
 
@@ -1417,6 +1579,9 @@ pub mod shipped_themes {
         selection_foreground: "",
         danger: "#f85525",
         warning: "#e97b3c",
+        string: "#028391",
+        keyword: "#3f8f8a",
+        comment: "",
         mode: "dark",
     };
 

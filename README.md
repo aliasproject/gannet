@@ -604,6 +604,14 @@ Text shows the first 128 KiB of the file, cut at the end of a line, and Markdown
 formatted. A file with a zero byte in its first 8,000 bytes isn't text. Page Up, Page Down,
 Home, End, Shift+Up, Shift+Down and the mouse wheel scroll it.
 
+Code has its comments, strings, keywords and numbers coloured, in the theme's own terminal
+colours, each held to 4.5:1 against the page and a code block's background. That's Rust, C and
+C++, Python, JavaScript and TypeScript, shell, Go, PHP (with the HTML around it), JSON, TOML,
+YAML, HTML and CSS, known by the file's name or a script's `#!` line, and Markdown code blocks
+whose fence names one of them. Gannet's own small tokenizers do it, a line at a time and only
+for the lines in view, so a long file costs no more than a short one. Anything else is plain
+text, as before, and the colours change nothing a selection, a copy or a screen reader gets.
+
 Dragging over text selects it, a double click takes a word and a third the line, Ctrl+A takes
 all of it, and Ctrl+C copies. To select from the keyboard, F7 turns on caret mode, with a caret
 at the start of the text in view. The arrows move it by a character or a line, Ctrl+Left and
