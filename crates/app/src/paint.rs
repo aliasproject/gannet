@@ -1113,12 +1113,18 @@ impl App {
         let r = self.menu_rect(&m);
         c.rrect(r, self.px(radius::MENU), co.surface);
         c.frame(r, HAIRLINE, co.border);
-        let row = self.menu_row_h(m.items.len());
-        let top = r.y + self.px(spacing::SPACE_4);
+        let view = self.menu_view(&m);
+        let old = c.clip();
+        c.set_clip(old.intersect(view));
         for (i, item) in m.items.iter().enumerate() {
-            let y = top + i as i32 * row;
+            let row = self.menu_item_rect(&m, i);
+            // Only the items in view are drawn; one cut by the edge is clipped there.
+            if !row.intersects(view) {
+                continue;
+            }
+            let y = row.y;
             if i == m.at && item.enabled {
-                let hl = Rect::new(r.x + self.px(spacing::SPACE_4), y, r.w - self.px(spacing::SPACE_8), row);
+                let hl = Rect::new(r.x + self.px(spacing::SPACE_4), y, r.w - self.px(spacing::SPACE_8), row.h);
                 c.rrect(hl, self.px(radius::HIGHLIGHT), co.selection);
                 // The bar a selected row has, so the highlight isn't told by colour alone.
                 c.fill(Rect::new(hl.x, hl.y + self.px(spacing::SPACE_5), self.px(size::SELECTION_BAR), hl.h - self.px(spacing::SPACE_5 * 2.0)), co.selection_mark);
@@ -1130,12 +1136,25 @@ impl App {
             } else {
                 co.foreground
             };
-            let by = self.baseline(y, row);
+            let by = self.baseline(y, row.h);
             self.text.draw_str(c, item.label, (r.x + self.px(spacing::SPACE_12)) as f32, by, fg);
             let w = self.text.measure(item.keys);
             let keys = if !item.enabled { co.border } else if i == m.at { co.on_selection_muted } else { co.muted };
             self.text.draw_str(c, item.keys, (r.right() - self.px(spacing::SPACE_12)) as f32 - w, by, keys);
         }
+        // A menu taller than the window says there's more above or below with an arrow, on
+        // the menu's own surface over the item it covers, so it isn't told by a cut edge alone.
+        let (above, below) = self.menu_cues(&m);
+        let arrow = self.px(size::ICON);
+        for (cue, icon, up) in [(above, Icon::ArrowUp, true), (below, Icon::ArrowDown, false)] {
+            if let Some(q) = cue {
+                c.fill(q, co.surface);
+                // A line between it and the items, so the item cut short reads as going on.
+                c.fill(Rect::new(q.x, if up { q.bottom() - HAIRLINE } else { q.y }, q.w, HAIRLINE), co.border);
+                self.icons.draw(c, icon, q.x + (q.w - arrow) / 2, q.y + (q.h - arrow) / 2, arrow, co.muted);
+            }
+        }
+        c.set_clip(old);
         self.menu = Some(m);
     }
 }

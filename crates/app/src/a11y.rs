@@ -1082,12 +1082,13 @@ pub struct CaretLine {
 /// the item picked, or the menu while none is, as when the pointer opened it.
 fn menu(app: &App) -> Option<(Vec<Node>, Modal, u64)> {
     let m = app.menu.as_ref()?;
-    let r = app.menu_rect(m);
-    let (row, top) = (app.menu_row_h(m.items.len()), r.y + app.px(spacing::SPACE_4));
+    let (r, view) = (app.menu_rect(m), app.menu_view(m));
     let items: Vec<Node> = m.items.iter().enumerate().map(|(i, item)| {
-            let rect = Rect::new(r.x + app.px(spacing::SPACE_4), top + i as i32 * row, r.w - app.px(spacing::SPACE_8), row);
-            // The shortcut is said after the name, as it's drawn after it.
-            Node::new(MENU_ITEM0 + i as u64, Role::MenuItem, item.label, rect, MENU).described(item.keys).enabled(item.enabled).selected(i == m.at && item.enabled).doing(click("Choose it", ""))
+            let at = app.menu_item_rect(m, i);
+            let rect = Rect::new(r.x + app.px(spacing::SPACE_4), at.y, r.w - app.px(spacing::SPACE_8), at.h);
+            // The shortcut is said after the name, as it's drawn after it. An item a long menu
+            // has scrolled out of view keeps where it would be, and isn't showing.
+            Node::new(MENU_ITEM0 + i as u64, Role::MenuItem, item.label, rect, MENU).described(item.keys).enabled(item.enabled).selected(i == m.at && item.enabled).showing(rect.intersects(view)).doing(click("Choose it", ""))
         })
         .collect();
     let picked = m.items.get(m.at).filter(|i| i.enabled).map_or(MENU, |_| MENU_ITEM0 + m.at as u64);

@@ -689,16 +689,18 @@ The chevrons, drive, server, lock, speaker and scissors icons are [Lucide](https
 ## Larger targets
 
 Back, Forward and Up take clicks over 44 × 44 px, and the eject, stop and close buttons over
-44 px across their row, however small their icons. For everything else at least 44 px each
-way, for a pointer that's hard to aim or a touch screen, put this in
+44 px across their row, however small their icons. Dialog buttons, menu items and the path's
+suggestions are 44 px tall too, and a menu taller than the window scrolls, with an arrow at
+the edge it goes on past. For everything else at least 44 px each way, for a pointer that's
+hard to aim or a touch screen, put this in
 `$XDG_CONFIG_HOME/gannet/config.toml` (usually `~/.config/gannet/config.toml`):
 
 ```toml
 targets = "large"
 ```
 
-Rows in the list and the sidebar, column headings, crumbs, menu items, notices and buttons
-then grow to at least 44 px, while text and icons stay the size they were. Without it, the
+Rows in the list and the sidebar, column headings, crumbs, notices, fields and the other
+buttons then grow to at least 44 px, while text and icons stay the size they were. Without it, the
 list stays dense. Gannet sees the file change while it's open. Upper or lower case doesn't
 matter; any other value, or no file, is the default.
 

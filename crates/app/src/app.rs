@@ -597,6 +597,9 @@ pub struct Menu {
     pub x: i32,
     pub y: i32,
     pub at: usize,
+    /// How far a menu taller than the window is scrolled, in device pixels. It's held to what
+    /// the menu can scroll where it's used ([`App::menu_scroll`]), so a resize can't strand it.
+    pub scroll: i32,
 }
 
 /// Which text field has the keyboard, if any.
@@ -1162,7 +1165,7 @@ impl App {
         let (w, h) = (self.w, self.h);
         let bar = self.px(size::TOOLBAR);
         // A chooser's bar holds a name field and buttons, with room around them.
-        let status = if self.chooser.is_some() { self.px(size::CHOOSER_BAR) - self.px(size::BAR_CONTROL) + self.target(size::BAR_CONTROL) } else { self.px(size::STATUS_BAR) };
+        let status = if self.chooser.is_some() { self.px(size::CHOOSER_BAR) - self.px(size::BAR_CONTROL) + self.target(size::BUTTON_HEIGHT) } else { self.px(size::STATUS_BAR) };
         let side = self.px(size::SIDEBAR).min(w / 3);
         let header = self.target(size::HEADER);
         let notice_h = self.panel_row_h() * self.panel_rows() as i32;
@@ -3909,8 +3912,8 @@ impl App {
         let mut x = r.right() - self.px(spacing::SPACE_12);
         let mut out = vec![Rect::default(); buttons.len()];
         for (i, b) in buttons.iter().enumerate().rev() {
-            // A short label, like "No", makes a narrow button, so larger targets make it wider.
-            let w = (self.text.measure(&b.label) as i32 + self.px(spacing::SPACE_12 * 2.0)).max(self.target(0.0));
+            // A short label, like "No", makes a narrow button, so it's made a target's width.
+            let w = (self.text.measure(&b.label) as i32 + self.px(spacing::SPACE_12 * 2.0)).max(self.px(TARGET));
             x -= w;
             out[i] = Rect::new(x, y, w, h);
             x -= self.px(spacing::SPACE_8);
@@ -3918,9 +3921,9 @@ impl App {
         out
     }
 
-    /// How tall a dialog's buttons are.
+    /// How tall a dialog's buttons are: a 44 px target, with larger targets on or not.
     pub fn dialog_button_h(&self) -> i32 {
-        self.target(size::CONTROL_HEIGHT)
+        self.target(size::BUTTON_HEIGHT)
     }
 
     /// The line above a dialog's buttons: "Do the same for the rest", or the passphrase field.
@@ -4083,7 +4086,7 @@ impl App {
             items.push(MenuItem { label: "Format…", keys: "", action: Action::FormatDrive, enabled: !formatting });
         }
         self.drive_menu = Some(v);
-        self.menu = Some(Menu { items, x, y, at: usize::MAX });
+        self.menu = Some(Menu { items, x, y, at: usize::MAX, scroll: 0 });
         self.invalidate_all();
     }
 
@@ -4413,7 +4416,7 @@ impl App {
             MenuItem { label: "Disconnect", keys: "", action: Action::Disconnect, enabled: !busy },
         ];
         self.share_menu = Some(share);
-        self.menu = Some(Menu { items, x, y, at: usize::MAX });
+        self.menu = Some(Menu { items, x, y, at: usize::MAX, scroll: 0 });
         self.invalidate_all();
     }
 
@@ -5086,7 +5089,7 @@ impl App {
     fn open_pin_menu(&mut self, path: PathBuf, x: i32, y: i32) {
         let items = vec![MenuItem { label: "Open", keys: "", action: Action::OpenPin, enabled: true }, MenuItem { label: "Unpin", keys: "", action: Action::Unpin, enabled: true }];
         self.pin_menu = Some(path);
-        self.menu = Some(Menu { items, x, y, at: usize::MAX });
+        self.menu = Some(Menu { items, x, y, at: usize::MAX, scroll: 0 });
         self.invalidate_all();
     }
 
@@ -5445,7 +5448,7 @@ impl App {
     }
 
     fn open_menu(&mut self, x: i32, y: i32) {
-        self.menu = Some(Menu { items: self.context_items(), x, y, at: usize::MAX });
+        self.menu = Some(Menu { items: self.context_items(), x, y, at: usize::MAX, scroll: 0 });
         self.invalidate_all();
     }
 
@@ -5454,17 +5457,93 @@ impl App {
         self.invalidate_all();
     }
 
-    /// How tall each of a menu's `items` is. With larger targets, a long menu in a short window
-    /// takes less, down to the default, so all of it shows and every item can be pressed.
-    pub fn menu_row_h(&self, items: usize) -> i32 {
-        let fits = (self.h - self.px(spacing::SPACE_8)) / items.max(1) as i32;
-        self.target(size::MENU_ROW).min(fits).max(self.px(size::MENU_ROW))
+    /// How tall a menu's items are: a 44 px target however long the menu, with larger targets
+    /// on or not. A menu taller than the window scrolls instead.
+    pub fn menu_row_h(&self) -> i32 {
+        self.target(size::MENU_ROW)
     }
 
+    /// The menu, at most as tall as the window.
     pub fn menu_rect(&self, m: &Menu) -> Rect {
-        let (w, row) = (self.px(size::MENU_WIDTH), self.menu_row_h(m.items.len()));
-        let h = row * m.items.len() as i32 + self.px(spacing::SPACE_8);
+        let (w, row) = (self.px(size::MENU_WIDTH), self.menu_row_h());
+        let h = (row * m.items.len() as i32 + self.px(spacing::SPACE_8)).min(self.h).max(0);
         Rect::new(m.x.min(self.w - w).max(0), m.y.min(self.h - h).max(0), w, h)
+    }
+
+    /// Where a menu's items show: inside its padding.
+    pub fn menu_view(&self, m: &Menu) -> Rect {
+        let (r, pad) = (self.menu_rect(m), self.px(spacing::SPACE_4));
+        Rect::new(r.x, r.y + pad, r.w, (r.h - 2 * pad).max(0))
+    }
+
+    /// How far the menu can scroll: none when it all shows.
+    fn menu_most(&self, m: &Menu) -> i32 {
+        (self.menu_row_h() * m.items.len() as i32 - self.menu_view(m).h).max(0)
+    }
+
+    /// How far the menu is scrolled, held to how far it can be.
+    pub fn menu_scroll(&self, m: &Menu) -> i32 {
+        m.scroll.clamp(0, self.menu_most(m))
+    }
+
+    /// Where item `i` is, across the menu's width: above or below the view when it's scrolled
+    /// out of it.
+    pub fn menu_item_rect(&self, m: &Menu, i: usize) -> Rect {
+        let (v, row) = (self.menu_view(m), self.menu_row_h());
+        Rect::new(v.x, v.y + i as i32 * row - self.menu_scroll(m), v.w, row)
+    }
+
+    /// The strips at the view's top and bottom that say there's more that way, while there is.
+    /// Each covers the item under it, which takes no clicks there.
+    pub fn menu_cues(&self, m: &Menu) -> (Option<Rect>, Option<Rect>) {
+        let (v, cue, at) = (self.menu_view(m), self.px(size::MENU_SCROLL_CUE), self.menu_scroll(m));
+        ((at > 0).then(|| Rect::new(v.x, v.y, v.w, cue)), (at < self.menu_most(m)).then(|| Rect::new(v.x, v.bottom() - cue, v.w, cue)))
+    }
+
+    /// The item at a point, if one shows there and isn't under a cue.
+    pub fn menu_item_at(&self, m: &Menu, x: i32, y: i32) -> Option<usize> {
+        let v = self.menu_view(m);
+        let (above, below) = self.menu_cues(m);
+        if !v.contains(x, y) || above.is_some_and(|c| c.contains(x, y)) || below.is_some_and(|c| c.contains(x, y)) {
+            return None;
+        }
+        let i = ((y - v.y + self.menu_scroll(m)) / self.menu_row_h().max(1)) as usize;
+        (i < m.items.len()).then_some(i)
+    }
+
+    /// Scrolls the menu so the item picked shows whole, clear of the cues.
+    pub(crate) fn menu_reveal(&mut self) {
+        let Some(m) = self.menu.as_ref().filter(|m| m.at < m.items.len()) else { return };
+        let (n, i) = (m.items.len() as i32, m.at as i32);
+        let (v, row, cue, at) = (self.menu_view(m), self.menu_row_h(), self.px(size::MENU_SCROLL_CUE), self.menu_scroll(m));
+        // The first item shows with no cue above it, and the last with none below.
+        let top = i * row - if i > 0 { cue } else { 0 };
+        let bottom = (i + 1) * row + if i < n - 1 { cue } else { 0 } - v.h;
+        let to = (if at > top { top } else if at < bottom { bottom } else { at }).clamp(0, self.menu_most(m));
+        if let Some(m) = self.menu.as_mut() {
+            m.scroll = to;
+        }
+    }
+
+    /// The wheel over an open menu scrolls it, if it's taller than the window, and picks the
+    /// item that comes under the pointer, as moving the pointer would.
+    fn menu_wheel(&mut self, lines: f64, pixels: f64) {
+        let Some(m) = self.menu.as_ref() else { return };
+        let (was, most) = (self.menu_scroll(m), self.menu_most(m));
+        let to = ((was as f64 + lines * 3.0 * self.menu_row_h() as f64 + pixels * self.scale).round() as i32).clamp(0, most);
+        if to == was {
+            return;
+        }
+        let (r, (px, py)) = (self.menu_rect(m), self.pointer);
+        if let Some(m) = self.menu.as_mut() {
+            m.scroll = to;
+        }
+        if let Some(i) = self.menu.as_ref().and_then(|m| self.menu_item_at(m, px, py))
+            && let Some(m) = self.menu.as_mut()
+        {
+            m.at = i;
+        }
+        self.invalidate(r);
     }
 
     // ---- Input ----
@@ -5527,7 +5606,9 @@ impl App {
                     self.invalidate_all();
                 } else if self.preview.is_some() {
                     self.preview_scroll(lines, pixels);
-                } else if self.menu.is_none() && self.layout().sidebar.contains(self.pointer.0, self.pointer.1) && self.scrollbar_visible(Pane::Sidebar) {
+                } else if self.menu.is_some() {
+                    self.menu_wheel(lines, pixels);
+                } else if self.layout().sidebar.contains(self.pointer.0, self.pointer.1) && self.scrollbar_visible(Pane::Sidebar) {
                     // Over a sidebar that all fits, the wheel goes on scrolling the list.
                     let row = self.place_h() as f64;
                     self.side_scroll_to(self.side_scroll + lines * 3.0 * row + pixels * self.scale);
@@ -5791,12 +5872,28 @@ impl App {
     }
 
     fn menu_key(&mut self, sym: u32) {
+        let Some(m) = self.menu.as_ref() else { return };
+        let page = (self.menu_view(m).h / self.menu_row_h().max(1)).max(1) as usize;
         let Some(menu) = self.menu.as_mut() else { return };
         let n = menu.items.len();
         match sym {
             k::KEY_Escape | k::KEY_Menu | k::KEY_F10 => return self.close_menu(),
             k::KEY_Down => menu.at = next_enabled(&menu.items, menu.at, 1),
             k::KEY_Up => menu.at = next_enabled(&menu.items, if menu.at == usize::MAX { n } else { menu.at }, n - 1),
+            k::KEY_Home => menu.at = next_enabled(&menu.items, usize::MAX, 1),
+            k::KEY_End => menu.at = next_enabled(&menu.items, n, n - 1),
+            k::KEY_Page_Down | k::KEY_Page_Up => {
+                // A page is as many items as show, and lands on the nearest one that can be
+                // pressed, going on that way and then back. It stops at either end.
+                let from = if menu.at >= n { 0 } else { menu.at };
+                let down = sym == k::KEY_Page_Down;
+                let to = if down { (from + page).min(n - 1) } else { from.saturating_sub(page) };
+                let ahead = |i: &usize| menu.items[*i].enabled;
+                let found = if down { (to..n).find(ahead).or_else(|| (0..to).rev().find(ahead)) } else { (0..=to).rev().find(ahead).or_else(|| (to + 1..n).find(ahead)) };
+                if let Some(i) = found {
+                    menu.at = i;
+                }
+            }
             k::KEY_Return | k::KEY_KP_Enter => {
                 if let Some(item) = menu.items.get(menu.at).filter(|i| i.enabled) {
                     let a = item.action;
@@ -5807,6 +5904,7 @@ impl App {
             }
             _ => return,
         }
+        self.menu_reveal();
         self.invalidate_all();
     }
 
@@ -6178,12 +6276,13 @@ impl App {
             return Hit::Suggestion(i);
         }
         if let Some(m) = &self.menu {
-            let r = self.menu_rect(m);
-            if r.contains(x, y) {
-                let i = (y - r.y - self.px(spacing::SPACE_4)) / self.menu_row_h(m.items.len()).max(1);
-                if (i as usize) < m.items.len() && i >= 0 {
-                    return Hit::MenuItem(i as usize);
-                }
+            if let Some(i) = self.menu_item_at(m, x, y) {
+                return Hit::MenuItem(i);
+            }
+            // A scrolled menu's cues take no clicks, but don't close it either.
+            let (above, below) = self.menu_cues(m);
+            if above.is_some_and(|c| c.contains(x, y)) || below.is_some_and(|c| c.contains(x, y)) {
+                return Hit::None;
             }
             return Hit::Outside;
         }
@@ -9220,7 +9319,7 @@ mod tests {
         let m = r.app.menu.as_ref().unwrap();
         let rect = r.app.menu_rect(m);
         let target = if at == 1 { 0 } else { 1 };
-        let y = rect.y + r.app.px(4.0) + target as i32 * r.app.px(28.0) + r.app.px(14.0);
+        let y = rect.y + r.app.px(4.0) + target as i32 * r.app.px(44.0) + r.app.px(22.0);
         r.app.input(Input::Move { x: (rect.x + r.app.px(10.0)) as f64, y: y as f64 });
         assert_eq!(r.app.menu.as_ref().unwrap().at, target);
     }
@@ -15031,16 +15130,18 @@ mod tests {
 
     #[test]
     fn each_kind_of_target_keeps_its_size_or_takes_44() {
-        for (large, row, header, place, menu, panel, button, check) in [(false, 26, 28, 30, 28, 30, 30, 24), (true, 44, 44, 44, 44, 44, 44, 44)] {
+        // Menu items and dialog buttons are 44 either way (ALI-2665), so larger targets don't
+        // grow them again.
+        for (large, row, header, place, menu, panel, button, field, check) in [(false, 26, 28, 30, 44, 30, 44, 30, 24), (true, 44, 44, 44, 44, 44, 44, 44, 44)] {
             let mut r = target_rig(if large { "targets-kinds-large" } else { "targets-kinds" }, 3, large);
             let l = r.app.layout();
-            assert_eq!((l.row_h, l.header.h, r.app.place_h(), r.app.menu_row_h(5), r.app.panel_row_h()), (row, header, place, menu, panel), "large: {large}");
+            assert_eq!((l.row_h, l.header.h, r.app.place_h(), r.app.menu_row_h(), r.app.panel_row_h()), (row, header, place, menu, panel), "large: {large}");
             assert_eq!(l.list.y, l.header.bottom(), "the list starts under the headings");
             // A dialog's buttons and the line above them, and it's tall enough for both.
             r.app.dialog = Some(Dialog::ConfirmQuit { at: 1 });
             let d = r.app.dialog.take().unwrap();
             let (rects, plain) = (r.app.dialog_button_rects(&d), r.app.dialog_rect_for(&d));
-            assert!(rects.iter().all(|b| b.h == button && b.w >= r.app.target(0.0) && plain.contains(b.x, b.y) && b.bottom() < plain.bottom()), "large: {large}: {rects:?}");
+            assert!(rects.iter().all(|b| b.h == button && b.w >= 44 && plain.contains(b.x, b.y) && b.bottom() < plain.bottom()), "large: {large}: {rects:?}");
             // One with a line above its buttons, a conflict's or the passphrase's.
             let (check_r, dialog) = (r.app.dialog_check_rect(), r.app.dialog_rect());
             let buttons_y = dialog.bottom() - r.app.px(12.0) - button;
@@ -15051,7 +15152,7 @@ mod tests {
             assert_eq!(plain.h, base_h + (button - 30), "and one with no line above its buttons doesn't grow for one");
             // The rename dialog's fields and buttons.
             let rl = r.app.rename_layout(5);
-            assert_eq!((rl.find.h, rl.replace.h), (button, button));
+            assert_eq!((rl.find.h, rl.replace.h), (field, field));
             assert!(rl.list.h >= rl.row_h * 4, "room for four names still: {}", rl.list.h);
             // The path: no crumb narrower than a target.
             let crumbs = r.app.crumbs();
@@ -15063,7 +15164,7 @@ mod tests {
 
     #[test]
     fn a_choosers_bar_grows_with_its_buttons() {
-        for (large, button, bar) in [(false, 32, 54), (true, 44, 66)] {
+        for (large, button, bar) in [(false, 44, 66), (true, 44, 66)] {
             let mut r = Rig::new(if large { "targets-chooser-large" } else { "targets-chooser" });
             r.app.set_large_targets(large);
             let spec = crate::chooser::Spec { mode: crate::chooser::Mode::Save, name: Some("new.txt".into()), ..crate::chooser::Spec::default() };
@@ -15160,23 +15261,140 @@ mod tests {
         assert_ne!(r.app.hit(f.x - 1, t.y), Hit::FilterBox, "not left of it");
     }
 
-    #[test]
-    fn with_larger_targets_a_long_menu_still_fits_a_short_window() {
-        let mut r = target_rig("targets-short-menu", 3, true);
-        r.app.resized(900, 700, 1.0);
+    /// The context menu, opened by the pointer on the first row, in a `w` × `h` window.
+    fn open_long_menu(r: &mut Rig, w: i32, h: i32) -> (Rect, usize) {
+        r.app.resized(w, h, 1.0);
         let l = r.app.layout();
         r.app.input(Input::Move { x: (l.list.x + 60) as f64, y: (l.list.y + 10) as f64 });
         r.app.input(Input::Button { button: BTN_RIGHT, pressed: true });
         r.app.input(Input::Button { button: BTN_RIGHT, pressed: false });
         let m = r.app.menu.as_ref().expect("a menu");
-        let (mr, n) = (r.app.menu_rect(m), m.items.len());
-        let row = r.app.menu_row_h(n);
-        assert!(n * 44 > 700 && (28..44).contains(&row), "{n} items, each {row} tall");
-        assert!(mr.y >= 0 && mr.bottom() <= 700, "all of it in the window: {mr:?}");
-        let last = mr.y + r.app.px(4.0) + (n as i32 - 1) * row;
-        assert_eq!(r.app.hit(mr.x + 20, last + row - 1), Hit::MenuItem(n - 1), "the last item can be pressed");
-        r.app.resized(900, 2000, 1.0);
-        assert_eq!(r.app.menu_row_h(n), 44, "and with room, they're 44 again");
+        (r.app.menu_rect(m), m.items.len())
+    }
+
+    #[test]
+    fn a_long_menu_in_a_short_window_keeps_44_px_items_and_scrolls() {
+        for large in [false, true] {
+            let mut r = target_rig(if large { "targets-short-menu-large" } else { "targets-short-menu" }, 3, large);
+            let (mr, n) = open_long_menu(&mut r, 900, 500);
+            assert!(n * 44 > 500, "{n} items");
+            assert_eq!(r.app.menu_row_h(), 44, "large: {large}");
+            assert!(mr.y >= 0 && mr.bottom() <= 500 && mr.h == 500, "as tall as the window, and in it: {mr:?}");
+            let m = r.app.menu.as_ref().unwrap();
+            let (above, below) = r.app.menu_cues(m);
+            assert!(above.is_none() && below.is_some(), "only the cue below, at the top");
+            let cue = below.unwrap();
+            assert_eq!((cue.h, cue.bottom()), (20, mr.bottom() - 4));
+            // Every item showing is 44 tall where it takes clicks.
+            let v = r.app.menu_view(m);
+            let first = r.app.menu_item_rect(m, 0);
+            assert_eq!(r.app.hit(cue.x + 20, cue.y + 2), Hit::None, "the cue takes no clicks, and doesn't close the menu");
+            assert_eq!((first.y, first.h), (v.y, 44));
+            assert_eq!((r.app.hit(mr.x + 20, first.y), r.app.hit(mr.x + 20, first.bottom() - 1)), (Hit::MenuItem(0), Hit::MenuItem(0)));
+            // The wheel scrolls it to the end, and no further.
+            r.app.dirty = Rect::default();
+            r.app.input(Input::Scroll { lines: 100.0, pixels: 0.0 });
+            let m = r.app.menu.as_ref().unwrap();
+            let most = n as i32 * 44 - v.h;
+            assert_eq!(r.app.menu_scroll(m), most);
+            assert!(r.app.dirty.intersects(mr), "repainted");
+            let (above, below) = r.app.menu_cues(m);
+            assert!(above.is_some() && below.is_none(), "only the cue above, at the end");
+            let last = r.app.menu_item_rect(m, n - 1);
+            assert_eq!(last.bottom(), v.bottom(), "the last item ends at the view's bottom");
+            assert_eq!((r.app.hit(mr.x + 20, last.y), r.app.hit(mr.x + 20, last.bottom() - 1)), (Hit::MenuItem(n - 1), Hit::MenuItem(n - 1)), "and is pressed across its 44 px");
+            // The wheel at the end does nothing, and repaints nothing.
+            r.app.dirty = Rect::default();
+            r.app.input(Input::Scroll { lines: 3.0, pixels: 0.0 });
+            assert_eq!(r.app.dirty, Rect::default());
+            // A screen reader finds each item where it is, those scrolled away not showing.
+            let s = crate::a11y::Link::new().build(&mut r.app);
+            let items: Vec<&crate::a11y::Node> = s.fixed.iter().filter(|n| n.role == crate::a11y::Role::MenuItem).collect();
+            assert_eq!(items.len(), n);
+            assert!(items.iter().all(|i| i.rect.h == 44));
+            assert!(!items[0].showing && items[n - 1].showing);
+            // Pressing the last item does what it says.
+            let action = r.app.menu.as_ref().unwrap().items[n - 1].action;
+            assert_eq!(action, Action::NewWindow);
+            r.app.input(Input::Move { x: (mr.x + 20) as f64, y: (last.y + 22) as f64 });
+            assert_eq!(r.app.menu.as_ref().unwrap().at, n - 1, "hovered");
+            // Taller, it all fits again, and isn't scrolled.
+            r.app.resized(900, 2000, 1.0);
+            let m = r.app.menu.as_ref().unwrap();
+            assert_eq!((r.app.menu_scroll(m), r.app.menu_cues(m)), (0, (None, None)));
+        }
+    }
+
+    #[test]
+    fn the_keyboard_keeps_a_long_menus_item_in_view() {
+        let mut r = target_rig("targets-menu-keys", 3, false);
+        let (_, n) = open_long_menu(&mut r, 900, 400);
+        let in_view = |r: &mut Rig| {
+            let m = r.app.menu.as_ref().unwrap();
+            let (v, i, at) = (r.app.menu_view(m), r.app.menu_item_rect(m, m.at), m.at);
+            let (above, below) = r.app.menu_cues(m);
+            // Whole, and clear of the cues.
+            let top = above.map_or(v.y, |c| c.bottom());
+            let bottom = below.map_or(v.bottom(), |c| c.y);
+            assert!(i.y >= top && i.bottom() <= bottom, "item {at} at {i:?}, view {v:?}, cues {above:?} {below:?}");
+            assert_eq!(r.app.hit(i.x + 20, i.y + 22), Hit::MenuItem(at), "and pressed where it shows");
+        };
+        // Down through every item, then wrapping to the top.
+        for _ in 0..n + 1 {
+            r.key(k::KEY_Down, "");
+            in_view(&mut r);
+        }
+        r.key(k::KEY_End, "");
+        assert_eq!(r.app.menu.as_ref().unwrap().at, n - 1);
+        in_view(&mut r);
+        assert!(r.app.menu_cues(r.app.menu.as_ref().unwrap()).1.is_none(), "no cue below the last");
+        r.key(k::KEY_Home, "");
+        let m = r.app.menu.as_ref().unwrap();
+        assert_eq!((m.at, r.app.menu_scroll(m)), (0, 0), "the first, with no cue above it");
+        // Up from the top wraps to the last.
+        r.key(k::KEY_Up, "");
+        assert_eq!(r.app.menu.as_ref().unwrap().at, n - 1);
+        in_view(&mut r);
+        // A page at a time, down and up, stopping at either end on an item that can be pressed.
+        r.key(k::KEY_Home, "");
+        let page = (r.app.menu_view(r.app.menu.as_ref().unwrap()).h / 44) as usize;
+        r.key(k::KEY_Page_Down, "");
+        let m = r.app.menu.as_ref().unwrap();
+        assert!(m.at >= page.min(n - 1) || !m.items[page.min(n - 1)].enabled, "a page on: {} of {page}", m.at);
+        assert!(m.items[m.at].enabled);
+        in_view(&mut r);
+        for _ in 0..n {
+            r.key(k::KEY_Page_Down, "");
+            in_view(&mut r);
+        }
+        assert_eq!(r.app.menu.as_ref().unwrap().at, n - 1, "Page Down stops at the end");
+        for _ in 0..n {
+            r.key(k::KEY_Page_Up, "");
+            in_view(&mut r);
+        }
+        let m = r.app.menu.as_ref().unwrap();
+        assert_eq!(m.at, next_enabled(&m.items, usize::MAX, 1), "Page Up stops at the first");
+    }
+
+    #[test]
+    fn dialog_buttons_menu_items_and_suggestions_are_44_by_default() {
+        // At 1x and 2x, larger targets off and on: never less than 44 logical px, and never
+        // grown past it twice.
+        for (scale, large) in [(1.0, false), (2.0, false), (1.0, true), (2.0, true)] {
+            let mut r = target_rig(&format!("targets-44-{scale}-{large}"), 3, large);
+            r.app.resized(1000, 800, scale);
+            let t = r.app.px(44.0);
+            for d in [Dialog::ConfirmQuit { at: 1 }, Dialog::ConfirmDelete { paths: vec![PathBuf::from("a")], at: 0, empty: false }] {
+                let rects = r.app.dialog_button_rects(&d);
+                assert!(!rects.is_empty() && rects.iter().all(|b| b.h == t && b.w >= t), "{scale} {large}: {rects:?}");
+            }
+            assert_eq!(r.app.menu_row_h(), t);
+            // The path suggestions, as typing a path offers them.
+            r.app.suggest = Some(crate::connect::Suggest { items: vec!["~/a/".into(), "~/b/".into()], at: None, typed: "~/".into(), folders: true, more: 0 });
+            let (_, row) = r.app.suggestions_rect().expect("offered");
+            assert_eq!(row, t);
+            // The chooser's and Open With's buttons are in their own tests; here, the bar.
+        }
     }
 
     #[test]
