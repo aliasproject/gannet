@@ -103,6 +103,11 @@ pub const SERVER_USER: u64 = 37;
 pub const SERVER_DOMAIN: u64 = 38;
 /// The recent servers offered under the path bar, and each by its place among them.
 pub const SUGGESTIONS: u64 = 39;
+/// The format dialog's name, its group of formats, and each format by its place in
+/// `FsKind::ALL`.
+pub const FORMAT_NAME: u64 = 40;
+pub const FORMAT_KINDS: u64 = 41;
+pub const FORMAT_KIND0: u64 = 42;
 pub const SUGGESTION0: u64 = 1 << 21;
 pub const MENU_ITEM0: u64 = 1 << 17;
 pub const DIALOG_BUTTON0: u64 = 1 << 18;
@@ -136,6 +141,8 @@ pub enum Role {
     PasswordText,
     Menu,
     MenuItem,
+    /// One of a group of choices, of which one is picked: its `checked`.
+    RadioButton,
 }
 
 /// A thing a part does when a screen reader asks: its name and description, as AT-SPI has
@@ -1060,13 +1067,14 @@ fn dialog(app: &mut App) -> Option<(Vec<Node>, Modal, u64)> {
     let r = app.dialog_rect_for(&d);
     let (title, message) = app.dialog_text(&d);
     let rects = app.dialog_button_rects(&d);
-    let default = DIALOG_BUTTON0 + App::dialog_default(&d) as u64;
+    // The format dialog has no default while the keyboard isn't on Cancel.
+    let default = Some(App::dialog_default(&d)).filter(|&i| i < App::dialog_buttons(&d).len()).map(|i| DIALOG_BUTTON0 + i as u64);
     // A question a job just asked, as a clash, takes no answer for a moment, as with the
     // keyboard and the pointer, but its buttons aren't drawn as unavailable meanwhile, and aren't
     // said to be: a screen reader would read "grayed" as the dialog opens, and never hear that
     // it's over. The server refuses a press meanwhile, as the app would drop it.
     let mut parts = Vec::new();
-    let mut has = default;
+    let mut has = default.unwrap_or(DIALOG);
     match &d {
         Dialog::Conflict { apply_to_all, .. } => {
             let mut check = Node::new(DIALOG_CHECK, Role::CheckBox, "Do the same for the rest", app.dialog_check_rect(), DIALOG).doing(Action::new("toggle", "Answer the rest the same way", "a"));
@@ -1112,6 +1120,32 @@ fn dialog(app: &mut App) -> Option<(Vec<Node>, Modal, u64)> {
                 Stop::Button(i) => DIALOG_BUTTON0 + i as u64,
             };
         }
+        Dialog::Format(a) => {
+            use crate::format_drive::Stop;
+            let l = app.format_layout(a);
+            // The name, described by why it can't be used or by the format's rule for names, so
+            // the error is heard with the field it's about.
+            let mut name = Node::new(FORMAT_NAME, Role::Entry, "Name", l.name, DIALOG).described(a.name_line());
+            name.field = Some(a.name.clone());
+            let kinds: Vec<Node> = gannet_core::disks::FsKind::ALL
+                .into_iter()
+                .zip(&l.kinds)
+                .enumerate()
+                .map(|(i, (kind, rect))| {
+                    let mut n = Node::new(FORMAT_KIND0 + i as u64, Role::RadioButton, kind.name(), *rect, FORMAT_KINDS).described(a.note(kind)).enabled(a.missing(kind).is_none()).doing(click("Choose it", ""));
+                    n.checked = Some(a.kind == kind);
+                    n
+                })
+                .collect();
+            let group = Rect::new(l.kinds_label.x, l.kinds_label.y, l.name.right() - l.kinds_label.x, l.kinds.iter().map(|r| r.h).sum());
+            parts.extend([name, Node::new(FORMAT_KINDS, Role::Panel, "Format", group, DIALOG).with_children(kinds.iter().map(|n| n.id).collect())]);
+            parts.extend(kinds);
+            has = match a.focus {
+                Stop::Name => FORMAT_NAME,
+                Stop::Kind => FORMAT_KIND0 + gannet_core::disks::FsKind::ALL.iter().position(|k| *k == a.kind).unwrap_or(0) as u64,
+                Stop::Button(i) => DIALOG_BUTTON0 + i as u64,
+            };
+        }
         Dialog::RenameMany(rm) => {
             let l = app.rename_layout(rm.names.len());
             let mut find = Node::new(RENAME_FIND, Role::Entry, "Find", l.find, DIALOG);
@@ -1137,19 +1171,21 @@ fn dialog(app: &mut App) -> Option<(Vec<Node>, Modal, u64)> {
         _ => {}
     }
     for (i, (b, rect)) in App::dialog_buttons(&d).iter().zip(rects).enumerate() {
-        // The rename dialog's Rename waits until something changes and nothing clashes.
-        let can = !matches!(&d, Dialog::RenameMany(rm) if i == 0 && !rm.can_rename());
+        // The rename dialog's Rename waits until something changes and nothing clashes, and the
+        // format dialog's Erase and Format until the name fits the format.
+        let can = !matches!(&d, Dialog::RenameMany(rm) if i == 0 && !rm.can_rename()) && !matches!(&d, Dialog::Format(a) if i == 0 && a.ready().is_none());
         let keys = if b.key == "Esc" { "Escape" } else { b.key };
         parts.push(Node::new(DIALOG_BUTTON0 + i as u64, Role::PushButton, b.label.as_ref(), rect, DIALOG).enabled(can).doing(click("Press it", keys)));
     }
     // A login is a form to fill in; a question that has to be answered first is an alert.
+    // Formatting a drive asks before erasing it, so it's an alert, and its warning is heard.
     let role = if matches!(&d, Dialog::Unlock { .. } | Dialog::RenameMany(_)) || matches!(&d, Dialog::Server(a) if a.is_login()) { Role::Dialog } else { Role::Alert };
     let kids = parts.iter().filter(|n| n.parent == DIALOG).map(|n| n.id).collect();
     // Lines drawn one under another are heard as one.
     parts.insert(0, Node::new(DIALOG, role, title, r, FRAME).described(message.replace('\n', " ")).with_children(kids));
     let asked = matches!(d, Dialog::Conflict { .. } | Dialog::Expands { .. } | Dialog::Server(_)).then(|| app.dialog_asked()).flatten();
     app.dialog = Some(d);
-    Some((parts, Modal { id: DIALOG, default: Some(default), asked }, has))
+    Some((parts, Modal { id: DIALOG, default, asked }, has))
 }
 
 /// The list's columns, placed as `paint_header` draws them. Recent, the Trash and search
@@ -1223,7 +1259,7 @@ fn sidebar(app: &App, l: &Layout, mut places: Vec<Node>) -> (Vec<u64>, Vec<Node>
         let Some(r) = app.eject_rect(i) else { continue };
         let id = EJECT0 + i as u64;
         let button = if let Some(v) = app.places.get(i).and_then(|p| p.volume.as_ref()) {
-            Node::new(id, Role::PushButton, format!("Eject {}", n.name), r, n.id).enabled(!app.drives_busy.contains(&v.block)).doing(click("Eject the drive", ""))
+            Node::new(id, Role::PushButton, format!("Eject {}", n.name), r, n.id).enabled(!app.drive_busy(v)).doing(click("Eject the drive", ""))
         } else if let Some(share) = app.share_at(i) {
             Node::new(id, Role::PushButton, format!("Disconnect {}", n.name), r, n.id).enabled(!app.shares_busy.contains(&share.path)).doing(click("Disconnect the share", ""))
         } else {

@@ -18,7 +18,7 @@ use gannet_core::mounts::Mount;
 use gannet_core::trash;
 use gannet_core::ops::{self, Answer, Choice, Conflict, Engine, Expands, Job, Request, Undo};
 use gannet_core::watch::Watch;
-use gannet_core::disks::{DiskError, Volume};
+use gannet_core::disks::{DiskError, FormatFailed, FormatTarget, FsKind, Volume};
 use gannet_core::gvfs::{ConnectError, Share, ShareError};
 use gannet_core::servers::{self, Address};
 use gannet_core::bookmarks::{self, Spot};
@@ -32,6 +32,7 @@ use xkbcommon::xkb::keysyms as k;
 use crate::canvas::Rect;
 use crate::connect::{ServerAsk, Stop as ServerStop, Suggest};
 use crate::field::Field;
+use crate::format_drive::{FormatAsk, Stop as FormatStop};
 use crate::icons::Icons;
 use crate::preview::{self, Preview};
 use crate::rename_many::{Focus, RenameMany};
@@ -112,6 +113,10 @@ pub enum Msg {
     NoUdisks,
     /// A mount, unlock, unmount or eject has finished: where it's mounted, for the first two.
     DiskDone { volume: Volume, doing: Doing, result: Result<Option<PathBuf>, DiskError> },
+    /// What's on a drive picked to be formatted, or why it can't be.
+    FormatLooked { volume: Volume, result: Result<FormatTarget, DiskError> },
+    /// Formatting has finished: where the new filesystem is mounted, if it could be.
+    FormatDone { job: u64, target: FormatTarget, kind: FsKind, result: Result<Option<PathBuf>, FormatFailed> },
     /// The network shares GVfs has connected now.
     Shares(Vec<Share>),
     /// A share has been disconnected, or couldn't be.
@@ -243,6 +248,8 @@ enum JobKind {
     Undo,
     /// What it put back goes on the undo list again.
     Redo,
+    /// Formatting a drive, which udisks2 does: nothing to undo, and the undo list is kept.
+    Format,
 }
 
 /// A question that has to be answered before anything else happens.
@@ -263,6 +270,8 @@ pub enum Dialog {
     RenameMany(Box<RenameMany>),
     /// A password, or a question, GVfs asks while connecting to a server.
     Server(Box<ServerAsk>),
+    /// Formatting a drive: its new name and format, and what will be erased.
+    Format(Box<FormatAsk>),
 }
 
 /// A question a job is waiting on, kept while another dialog is open.
@@ -280,6 +289,22 @@ pub struct RenameLayout {
     pub list: Rect,
     pub summary: Rect,
     pub row_h: i32,
+}
+
+/// Where the format dialog's parts are. See [`App::format_layout`].
+pub struct FormatLayout {
+    pub rect: Rect,
+    /// The warning's lines, under the title.
+    pub lines: Vec<String>,
+    pub name: Rect,
+    /// The lines under the name: why it can't be used, or the format's rule for names, wrapped
+    /// to its width. It's as tall as the longest rule, so it doesn't jump as formats are picked.
+    pub name_line: Rect,
+    pub name_lines: Vec<String>,
+    /// Where the formats' heading is drawn, beside the first.
+    pub kinds_label: Rect,
+    /// Each format's row, in `FsKind::ALL`'s order.
+    pub kinds: Vec<Rect>,
 }
 
 /// Where a server dialog's parts are. See [`App::server_layout`].
@@ -342,6 +367,10 @@ pub enum Hit {
     DialogField(Focus),
     /// A field, or the "Remember password" box, in a server's login dialog.
     ServerField(ServerStop),
+    /// The format dialog's name field.
+    FormatName,
+    /// One of the format dialog's formats, by its place in `FsKind::ALL`.
+    FormatKind(usize),
     /// A recent server offered under the path bar.
     Suggestion(usize),
     PreviewBody,
@@ -548,6 +577,7 @@ pub enum Action {
     OpenDrive,
     Unmount,
     Eject,
+    FormatDrive,
     /// For the network share whose menu it is.
     OpenShare,
     Disconnect,
@@ -736,6 +766,9 @@ pub struct App {
     eject_pressed: Option<String>,
     /// Drives with something under way, so a second click doesn't start it again.
     pub drives_busy: Vec<String>,
+    /// A drive looked at to format while another dialog was open: its dialog opens once that's
+    /// answered, if the drive's still there.
+    pending_format: Option<FormatTarget>,
     /// The drive being opened, and the folder the window was on then. The window only goes to
     /// the drive if it's still there, as the user may have gone elsewhere meanwhile.
     opening: Option<(String, PathBuf)>,
@@ -991,6 +1024,7 @@ impl App {
             pin_drag: None,
             eject_pressed: None,
             drives_busy: Vec::new(),
+            pending_format: None,
             opening: None,
             edit: Edit::None,
             menu: None,
@@ -1751,6 +1785,8 @@ impl App {
             Msg::NoUdisks => self.set_volumes(Vec::new(), false),
             Msg::A11y(act) => self.a11y_act(act),
             Msg::DiskDone { volume, doing, result } => self.drive_done(volume, doing, result),
+            Msg::FormatLooked { volume, result } => self.format_looked(volume, result),
+            Msg::FormatDone { job, target, kind, result } => self.format_done(job, target, kind, result),
             Msg::Shares(shares) => self.set_shares(shares),
             Msg::ShareDone { share, result } => self.share_done(share, result),
             Msg::ServerAsks(asked) => self.server_asks(asked),
@@ -1818,6 +1854,13 @@ impl App {
         if matches!(self.dialog, Some(Dialog::Server(_))) {
             return match &mut self.dialog {
                 Some(Dialog::Server(a)) => a.focused_field(),
+                _ => None,
+            };
+        }
+        // The format dialog's name, while it has the keyboard.
+        if matches!(self.dialog, Some(Dialog::Format(_))) {
+            return match &mut self.dialog {
+                Some(Dialog::Format(a)) if a.focus == FormatStop::Name => Some(&mut a.name),
                 _ => None,
             };
         }
@@ -2066,12 +2109,7 @@ impl App {
                     self.invalidate_all();
                 }
             }
-            Act::Press(id) if id >= STOP0 => {
-                if let Some(j) = self.jobs.iter().find(|j| j.job.id == id - STOP0) {
-                    j.job.cancel();
-                    self.invalidate(self.layout().notices);
-                }
-            }
+            Act::Press(id) if id >= STOP0 => self.stop_job(id - STOP0),
             Act::Press(_) | Act::Choose(..) | Act::Wake => {}
             Act::OpenCrumb(dir, i) => {
                 if *dir == self.dir
@@ -2124,7 +2162,7 @@ impl App {
     /// What a screen reader asked of the dialog that's open: a button pressed, which waits out a
     /// new clash as a key does, the box ticked, or the keyboard moved to a part.
     fn a11y_dialog_act(&mut self, act: crate::a11y::Act) {
-        use crate::a11y::{Act, DIALOG_BUTTON0, DIALOG_CHECK, PASSPHRASE, RENAME_FIND, RENAME_REPLACE, SERVER_DOMAIN, SERVER_USER};
+        use crate::a11y::{Act, DIALOG_BUTTON0, DIALOG_CHECK, FORMAT_KIND0, FORMAT_NAME, PASSPHRASE, RENAME_FIND, RENAME_REPLACE, SERVER_DOMAIN, SERVER_USER};
         let guarded = self.dialog_guarded();
         let edit_gen = self.edit_gen;
         let Some(d) = self.dialog.as_mut() else { return };
@@ -2133,6 +2171,18 @@ impl App {
             Act::Choose(id, name) if !guarded => {
                 let Some(i) = button(id).filter(|&i| Self::dialog_buttons(d).get(i).is_some_and(|b| b.label == name)) else { return };
                 self.press_dialog_button(i);
+            }
+            // A format picked, as clicking it does.
+            Act::Press(id) if (FORMAT_KIND0..FORMAT_KIND0 + FsKind::ALL.len() as u64).contains(&id) => {
+                let Dialog::Format(a) = d else { return };
+                a.pick(FsKind::ALL[(id - FORMAT_KIND0) as usize]);
+                a.focus = FormatStop::Kind;
+            }
+            // Its name: given the keyboard, then changed as typing would, and checked.
+            Act::EditText(FORMAT_NAME, asked, op) if asked == edit_gen => {
+                let Dialog::Format(a) = d else { return };
+                a.focus = FormatStop::Name;
+                return self.a11y_edit(op);
             }
             Act::Press(DIALOG_CHECK) if !guarded => match d {
                 Dialog::Conflict { apply_to_all, .. } => *apply_to_all = !*apply_to_all,
@@ -2191,6 +2241,9 @@ impl App {
                     (Dialog::RenameMany(rm), RENAME_FIND) => rm.focus = Focus::Find,
                     (Dialog::RenameMany(rm), RENAME_REPLACE) => rm.focus = Focus::Replace,
                     (Dialog::RenameMany(rm), id) if button(id).is_some_and(|i| i < n) => rm.focus = Focus::Button(button(id).unwrap_or(0)),
+                    (Dialog::Format(a), FORMAT_NAME) => a.focus = FormatStop::Name,
+                    (Dialog::Format(a), id) if (FORMAT_KIND0..FORMAT_KIND0 + FsKind::ALL.len() as u64).contains(&id) => a.focus = FormatStop::Kind,
+                    (Dialog::Format(a), id) if button(id).is_some_and(|i| i < n) => a.focus = FormatStop::Button(button(id).unwrap_or(0)),
                     (Dialog::Server(a), id) => {
                         let stop = match id {
                             SERVER_USER => ServerStop::User,
@@ -2542,10 +2595,11 @@ impl App {
                     self.share_act(share);
                 }
             }
-            Action::OpenDrive | Action::Unmount | Action::Eject => {
+            Action::OpenDrive | Action::Unmount | Action::Eject | Action::FormatDrive => {
                 let Some(v) = self.drive_menu.take() else { return };
                 match a {
                     Action::OpenDrive => self.open_volume(v),
+                    Action::FormatDrive => self.look_to_format(v),
                     Action::Unmount => {
                         self.drive_act(v, Doing::Unmount);
                     }
@@ -3397,6 +3451,11 @@ impl App {
             Dialog::ConfirmReplace { .. } => vec![b("Replace", "", true), b("Cancel", "Esc", false)],
             Dialog::Unlock { .. } => vec![b("Unlock", "", false), b("Cancel", "Esc", false)],
             Dialog::RenameMany(_) => vec![b("Rename", "", false), b("Cancel", "Esc", false)],
+            // No letter, and Enter never presses it: erasing a drive takes a deliberate choice.
+            Dialog::Format(_) => {
+                let [erase, cancel] = FormatAsk::buttons();
+                vec![DialogButton { label: erase, key: "", danger: true }, DialogButton { label: cancel, key: "Esc", danger: false }]
+            }
             // Escape cancels, whatever the last button says.
             Dialog::Server(a) => {
                 let labels = a.buttons();
@@ -3460,6 +3519,7 @@ impl App {
             }
             Dialog::RenameMany(d) => (d.title(), d.summary().0),
             Dialog::Server(a) => (a.title(), a.body()),
+            Dialog::Format(a) => (a.title(), a.warning()),
         }
     }
 
@@ -3470,6 +3530,9 @@ impl App {
             Dialog::Conflict { at, .. } | Dialog::Expands { at, .. } | Dialog::ConfirmDelete { at, .. } | Dialog::ConfirmQuit { at } | Dialog::Unlock { at, .. } | Dialog::ConfirmReplace { at, .. } => *at,
             Dialog::RenameMany(d) => if let Focus::Button(i) = d.focus { i } else { 0 },
             Dialog::Server(a) => a.default_button(),
+            // Enter presses only Cancel, and only while it has the keyboard. No button is the
+            // default otherwise.
+            Dialog::Format(a) => if a.focus == FormatStop::Button(crate::format_drive::CANCEL) { crate::format_drive::CANCEL } else { usize::MAX },
         }
     }
 
@@ -3516,6 +3579,12 @@ impl App {
         if !self.pending_questions.is_empty() {
             let q = self.pending_questions.remove(0);
             self.show_asked(q);
+        } else if self.dialog.is_none()
+            && let Some(t) = self.pending_format.take()
+            && self.volumes.iter().any(|v| v.drive == t.drive && v.identity == t.identity)
+            && !self.drives_busy.contains(&t.drive)
+        {
+            self.open_format(t);
         }
     }
 
@@ -3562,7 +3631,7 @@ impl App {
             Dialog::Unlock { volume, field, error, .. } => {
                 if label == "Unlock" {
                     // Kept open, waiting, until udisks2 says whether it worked.
-                    let busy = self.drives_busy.contains(&volume.block);
+                    let busy = self.drive_busy(&volume);
                     let waiting = !field.text.is_empty() && self.drive_act(volume.clone(), Doing::Unlock(field.text.clone()));
                     if waiting {
                         self.opening = Some((volume.block.clone(), self.dir.clone()));
@@ -3592,6 +3661,23 @@ impl App {
                     }
                     self.start_job(Request::RenameMany { renames: d.renames() });
                 }
+            }
+            Dialog::Format(mut a) => {
+                if i == crate::format_drive::ERASE {
+                    match a.ready() {
+                        Some((kind, label)) => self.start_format(*a, kind, label),
+                        // What's stopping it is said where it is, and the keyboard goes there.
+                        None => {
+                            a.focus = if a.name.error.is_some() { FormatStop::Name } else { FormatStop::Kind };
+                            self.edit_gen += 1;
+                            self.dialog = Some(Dialog::Format(a));
+                            self.invalidate_all();
+                            return;
+                        }
+                    }
+                }
+                // A paste asked for in its name mustn't land in a field after it.
+                self.edit_gen += 1;
             }
             Dialog::Server(a) => {
                 let reply = a.answer_for(i);
@@ -3671,6 +3757,9 @@ impl App {
         if matches!(self.dialog, Some(Dialog::Server(_))) {
             return self.server_dialog_key(sym, utf8, m);
         }
+        if matches!(self.dialog, Some(Dialog::Format(_))) {
+            return self.format_dialog_key(sym, utf8, m);
+        }
         let Some(d) = self.dialog.as_mut() else { return };
         let buttons = Self::dialog_buttons(d);
         let n = buttons.len();
@@ -3720,7 +3809,7 @@ impl App {
         let at = match d {
             Dialog::Conflict { at, .. } | Dialog::Expands { at, .. } | Dialog::ConfirmDelete { at, .. } | Dialog::ConfirmQuit { at } | Dialog::Unlock { at, .. } | Dialog::ConfirmReplace { at, .. } => at,
             // Have their own keys, above.
-            Dialog::RenameMany(_) | Dialog::Server(_) => return,
+            Dialog::RenameMany(_) | Dialog::Server(_) | Dialog::Format(_) => return,
         };
         match sym {
             k::KEY_Left => *at = (*at + n - 1) % n,
@@ -3762,6 +3851,7 @@ impl App {
         match d {
             Dialog::RenameMany(rm) => self.rename_rect(rm.names.len()),
             Dialog::Server(a) => self.server_layout(a).rect,
+            Dialog::Format(a) => self.format_layout(a).rect,
             Dialog::Conflict { .. } | Dialog::Unlock { .. } => self.dialog_rect(),
             _ => self.dialog_rect_sized(false),
         }
@@ -3900,7 +3990,8 @@ impl App {
             self.notice(format!("Couldn't {} “{}”: udisks2 isn't running", doing.verb(), Self::drive_name(&v)));
             return false;
         };
-        if self.drives_busy.contains(&v.block) {
+        // Nothing else is done to a drive while it's formatted.
+        if self.drive_busy(&v) {
             return false;
         }
         self.drives_busy.push(v.block.clone());
@@ -3962,7 +4053,7 @@ impl App {
     /// Closes the dialog, and shows the next question a job is waiting on, if there is one.
     fn close_dialog(&mut self) {
         // A paste asked for in a passphrase prompt mustn't land in a field after it.
-        if matches!(self.dialog, Some(Dialog::Unlock { .. } | Dialog::Server(_))) {
+        if matches!(self.dialog, Some(Dialog::Unlock { .. } | Dialog::Server(_) | Dialog::Format(_))) {
             self.edit_gen += 1;
         }
         self.dialog = None;
@@ -3970,14 +4061,27 @@ impl App {
         self.invalidate_all();
     }
 
+    /// Whether something's under way on a volume: on it, or on its whole drive, as a format is.
+    pub fn drive_busy(&self, v: &Volume) -> bool {
+        self.drives_busy.contains(&v.block) || self.drives_busy.contains(&v.drive)
+    }
+
     fn open_drive_menu(&mut self, v: Volume, x: i32, y: i32) {
+        // Nothing but opening while it's formatted.
+        let formatting = self.drives_busy.contains(&v.drive);
         let items = vec![
             MenuItem { label: if v.locked { "Unlock" } else { "Open" }, keys: "", action: Action::OpenDrive, enabled: true },
             // Unmounting what's inside an encrypted volume locks it, and one that's unlocked but
             // not mounted can still be locked.
-            MenuItem { label: if v.unlocked && v.mount.is_none() { "Lock" } else { "Unmount" }, keys: "", action: Action::Unmount, enabled: v.mount.is_some() || v.unlocked },
-            MenuItem { label: "Eject", keys: "", action: Action::Eject, enabled: v.removable },
+            MenuItem { label: if v.unlocked && v.mount.is_none() { "Lock" } else { "Unmount" }, keys: "", action: Action::Unmount, enabled: (v.mount.is_some() || v.unlocked) && !formatting },
+            MenuItem { label: "Eject", keys: "", action: Action::Eject, enabled: v.removable && !formatting },
         ];
+        // Only for a drive meant to come out, never the system's (`Snapshot::format_refusal`), and
+        // not in a chooser, which another program is waiting on.
+        let mut items = items;
+        if v.formattable && self.chooser.is_none() {
+            items.push(MenuItem { label: "Format…", keys: "", action: Action::FormatDrive, enabled: !formatting });
+        }
         self.drive_menu = Some(v);
         self.menu = Some(Menu { items, x, y, at: usize::MAX });
         self.invalidate_all();
@@ -3997,6 +4101,13 @@ impl App {
         // The drive whose passphrase is being asked for has gone.
         if let Some(Dialog::Unlock { volume, waiting: false, .. }) = &self.dialog
             && !volumes.iter().any(|v| v.block == volume.block)
+        {
+            self.close_dialog();
+        }
+        // So has the drive about to be formatted, or another is in its place.
+        if let Some(Dialog::Format(a)) = &self.dialog
+            && !volumes.iter().any(|v| v.drive == a.target.drive && v.identity == a.target.identity)
+            && leave
         {
             self.close_dialog();
         }
@@ -4083,6 +4194,185 @@ impl App {
             }
         }
         self.invalidate_all();
+    }
+
+    // ---- Formatting drives ----
+
+    /// Starts looking at a volume's drive to format it. The dialog opens once what's on it and
+    /// which formats can be made are known (`format_looked`).
+    fn look_to_format(&mut self, v: Volume) {
+        let Some(address) = self.system_bus.clone() else {
+            self.notice(format!("Couldn't format “{}”: udisks2 isn't running", Self::drive_name(&v)));
+            return;
+        };
+        if self.drives_busy.contains(&v.drive) {
+            return;
+        }
+        crate::drives::look_to_format(self.hub.clone(), address, v);
+    }
+
+    /// Opens the format dialog, keyboard on Cancel, unless another question is open meanwhile.
+    fn format_looked(&mut self, volume: Volume, result: Result<FormatTarget, DiskError>) {
+        match result {
+            Ok(target) if self.drives_busy.contains(&target.drive) => {}
+            // Another question came first: this one waits for it.
+            Ok(target) if self.dialog.is_some() => self.pending_format = Some(target),
+            Ok(target) => self.open_format(target),
+            Err(DiskError::Cancelled) => {}
+            Err(e) => self.notice(format!("Couldn't format “{}”: {e}", Self::drive_name(&volume))),
+        }
+        self.invalidate_all();
+    }
+
+    fn open_format(&mut self, target: FormatTarget) {
+        // A paste asked for before mustn't land in its name.
+        self.edit_gen += 1;
+        self.dialog = Some(Dialog::Format(Box::new(FormatAsk::new(target))));
+    }
+
+    /// Formats the drive, as a job: the window lets go of every folder on it first, and nothing
+    /// else is done to it until it's finished.
+    fn start_format(&mut self, a: FormatAsk, kind: FsKind, label: String) {
+        let Some(address) = self.system_bus.clone() else {
+            self.notice(format!("Couldn't format “{}”: udisks2 isn't running", a.drive_name()));
+            return;
+        };
+        let drive = a.target.drive.clone();
+        if self.drives_busy.iter().any(|b| *b == drive || self.volumes.iter().any(|v| v.drive == drive && v.block == *b)) {
+            self.notice(format!("Couldn't format “{}”: something's already under way on it. Try again in a moment", a.drive_name()));
+            return;
+        }
+        self.drives_busy.push(drive.clone());
+        let mounts: Vec<PathBuf> = self.volumes.iter().filter(|v| v.drive == drive).filter_map(|v| v.mount.clone()).collect();
+        self.let_go_of(&mounts);
+        let job = self.engine.outside_job(format!("Formatting “{}” as {}", a.drive_name(), kind.name()));
+        self.jobs.push(JobView { job: job.clone(), started: Instant::now(), kind: JobKind::Format, selection_epoch: self.selection_epoch, change_epoch: self.change_epoch, say_made: false });
+        crate::drives::format(self.hub.clone(), address, a.target, kind, label, job);
+        self.invalidate_all();
+    }
+
+    /// A format has finished. The drive shows under Devices by its new name as udisks2 says so.
+    /// What's said depends on what it left (`Left`): nothing erased and all mounted again,
+    /// nothing erased but some of it left unmounted (or locked), maybe erased, erased with no
+    /// partition, or partitioned with no filesystem.
+    fn format_done(&mut self, id: u64, target: FormatTarget, kind: FsKind, result: Result<Option<PathBuf>, FormatFailed>) {
+        use gannet_core::disks::Left;
+        self.drives_busy.retain(|b| *b != target.drive);
+        let view = self.jobs.iter().position(|j| j.job.id == id).map(|i| self.jobs.remove(i));
+        let stopped = view.as_ref().is_some_and(|v| v.job.is_cancelled());
+        if self.jobs_ended.len() >= 16 {
+            self.jobs_ended.remove(0);
+        }
+        self.jobs_ended.push((id, result.is_ok()));
+        let name = FormatAsk::new(target).drive_name();
+        match result {
+            Ok(_) => self.note(format!("Formatted “{name}” as {}", kind.name())),
+            Err(FormatFailed { error, left: Left::MaybeErased, .. }) => self.notice(format!("Formatting “{name}” stopped partway, and it may have been erased: {error}")),
+            Err(FormatFailed { error, left: Left::Erased, .. }) => self.notice(format!("Couldn't format “{name}”: {error}. It was erased, and has no partition now")),
+            Err(FormatFailed { error, left: Left::Unformatted, .. }) => self.notice(format!("“{name}” was erased and partitioned, but the new partition couldn't be formatted: {error}")),
+            // Swapped or taken out: what was on it isn't this app's to mount again.
+            Err(FormatFailed { error: DiskError::Changed, .. }) => self.notice(format!("Didn't format “{name}”: {}. Nothing was erased", DiskError::Changed)),
+            // Stopped before anything was erased.
+            Err(FormatFailed { error: DiskError::Cancelled, left_unmounted: false, .. }) if stopped => self.note(format!("Stopped formatting “{name}”. Nothing was erased")),
+            // The user said no at polkit's prompt, knows, and it's as it was.
+            Err(FormatFailed { error: DiskError::Cancelled, left_unmounted: false, .. }) => {}
+            Err(FormatFailed { error: DiskError::Cancelled, .. }) => self.note(format!("Didn't format “{name}”. Nothing was erased, but it was left unmounted")),
+            Err(FormatFailed { error, left_unmounted: false, .. }) => self.notice(format!("Couldn't format “{name}”: {error}. Nothing was erased")),
+            Err(FormatFailed { error, .. }) => self.notice(format!("Couldn't format “{name}”: {error}. Nothing was erased, but it was left unmounted")),
+        }
+        self.clamp_scroll();
+        self.invalidate_all();
+        if self.quit_when_idle && self.jobs.is_empty() {
+            self.cmds.push(Cmd::Quit);
+        }
+    }
+
+    /// Keys in the format dialog. Tab goes round the name, the formats and the buttons; the
+    /// arrows pick among the formats; Space presses the button with the keyboard. Enter presses
+    /// Cancel when it has the keyboard, and nothing else: never Erase and Format. Escape cancels.
+    fn format_dialog_key(&mut self, sym: u32, utf8: &str, m: Mods) {
+        use crate::format_drive::CANCEL;
+        let Some(Dialog::Format(a)) = self.dialog.as_mut() else { return };
+        let focus = a.focus;
+        match sym {
+            k::KEY_Escape => return self.press_dialog_button(CANCEL),
+            k::KEY_Return | k::KEY_KP_Enter => {
+                if focus == FormatStop::Button(CANCEL) {
+                    return self.press_dialog_button(CANCEL);
+                }
+                return;
+            }
+            k::KEY_Tab | k::KEY_ISO_Left_Tab => {
+                a.tab(m.shift || sym == k::KEY_ISO_Left_Tab);
+                self.edit_gen += 1;
+            }
+            k::KEY_Up | k::KEY_Left if focus == FormatStop::Kind => a.step_kind(-1),
+            k::KEY_Down | k::KEY_Right if focus == FormatStop::Kind => a.step_kind(1),
+            k::KEY_Left | k::KEY_Right if matches!(focus, FormatStop::Button(_)) => {
+                let FormatStop::Button(i) = focus else { return };
+                a.focus = FormatStop::Button(1 - i.min(1));
+            }
+            k::KEY_space if matches!(focus, FormatStop::Button(_)) => {
+                let FormatStop::Button(i) = focus else { return };
+                return self.press_dialog_button(i);
+            }
+            k::KEY_v if m.ctrl && focus == FormatStop::Name => {
+                self.cmds.push(Cmd::ReadClipboard(Paste::IntoField { edit: self.edit_gen }));
+                return;
+            }
+            _ if focus == FormatStop::Name => {
+                let f = &mut a.name;
+                match sym {
+                    k::KEY_Left => f.left(m.ctrl, m.shift),
+                    k::KEY_Right => f.right(m.ctrl, m.shift),
+                    k::KEY_Home => f.move_to(0, m.shift),
+                    k::KEY_End => f.move_to(f.text.len(), m.shift),
+                    k::KEY_BackSpace => f.backspace(m.ctrl),
+                    k::KEY_Delete => f.delete(m.ctrl),
+                    k::KEY_a if m.ctrl => f.select_all(),
+                    _ if !m.ctrl && !m.alt && !m.logo && !utf8.is_empty() && !utf8.chars().any(char::is_control) => f.insert(utf8),
+                    _ => return,
+                }
+                a.check();
+            }
+            _ => return,
+        }
+        self.invalidate_all();
+    }
+
+    /// Where the format dialog's parts are: the warning's lines wrapped under the title, the
+    /// name field with its label and the line under it, and each format's row, two lines tall.
+    pub fn format_layout(&mut self, a: &FormatAsk) -> FormatLayout {
+        let w = self.px(size::FORMAT_DIALOG_WIDTH).min(self.w - self.px(spacing::DIALOG_MARGIN * 2.0)).max(1);
+        let pad = self.px(spacing::SPACE_16);
+        let row = self.px(size::DIALOG_LINE);
+        let max = (w - 2 * pad) as f32;
+        let text = &mut self.text;
+        let mut lines = crate::connect::wrap(&a.warning(), max, |s| text.measure(s));
+        let field_h = self.target(size::CONTROL_HEIGHT);
+        let label = self.px(size::FORM_LABEL);
+        let kind_h = self.target(size::FORMAT_OPTION_ROW);
+        let n = gannet_core::disks::FsKind::ALL.len() as i32;
+        let gap = self.px(spacing::SPACE_8);
+        let name_w = (w - 2 * pad - label).max(1);
+        let text = &mut self.text;
+        let name_lines = crate::connect::wrap(&a.name_line(), name_w as f32, |s| text.measure(s));
+        let rule_rows = gannet_core::disks::FsKind::ALL.iter().map(|k| crate::connect::wrap(k.label_rule(), name_w as f32, |s| text.measure(s)).len()).max().unwrap_or(1).max(name_lines.len()) as i32;
+        let rest = self.px(spacing::SPACE_12) + row + gap + field_h + row * rule_rows + gap + n * kind_h + self.px(spacing::SPACE_10) + self.dialog_button_h() + self.px(spacing::SPACE_12);
+        // In a short window, the warning's lines that don't fit go, the last kept ending in "…".
+        // A screen reader still has it all.
+        let room = ((self.h - self.px(spacing::DIALOG_MARGIN * 2.0) - rest) / row.max(1)).max(0) as usize;
+        let text = &mut self.text;
+        crate::connect::cut(&mut lines, room, max, |s| text.measure(s));
+        let h = (rest + row * lines.len() as i32).min(self.h - self.px(spacing::DIALOG_MARGIN * 2.0)).max(1);
+        let rect = Rect::new((self.w - w) / 2, (self.h - h) / 2, w, h);
+        let y = rect.y + self.px(spacing::SPACE_12) + row * (1 + lines.len() as i32) + gap;
+        let name = Rect::new(rect.x + pad + label, y, w - 2 * pad - label, field_h);
+        let name_line = Rect::new(name.x, name.bottom(), name.w, row * rule_rows);
+        let top = name_line.bottom() + gap;
+        let kinds: Vec<Rect> = (0..n).map(|i| Rect::new(name.x, top + i * kind_h, name.w, kind_h)).collect();
+        let kinds_label = Rect::new(rect.x + pad, top, label, kind_h);
+        FormatLayout { rect, lines, name, name_line, name_lines, kinds_label, kinds }
     }
 
     // ---- Network shares ----
@@ -5600,6 +5890,9 @@ impl App {
         if let Some(Dialog::RenameMany(d)) = self.dialog.as_mut() {
             d.update();
         }
+        if let Some(Dialog::Format(a)) = self.dialog.as_mut() {
+            a.check();
+        }
         self.invalidate_all();
     }
 
@@ -5805,10 +6098,24 @@ impl App {
         }
     }
 
-    pub(crate) fn stop_newest_job(&self) {
-        if let Some(j) = self.jobs.last() {
-            j.job.cancel();
+    pub(crate) fn stop_newest_job(&mut self) {
+        if let Some(id) = self.jobs.last().map(|j| j.job.id) {
+            self.stop_job(id);
         }
+    }
+
+    /// Stops a job, except a format that's begun erasing, which can't be stopped: that's said.
+    fn stop_job(&mut self, id: u64) {
+        let Some(j) = self.jobs.iter().find(|j| j.job.id == id) else { return };
+        if j.kind == JobKind::Format && j.job.progress.done_items.load(Ordering::Relaxed) >= gannet_core::disks::FormatStep::Erasing as u64 {
+            let note = "Formatting can't be stopped once the drive is being erased".to_string();
+            if !self.notices.contains(&note) {
+                self.note(note);
+            }
+            return;
+        }
+        j.job.cancel();
+        self.invalidate(self.layout().notices);
     }
 
     fn keyboard_menu(&mut self) {
@@ -5835,7 +6142,17 @@ impl App {
                 }
                 _ => None,
             };
+            let format = match &d {
+                Dialog::Format(a) => {
+                    let l = self.format_layout(a);
+                    if l.name.contains(x, y) { Some(Hit::FormatName) } else { l.kinds.iter().position(|r| r.contains(x, y)).map(Hit::FormatKind) }
+                }
+                _ => None,
+            };
             self.dialog = Some(d);
+            if let Some(h) = format {
+                return h;
+            }
             if check {
                 return Hit::DialogCheck;
             }
@@ -6284,6 +6601,19 @@ impl App {
                             self.invalidate_all();
                         }
                     }
+                    Hit::FormatName | Hit::FormatKind(_) => {
+                        if let Some(Dialog::Format(a)) = self.dialog.as_mut() {
+                            let to = if hit == Hit::FormatName { FormatStop::Name } else { FormatStop::Kind };
+                            if let Hit::FormatKind(i) = hit {
+                                a.pick(FsKind::ALL[i]);
+                            }
+                            if a.focus != to {
+                                a.focus = to;
+                                self.edit_gen += 1;
+                            }
+                            self.invalidate_all();
+                        }
+                    }
                     Hit::ServerField(stop) => {
                         if let Some(Dialog::Server(a)) = self.dialog.as_mut() {
                             if stop == ServerStop::Remember {
@@ -6419,11 +6749,12 @@ impl App {
                 }
             }
             Hit::JobCancel(i) => {
-                if let Some(j) = self.visible_jobs().nth(i) {
-                    j.job.cancel();
+                let id = self.visible_jobs().nth(i).map(|j| j.job.id);
+                if let Some(id) = id {
+                    self.stop_job(id);
                 }
             }
-            Hit::DialogButton(_) | Hit::DialogCheck | Hit::DialogField(_) | Hit::ServerField(_) | Hit::Suggestion(_) | Hit::PreviewBody | Hit::PinGap(_) => {}
+            Hit::DialogButton(_) | Hit::DialogCheck | Hit::DialogField(_) | Hit::ServerField(_) | Hit::FormatName | Hit::FormatKind(_) | Hit::Suggestion(_) | Hit::PreviewBody | Hit::PinGap(_) => {}
             Hit::ChooserName | Hit::ChooserFilter | Hit::ChooserAccept | Hit::ChooserCancel => self.chooser_click(hit, x),
             Hit::Row(row) => {
                 self.chooser_clicked_list(Some(row));
@@ -7413,8 +7744,8 @@ fn look_for_gone(home: &Path, uid: u32, dir: &Path, above: &Path, now_at: Option
 
 fn cursor_for(h: Hit) -> Cursor {
     match h {
-        Hit::Header(_) | Hit::Crumb(_) | Hit::Back | Hit::Forward | Hit::Up | Hit::EmptyTrash | Hit::Gone(_) | Hit::Place(_) | Hit::Eject(_) | Hit::MenuItem(_) | Hit::NoticeClose(_) | Hit::JobCancel(_) | Hit::DialogButton(_) | Hit::DialogCheck | Hit::ChooserFilter | Hit::ChooserAccept | Hit::ChooserCancel => Cursor::Pointer,
-        Hit::PathBar | Hit::FilterBox | Hit::ChooserName | Hit::DialogField(_) => Cursor::Text,
+        Hit::Header(_) | Hit::Crumb(_) | Hit::Back | Hit::Forward | Hit::Up | Hit::EmptyTrash | Hit::Gone(_) | Hit::Place(_) | Hit::Eject(_) | Hit::MenuItem(_) | Hit::NoticeClose(_) | Hit::JobCancel(_) | Hit::DialogButton(_) | Hit::DialogCheck | Hit::FormatKind(_) | Hit::ChooserFilter | Hit::ChooserAccept | Hit::ChooserCancel => Cursor::Pointer,
+        Hit::PathBar | Hit::FilterBox | Hit::ChooserName | Hit::DialogField(_) | Hit::FormatName => Cursor::Text,
         _ => Cursor::Default,
     }
 }
@@ -11154,7 +11485,7 @@ mod tests {
 
     fn stick(r: &Rig, label: Option<&str>, mount: Option<&Path>, locked: bool) -> Volume {
         let _ = r;
-        Volume { block: format!("/b/{}", label.unwrap_or("none")), drive: "/d/stick".into(), label: label.map(String::from), size: 8_000_000_000, mount: mount.map(Path::to_path_buf), locked, unlocked: false, removable: true, identity: gannet_core::disks::Identity { id: "stick".into(), size: 1, media_detected: 1 } }
+        Volume { block: format!("/b/{}", label.unwrap_or("none")), drive: "/d/stick".into(), label: label.map(String::from), size: 8_000_000_000, mount: mount.map(Path::to_path_buf), locked, unlocked: false, removable: true, formattable: true, identity: gannet_core::disks::Identity { id: "stick".into(), size: 1, media_detected: 1 } }
     }
 
     fn drive_rig(tag: &str) -> Rig {
@@ -12625,6 +12956,45 @@ mod tests {
     }
 
     #[test]
+    fn the_format_dialog_starts_on_cancel_and_enter_never_erases() {
+        use gannet_core::disks::Part;
+        let mut r = drive_rig("format-keys");
+        let v = stick(&r, Some("PHOTOS"), None, false);
+        r.app.on_msg(Msg::Volumes(vec![v.clone()]));
+        r.app.system_bus = Some("unix:path=/nonexistent".into());
+        let target = FormatTarget { drive: v.drive.clone(), identity: v.identity.clone(), whole: "/b/whole".into(), model: "SanDisk Ultra".into(), size: 16_000_000_000, parts: vec![Part { label: Some("PHOTOS".into()), size: 8_000_000_000, stored: None, locked: false }], missing: vec![], mkfs_args: true };
+        r.app.on_msg(Msg::FormatLooked { volume: v.clone(), result: Ok(target.clone()) });
+        let focus = |r: &Rig| match &r.app.dialog {
+            Some(Dialog::Format(a)) => Some(a.focus),
+            _ => None,
+        };
+        assert_eq!(focus(&r), Some(FormatStop::Button(crate::format_drive::CANCEL)));
+        // Shift+Tab to Erase and Format, where Enter does nothing.
+        r.key(k::KEY_ISO_Left_Tab, "");
+        assert_eq!(focus(&r), Some(FormatStop::Button(crate::format_drive::ERASE)));
+        r.key(k::KEY_Return, "");
+        r.key(k::KEY_KP_Enter, "");
+        assert!(r.app.jobs.is_empty() && focus(&r).is_some(), "Enter didn't erase");
+        // Space does, as a job, and nothing else is done to the drive meanwhile.
+        r.key(k::KEY_space, " ");
+        assert!(r.app.dialog.is_none());
+        assert_eq!(r.app.jobs.len(), 1);
+        assert!(r.app.drives_busy.contains(&v.drive) && !r.app.drive_act(v.clone(), Doing::Mount));
+        let id = r.app.jobs[0].job.id;
+        r.app.on_msg(Msg::FormatDone { job: id, target, kind: FsKind::Exfat, result: Ok(None) });
+        // A no at the password prompt, with all of it mounted again, says nothing; left
+        // unmounted, it says so.
+        let target = FormatTarget { drive: v.drive.clone(), identity: v.identity.clone(), whole: "/b/whole".into(), model: "SanDisk Ultra".into(), size: 16_000_000_000, parts: vec![], missing: vec![], mkfs_args: true };
+        let before = r.app.notices.len();
+        r.app.on_msg(Msg::FormatDone { job: 999, target: target.clone(), kind: FsKind::Exfat, result: Err(FormatFailed { error: DiskError::Cancelled, left: gannet_core::disks::Left::Untouched, left_unmounted: false }) });
+        assert_eq!(r.app.notices.len(), before);
+        r.app.on_msg(Msg::FormatDone { job: 999, target, kind: FsKind::Exfat, result: Err(FormatFailed { error: DiskError::Cancelled, left: gannet_core::disks::Left::Untouched, left_unmounted: true }) });
+        assert_eq!(r.app.notices.last().map(String::as_str), Some("Didn't format “SanDisk Ultra, 16.0 GB”. Nothing was erased, but it was left unmounted"));
+        assert!(r.app.jobs.is_empty() && r.app.drives_busy.is_empty());
+        assert!(r.app.notices.contains(&"Formatted “SanDisk Ultra, 16.0 GB” as exFAT".to_string()), "{:?}", r.app.notices);
+    }
+
+    #[test]
     fn the_menu_key_opens_a_drives_menu_in_the_sidebar() {
         let mut r = drive_rig("drive-keys");
         let mount = r.root.join("media/PHOTOS");
@@ -12636,7 +13006,7 @@ mod tests {
         assert_eq!(r.app.places[1].label, "PHOTOS");
         r.key(k::KEY_Menu, "");
         let m = r.app.menu.as_ref().expect("the drive's menu");
-        assert_eq!(m.items.iter().map(|i| i.label).collect::<Vec<_>>(), ["Open", "Unmount", "Eject"]);
+        assert_eq!(m.items.iter().map(|i| i.label).collect::<Vec<_>>(), ["Open", "Unmount", "Eject", "Format…"]);
         // Its items do what they do from a right-click.
         r.key(k::KEY_Down, "");
         r.key(k::KEY_Down, "");

@@ -1740,6 +1740,21 @@ class StandIn:
             answer = self.proc.stdout.readline().strip()
             assert answer == "ok", f"{line}: {answer}"
 
+    @property
+    def env(self):
+        """The app's environment for it: its bus, and its own /sys for what's built on its drives."""
+        return {"DBUS_SYSTEM_BUS_ADDRESS": self.bus.address, "GANNET_SYSFS": str(self.root / ".sys")}
+
+    def asked(self):
+        """The formatting calls the stand-in was asked to make, oldest first."""
+        self.proc.stdin.write("asked\n")
+        self.proc.stdin.flush()
+        out = []
+        while (line := self.proc.stdout.readline().strip()) != "ok":
+            assert line.startswith("asked "), line
+            out.append(line[len("asked "):])
+        return out
+
     def stop(self):
         self.proc.kill()
         self.proc.wait()
@@ -1785,7 +1800,7 @@ def drives_mount_unlock_and_eject_from_the_sidebar(h):
     disks = StandIn(media)
     try:
         disks.say("drive Stick Kingston-1234", "fs sdb1 Stick PHOTOS", "luks sdb2 Stick hunter2 SECRETS")
-        a = App(h, fs, extra_env={"DBUS_SYSTEM_BUS_ADDRESS": disks.bus.address})
+        a = App(h, fs, extra_env={**disks.env})
         s = a.wait(lambda s: place_flags(s, "PHOTOS") == {"eject"} and place_flags(s, "8.0 GB Volume") == {"locked", "eject"}, "both volumes, not mounted yet")
         a.shot("drives-sidebar")
         # A click mounts it and opens it.
@@ -1832,15 +1847,280 @@ def drives_mount_unlock_and_eject_from_the_sidebar(h):
         s = a.wait(lambda s: not s["dir"].startswith(str(media)), "gone home")
         # The preview can cover the eject button, so it's ejected from the drive's menu.
         a.click(60, place_y(s, "CARD"), 0x111)
-        a.wait(lambda s: s["menu"], "the drive's menu")
-        a.key("Up")
-        a.key("Return")
+        menu_choose(a, "Eject")
         s = a.wait(lambda s: place_flags(s, "CARD") is None, "ejected", timeout=10)
         assert not any("CARD" in n for n in s["notices"]), s["notices"]
         assert s["previewing"] is None, "the preview of its picture closed"
         assert a.alive()
         a.close()
     finally:
+        disks.stop()
+
+
+def open_format_dialog(a, label):
+    """Opens the Format dialog from a drive's menu in the sidebar."""
+    s = a.state()
+    a.click(60, place_y(s, label), 0x111)
+    # It's always last, and Unmount above it can be unavailable, which Down skips.
+    items = a.wait(lambda s: s["menu"], "the menu")["menu_items"]
+    assert items[-1] == "Format…", items
+    a.key("Up", "Return")
+    return a.wait(lambda s: s["dialog"] == "format", "the Format dialog", timeout=10)
+
+
+def format_focus(a, focus):
+    return a.wait(lambda s: s["format"] and s["format"]["focus"] == focus, f"{focus} has the keyboard")
+
+
+@check
+def a_removable_drive_is_formatted_from_the_sidebar(h):
+    """Only through the stand-in udisks2, which formats nothing: it writes down what it was
+    asked and changes its own pretend drives."""
+    fs = fresh_fs()
+    media = SCRATCH / "media"
+    shutil.rmtree(media, ignore_errors=True)
+    tree(media, {"ARCH_202512/arch/boot.img": "x" * 5000})
+    disks = StandIn(media)
+    gtk = SCRATCH / "client/config/gtk-4.0"
+    shutil.rmtree(SCRATCH / "client/home/.local/state/aliasos", ignore_errors=True)
+    try:
+        disks.say("drive Stick SanDisk-1234", "model Stick SanDisk Ultra", "fs sdb1 Stick ARCH_202512", "fs sdb2 Stick ARCHISO_EF1")
+        # Drives never offered: one that isn't removable, one holding /boot, and one with a
+        # partition udisks2 marks as the system's.
+        disks.say("internal Disk WD-1", "fs sdc1 Disk DATA")
+        disks.say("drive Card SD-1", "fs mmc1 Card CARDBOOT", "fs mmc2 Card CARDDATA", "at mmc1 /boot")
+        disks.say("drive Sys SYS-1", "fs sys1 Sys SYSDATA", "fs sys2 Sys HIDDEN", "system sys2")
+        # And the stick a live system is running from.
+        disks.say("drive Live LIVE-1", "fs live1 Live LIVEDATA", "fs live2 Live LIVEBOOT", "at live2 /run/archiso/bootmnt")
+        # And one a device-mapper device is built on, as Ventoy's is.
+        disks.say("drive Vent VENT-1", "fs vent1 Vent VENTOY", "holder vent1 dm-0")
+        env = {**disks.env}
+        a = App(h, fs, extra_env=env)
+        s = a.wait(lambda s: all(place_flags(s, l) is not None for l in ("ARCH_202512", "ARCHISO_EF1", "DATA", "CARDDATA", "SYSDATA", "LIVEDATA", "VENTOY")), "the drives")
+        assert s["base"] == 0xfafafa, "light"
+        for label in ("DATA", "CARDDATA", "SYSDATA", "LIVEDATA", "VENTOY"):
+            a.click(60, place_y(s, label), 0x111)
+            items = a.wait(lambda s: s["menu"], f"{label}'s menu")["menu_items"]
+            assert "Format…" not in items, f"{label}: {items}"
+            a.key("Escape")
+            a.wait(lambda s: not s["menu"], "closed")
+        # Opened, so the warning can say how much is stored on it.
+        click_place(a, s, "ARCH_202512")
+        a.wait(lambda s: s["dir"] == str(media / "ARCH_202512") and s["names"] == ["arch"], "the stick's files", timeout=10)
+        a.wait(lambda s: place_flags(s, "ARCH_202512") == {"mounted", "eject"}, "shown as mounted")
+
+        # The warning names the drive and lists what's on it, and the keyboard starts on Cancel.
+        s = open_format_dialog(a, "ARCH_202512")
+        f = s["format"]
+        assert f["title"] == "Format “SanDisk Ultra, 16.0 GB”?", f
+        assert re.fullmatch(r"Everything on “SanDisk Ultra, 16.0 GB” will be erased: the “ARCH_202512” partition, with [0-9.]+ [kMGT]?B of files, and the 8\.0 GB “ARCHISO_EF1” partition\. This can't be undone\.", f["warning"]), f["warning"]
+        assert (f["focus"], f["kind"], f["name"], f["ready"]) == ("Button(1)", "exFAT", "", True), f
+        assert f["line"] == "Up to 11 characters (emoji count as 2), with no space at either end.", f
+        assert [k[0] for k in f["kinds"]] == ["exFAT", "FAT32", "ext4"] and all(k[1] for k in f["kinds"]), f["kinds"]
+        a.shot("format-dialog-light")
+        # Enter on Cancel cancels.
+        a.key("Return")
+        a.wait(lambda s: s["dialog"] == "", "cancelled")
+
+        # Enter never confirms: not from the name, the formats, or Erase and Format itself.
+        open_format_dialog(a, "ARCH_202512")
+        a.key("Tab")
+        format_focus(a, "Name")
+        a.type("Holiday")
+        a.wait(lambda s: s["format"]["name"] == "Holiday", "named")
+        for focus in ("Name", "Kind", "Button(0)"):
+            format_focus(a, focus)
+            a.key("Return")
+            a.key("KP_Enter")
+            time.sleep(0.3)
+            assert a.state()["dialog"] == "format", f"Enter on {focus} closed it"
+            if focus == "Kind":
+                a.shot("format-kinds-focused-light")
+            a.key("Tab")
+        format_focus(a, "Button(1)")
+        a.key("ISO_Left_Tab", mods=["shift"])
+        format_focus(a, "Button(0)")
+        a.shot("format-erase-focused-light")
+        assert disks.asked() == [], "nothing was asked of udisks2"
+
+        # The name is checked against each format's limits, under the field.
+        a.key("ISO_Left_Tab", mods=["shift"])
+        format_focus(a, "Kind")
+        a.key("Down")
+        a.wait(lambda s: s["format"]["kind"] == "FAT32", "FAT32")
+        a.key("ISO_Left_Tab", mods=["shift"])
+        format_focus(a, "Name")
+        a.type(" photos")
+        s = a.wait(lambda s: s["format"]["error"], "too long for FAT32")
+        assert s["format"]["line"] == "FAT32 allows 11 characters. This has 14." and not s["format"]["ready"], s["format"]
+        a.shot("format-name-error-light")
+        # Erase and Format pressed with a name that can't be used goes back to the name.
+        a.key("Tab", "Tab")
+        format_focus(a, "Button(0)")
+        a.key("space")
+        format_focus(a, "Name")
+        assert a.state()["dialog"] == "format" and disks.asked() == []
+        a.key("Down")
+        a.key("Up")
+        a.key("Tab")
+        format_focus(a, "Kind")
+        a.key("Down")
+        s = a.wait(lambda s: s["format"]["kind"] == "ext4" and not s["format"]["error"], "fits ext4")
+        assert s["format"]["line"].startswith("Up to 16 bytes"), s["format"]
+        a.key("Down")
+        s = a.wait(lambda s: s["format"]["kind"] == "exFAT" and s["format"]["error"], "too long for exFAT, round past ext4")
+        assert s["format"]["line"] == "exFAT allows 11 characters. This has 14.", s["format"]
+        a.key("ISO_Left_Tab", mods=["shift"])
+        format_focus(a, "Name")
+        a.type(" 2026")
+        s = a.wait(lambda s: s["format"]["error"], "too long for exFAT")
+        assert s["format"]["line"] == "exFAT allows 11 characters. This has 19.", s["format"]
+        a.key("a", mods=["ctrl"])
+        a.type("Holiday")
+
+        # exFAT: erased on purpose, with Space on Erase and Format. The window lets go of the
+        # drive first, then it's there again by its new name, mounted.
+        a.key("Tab", "Tab")
+        format_focus(a, "Button(0)")
+        # Unmounting takes a moment, and meanwhile the drive shows as busy, and can't be ejected.
+        disks.say("slow sdb1 2500")
+        a.key("space")
+        s = a.wait(lambda s: "busy" in (place_flags(s, "ARCH_202512") or set()) and "busy" in place_flags(s, "ARCHISO_EF1"), "busy while it's formatted")
+        a.shot("format-busy-light")
+        a.click(60, place_y(s, "ARCHISO_EF1"), 0x111)
+        menu = a.wait(lambda s: s["menu"], "its menu")
+        a.key("Escape")
+        assert menu["menu_items"][-2:] == ["Eject", "Format…"] and {"Unmount", "Eject", "Format…"} <= set(menu["menu_off"]), menu
+        s = a.wait(lambda s: place_flags(s, "Holiday") == {"mounted", "eject"} and s["jobs"] == 0, "formatted and mounted", timeout=10)
+        assert place_flags(s, "ARCH_202512") is None and place_flags(s, "ARCHISO_EF1") is None, s["places"]
+        assert not s["dir"].startswith(str(media / "ARCH_202512")), "the window left the drive"
+        assert "Formatted “SanDisk Ultra, 16.0 GB” as exFAT" in s["notices"], s["notices"]
+        asked = disks.asked()
+        assert asked == ["Format Stick gpt auth.no_user_interaction=false", 'CreatePartitionAndFormat Stick 1048576 0 ebd0a0a2-b9e5-4433-87c0-68b6b72699c7 "" exfat auth.no_user_interaction=false label=Holiday'], asked
+
+        # FAT32, its name kept in capitals.
+        s = open_format_dialog(a, "Holiday")
+        assert re.fullmatch(r"Everything on “SanDisk Ultra, 16.0 GB” will be erased: the “Holiday” partition, with .+ of files\. This can't be undone\.", s["format"]["warning"]), s["format"]
+        a.key("Tab")
+        a.type("camera")
+        a.key("Tab", "Down")
+        a.wait(lambda s: s["format"]["kind"] == "FAT32" and s["format"]["ready"], "FAT32")
+        a.key("Tab", "space")
+        s = a.wait(lambda s: place_flags(s, "CAMERA") == {"mounted", "eject"} and s["jobs"] == 0, "formatted as FAT32", timeout=10)
+        # Asked for as FAT32, as the stand-in's udisks2 (2.12) passes mkfs-args on.
+        assert disks.asked()[-1] == 'CreatePartitionAndFormat Stick 1048576 0 ebd0a0a2-b9e5-4433-87c0-68b6b72699c7 "" vfat auth.no_user_interaction=false label=CAMERA mkfs-args=-F,32', disks.asked()
+
+        # ext4, whose top folder is made the user's.
+        open_format_dialog(a, "CAMERA")
+        a.key("Tab")
+        a.type("linux")
+        a.key("Tab", "Down", "Down")
+        a.wait(lambda s: s["format"]["kind"] == "ext4" and s["format"]["ready"], "ext4")
+        a.key("Tab", "space")
+        s = a.wait(lambda s: place_flags(s, "linux") == {"mounted", "eject"} and s["jobs"] == 0, "formatted as ext4", timeout=10)
+        assert disks.asked()[-1].endswith('0fc63daf-8483-4772-8e79-3d69d8477de4 "" ext4 auth.no_user_interaction=false label=linux take-ownership=true'), disks.asked()
+
+        # A no at the password prompt changes nothing, and needs no notice.
+        notices = s["notices"]
+        disks.say("refuse")
+        open_format_dialog(a, "linux")
+        a.key("ISO_Left_Tab", mods=["shift"])
+        format_focus(a, "Button(0)")
+        a.key("space")
+        s = a.wait(lambda s: s["dialog"] == "" and s["jobs"] == 0 and disks.asked()[-1].startswith("Format Stick gpt"), "asked, and refused", timeout=10)
+        time.sleep(0.3)
+        s = a.state()
+        assert place_flags(s, "linux") is not None and s["notices"] == notices, s
+
+        # A format whose tool isn't installed is unavailable, and names its package.
+        disks.say("lacks exfat mkfs.exfat")
+        s = open_format_dialog(a, "linux")
+        f = s["format"]
+        assert f["kinds"][0] == ["exFAT", False, "Unavailable: needs the exfatprogs package"] and f["kind"] == "FAT32", f
+        a.key("Tab", "Tab", "Down", "Down")
+        a.wait(lambda s: s["format"]["kind"] == "FAT32", "round past exFAT to FAT32")
+        a.shot("format-missing-tool-light")
+        a.key("Escape")
+        a.wait(lambda s: s["dialog"] == "", "cancelled")
+        assert a.alive()
+        a.close()
+
+        # The same dialog in the dark theme.
+        gtk.mkdir(parents=True, exist_ok=True)
+        (gtk / "settings.ini").write_text("[Settings]\ngtk-application-prefer-dark-theme=1\n")
+        a = App(h, fs, extra_env=env)
+        s = a.wait(lambda s: place_flags(s, "linux") is not None, "the stick")
+        assert s["base"] != 0xfafafa and s["base"] < 0x808080, f"dark: {s['base']:06x}"
+        open_format_dialog(a, "linux")
+        a.shot("format-missing-tool-dark")
+        a.key("Tab")
+        a.type("A name far too long")
+        a.wait(lambda s: s["format"]["error"], "too long")
+        a.shot("format-name-error-dark")
+        a.key("Tab")
+        format_focus(a, "Kind")
+        a.shot("format-kinds-focused-dark")
+        a.key("Tab")
+        format_focus(a, "Button(0)")
+        a.shot("format-erase-focused-dark")
+        a.key("Tab")
+        format_focus(a, "Button(1)")
+        a.shot("format-dialog-dark")
+        a.key("Escape")
+        a.close()
+    finally:
+        shutil.rmtree(gtk, ignore_errors=True)
+        disks.stop()
+
+
+@check
+def a_screen_reader_hears_the_format_warning(h):
+    assert REGISTRYD.exists(), "needs at-spi2-core"
+    fs = fresh_fs()
+    media = SCRATCH / "media"
+    shutil.rmtree(media, ignore_errors=True)
+    disks = StandIn(media)
+    sr = ScreenReader()
+    try:
+        disks.say("drive Stick SanDisk-1234", "model Stick SanDisk Ultra", "fs sdb1 Stick PHOTOS", "lacks ext4 mkfs.ext4")
+        a = App(h, fs, extra_env={**disks.env, "DBUS_SESSION_BUS_ADDRESS": sr.session.address})
+        a.wait(lambda s: place_flags(s, "PHOTOS") is not None, "the stick")
+        sr.screen_reader(True)
+        sr.until("apps", lambda x: x == ["Gannet"], "registered once a screen reader is on")
+        s = open_format_dialog(a, "PHOTOS")
+        title, warning = s["format"]["title"], s["format"]["warning"]
+        win = json.dumps([fs.name])
+        # An alert, described by its warning, which a screen reader reads as it opens.
+        w = sr.until(f"dump {win}", lambda w: a11y_find(w, title, "alert"), "the dialog, as an alert")
+        alert = a11y_find(w, title, "alert")
+        assert alert["description"] == warning and warning.startswith("Everything on “SanDisk Ultra, 16.0 GB” will be erased"), alert
+        assert "modal" in alert["states"], alert
+        name = a11y_find(alert, "Name", "entry")
+        assert name and name["description"] == "Up to 11 characters (emoji count as 2), with no space at either end." and "invalid" not in name["states"], name
+        radios = [a11y_find(alert, k, "radio button") for k in ("exFAT", "FAT32", "ext4")]
+        assert all(radios), alert
+        assert "checked" in radios[0]["states"] and "enabled" in radios[0]["states"], radios[0]
+        assert "enabled" not in radios[2]["states"] and radios[2]["description"] == "Unavailable: needs the e2fsprogs package", radios[2]
+        erase, cancel = a11y_find(alert, "Erase and Format", "button"), a11y_find(alert, "Cancel", "button")
+        assert a11y_focus(w) == ["Cancel"], a11y_focus(w)
+        assert "default" in cancel["states"] and "default" not in erase["states"], (cancel, erase)
+        # A name too long: the field is marked so, and says why.
+        a.key("Tab")
+        a.type("Sixteen letters!")
+        w = sr.until(f"dump {win}", lambda w: "invalid" in (a11y_find(w, "Name", "entry") or {"states": []})["states"], "the name marked as invalid")
+        name = a11y_find(w, "Name", "entry")
+        assert name["description"] == "exFAT allows 11 characters. This has 16.", name
+        assert "enabled" not in a11y_find(w, "Erase and Format", "button")["states"], "can't go ahead"
+        assert "default" not in a11y_find(w, "Cancel", "button")["states"], "Enter presses nothing from the name"
+        # A format picked with the screen reader, and Cancel pressed with it.
+        assert sr.ask(f'do {json.dumps([fs.name, title, "Format", "FAT32"])}') is True
+        a.wait(lambda s: s["format"]["kind"] == "FAT32", "FAT32 picked")
+        assert sr.ask(f'do {json.dumps([fs.name, title, "Cancel"])}') is True
+        a.wait(lambda s: s["dialog"] == "", "cancelled")
+        assert disks.asked() == []
+        a.close()
+    finally:
+        sr.stop()
         disks.stop()
 
 
@@ -1876,7 +2156,7 @@ def the_sidebar_shows_only_the_tests_drives(h):
     disks = StandIn(media)
     try:
         disks.say("drive Stick Kingston-1234", "fs sdb1 Stick PHOTOS", "mount sdb1")
-        a = App(h, fs, extra_env={"DBUS_SYSTEM_BUS_ADDRESS": disks.bus.address})
+        a = App(h, fs, extra_env={**disks.env})
         s = a.wait(lambda s: place_flags(s, "PHOTOS") == {"mounted", "eject"}, "the stand-in drive")
         a.shot("sidebar-only-stand-ins")
         names = [p.split("|")[0] for p in s["places"]]
@@ -2508,7 +2788,7 @@ def a_screen_reader_reads_columns_the_path_and_drives_and_hears_the_news(h):
     sr = ScreenReader()
     try:
         disks.say("drive Stick Kingston-1234", "fs sdb1 Stick PHOTOS")
-        a = App(h, fs / "docs", extra_env={"DBUS_SESSION_BUS_ADDRESS": sr.session.address, "DBUS_SYSTEM_BUS_ADDRESS": disks.bus.address})
+        a = App(h, fs / "docs", extra_env={"DBUS_SESSION_BUS_ADDRESS": sr.session.address, **disks.env})
         a.wait(lambda s: s["names"] == ["dest", "sub", "a.txt", "bb.txt"] and place_flags(s, "PHOTOS") == {"eject"}, "listed, with the drive")
         time.sleep(0.5)
         assert sr.ask("apps") == [], "registered with no screen reader on"
@@ -3050,7 +3330,7 @@ def a_screen_reader_can_use_menus_and_dialogs(h):
     sr = ScreenReader()
     try:
         disks.say("drive Stick Kingston-1234", "luks sdb2 Stick hunter2 SECRETS")
-        a = App(h, fs / "docs", extra_env={"DBUS_SESSION_BUS_ADDRESS": sr.session.address, "DBUS_SYSTEM_BUS_ADDRESS": disks.bus.address})
+        a = App(h, fs / "docs", extra_env={"DBUS_SESSION_BUS_ADDRESS": sr.session.address, **disks.env})
         a.wait(lambda s: s["names"] == ["a.txt", "b.txt"], "listed")
         sr.screen_reader(True)
         sr.until("apps", lambda x: x == ["Gannet"], "registered")
@@ -3231,7 +3511,7 @@ def pin_and_drive_menus_open_from_the_keyboard_and_a_screen_reader(h):
     sr = ScreenReader()
     try:
         disks.say("drive Stick Kingston-1234", "fs sdb1 Stick PHOTOS")
-        env = {"DBUS_SESSION_BUS_ADDRESS": sr.session.address, "DBUS_SYSTEM_BUS_ADDRESS": disks.bus.address}
+        env = {"DBUS_SESSION_BUS_ADDRESS": sr.session.address, **disks.env}
         conf = bookmarks_file(App(h, fs / "docs", launch=False, extra_env=env))
         conf.parent.mkdir(parents=True, exist_ok=True)
         conf.write_text("".join((fs / "pins" / n).as_uri() + "\n" for n in ["Projects", "Notes"]))
@@ -3267,7 +3547,7 @@ def pin_and_drive_menus_open_from_the_keyboard_and_a_screen_reader(h):
         a.key(*["Up"] * (len(s["places"]) - 1 - photos))
         a.wait(lambda s: s["side_focus"] == photos, "on the drive")
         a.key("Menu")
-        assert a.wait(lambda s: s["menu"], "the drive's menu")["menu_items"] == ["Open", "Unmount", "Eject"]
+        assert a.wait(lambda s: s["menu"], "the drive's menu")["menu_items"] == ["Open", "Unmount", "Eject", "Format…"]
         a.shot("drive-menu-from-the-keyboard")
         a.key("Return")
         a.wait(lambda s: "mounted" in place_flags(s, "PHOTOS") and s["dir"] == str(media / "PHOTOS"), "mounted and opened", timeout=10)
@@ -3310,7 +3590,7 @@ def pin_and_drive_menus_open_from_the_keyboard_and_a_screen_reader(h):
         t = sr.until("tree", lambda t: "Notes" not in t["places"], "the pin gone")
         photos = t["places"].index("PHOTOS")
         assert sr.ask(f"place_do {photos} 1") is True
-        assert a.wait(lambda s: s["menu"], "the drive's menu")["menu_items"] == ["Open", "Unmount", "Eject"]
+        assert a.wait(lambda s: s["menu"], "the drive's menu")["menu_items"] == ["Open", "Unmount", "Eject", "Format…"]
         assert sr.ask(f'do ["{w}", "", "Unmount"]') is True
         a.wait(lambda s: place_flags(s, "PHOTOS") == {"eject"}, "unmounted", timeout=10)
         a.close()
