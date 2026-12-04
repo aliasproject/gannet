@@ -334,7 +334,9 @@ impl Engine {
             inside_new: false,
             to_delete: Vec::new(),
             renamed: 0,
-            loose_inodes: false,
+            loose_inodes: None,
+            moving_top: None,
+            started: std::time::SystemTime::now(),
             mount_table: None,
             finished_anyway: false,
             steps: Vec::new(),
@@ -712,32 +714,47 @@ struct Seen {
     ino: u64,
     len: u64,
     mtime: (i64, i64),
+    /// 0 where the filesystem doesn't say.
+    ctime: (i64, i64),
 }
+
+/// How close to a moment a file's time can be and still be taken as from before it. Coarse
+/// clocks on shares (FAT and SMB keep 2 s) can't tell apart changes nearer than that.
+const TICK: i64 = 2;
 
 impl Seen {
     fn of(m: &Metadata) -> Seen {
-        Seen { ino: m.ino(), len: m.len(), mtime: (m.mtime(), m.mtime_nsec()) }
+        Seen { ino: m.ino(), len: m.len(), mtime: (m.mtime(), m.mtime_nsec()), ctime: (m.ctime(), m.ctime_nsec()) }
     }
 
-    /// Whether `now` is still the file as it was. On a share or FUSE (`loose`) the inode number
-    /// can change between looks, so only the size and time say.
-    fn unchanged(&self, now: &Seen, loose: bool) -> bool {
-        (loose || self.ino == now.ino) && self.len == now.len && self.mtime == now.mtime
+    /// Whether `now` is still the file as it was when it was seen at `seen_at`, in a job that
+    /// started at `started` (seconds since the epoch). On a share whose inode numbers change
+    /// between looks (`loose`), the number can't say, so the size, the times, and the change
+    /// time where the filesystem keeps one have to. A change within one tick of the time could
+    /// leave them all the same, so a file changed that recently is taken as changed, which
+    /// keeps the original.
+    fn unchanged(&self, now: &Seen, loose: bool, seen_at: i64, started: i64) -> bool {
+        if !loose {
+            return self.ino == now.ino && self.len == now.len && self.mtime == now.mtime;
+        }
+        let near = |t: i64| (now.mtime.0 - t).abs() < TICK;
+        let ctime_same = self.ctime == (0, 0) || now.ctime == (0, 0) || self.ctime == now.ctime;
+        self.len == now.len && self.mtime == now.mtime && ctime_same && !near(seen_at) && !near(started)
     }
 }
 
-/// Whether the filesystem `path` is on, as the mount table has it, can give a file another
-/// inode number from one look to the next.
+/// Whether the filesystem `path` is on, as the mount table has it, gives a file another inode
+/// number from one look to the next. See [`crate::mounts::inodes_renumbered`].
 fn inodes_may_change_in(all: &[crate::mounts::Mount], path: &Path) -> bool {
     let point = crate::mounts::mount_point_of(all, path);
-    all.iter().rev().find(|m| Some(&m.point) == point.as_ref()).is_some_and(|m| crate::mounts::inodes_may_change(&m.fs_type))
+    all.iter().rev().find(|m| Some(&m.point) == point.as_ref()).is_some_and(|m| crate::mounts::inodes_renumbered(&m.fs_type))
 }
 
 /// A source a move across disks has copied, removed once everything has been.
 enum Moved {
-    /// With what it was when it was copied, so a file changed since is kept. `loose` if it's
-    /// on a share or FUSE, whose inode numbers can change from one look to the next.
-    File { src: PathBuf, was: Seen, loose: bool },
+    /// With what it was when it was copied, and when, so a file changed since is kept. `loose`
+    /// if it's on a share whose inode numbers can change from one look to the next.
+    File { src: PathBuf, was: Seen, seen_at: i64, loose: bool },
     /// Removed once empty. `clean` if nothing in it failed or was left on purpose.
     Folder { src: PathBuf, clean: bool },
 }
@@ -787,10 +804,15 @@ struct Run {
     inside_new: bool,
     /// What a move across disks has copied, for removing once it all has.
     to_delete: Vec<Moved>,
-    /// Items this move renamed on their own disk, which a full disk or a stop doesn't take back.
+    /// Top-level items this move renamed on their own disk, which a full disk or a stop doesn't
+    /// take back.
     renamed: usize,
-    /// Whether the top-level item being moved is on a share or FUSE. See [`Seen::unchanged`].
-    loose_inodes: bool,
+    /// Whether the top-level item being moved, `moving_top`, is on a share whose inode numbers
+    /// can change. See [`Seen::unchanged`].
+    loose_inodes: Option<bool>,
+    moving_top: Option<PathBuf>,
+    /// When the job started, as the clock has it, for telling a source changed during it.
+    started: std::time::SystemTime,
     /// The mount table, read once a move needs it.
     mount_table: Option<Vec<crate::mounts::Mount>>,
     /// A stop came once every copy had arrived, so the move was finished.
@@ -1574,7 +1596,9 @@ impl Run {
                 }
             } else {
                 progress.total_bytes.fetch_add(m.len(), Ordering::Relaxed);
-                self.need += m.blocks() * 512;
+                // Allocated blocks count only what a sparse file holds, and the size rounded up
+                // to whole blocks leaves out space a file has reserved but not used.
+                self.need += (m.blocks() * 512).min(m.len().div_ceil(4096) * 4096);
             }
             self.tick();
         }
@@ -1675,7 +1699,7 @@ impl Run {
         self.settle(tops, sources, dest, mode);
     }
 
-    /// Whether `src` is on a share or FUSE, whose inode numbers can change. Its folder is
+    /// Whether `src` is on a share whose inode numbers can change. Its folder is
     /// resolved for the mount table; the item itself isn't followed.
     fn inodes_may_change_at(&mut self, src: &Path) -> bool {
         let real = src.parent().and_then(|d| fs::canonicalize(d).ok()).map(|d| src.file_name().map_or(d.clone(), |n| d.join(n)));
@@ -1697,10 +1721,10 @@ impl Run {
         // no original goes until all of it has arrived.
         // Only copies are taken back: what was renamed on its own disk is where it was asked to go.
         let copied = !self.made.is_empty() || self.to_delete.iter().any(|m| matches!(m, Moved::File { .. }));
-        let stopped = mode == Mode::Move && self.job.is_cancelled() && copied;
+        let cancelled_before = self.job.is_cancelled();
+        let stopped = mode == Mode::Move && cancelled_before && copied;
         if !full && !stopped {
             self.made.clear();
-            let cancelled_before = self.job.is_cancelled();
             self.delete_moved();
             // A stop that came while the originals were being removed is too late: every copy
             // had arrived, so the move is finished rather than left half done.
@@ -1761,10 +1785,17 @@ impl Run {
     /// folders holding them.
     fn delete_moved(&mut self) {
         let mut kept: Vec<PathBuf> = Vec::new();
-        for m in std::mem::take(&mut self.to_delete) {
+        let started = epoch_secs(self.started);
+        let pending = std::mem::take(&mut self.to_delete);
+        // Removing them is part of the move, so the bar goes on until they're gone.
+        let progress = self.job.progress.clone();
+        progress.total_items.fetch_add(pending.len() as u64, Ordering::Relaxed);
+        for m in pending {
+            progress.done_items.fetch_add(1, Ordering::Relaxed);
+            self.tick();
             match m {
-                Moved::File { src, was, loose } => match fs::symlink_metadata(&src) {
-                    Ok(now) if was.unchanged(&Seen::of(&now), loose) => {
+                Moved::File { src, was, seen_at, loose } => match fs::symlink_metadata(&src) {
+                    Ok(now) if was.unchanged(&Seen::of(&now), loose, seen_at, started) => {
                         if let Err(e) = fs::remove_file(&src) {
                             self.fail(&src, &e);
                             kept.push(src);
@@ -1836,7 +1867,9 @@ impl Run {
         if self.depth == 0 {
             self.top_dev = smeta.dev();
             if mode == Mode::Move {
-                self.loose_inodes = self.inodes_may_change_at(src);
+                // Worked out only once something of it is copied: a rename doesn't need it.
+                self.loose_inodes = None;
+                self.moving_top = Some(src.to_path_buf());
             }
         } else if mode == Mode::Move && smeta.is_dir() && is_mount_boundary(src, &smeta, self.top_dev) {
             self.report(src, "This is a mount point, so it was left where it is".into());
@@ -1902,7 +1935,7 @@ impl Run {
                     if let Some(t) = old {
                         self.kept_replaced(t);
                     }
-                    self.renamed += 1;
+                    self.renamed += usize::from(self.depth == 0);
                     self.job.progress.done_bytes.fetch_add(if smeta.is_dir() { 0 } else { smeta.len() }, Ordering::Relaxed);
                     return Flow::Go;
                 }
@@ -2153,7 +2186,15 @@ impl Run {
                 self.report(src, format!("Copied, but couldn't confirm it reached the disk, so the original stays: {}", describe(&e)));
                 return Flow::Go;
             }
-            self.to_delete.push(Moved::File { src: src.to_path_buf(), was: Seen::of(smeta), loose: self.loose_inodes });
+            let loose = match self.loose_inodes {
+                Some(l) => l,
+                None => {
+                    let l = self.moving_top.clone().is_some_and(|top| self.inodes_may_change_at(&top));
+                    self.loose_inodes = Some(l);
+                    l
+                }
+            };
+            self.to_delete.push(Moved::File { src: src.to_path_buf(), was: Seen::of(smeta), seen_at: epoch_secs(std::time::SystemTime::now()), loose });
         } else {
             self.job.progress.done_items.fetch_add(1, Ordering::Relaxed);
         }
@@ -2332,6 +2373,11 @@ impl Run {
         self.job.progress.done_items.fetch_add(1, Ordering::Relaxed);
         self.tick();
     }
+}
+
+/// Seconds since the epoch, as file times are kept.
+fn epoch_secs(t: std::time::SystemTime) -> i64 {
+    t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
 /// Whether nothing is at `path` now. An error other than "not found", as from a folder that
@@ -5202,19 +5248,48 @@ mod tests {
     }
 
     #[test]
-    fn a_file_on_a_share_is_known_by_its_size_and_time_not_its_inode() {
-        let was = Seen { ino: 10, len: 5, mtime: (100, 7) };
+    fn a_file_on_a_share_is_known_by_its_size_and_times_not_its_inode() {
+        let (start, seen) = (1_000_000, 1_000_100);
+        let was = Seen { ino: 10, len: 5, mtime: (900_000, 7), ctime: (900_000, 9) };
+        let same = |now: Seen, loose| was.unchanged(&now, loose, seen, start);
         let renumbered = Seen { ino: 99, ..was };
-        assert!(!was.unchanged(&renumbered, false), "on a local disk a new inode is another file");
-        assert!(was.unchanged(&renumbered, true), "on a share the number can change by itself");
-        assert!(!was.unchanged(&Seen { len: 6, ..renumbered }, true));
-        assert!(!was.unchanged(&Seen { mtime: (101, 7), ..was }, true));
+        assert!(!same(renumbered, false), "on a local disk a new inode is another file");
+        assert!(same(renumbered, true), "on a share the number can change by itself");
+        assert!(!same(Seen { len: 6, ..renumbered }, true));
+        assert!(!same(Seen { mtime: (900_001, 7), ..was }, true));
+        // A rewrite of the same size within one tick of the time shows in the change time.
+        assert!(!same(Seen { ctime: (1_000_050, 0), ..renumbered }, true));
+        // Where the share doesn't keep a change time, it isn't compared.
+        assert!(Seen { ctime: (0, 0), ..was }.unchanged(&Seen { ctime: (5, 0), ..renumbered }, true, seen, start));
+        // Changed within 2 s of being seen or of the job starting: it's kept, to be safe.
+        for recent in [seen - 1, seen + 1, start, start + 1] {
+            let w = Seen { mtime: (recent, 0), ..was };
+            assert!(!w.unchanged(&Seen { ino: 99, ..w }, true, seen, start), "{recent}");
+            assert!(w.unchanged(&w, false, seen, start), "a local disk has the inode to go by");
+        }
+    }
+
+    #[test]
+    fn only_shares_that_renumber_inodes_are_loose() {
         let m = |point: &str, fs_type: &str| crate::mounts::Mount { point: point.into(), fs_type: fs_type.into(), source: String::new() };
-        let all = [m("/", "ext4"), m("/mnt/nas", "cifs"), m("/home/me/remote", "fuse.sshfs"), m("/run/media/me/USB", "fuseblk"), m("/srv", "nfs4")];
-        for loose in ["/mnt/nas/a", "/home/me/remote/b", "/run/media/me/USB/c", "/srv/d"] {
+        let all = [
+            m("/", "ext4"),
+            m("/mnt/nas", "cifs"),
+            m("/mnt/smb", "smb3"),
+            m("/srv", "nfs4"),
+            m("/home/me/remote", "fuse.sshfs"),
+            m("/run/user/1000/gvfs", "fuse.gvfsd-fuse"),
+            m("/mnt/vm", "9p"),
+            m("/run/media/me/USB", "fuseblk"),
+            m("/mnt/exfat", "fuse.exfat"),
+            m("/home/me/vault", "fuse.gocryptfs"),
+        ];
+        for loose in ["/mnt/nas/a", "/mnt/smb/a", "/srv/d", "/home/me/remote/b", "/run/user/1000/gvfs/x", "/mnt/vm/y"] {
             assert!(inodes_may_change_in(&all, Path::new(loose)), "{loose}");
         }
-        assert!(!inodes_may_change_in(&all, Path::new("/home/me/e")));
+        for stable in ["/home/me/e", "/run/media/me/USB/c", "/mnt/exfat/f", "/home/me/vault/g"] {
+            assert!(!inodes_may_change_in(&all, Path::new(stable)), "{stable}");
+        }
     }
 
     #[test]
