@@ -37,7 +37,14 @@ hide=()
 mapfile -d '' hide < "$SCRATCH/hide"
 # The covers come after every bind, as a bind brings what's mounted inside it along, and a
 # share mounted inside the checkout would otherwise come back with it.
+# Tiny disks of their own, for tests of a destination that fills up. One for each such test,
+# as tests run side by side. They're under /run, which the covers leave alone.
+small=()
+for name in space refuse fill merge move mixed named sparse one nest nestdest; do small+=(--size 4194304 --tmpfs "/run/gannet-small/$name"); done
+# And a bigger disk mounted inside one of them, for a move that must leave it alone.
+small+=(--size 8388608 --tmpfs /run/gannet-small/nest/tree/mnt)
 bwrap --die-with-parent --unshare-pid --unshare-net --ro-bind / / --dev /dev --proc /proc --tmpfs /run --tmpfs /run/gannet-tree/mnt --tmpfs "$HOME" \
+  "${small[@]}" \
   --bind "$SCRATCH/home" "$SCRATCH/home" --bind "$SCRATCH/tmp" /tmp \
   --ro-bind "$BIN" "$BIN" --ro-bind "$ROOT" "$ROOT" --bind "$SCRATCH" "$SCRATCH" \
   "${hide[@]}" \

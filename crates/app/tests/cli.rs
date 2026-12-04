@@ -97,6 +97,19 @@ fn failures_go_to_stderr_with_exit_code_1() {
 }
 
 #[test]
+fn each_path_that_fails_gets_its_own_error() {
+    let h = Home::new("each-path");
+    // They fail alike, which the window tells as one notice, but here each keeps its path.
+    let out = h.gannet(&["trash", "--json", "a", "b", "c"]);
+    assert_eq!(out.status.code(), Some(1));
+    let json = text(&out.stdout);
+    for name in ["a", "b", "c"] {
+        assert!(json.contains(&format!("{{\"path\":\"{}\",", h.work().join(name).display())), "{name}: {json}");
+    }
+    assert!(!json.contains("\"path\":\"\""), "no error without its path: {json}");
+}
+
+#[test]
 fn help_names_the_commands() {
     let h = Home::new("help");
     let out = h.gannet(&["--help"]);

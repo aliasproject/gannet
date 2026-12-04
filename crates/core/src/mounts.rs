@@ -59,6 +59,18 @@ pub fn inodes_may_change(fs_type: &str) -> bool {
     ["nfs", "nfs4", "cifs", "smb3", "smbfs", "9p", "ceph", "glusterfs", "davfs"].contains(&fs_type) || fs_type.starts_with("fuse")
 }
 
+/// Whether a filesystem of this kind really gives a file another inode number from one look to
+/// the next: a network share, or FUSE over a network. Narrower than [`inodes_may_change`],
+/// which is for telling a folder apart and so also takes in any FUSE: a local FUSE drive, as
+/// ntfs-3g (`fuseblk`) or exFAT, keeps its numbers.
+pub fn inodes_renumbered(fs_type: &str) -> bool {
+    // Plain `fuse` says nothing about what's behind it, so it's left out, and taken as stable.
+    const NETWORK: [&str; 24] = [
+        "nfs", "nfs4", "cifs", "smb3", "smbfs", "9p", "ceph", "glusterfs", "davfs", "afs", "lustre", "vboxsf", "sshfs", "fuse.sshfs", "fuse.gvfsd-fuse", "fuse.rclone", "fuse.s3fs", "fuse.curlftpfs", "fuse.glusterfs", "fuse.ceph-fuse", "fuse.davfs", "fuse.mtpfs", "fuse.jmtpfs", "fuse.simple-mtpfs",
+    ];
+    NETWORK.contains(&fs_type)
+}
+
 /// The mount point holding `path`, which should already be canonical.
 pub fn mount_point_of(mounts: &[Mount], path: &Path) -> Option<PathBuf> {
     mounts.iter().filter(|m| path.starts_with(&m.point)).max_by_key(|m| m.point.as_os_str().len()).map(|m| m.point.clone())
