@@ -98,4 +98,27 @@ garbage line\n";
         assert_eq!(mount_point_of(&m, Path::new("/home/me/x")).unwrap(), Path::new("/home"));
         assert_eq!(mount_point_of(&m, Path::new("/homework")).unwrap(), Path::new("/"));
     }
+
+    /// scripts/sandbox-run.sh covers where drives and network shares mount with empty tmpfs,
+    /// so no test can reach a real drive or share, and leaves no system bus to reach. Checked
+    /// from mountinfo, never by looking inside: an automounted share would connect.
+    #[test]
+    fn the_test_sandbox_hides_the_hosts_drives_and_system_bus() {
+        use std::os::unix::fs::FileTypeExt;
+        assert!(std::env::var_os("GANNET_TEST_SANDBOX").is_some(), "run tests with scripts/test.sh");
+        let mounts = read_mounts();
+        for place in ["/mnt", "/media", "/run/media"].map(Path::new) {
+            if !place.exists() {
+                continue;
+            }
+            // A lookup reaches the last mount at or above the place, which has to be an empty
+            // tmpfs on the place itself, with nothing mounted on it since.
+            let i = mounts.iter().rposition(|m| place.starts_with(&m.point)).unwrap();
+            assert_eq!((mounts[i].point.as_path(), mounts[i].fs_type.as_str()), (place, "tmpfs"), "{} isn't covered", place.display());
+            assert!(mounts[i + 1..].iter().all(|m| !m.point.starts_with(place)), "{} has mounts on its cover", place.display());
+        }
+        if let Ok(meta) = std::fs::symlink_metadata("/run/dbus/system_bus_socket") {
+            assert!(!meta.file_type().is_socket(), "the real system bus's socket is visible");
+        }
+    }
 }
