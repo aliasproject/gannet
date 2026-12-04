@@ -183,7 +183,7 @@ def main_window(h, sr, tour, disks):
     (fs / "slow").mkdir()
     with open(fs / "slow/big.bin", "wb") as f:
         f.truncate(384 << 20)
-    env = {"DBUS_SESSION_BUS_ADDRESS": sr.session.address, "DBUS_SYSTEM_BUS_ADDRESS": disks.bus.address, "GANNET_SLOW_COPY_MS": "500"}
+    env = {"DBUS_SESSION_BUS_ADDRESS": sr.session.address, **disks.env, "GANNET_SLOW_COPY_MS": "500"}
     probe = App(h, docs, launch=False, extra_env=env)
     data = Path(probe.env["XDG_DATA_HOME"])
     data.mkdir(parents=True, exist_ok=True)

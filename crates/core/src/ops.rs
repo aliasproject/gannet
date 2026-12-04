@@ -279,6 +279,14 @@ impl Engine {
         Self { trash, sink, next_id: Arc::new(AtomicU64::new(1)), force_exdev: false, force_sync_error: false, force_no_sendfile: false, skip_space_check: false, slow_copy: None, extractor: crate::archive::BSDTAR.into(), extract_limits: crate::archive::Limits::default() }
     }
 
+    /// A job for work done somewhere else, like formatting a drive, so it shows and can be
+    /// stopped as the others are. Its number is from the same count. Whatever does the work
+    /// keeps its progress and says when it's over; nothing here runs it.
+    pub fn outside_job(&self, label: String) -> Job {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        Job { id, label, progress: Arc::new(Progress::default()), cancel: Arc::new(AtomicBool::new(false)) }
+    }
+
     pub fn start(&self, request: Request) -> Job {
         let request = clean_request(request);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);

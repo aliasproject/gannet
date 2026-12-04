@@ -253,6 +253,7 @@ fn role_of(r: Role) -> (u32, &'static str) {
         Role::PasswordText => (40, "password text"),
         Role::Menu => (33, "menu"),
         Role::MenuItem => (35, "menu item"),
+        Role::RadioButton => (44, "radio button"),
     }
 }
 
@@ -600,7 +601,7 @@ impl Ctx {
                     Role::ListItem => on.extend([STATE_SELECTABLE, STATE_FOCUSABLE]),
                     Role::Menu => on.push(STATE_FOCUSABLE),
                     Role::PushButton => on.push(STATE_FOCUSABLE),
-                    Role::CheckBox => on.extend([STATE_FOCUSABLE, STATE_CHECKABLE]),
+                    Role::CheckBox | Role::RadioButton => on.extend([STATE_FOCUSABLE, STATE_CHECKABLE]),
                     Role::Entry => on.extend([STATE_FOCUSABLE, STATE_EDITABLE, STATE_SINGLE_LINE, STATE_SELECTABLE_TEXT]),
                     Role::PasswordText => on.extend([STATE_FOCUSABLE, STATE_EDITABLE, STATE_SINGLE_LINE]),
                     Role::MenuItem => on.extend([STATE_SELECTABLE, STATE_FOCUSABLE]),
@@ -820,7 +821,7 @@ impl Ctx {
                     Target::Fixed(n) if Self::is_place(n) => self.show_place(n, snap),
                     // A part of the menu or dialog that's open, which moving to picks, as the
                     // keyboard or pointer does.
-                    Target::Fixed(n) if snap.modal.is_some() && n.enabled && matches!(n.role, Role::MenuItem | Role::PushButton | Role::Entry) => {
+                    Target::Fixed(n) if snap.modal.is_some() && n.enabled && matches!(n.role, Role::MenuItem | Role::PushButton | Role::Entry | Role::RadioButton) => {
                         self.hub.send(Msg::A11y(Act::Focus(n.id)));
                         true
                     }

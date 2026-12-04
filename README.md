@@ -77,7 +77,8 @@ At run time, Gannet uses these:
 | `bsdtar` (libarchive) and `bubblewrap` | Extracting archives and Compress to ZIP | Each says what's missing |
 | `xdg-terminal-exec` | Open in terminal, in whichever terminal is set up | Open in terminal isn't offered |
 | `libmpv` (part of `mpv` on many systems) and `bubblewrap` | Video and sound previews | Videos show a message saying what's needed |
-| `udisks2` | Mounting, unlocking and ejecting drives | Only drives that are already mounted show |
+| `udisks2` | Mounting, unlocking, ejecting and formatting drives | Only drives that are already mounted show |
+| `exfatprogs`, `dosfstools`, `e2fsprogs` | Formatting a drive as exFAT, FAT32 or ext4 (udisks2 runs them) | That format is shown as unavailable, with the package it needs |
 | `gvfs` | Network shares and connecting to servers: SFTP and FTP; SMB with `gvfs-smb` (which brings `smbclient`), NFS with `gvfs-nfs`, WebDAV with `gvfs-dnssd` | Connecting says GVfs isn't installed, and no shares show; an address for a missing backend says which package it needs |
 | `shared-mime-info` | Saying what a file is, like "PDF document" | Previews name types like `application/pdf` |
 | `poppler` (`pdfinfo`, `pdftoppm`) and `bubblewrap` | PDF previews | PDFs say what they are, or show a thumbnailer's picture |
@@ -482,6 +483,20 @@ own disks stay out of the way, as udisks2 marks them.
 This goes through udisks2, which most Linux desktops run. Polkit decides what's allowed, and
 asks for a password if the system says to. Before acting on a drive, Gannet checks it's still
 the one you picked, as another stick put in can take the same place.
+
+To reuse a stick or card, right-click it and choose **Format…**. Give it a name, and pick exFAT
+(the default, for Windows, macOS and Linux, and files of any size), FAT32 (for older devices,
+files up to 4 GB) or ext4 (Linux only). The dialog says what will be erased: the drive by make
+and size, and each partition on it with how much it holds. The keyboard starts on Cancel, and
+Enter never erases: choose Erase and Format with the pointer, or Tab to it and press Space.
+The system then asks for your password. The whole drive gets a new partition table and one
+partition, which is mounted when it's done. Cancelling at the password prompt, or stopping the
+job before the erasing starts, leaves everything as it was and mounts again what was mounted;
+an unlocked encrypted partition stays locked, and Gannet says so. Format is only offered for
+drives that can come out, never for one udisks2 marks as the system's, one the system is
+mounted from or swaps to, or the stick a live or installer system is running from (including
+one, like Ventoy's, that it maps without mounting). If erasing fails partway, as when the drive
+is pulled out, Gannet says it may have been erased.
 
 ## Network shares
 

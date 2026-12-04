@@ -15,6 +15,7 @@ use crate::format;
 use crate::icons::Icon;
 use crate::rename_many::{Focus, RenameMany};
 use crate::connect::{AskKind, ServerAsk, Stop as ServerStop, more_label};
+use crate::format_drive::{FormatAsk, Stop as FormatStop};
 
 impl App {
     pub fn paint(&mut self, c: &mut Canvas) {
@@ -472,7 +473,7 @@ impl App {
             let tx = (r.x + self.px(size::PLACE_NAME_INSET)) as f32;
             // A drive that's busy, or not mounted yet, is quieter than the rest, as is a share
             // being disconnected.
-            let waiting = p.volume.as_ref().is_some_and(|v| v.mount.is_none() || self.drives_busy.contains(&v.block)) || (p.kind == PlaceKind::Network && self.shares_busy.contains(&p.path));
+            let waiting = p.volume.as_ref().is_some_and(|v| v.mount.is_none() || self.drive_busy(v)) || (p.kind == PlaceKind::Network && self.shares_busy.contains(&p.path));
             let color = if here { co.on_selection } else if off { co.border } else if waiting { co.muted } else { co.foreground };
             let eject = ejects[i];
             let right = eject.map_or(r.right() - self.px(spacing::SPACE_6), |e| e.x);
@@ -786,6 +787,14 @@ impl App {
             self.dialog = Some(d);
             return;
         }
+        if let Dialog::Format(a) = &d {
+            self.paint_format_dialog(c, a);
+            // Only a button with the keyboard shows as focused: Enter presses none otherwise.
+            let at = if let FormatStop::Button(i) = a.focus { i } else { usize::MAX };
+            self.paint_dialog_buttons(c, &d, at, a.ready().is_none());
+            self.dialog = Some(d);
+            return;
+        }
         let (title, line2) = self.dialog_text(&d);
         let at = App::dialog_default(&d);
         let x = (r.x + self.px(spacing::SPACE_16)) as f32;
@@ -869,6 +878,55 @@ impl App {
         }
     }
 
+    /// The format dialog: its title, the warning under it, the name with its label and the line
+    /// under it (red with a red outline when the name can't be used), and the formats as round
+    /// buttons, each with what it's for, or what it needs, under its name.
+    fn paint_format_dialog(&mut self, c: &mut Canvas, a: &FormatAsk) {
+        let co = self.colors;
+        let l = self.format_layout(a);
+        let r = l.rect;
+        let x = (r.x + self.px(spacing::SPACE_16)) as f32;
+        let max = (r.w - self.px(spacing::SPACE_16 * 2.0)) as f32;
+        let row = self.px(size::DIALOG_LINE);
+        let top = r.y + self.px(spacing::SPACE_12);
+        self.text.draw_fitted(c, &a.title(), x, self.baseline(top, row), max, co.foreground);
+        for (i, line) in l.lines.iter().enumerate() {
+            self.text.draw_fitted(c, line, x, self.baseline(top + row * (i as i32 + 1), row), max, co.foreground);
+        }
+        let label_max = (l.name.x - r.x) as f32 - self.px(spacing::SPACE_24) as f32;
+        self.text.draw_fitted(c, "Name", x, self.baseline(l.name.y, l.name.h), label_max, co.muted);
+        self.paint_field(c, l.name, &a.name, a.focus == FormatStop::Name);
+        let line_color = if a.name.error.is_some() { co.danger } else { co.muted };
+        for (i, line) in l.name_lines.iter().enumerate() {
+            self.text.draw_fitted(c, line, l.name_line.x as f32, self.baseline(l.name_line.y + row * i as i32, row), l.name_line.w as f32, line_color);
+        }
+        let half = |r: Rect| r.h / 2;
+        self.text.draw_fitted(c, "Format", x, self.baseline(l.kinds_label.y, half(l.kinds_label)), label_max, co.muted);
+        let ring = self.px(size::RADIO);
+        let dot = self.px(size::RADIO_DOT);
+        let edge = self.px(size::BORDER_WIDTH).max(1);
+        for (kind, kr) in gannet_core::disks::FsKind::ALL.into_iter().zip(&l.kinds) {
+            let can = a.missing(kind).is_none();
+            let picked = a.kind == kind;
+            let h = half(*kr);
+            // The round button: an outline, filled with a dot when it's the one picked.
+            let b = Rect::new(kr.x + self.px(spacing::SPACE_4), kr.y + (h - ring) / 2, ring, ring);
+            c.rrect(b, ring / 2, if !can { co.muted } else if picked { co.accent_mark } else { co.control_border });
+            c.rrect(Rect::new(b.x + edge, b.y + edge, b.w - 2 * edge, b.h - 2 * edge), (ring - 2 * edge) / 2, co.surface);
+            if picked && can {
+                c.rrect(Rect::new(b.x + (ring - dot) / 2, b.y + (ring - dot) / 2, dot, dot), dot / 2, co.accent_mark);
+            }
+            let tx = (b.right() + self.px(spacing::SPACE_8)) as f32;
+            let tmax = (kr.right() - self.px(spacing::SPACE_4)) as f32 - tx;
+            self.text.draw_fitted(c, kind.name(), tx, self.baseline(kr.y, h), tmax, if can { co.foreground } else { co.muted });
+            self.text.draw_fitted(c, &a.note(kind), tx, self.baseline(kr.y + h, h), tmax, co.muted);
+            // The keyboard's outline goes round the one picked while the formats have it.
+            if picked && a.focus == FormatStop::Kind {
+                c.frame(*kr, self.px(size::FOCUS_OUTLINE).max(1), co.accent_mark);
+            }
+        }
+    }
+
     /// The recent servers or folders offered under the path bar, with the one picked by Up, Down
     /// or Tab, or under the pointer, highlighted, and how many more there are under them.
     fn paint_suggestions(&mut self, c: &mut Canvas) {
@@ -922,6 +980,10 @@ impl App {
             let w = self.text.measure(&b.label);
             let by = self.baseline(br.y, br.h);
             self.text.draw_str(c, &b.label, br.x as f32 + (br.w as f32 - w) / 2.0, by, fg);
+            // One that can't be pressed still shows it has the keyboard, with the outline alone.
+            if off && i == at {
+                c.frame(*br, self.px(size::FOCUS_OUTLINE).max(1), co.accent_mark);
+            }
         }
     }
 
