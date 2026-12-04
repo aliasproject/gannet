@@ -57,9 +57,15 @@ const SMALL_BUTTON: f32 = size::SMALL_BUTTON;
 const DOUBLE_CLICK: Duration = motion::DOUBLE_CLICK;
 const TYPE_AHEAD_RESET: Duration = motion::TYPE_AHEAD_RESET;
 const HOLD_FOR_LOAD: Duration = motion::HOLD_FOR_LOAD;
-const RECOUNT_AFTER: Duration = motion::RECOUNT_AFTER;
-const RECOUNT_QUIET: Duration = motion::RECOUNT_QUIET;
-const RECOUNT_MAX_WAIT: Duration = motion::RECOUNT_MAX_WAIT;
+/// How long after a counted folder changes it's counted again, so a burst of changes is one
+/// count. It paces work, so it stays here rather than in the design tokens.
+const RECOUNT_AFTER: Duration = Duration::from_millis(100);
+/// A folder counted again sooner than this after its last count waits twice as long as last
+/// time for the next; one quiet this long goes back to `RECOUNT_AFTER`.
+const RECOUNT_QUIET: Duration = Duration::from_millis(1000);
+/// The longest a folder that keeps changing waits to be counted again, so a busy folder's count
+/// updates at most this often.
+const RECOUNT_MAX_WAIT: Duration = Duration::from_millis(2000);
 const JOB_SHOW_AFTER: Duration = motion::JOB_SHOW_AFTER;
 const UNDO_DEPTH: usize = 20;
 pub(crate) const DIALOG_GUARD: Duration = motion::DIALOG_GUARD;
