@@ -9,7 +9,19 @@ bus sockets and runs the script again inside bubblewrap, where:
   desktop's `at-spi/bus_0` or `bus`;
 - /tmp/.X11-unix is empty, DISPLAY and WAYLAND_DISPLAY are unset, and the network is
   unshared, so nothing reaches Xwayland, even through its abstract socket;
-- DBUS_SESSION_BUS_ADDRESS points nowhere and AT_SPI_BUS_ADDRESS is unset.
+- DBUS_SESSION_BUS_ADDRESS points nowhere and AT_SPI_BUS_ADDRESS is unset;
+- the host's drives and network shares (/mnt, /media, /run/media and any other mount outside
+  the system's folders, or any network, FUSE or autofs one) are empty tmpfs, and the system
+  bus's socket is /dev/null (`host_root`). The folders above them, / and /run always among
+  them, are listed once, as the sandbox is made: something made in one during the run stays
+  in the sandbox's copy of it.
+
+Everything else is the host's own, writable as it is outside: the tools need the real
+filesystem. So the run can still reach the real home, /tmp, /var and the other system
+folders, the device nodes in /dev that the user may open, and the rest of /run, such as
+other daemons' sockets. Only the scratch folders the harnesses make should be written to;
+the app itself runs in a second sandbox where everything but its scratch folder is
+read-only, with the real home and the same drives and shares hidden too.
 
 Inside, it checks that the sandbox is really there and stops the run if it isn't. When the
 run ends, the outer half checks the real sockets again, and fails the run loudly if any was
@@ -17,7 +29,7 @@ replaced, removed or added, even when every check passed.
 
   python3 -B bench/harness/isolate.py --self-test
 """
-import os, shutil, signal, socket, subprocess, sys, tempfile, time
+import os, re, shutil, signal, socket, stat, subprocess, sys, tempfile, time
 from pathlib import Path
 
 MARK = "GANNET_ISOLATED"
@@ -82,6 +94,201 @@ def problems():
     return out
 
 
+# Filesystems that reach another machine, or a daemon that may, and the automounter that
+# mounts them on first use.
+NETWORK_FS = {"cifs", "smb3", "smbfs", "nfs", "nfs4", "ceph", "glusterfs", "9p", "afs", "davfs", "ncpfs", "sshfs", "autofs"}
+
+
+def is_network(kind):
+    """Whether a mount of this type may reach another machine, or a daemon that may: every
+    FUSE type, fuseblk among them, is taken to."""
+    return kind in NETWORK_FS or kind.startswith("fuse")
+
+
+def _unescape(s):
+    """mountinfo writes a space, tab, newline or backslash in a path as an octal escape."""
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), s)
+
+
+def within(path, root):
+    """Whether `path` is `root` or somewhere under it."""
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def mount_entries(text=None):
+    """Every mount in mountinfo (this process's by default), in its order: point, filesystem
+    type and source."""
+    if text is None:
+        text = Path("/proc/self/mountinfo").read_bytes()
+    out = []
+    for line in text.decode(errors="surrogateescape").splitlines():
+        f = line.split()
+        sep = f.index("-")
+        out.append((_unescape(f[4]), f[sep + 1], _unescape(f[sep + 2])))
+    return out
+
+
+def visible_mounts(text=None):
+    """The mounts that can be reached. One covered by a later mount at or above its point, as a
+    tmpfs over /mnt covers the shares under it, is still listed in mountinfo, but is left out."""
+    entries = mount_entries(text)
+    return [m for i, m in enumerate(entries) if not any(within(m[0], later[0]) for later in entries[i + 1:])]
+
+
+# Where the system mounts removable drives and network shares.
+DRIVE_PLACES = ("/mnt", "/media", "/run/media")
+# Mounts in these, and / and /home themselves, are the system's own, which the app and the
+# tools need. Any other mount is a drive or a share someone put there.
+SYSTEM = ("/usr", "/etc", "/var", "/proc", "/sys", "/dev", "/run", "/tmp", "/boot", "/efi", "/nix", "/opt", "/snap", "/bin", "/sbin", "/lib", "/lib64")
+SYSTEM_BUS = "/run/dbus/system_bus_socket"
+
+
+class HiddenKeepPath(Exception):
+    """A path the sandbox needs, like the checkout, is inside a place it hides."""
+
+
+# The kernel's own mounts of a type `is_network` would catch, by type and, for the automount
+# point, by its exact place, and lxcfs's views of /proc and /sys files in a container, which
+# are FUSE but no share. Nothing else is let off: a share mounted under /dev or /sys is
+# still hidden.
+KERNEL_MOUNTS = {("fusectl", None), ("autofs", "/proc/sys/fs/binfmt_misc"), ("fuse.lxcfs", None)}
+
+
+def kernel_mount(point, kind):
+    return (kind, None) in KERNEL_MOUNTS or (kind, point) in KERNEL_MOUNTS
+
+
+def host_places(keep=(), omit=(), mounts=None, lexists=os.path.lexists, realpath=os.path.realpath):
+    """The host's places to leave out of a sandbox, each with its mount type ("" for a plain
+    folder): /mnt, /media, /run/media and the runtime folder's gvfs, any other mount outside
+    the system's own folders (SYSTEM), and any network, FUSE or autofs mount wherever it is,
+    so a share mounted somewhere unusual is left out too. Nothing under `omit`, which the
+    caller replaces itself, is listed.
+
+    `keep` paths, like the checkout, its target and the program run, have to stay in the
+    sandbox, so a mount that holds one isn't hidden: a checkout that's a bind mount of its
+    own, as in CI's docker, a home that's a filesystem of its own, a separate ~/Projects
+    volume. Mounts inside it still are. A keep path in a drive place, or on a network, FUSE
+    or autofs mount, can't stay, so that raises HiddenKeepPath: the run refuses to start.
+
+    A drive place that's a symlink, as /mnt is on Fedora Atomic, is hidden where it leads.
+    Mount points come from mountinfo, and the places are only looked at themselves, with
+    lstat and realpath: no share is ever opened, listed or looked inside, as an automounted
+    one would connect if it were. `mounts`, `lexists` and `realpath` are there for the
+    self-test."""
+    if mounts is None:
+        mounts = visible_mounts()
+    kinds = {point: kind for point, kind, _ in mounts}
+    drives = {}
+    for place in DRIVE_PLACES:
+        if lexists(place):
+            target = realpath(place)
+            if target != "/":
+                drives.setdefault(target, kinds.get(target, ""))
+    gvfs = f"/run/user/{os.geteuid()}/gvfs"
+    if gvfs in kinds:
+        drives[gvfs] = kinds[gvfs]
+    kept = set()
+    for k in keep:
+        for d in drives:
+            if within(k, d):
+                raise HiddenKeepPath(f"{k} is under {d}, which the sandbox hides from the tests; move it elsewhere to run them")
+        for point, kind, _ in mounts:
+            # / is never hidden, so it's no reason to refuse, whatever it is: fuse-overlayfs
+            # in rootless podman, 9p in a VM.
+            if within(k, point) and point != "/":
+                if is_network(kind):
+                    raise HiddenKeepPath(f"{k} is on {point}, a {kind} mount, which the sandbox hides from the tests; move it elsewhere to run them")
+                kept.add(point)
+    found = dict(drives)
+    for point, kind, _ in mounts:
+        if point == "/" or point in kept or kernel_mount(point, kind):
+            continue
+        if is_network(kind) or not (point == "/home" or any(within(point, p) for p in SYSTEM)):
+            found.setdefault(point, kind)
+    hidden = []
+    # By path, so a place comes before those inside it, which go with it.
+    for p, k in sorted(found.items()):
+        if not any(within(p, o) for o in omit) and not any(within(p, q) for q, _ in hidden):
+            hidden.append((p, k))
+    return hidden
+
+
+def cover(place, kind):
+    """The bwrap arguments that leave `place`, a mount of type `kind`, empty: a tmpfs over a
+    folder, /dev/null over anything else, since bwrap can't mount a tmpfs on a file. A share,
+    a FUSE filesystem or an automount point is taken to be a folder; any other place is
+    looked at with lstat, itself only, never anything under it."""
+    if kind and is_network(kind):
+        return ["--tmpfs", place]
+    try:
+        folder = stat.S_ISDIR(os.lstat(place).st_mode)
+    except OSError:
+        folder = True
+    return ["--tmpfs", place] if folder else ["--ro-bind", "/dev/null", place]
+
+
+def host_root(bind="--ro-bind", keep=(), omit=(), mounts=None, listdir=os.listdir):
+    """bwrap arguments that build the sandbox's / from the host's, in place of `bind / /`, with
+    the host's drives and network shares (`host_places`) empty and the system bus's socket
+    /dev/null, so nothing reaches it whatever DBUS_SYSTEM_BUS_ADDRESS says. Returns them and
+    the places left empty. Raises HiddenKeepPath if a `keep` path is inside one of them.
+
+    Covering a place with a tmpfs isn't enough: what's mounted under it would still be in the
+    sandbox's mountinfo, and the app's sidebar lists drives from there. So the folders above
+    each place are made afresh, with their own modes, and everything else in them bound one
+    by one, and the place itself is never bound. A folder above one that can't be listed,
+    like another user's runtime folder, is left empty as a whole instead. `omit` are places
+    the caller fills itself, like a tmpfs home, left out the same way, so nothing mounted
+    under them comes in either.
+
+    The folders above the places, / and /run always among them, are listed once, when this
+    is called. Something made in one of them afterwards, before or while the sandbox runs,
+    lands in the sandbox's own copy of that folder and isn't seen outside, and the reverse;
+    something removed before bwrap starts is skipped (the binds are the -try kind).
+    `mounts` and `listdir` are there for the self-test."""
+    hidden = dict(host_places(keep, omit, mounts))
+    nulled = [SYSTEM_BUS] if os.path.lexists(SYSTEM_BUS) and not any(within(SYSTEM_BUS, k) for k in [*omit, *hidden]) else []
+    out = []
+
+    def build(path):
+        if path in omit:
+            return
+        if path in hidden:
+            out.extend(cover(path, hidden[path]))
+        elif path in nulled:
+            out.extend(["--ro-bind", "/dev/null", path])
+        elif not any(within(h, path) for h in [*omit, *hidden, *nulled]):
+            out.extend([bind + "-try", path, path])
+        else:
+            # Only the folders above a place left out are listed, never the place itself.
+            try:
+                names = sorted(listdir(path))
+            except OSError:
+                out.extend(["--tmpfs", path])
+                return
+            if path != "/":
+                out.extend(["--perms", f"{stat.S_IMODE(os.lstat(path).st_mode):04o}", "--dir", path])
+            for name in names:
+                child = os.path.join(path, name)
+                if os.path.islink(child):
+                    out.extend(["--symlink", os.readlink(child), child])
+                else:
+                    build(child)
+
+    build("/")
+    return out, list(hidden)
+
+
+def host_root_or_exit(*args, **kwargs):
+    """`host_root`, for a harness: a keep path that can't stay stops the run with why, not a
+    traceback."""
+    try:
+        return host_root(*args, **kwargs)
+    except HiddenKeepPath as e:
+        sys.exit(f"refusing to run: {e}")
+
+
 def sandbox_command(argv):
     uid = os.geteuid()
     if not os.path.isdir(f"/run/user/{uid}"):
@@ -92,7 +299,13 @@ def sandbox_command(argv):
     # Only covered if it's there: bwrap would otherwise make it on the real /tmp, owned by
     # this user, and Xwayland refuses a /tmp/.X11-unix it doesn't trust.
     x11 = ["--tmpfs", "/tmp/.X11-unix"] if os.path.isdir("/tmp/.X11-unix") else []
-    return [bwrap, "--die-with-parent", "--unshare-pid", "--unshare-net", "--dev-bind", "/", "/", "--proc", "/proc",
+    # The tools need the real filesystem, but not the host's drives, shares or system bus. The
+    # harnesses run from the checkout and the programs they run are built in its target, which
+    # may be a volume of its own, so neither can be in a place that's hidden. The folder the
+    # run started in doesn't matter: they use absolute paths only.
+    checkout = Path(__file__).resolve().parents[2]
+    root, _ = host_root_or_exit("--dev-bind", keep=[str(checkout), str(checkout / "target")], omit=["/proc", f"/run/user/{uid}"])
+    return [bwrap, "--die-with-parent", "--unshare-pid", "--unshare-net", *root, "--proc", "/proc",
             "--perms", "0700", "--tmpfs", f"/run/user/{uid}", *x11,
             "--setenv", MARK, "1", "--setenv", "XDG_RUNTIME_DIR", f"/run/user/{uid}",
             "--setenv", "DBUS_SESSION_BUS_ADDRESS", NOWHERE, "--setenv", "DBUS_SYSTEM_BUS_ADDRESS", NOWHERE,
@@ -201,6 +414,136 @@ def isolate():
     sys.exit(run_guarded([sys.executable, *sys.orig_argv[1:]]))
 
 
+def cover_self_test(scratch):
+    """Which places are left out, and how, on a made-up machine, so it's the same on every one."""
+    # A stick, a share under /mnt and others elsewhere, a disk image mounted on a file, the
+    # system's own mounts, and a local disk that isn't one of the system's.
+    fake = (b"1 0 0:1 / / rw - btrfs /dev/mapper/root rw\n"
+            b"2 1 0:2 / /home rw - btrfs /dev/mapper/root rw\n"
+            b"3 1 0:3 / /var/lib/docker/x rw - overlay overlay rw\n"
+            b"4 1 0:4 / /mnt/files rw - autofs systemd-1 rw\n"
+            b"5 1 8:1 / /run/media/me/My\\040Stick rw - vfat /dev/sdb1 rw\n"
+            b"6 1 0:5 / /var/nas rw - nfs4 nas:/x rw\n"
+            b"7 1 7:0 / /data/disk.img rw - ext4 /dev/loop0 rw\n"
+            b"8 1 0:6 / /srv/work rw - ext4 /dev/sdc1 rw\n"
+            b"9 1 0:7 / /home/u/nas rw - cifs //nas/u rw\n"
+            b"10 1 8:3 / /var/ntfs rw - fuseblk /dev/sde1 rw\n")
+    mounts = visible_mounts(fake)
+
+    def places(keep=()):
+        return [h for h, _ in host_places(keep=keep, mounts=mounts, lexists=lambda q: q in ("/mnt", "/run/media"), realpath=lambda q: q)]
+
+    everything = ["/data/disk.img", "/home/u/nas", "/mnt", "/run/media", "/srv/work", "/var/nas", "/var/ntfs"]
+    assert places() == everything, places()
+    # A keep path doesn't stop anything else being hidden: not /, nor a home with a share in it.
+    assert places(keep=["/"]) == everything, places(keep=["/"])
+    assert places(keep=["/home/u"]) == everything, places(keep=["/home/u"])
+    # The mount holding a keep path stays, when it's a disk: a checkout on a disk of its own.
+    assert places(keep=["/srv/work/repo"]) == [p for p in everything if p != "/srv/work"], places(keep=["/srv/work/repo"])
+    # In a drive place or on a share, it refuses: a checkout under /mnt, on cifs, on NFS.
+    for keep in ("/mnt/disk/repo", "/home/u/nas/repo", "/var/nas/repo"):
+        try:
+            places(keep=[keep])
+            raise AssertionError(f"{keep} didn't refuse")
+        except HiddenKeepPath as e:
+            assert "move it" in str(e), e
+    # As in CI, where docker binds the checkout in as a mount of its own: it runs, with /mnt
+    # hidden, and a share mounted inside the checkout is still hidden.
+    ci = visible_mounts(b"1 0 0:1 / / rw - overlay overlay rw\n"
+                        b"2 1 8:1 /work/x/x /home/runner/work/x/x rw - ext4 /dev/sda1 rw\n"
+                        b"3 2 0:2 / /home/runner/work/x/x/share rw - cifs //nas/s rw\n")
+    got = host_places(keep=["/home/runner/work/x/x", "/home/runner/work/x/x/target/test/sandbox.1"], mounts=ci,
+                      lexists=lambda q: q == "/mnt", realpath=lambda q: q)
+    assert [h for h, _ in got] == ["/home/runner/work/x/x/share", "/mnt"], got
+    # A home that's a filesystem of its own stays.
+    home = visible_mounts(b"1 0 0:1 / / rw - btrfs /dev/vda3 rw\n2 1 8:2 / /home/u rw - ext4 /dev/vdb1 rw\n")
+    got = host_places(keep=["/home/u/repo", "/home/u"], mounts=home, lexists=lambda q: False, realpath=lambda q: q)
+    assert got == [], got
+    # A target that's a volume of its own inside the checkout stays, kept with it.
+    target = visible_mounts(b"1 0 0:1 / / rw - btrfs /dev/vda3 rw\n2 1 8:2 / /home/u/repo/target rw - ext4 /dev/vdb1 rw\n")
+    got = host_places(keep=["/home/u/repo", "/home/u/repo/target"], mounts=target, lexists=lambda q: False, realpath=lambda q: q)
+    assert got == [], got
+    # A root of a FUSE or 9p type, as in rootless podman or a VM, refuses nothing.
+    podman = visible_mounts(b"1 0 0:1 / / rw - fuse.fuse-overlayfs fuse-overlayfs rw\n")
+    got = host_places(keep=["/home/u/repo"], mounts=podman, lexists=lambda q: q == "/mnt", realpath=lambda q: q)
+    assert got == [("/mnt", "")], got
+    # A home on NFS isn't kept or refused for a checkout elsewhere; it's hidden.
+    nfs = visible_mounts(b"1 0 0:1 / / rw - btrfs /dev/vda3 rw\n2 1 0:2 / /home rw - nfs4 nas:/home rw\n")
+    got = host_places(keep=["/srv/c", "/srv/c/target"], mounts=nfs, lexists=lambda q: False, realpath=lambda q: q)
+    assert got == [("/home", "nfs4")], got
+    # The kernel's own fusectl and binfmt_misc automount, and lxcfs's files, aren't shares; a
+    # share under /dev is.
+    kernel = visible_mounts(b"1 0 0:1 / / rw - btrfs /dev/vda3 rw\n2 1 0:2 / /sys/fs/fuse/connections rw - fusectl fusectl rw\n"
+                            b"3 1 0:3 / /proc/sys/fs/binfmt_misc rw - autofs systemd-1 rw\n4 1 0:4 / /dev/nas rw - cifs //nas/d rw\n"
+                            b"5 1 0:5 /proc/cpuinfo /proc/cpuinfo rw - fuse.lxcfs lxcfs rw\n")
+    got = host_places(mounts=kernel, lexists=lambda q: False, realpath=lambda q: q)
+    assert got == [("/dev/nas", "cifs")], got
+    # A /mnt that's a symlink, as on Fedora Atomic, is hidden where it leads, with the share
+    # mounted there.
+    atomic = visible_mounts(b"1 0 0:1 / / rw - btrfs /dev/vda3 rw\n2 1 0:2 / /var rw - btrfs /dev/vda3 rw\n"
+                            b"3 2 0:3 / /var/mnt/nas rw - cifs //nas/x rw\n")
+    got = host_places(mounts=atomic, lexists=lambda q: q == "/mnt", realpath=lambda q: {"/mnt": "/var/mnt"}.get(q, q))
+    assert got == [("/var/mnt", "")], got
+    # Every FUSE type is a share, never looked at.
+    assert all(is_network(k) for k in ("fuse", "fuse.sshfs", "fuseblk")) and not is_network("ext4")
+    # A folder above a hidden place that can't be listed, like another user's runtime folder
+    # holding a portal mount, is left empty as a whole; one that can is rebuilt with its mode.
+    other = visible_mounts(b"1 0 0:1 / / rw - btrfs /dev/vda3 rw\n2 1 0:2 / /run rw - tmpfs tmpfs rw\n"
+                           b"3 2 0:3 / /run/user/1001/doc rw - fuse.portal portal rw\n")
+    listing = {"/": ["run"], "/run": ["user"], "/run/user": ["1001"]}
+
+    def listdir(path):
+        if path not in listing:
+            raise PermissionError(path)
+        return listing[path]
+
+    args, _ = host_root(mounts=other, listdir=listdir)
+    assert "/run/user/1001/doc" not in args, args
+    i = args.index("/run/user/1001")
+    assert args[i - 1] == "--tmpfs", args
+    i = args.index("/run")
+    assert args[i - 3:i] == ["--perms", f"{stat.S_IMODE(os.lstat('/run').st_mode):04o}", "--dir"], args
+    # A file mount point gets /dev/null, a folder a tmpfs, and a share is a folder unlooked-at.
+    f, d = scratch / "disk.img", scratch / "folder"
+    f.write_bytes(b"")
+    d.mkdir()
+    assert cover(str(f), "ext4") == ["--ro-bind", "/dev/null", str(f)]
+    assert cover(str(d), "ext4") == ["--tmpfs", str(d)]
+    assert cover(str(scratch / "gone/share"), "cifs") == ["--tmpfs", str(scratch / "gone/share")]
+    # And bwrap takes both.
+    bwrap = shutil.which("bwrap") or "/usr/bin/bwrap"
+    r = subprocess.run([bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+                        *cover(str(f), "ext4"), *cover(str(d), "ext4"), "stat", "-c", "%F", str(f), str(d)], capture_output=True, text=True)
+    assert r.returncode == 0 and r.stdout.split("\n")[:2] == ["character special file", "directory"], (r.returncode, r.stdout, r.stderr)
+
+
+def unit_sandbox_self_test(scratch):
+    """scripts/sandbox-run.sh hides a share mounted inside the checkout, though it binds the
+    checkout in, and refuses to run anything if it can't work out what to hide, rather than
+    running it with nothing hidden. Its scratch folders go in `scratch`, not the checkout."""
+    root = Path(__file__).resolve().parents[2]
+    script = str(root / "scripts/sandbox-run.sh")
+    env = {**os.environ, "GANNET_SANDBOX_SCRATCH": str(scratch)}
+    bwrap = shutil.which("bwrap") or "/usr/bin/bwrap"
+    # A stand-in share inside the checkout: a tmpfs, over its design folder, holding a file.
+    # It's made in a namespace of its own, so the real checkout is untouched.
+    marker = scratch / "marker"
+    marker.write_text("share")
+    share = root / "design"
+    inside = [bwrap, "--dev-bind", "/", "/", "--tmpfs", str(share), "--ro-bind", str(marker), str(share / "marker")]
+    r = subprocess.run([*inside, "/usr/bin/test", "-e", str(share / "marker")], env=env, capture_output=True, text=True)
+    assert r.returncode == 0, ("the stand-in share isn't there", r.stderr)
+    r = subprocess.run([*inside, script, "/usr/bin/test", "!", "-e", str(share / "marker")], env=env, capture_output=True, text=True)
+    assert r.returncode == 0, ("the share inside the checkout is visible to the tests", r.returncode, r.stderr)
+    stub = scratch / "stub"
+    stub.mkdir()
+    (stub / "python3").write_text("#!/bin/sh\nexit 1\n")
+    (stub / "python3").chmod(0o755)
+    r = subprocess.run([script, "/usr/bin/echo", "ran"], capture_output=True, text=True, env={**env, "PATH": f"{stub}:{os.environ.get('PATH', '/usr/bin')}"})
+    assert r.returncode != 0 and r.stdout == "" and "refusing" in r.stderr, (r.returncode, r.stdout, r.stderr)
+    assert not [p for p in scratch.iterdir() if p.name.startswith("sandbox.")], "the sandbox's scratch folders were left behind"
+
+
 def self_test():
     """Shows that the guard notices a replaced socket and that the sandbox hides the real ones.
     Writes nothing outside a scratch folder and the sandbox's own tmpfs."""
@@ -245,6 +588,16 @@ def self_test():
         finally:
             # Only if the sandbox failed; never left behind to trip the next guarded run.
             probe.unlink(missing_ok=True)
+        # Nothing of the host's drives or shares is mounted in the sandbox, not even covered,
+        # and the system bus's socket is /dev/null. Read from mountinfo, never by looking.
+        inner = (f"import os, stat, sys; sys.path.insert(0, {str(Path(__file__).parent)!r}); import isolate; "
+                 "print([m for m in isolate.mount_entries() if isolate.is_network(m[1]) and not isolate.kernel_mount(m[0], m[1]) "
+                 "or any(isolate.within(m[0], p) and (m[0] != p or m[1] != 'tmpfs') for p in isolate.DRIVE_PLACES)]); "
+                 "b = isolate.SYSTEM_BUS; print(os.path.lexists(b) and stat.S_ISSOCK(os.lstat(b).st_mode))")
+        r = subprocess.run(sandbox_command([sys.executable, "-I", "-B", "-c", inner]), capture_output=True, text=True)
+        assert r.returncode == 0 and r.stdout.split("\n")[:2] == ["[]", "False"], (r.returncode, r.stdout, r.stderr)
+        cover_self_test(scratch)
+        unit_sandbox_self_test(scratch)
         for s in socks:
             s.close()
         print("isolate self-test passed")

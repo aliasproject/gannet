@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """End-to-end checks: the real app in a headless compositor, driven by real key and
-pointer events, on scratch folders only. The app runs in bubblewrap with the real home
-hidden and read-only everything else, so a bug here can't reach real files.
+pointer events, on scratch folders only. The app runs in bubblewrap with the real home, the
+host's drives and network shares and the system bus hidden, and everything else read-only, so
+a bug here can't reach real files, and the sidebar shows only the checks' stand-in drives.
 
   python3 -B tests/e2e.py [filter]
 """
@@ -12,7 +13,7 @@ from urllib.parse import quote
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "bench/harness"))
 from hl import Headless, Ipc, tree as hl_tree
-from isolate import isolate
+from isolate import host_root_or_exit, is_network, isolate, kernel_mount, mount_entries, visible_mounts, within
 
 BIN = ROOT / "target/bench/release/gannet"
 PREVIEW_APP_ID = "com.aliasproject.Gannet.Preview"
@@ -152,17 +153,21 @@ class App:
 def sandboxed(args, bwrap_extra=(), die_with_parent=True):
     """The command that runs Gannet with the real home hidden and only the scratch folder writable."""
     home = os.path.expanduser("~")
+    # The host's drives and network shares, and its system bus, are left out too.
+    root, hidden = host_root_or_exit(keep=[str(SCRATCH), str(BIN)], omit=[home, "/proc", "/dev"])
     # A full path, because D-Bus starts services without searching PATH.
-    return [shutil.which("bwrap") or "/usr/bin/bwrap", *(["--die-with-parent"] if die_with_parent else []), "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", home, *hide_real_trash(),
-            "--ro-bind", str(BIN), str(BIN), "--bind", str(SCRATCH), str(SCRATCH), *bwrap_extra, str(BIN), *args]
+    return [shutil.which("bwrap") or "/usr/bin/bwrap", *(["--die-with-parent"] if die_with_parent else []), *root, "--dev", "/dev", "--proc", "/proc", "--tmpfs", home,
+            *hide_real_trash(hidden), "--ro-bind", str(BIN), str(BIN), "--bind", str(SCRATCH), str(SCRATCH), *bwrap_extra, str(BIN), *args]
 
 
-def hide_real_trash():
-    """The Trash view looks on every disk, so real disks' Trash folders are covered over."""
+def hide_real_trash(hidden=()):
+    """The Trash view looks on every disk, so real disks' Trash folders are covered over. Those
+    on the `hidden` drives and shares are covered already, and never looked for."""
     uid = os.geteuid()
     out = []
-    for line in Path("/proc/self/mountinfo").read_text().splitlines():
-        point = line.split()[4].replace("\\040", " ")
+    for point, _, _ in visible_mounts():
+        if any(within(point, h) for h in hidden):
+            continue
         for t in (Path(point) / f".Trash-{uid}", Path(point) / ".Trash" / str(uid)):
             try:
                 if t.is_dir() and not str(t).startswith(str(SCRATCH)):
@@ -350,6 +355,101 @@ def typed_path_filter_and_type_ahead(h):
     a.key("Left", mods=["alt"])
     a.wait(lambda s: s["dir"] == str(fs / "sub") and s["names"] == ["x"], "back from the error")
     a.close()
+
+
+def suggested(s):
+    """The folders offered under the path bar, if folders are what's offered."""
+    return s["suggest"]["items"] if s["suggest"] and s["suggest"]["folders"] else []
+
+
+@check
+def the_path_bar_suggests_folders_and_tab_completes_them(h):
+    fs = fresh_fs()
+    tree(fs, {"Projects/gannet/x": "", "Programs/p": "", "Public/q": "", "Music/Live/m": "", ".config/c": "", "Pro notes.txt": "", **{f"many/d{i}/f": "" for i in range(20)}})
+    home = SCRATCH / "client/home"
+    (home / "Zebra-stripes").mkdir(parents=True, exist_ok=True)
+    gtk = SCRATCH / "client/config/gtk-4.0"
+    shutil.rmtree(gtk, ignore_errors=True)
+    shutil.rmtree(home / ".local/state/aliasos", ignore_errors=True)
+
+    def path_bar(a, text):
+        a.key("l", mods=["ctrl"])
+        a.wait(lambda s: s["edit"].startswith("path:"), "the path bar")
+        a.key("a", mods=["ctrl"])
+        a.type(text)
+
+    a = App(h, fs)
+    s = a.wait(lambda s: not s["loading"] and s["count"] == 6, "listed")
+    assert s["base"] == 0xfafafa, "light"
+    path_bar(a, f"{fs}/pro")
+    s = a.wait(lambda s: suggested(s) == [f"{fs}/Programs/", f"{fs}/Projects/"], "the folders the typing starts, case ignored")
+    assert s["suggest"]["more"] == 0 and s["suggest"]["at"] == -1, s["suggest"]
+    a.shot("path-suggest-light")
+    # Tab fills what they share, then steps through them.
+    a.key("Tab")
+    a.wait(lambda s: s["edit"] == f"path:{fs}/Pro", "Tab filled what they share")
+    a.key("Tab")
+    a.wait(lambda s: s["edit"] == f"path:{fs}/Programs/" and s["suggest"]["at"] == 0, "a second Tab picked the first")
+    a.shot("path-suggest-picked-light")
+    a.key("Tab")
+    a.wait(lambda s: s["edit"] == f"path:{fs}/Projects/" and s["suggest"]["at"] == 1, "and the next")
+    # One that fits: all of it, and a /, and then what's in it.
+    a.key("a", mods=["ctrl"])
+    a.type(f"{fs}/mu")
+    a.wait(lambda s: suggested(s) == [f"{fs}/Music/"], "one fits")
+    a.key("Tab")
+    a.wait(lambda s: s["edit"] == f"path:{fs}/Music/" and suggested(s) == [f"{fs}/Music/Live/"], "filled with a /, and what's in it offered")
+    # Hidden folders wait for a dot.
+    a.key("a", mods=["ctrl"])
+    a.type(f"{fs}/")
+    a.wait(lambda s: [p.rstrip("/").rsplit("/", 1)[1] for p in suggested(s)] == ["many", "Music", "Programs", "Projects", "Public"], "no hidden folders, no files")
+    a.type(".")
+    a.wait(lambda s: suggested(s) == [f"{fs}/.config/"], "hidden ones after a dot")
+    # Eight at most, and how many more.
+    a.key("a", mods=["ctrl"])
+    a.type(f"{fs}/many/")
+    s = a.wait(lambda s: len(suggested(s)) == 8 and s["suggest"]["more"] == 12, "eight, and 12 more")
+    assert suggested(s)[:3] == [f"{fs}/many/d0/", f"{fs}/many/d1/", f"{fs}/many/d2/"], "in the list's order"
+    a.shot("path-suggest-more-light")
+    # Escape closes the list, then the field.
+    a.key("Escape")
+    a.wait(lambda s: s["suggest"] is None and s["edit"].startswith("path:"), "the list closed")
+    a.key("Escape")
+    a.wait(lambda s: s["edit"] == "none", "then the field")
+    # An address isn't listed.
+    path_bar(a, "smb://nas/")
+    a.wait(lambda s: s["edit"] == "path:smb://nas/", "typed")
+    time.sleep(0.3)
+    assert a.state()["suggest"] is None, "nothing for a network address"
+    # ~ is the home folder.
+    a.key("a", mods=["ctrl"])
+    a.type("~/zeb")
+    a.wait(lambda s: suggested(s) == ["~/Zebra-stripes/"], "~ is home")
+    a.key("Tab", "Return")
+    a.wait(lambda s: s["dir"] == str(home / "Zebra-stripes") and s["edit"] == "none", "Tab and Enter went there")
+    a.close()
+
+    # The same in the dark theme.
+    gtk.mkdir(parents=True, exist_ok=True)
+    try:
+        (gtk / "settings.ini").write_text("[Settings]\ngtk-application-prefer-dark-theme=1\n")
+        a = App(h, fs)
+        s = a.wait(lambda s: not s["loading"] and s["count"] == 6, "listed")
+        assert s["base"] != 0xfafafa and s["base"] < 0x808080, f"dark: {s['base']:06x}"
+        path_bar(a, f"{fs}/pro")
+        a.wait(lambda s: len(suggested(s)) == 2, "offered")
+        a.shot("path-suggest-dark")
+        a.key("Down")
+        a.wait(lambda s: s["suggest"]["at"] == 0, "picked")
+        a.shot("path-suggest-picked-dark")
+        a.key("a", mods=["ctrl"])
+        a.type(f"{fs}/many/")
+        a.wait(lambda s: s["suggest"] and s["suggest"]["more"] == 12, "eight, and 12 more")
+        a.shot("path-suggest-more-dark")
+        a.close()
+    finally:
+        shutil.rmtree(gtk)
+    shutil.rmtree(home / "Zebra-stripes")
 
 
 @check
@@ -1945,6 +2045,58 @@ def a_screen_reader_hears_the_format_warning(h):
         disks.stop()
 
 
+def sandboxed_pid(a):
+    """The app's own process, inside bubblewrap's."""
+    todo = [a.proc.pid]
+    while todo:
+        pid = todo.pop()
+        try:
+            if pid != a.proc.pid and Path(f"/proc/{pid}/exe").resolve() == BIN.resolve():
+                return pid
+            for task in os.listdir(f"/proc/{pid}/task"):
+                todo += [int(c) for c in Path(f"/proc/{pid}/task/{task}/children").read_text().split()]
+        except OSError:
+            pass
+    raise AssertionError("the app's process isn't running")
+
+
+# The sidebar's own places, other than drives, for a home with no user folders or pins.
+# Connect… shows once the session bus has been looked for.
+OWN_PLACES = {"Home", "Recent", "Trash", "Connect…"}
+
+
+@check
+def the_sidebar_shows_only_the_tests_drives(h):
+    """Whatever the host has plugged in or mounted, the app sees only the stand-in drives: real
+    drives and network shares are covered over in its sandbox, and it can't reach the real
+    system bus. Without the cover, this fails on a machine with a USB stick or a share mounted."""
+    fs = fresh_fs()
+    media = SCRATCH / "media"
+    shutil.rmtree(media, ignore_errors=True)
+    tree(media, {"PHOTOS/beach.png": png_bytes(10, 10)})
+    disks = StandIn(media)
+    try:
+        disks.say("drive Stick Kingston-1234", "fs sdb1 Stick PHOTOS", "mount sdb1")
+        a = App(h, fs, extra_env={**disks.env})
+        s = a.wait(lambda s: place_flags(s, "PHOTOS") == {"mounted", "eject"}, "the stand-in drive")
+        a.shot("sidebar-only-stand-ins")
+        names = [p.split("|")[0] for p in s["places"]]
+        assert set(names) <= OWN_PLACES | {"PHOTOS"}, f"the sidebar has more than the stand-in drive: {names}"
+        # Checked from the app's own list of what's mounted, not the sidebar's choice from it.
+        # Not even a covered mount may be listed there: the sidebar would show it.
+        pid = sandboxed_pid(a)
+        drive_places = ("/mnt", "/media", "/run/media", f"/run/user/{os.geteuid()}/gvfs")
+        for point, kind, source in mount_entries(Path(f"/proc/{pid}/mountinfo").read_bytes()):
+            for place in drive_places:
+                assert not within(point, place) or (point == place and kind == "tmpfs"), f"{point} ({kind} from {source}) is in the app's sandbox"
+            assert not is_network(kind) or kernel_mount(point, kind), f"{point} ({kind} from {source}) is in the app's sandbox"
+        bus = Path(f"/proc/{pid}/root/run/dbus/system_bus_socket")
+        assert not (os.path.lexists(bus) and stat.S_ISSOCK(os.lstat(bus).st_mode)), "the real system bus's socket is visible in the app's sandbox"
+        a.close()
+    finally:
+        disks.stop()
+
+
 class Tracker:
     """The stand-in GVfs mount tracker, on a private session bus, with shares that are folders."""
 
@@ -2056,7 +2208,7 @@ Subsystem sftp internal-sftp
 AllowUsers {os.environ.get("USER") or subprocess.run(["id", "-un"], capture_output=True, text=True).stdout.strip()}
 """)
         home = os.path.expanduser("~")
-        hidden = ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", home, "--bind", str(SCRATCH), str(SCRATCH)]
+        hidden = [*host_root_or_exit(keep=[str(SCRATCH)], omit=[home, "/proc", "/dev"])[0], "--dev", "/dev", "--proc", "/proc", "--tmpfs", home, "--bind", str(SCRATCH), str(SCRATCH)]
         log = open(SCRATCH / "stderr.log", "a")
         self.sshd = subprocess.Popen(["bwrap", "--die-with-parent", *hidden, "/usr/bin/sshd", "-D", "-e", "-f", str(conf)], stdout=log, stderr=log)
         self.bus = PrivateBus(name="sftp-bus")
@@ -6291,7 +6443,11 @@ def a_long_sidebar_scrolls_and_drags_near_its_edges_scroll_it(h):
     release(a, h)
     s = a.wait(lambda s: "Late" in [p.split("|")[0] for p in s["places"]] and s["drag"] == "", "pinned")
     assert place_index(s, "Late") == place_index(s, "Pin25") + 1, s["places"]
-    # A pin carried up to the top edge scrolls it back, and goes first.
+    # A pin carried up to the top edge scrolls it back, and goes first. With no drives or
+    # shares below the pins, the new last pin is just past the end, so it's scrolled to first.
+    a.move(60, 400)
+    a.scroll(50)
+    s = a.wait(lambda s: s["side_scroll"] == s["side_max"] and place_y(s, "Late") + 15 <= bottom, "the new pin in view")
     press(a, h, 60, place_y(s, "Late"))
     a.move(60, place_y(s, "Late") - 10)
     a.move(60, BAR + 4)

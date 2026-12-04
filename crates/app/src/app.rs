@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gannet_core::clipboard;
+use gannet_core::complete::{self, Folders};
 use gannet_core::history::{History, Stop, parent_stop};
 use gannet_core::listing::{Kind, LoadEvent, LoadHandle, LoadRequest, Listing, Loaded, SortKey, SortSpec, Stat, Stater, DISKS_GIVE_UP, TrashSpec, sort_entries, spawn_load_watching, visible_rows};
 use gannet_core::folder_sorts::FolderSorts;
@@ -87,6 +88,8 @@ pub enum Msg {
     GoneLooked { dir: PathBuf, looking: u64, trashed: Option<trash::Trashed> },
     /// The folder showing isn't the one at its path any more: the answer to `App::check_folder`.
     NotTheSame(PathBuf),
+    /// The folders in a parent typed in the path bar: the answer to `App::list_folders`.
+    PathFolders(Box<Folders>),
     Stats(u64),
     Derived { generation: u64, listing: Arc<Listing>, sorted: Arc<Vec<u32>>, rows: Vec<u32>, sort: SortSpec },
     Font(PathBuf, u32),
@@ -305,7 +308,7 @@ pub struct ServerLayout {
     pub check: Option<Rect>,
 }
 
-/// How many recent servers are offered under the path bar at most.
+/// How many recent servers or folders are offered under the path bar at most.
 pub const SUGGESTIONS: usize = 8;
 
 /// One dialog button: its label and the key that presses it.
@@ -711,8 +714,22 @@ pub struct App {
     pub servers_file: Option<PathBuf>,
     /// The recent servers, read as the path bar opens.
     recent_servers: Vec<String>,
-    /// The recent servers offered under the path bar for what's typed in it.
+    /// The recent servers or folders offered under the path bar for what's typed in it.
     pub suggest: Option<Suggest>,
+    /// The folders in the parent typed in the path bar, once listed. Only the last parent's are
+    /// kept, and only while the path bar is open.
+    path_folders: Option<Box<Folders>>,
+    /// The parent whose folders the path bar wants now.
+    path_wanted: Option<PathBuf>,
+    /// Whether a parent's folders are being listed. One at a time: the parent wanted when it's
+    /// done is listed then.
+    path_listing: bool,
+    /// What was in the path bar when Escape closed its suggestions. They stay closed until it
+    /// changes.
+    suggest_closed: Option<String>,
+    /// What was in the path bar when Tab was pressed before its parent had been listed, to
+    /// complete once it has, if it's still what's there.
+    tab_pending: Option<String>,
     /// The connection under way, by its number, and the server.
     pub connecting: Option<(u64, Address)>,
     next_connect: u64,
@@ -963,6 +980,11 @@ impl App {
             servers_file: None,
             recent_servers: Vec::new(),
             suggest: None,
+            path_folders: None,
+            path_wanted: None,
+            path_listing: false,
+            suggest_closed: None,
+            tab_pending: None,
             connecting: None,
             next_connect: 1,
             connect_cancelled: None,
@@ -1195,6 +1217,7 @@ impl App {
         self.filter = stop.search.unwrap_or_default();
         self.edit = Edit::None;
         self.suggest = None;
+        self.forget_path_folders();
         self.edit_gen += 1;
         self.pending_select.clear();
         self.landing = None;
@@ -1621,6 +1644,7 @@ impl App {
                     self.folder_changed();
                 }
             }
+            Msg::PathFolders(folders) => self.path_folders_listed(folders),
             Msg::GoneLooked { dir, looking, trashed } => {
                 if let Some(g) = self.gone.as_mut().filter(|g| g.dir == dir && g.looking == looking) {
                     let was = Self::gone_message(g);
@@ -2912,8 +2936,11 @@ impl App {
         if !matches!(self.edit, Edit::None) {
             self.focus_gone(None);
         }
-        if !matches!(self.edit, Edit::Path(_)) && self.suggest.take().is_some() {
-            self.invalidate_all();
+        if !matches!(self.edit, Edit::Path(_)) {
+            self.forget_path_folders();
+            if self.suggest.take().is_some() {
+                self.invalidate_all();
+            }
         }
         self.invalidate(self.layout().toolbar);
         // A new folder's room above the rows goes with its field.
@@ -4366,8 +4393,9 @@ impl App {
         self.recent_servers = self.servers_file.as_deref().map(servers::read).unwrap_or_default();
     }
 
-    /// Offers the recent servers that fit what's typed in the path bar. Picking one with Up or
-    /// Down puts it in the field, so what's offered stays as it was meanwhile.
+    /// Offers what fits what's typed in the path bar: the folders in the parent of a path being
+    /// typed at its end, or else the recent servers. Picking one with Up, Down or Tab puts it in
+    /// the field, so what's offered stays as it was meanwhile.
     fn update_suggestions(&mut self) {
         let Edit::Path(f) = &self.edit else {
             self.suggest = None;
@@ -4376,17 +4404,139 @@ impl App {
         if self.suggest.as_ref().is_some_and(|s| s.at.is_some_and(|i| s.items.get(i) == Some(&f.text))) {
             return;
         }
-        let items: Vec<String> = servers::suggestions(&self.recent_servers, &f.text).into_iter().take(SUGGESTIONS).map(|i| self.recent_servers[i].clone()).collect();
-        let new = (!items.is_empty()).then(|| Suggest { items, at: None, typed: f.text.clone() });
+        let text = f.text.clone();
+        let at_end = !f.has_selection() && f.caret == f.text.len();
+        if self.tab_pending.as_ref().is_some_and(|t| *t != text) {
+            self.tab_pending = None;
+        }
+        let new = if self.suggest_closed.as_ref() == Some(&text) {
+            None
+        } else if let Some((parent, typed)) = complete::split(&text) {
+            self.suggest_closed = None;
+            if at_end { self.folder_suggestions(parent, typed) } else { None }
+        } else {
+            // Not a path: a parent being listed isn't wanted any more.
+            self.suggest_closed = None;
+            self.path_wanted = None;
+            let items: Vec<String> = servers::suggestions(&self.recent_servers, &text).into_iter().take(SUGGESTIONS).map(|i| self.recent_servers[i].clone()).collect();
+            (!items.is_empty()).then(|| Suggest { items, at: None, typed: text.clone(), folders: false, more: 0 })
+        };
         if new != self.suggest {
             self.suggest = new;
             self.invalidate_all();
         }
     }
 
-    /// Keys for the recent servers under the path bar: Up and Down pick one, and Shift+Delete
-    /// forgets the one picked. True if the key was for them.
+    /// The folders in `parent`, as typed, that `typed` starts. The first time a parent's wanted
+    /// it's listed off this thread, and nothing's offered until it has been.
+    fn folder_suggestions(&mut self, parent: &str, typed: &str) -> Option<Suggest> {
+        let dir = clean(&expand_home(parent, self.places.first().map(|p| p.path.as_path())));
+        match &self.path_folders {
+            Some(f) if f.parent == dir => {
+                self.path_wanted = Some(dir.clone());
+                let m = f.matches(typed, SUGGESTIONS);
+                let items: Vec<String> = m.first.iter().map(|name| format!("{parent}{name}/")).collect();
+                (!items.is_empty()).then(|| Suggest { more: m.count - items.len(), items, at: None, typed: format!("{parent}{typed}"), folders: true })
+            }
+            _ => {
+                self.list_folders(dir);
+                None
+            }
+        }
+    }
+
+    /// Lists the folders in `dir` for the path bar, on another thread, as a disk can be slow.
+    fn list_folders(&mut self, dir: PathBuf) {
+        if self.path_wanted.as_ref() == Some(&dir) && self.path_listing {
+            return;
+        }
+        self.path_wanted = Some(dir.clone());
+        if self.path_listing {
+            return;
+        }
+        self.path_listing = true;
+        /// Answers however the thread ends: with what was listed, or, after a panic, with none,
+        /// so another listing can start.
+        struct Answer {
+            hub: Hub,
+            dir: PathBuf,
+            folders: Option<Folders>,
+        }
+        impl Drop for Answer {
+            fn drop(&mut self) {
+                let folders = self.folders.take().unwrap_or_else(|| Folders::none(std::mem::take(&mut self.dir)));
+                self.hub.send(Msg::PathFolders(Box::new(folders)));
+            }
+        }
+        let mut answer = Answer { hub: self.hub.clone(), dir, folders: None };
+        let started = std::thread::Builder::new().name("gannet-complete".into()).spawn(move || {
+            let mounts = gannet_core::mounts::read_mounts();
+            let listed = Folders::list(&answer.dir, &mounts);
+            answer.folders.replace(listed);
+        });
+        if started.is_err() {
+            self.path_listing = false;
+        }
+    }
+
+    /// A parent's folders have been listed: they're offered if the path bar still wants them,
+    /// and the parent it wants now is listed if not.
+    fn path_folders_listed(&mut self, folders: Box<Folders>) {
+        self.path_listing = false;
+        let Some(wanted) = self.path_wanted.clone().filter(|_| matches!(self.edit, Edit::Path(_))) else { return };
+        if wanted == folders.parent {
+            self.path_folders = Some(folders);
+            self.update_suggestions();
+            // A Tab pressed before they were listed completes now, if nothing's been typed since.
+            let typed = match &self.edit {
+                Edit::Path(f) => Some(f.text.clone()),
+                _ => None,
+            };
+            if self.tab_pending.take().is_some_and(|t| Some(t) == typed)
+                && let Some(text) = self.tab_fill()
+            {
+                if let Edit::Path(f) = &mut self.edit {
+                    *f = Field::new(&text);
+                }
+                self.update_suggestions();
+                self.invalidate_all();
+            }
+        } else if self.path_folders.as_ref().is_none_or(|f| f.parent != wanted) {
+            self.list_folders(wanted);
+        }
+    }
+
+    /// Nothing about the path bar's folders is kept once it's closed.
+    fn forget_path_folders(&mut self) {
+        self.path_folders = None;
+        self.path_wanted = None;
+        self.suggest_closed = None;
+        self.tab_pending = None;
+    }
+
+    /// Keys for what's offered under the path bar. Up and Down pick one. Tab completes a folder's
+    /// name as far as the folders that fit agree, with a `/` after the only one, and once
+    /// there's nothing more to fill in, steps through them as Down does; Shift+Tab steps back.
+    /// Shift+Delete forgets the recent server picked, and Escape closes the list. True if the key
+    /// was for them.
     fn suggestion_key(&mut self, sym: u32, m: Mods) -> bool {
+        // Tab before the folder typed has been listed waits for it.
+        if self.suggest.is_none()
+            && sym == k::KEY_Tab
+            && !m.shift
+            && !m.ctrl
+            && !m.alt
+            && let Edit::Path(f) = &self.edit
+            && let Some((parent, _)) = complete::split(&f.text)
+        {
+            // Only while the folder typed is the one waiting to be listed.
+            let dir = clean(&expand_home(parent, self.places.first().map(|p| p.path.as_path())));
+            let waiting = self.path_wanted.as_ref() == Some(&dir) && self.path_folders.as_ref().is_none_or(|l| l.parent != dir);
+            if waiting {
+                self.tab_pending = Some(f.text.clone());
+                return true;
+            }
+        }
         let Some(s) = self.suggest.as_mut() else { return false };
         match sym {
             k::KEY_Up | k::KEY_Down if !m.ctrl && !m.alt => {
@@ -4395,7 +4545,29 @@ impl App {
                     *f = Field::new(&text);
                 }
             }
-            k::KEY_Delete if m.shift && s.at.is_some() => {
+            k::KEY_Tab | k::KEY_ISO_Left_Tab if !m.ctrl && !m.alt => {
+                let back = m.shift || sym == k::KEY_ISO_Left_Tab;
+                let filled = if s.folders && s.at.is_none() && !back { self.tab_fill() } else { None };
+                if let Some(text) = filled {
+                    if let Edit::Path(f) = &mut self.edit {
+                        *f = Field::new(&text);
+                    }
+                    self.update_suggestions();
+                } else {
+                    let Some(s) = self.suggest.as_mut() else { return false };
+                    let text = s.step(if back { -1 } else { 1 });
+                    if let Edit::Path(f) = &mut self.edit {
+                        *f = Field::new(&text);
+                    }
+                }
+            }
+            k::KEY_Escape => {
+                self.suggest = None;
+                if let Edit::Path(f) = &self.edit {
+                    self.suggest_closed = Some(f.text.clone());
+                }
+            }
+            k::KEY_Delete if m.shift && s.at.is_some() && !s.folders => {
                 let Some(uri) = s.at.map(|i| s.items[i].clone()) else { return false };
                 if let Some(file) = &self.servers_file {
                     let _ = servers::forget(file, &uri);
@@ -4414,7 +4586,17 @@ impl App {
         true
     }
 
-    /// Picks a recent server under the path bar with the pointer: it's connected to at once.
+    /// What Tab fills the path bar with, from the folders that fit what's typed, if that's more
+    /// than is there.
+    fn tab_fill(&self) -> Option<String> {
+        let Edit::Path(f) = &self.edit else { return None };
+        let (parent, typed) = complete::split(&f.text)?;
+        let text = format!("{parent}{}", self.path_folders.as_ref()?.complete(typed)?);
+        (text != f.text).then_some(text)
+    }
+
+    /// Picks what's offered under the path bar with the pointer: a recent server is connected to
+    /// at once, and a folder gone to.
     pub(crate) fn choose_suggestion(&mut self, i: usize) {
         let Some(uri) = self.suggest.as_ref().and_then(|s| s.items.get(i)).cloned() else { return };
         if let Edit::Path(f) = &mut self.edit {
@@ -4581,9 +4763,11 @@ impl App {
         ServerLayout { rect, lines, fields, check }
     }
 
-    /// Where the recent servers are offered, under the path bar, and how tall each row is.
+    /// Where the recent servers or folders are offered, under the path bar, and how tall each
+    /// row is. A last row says how many more there are, if any.
     pub fn suggestions_rect(&mut self) -> Option<(Rect, i32)> {
-        let n = self.suggest.as_ref()?.items.len();
+        let s = self.suggest.as_ref()?;
+        let n = s.items.len() + usize::from(s.more > 0);
         let bar = self.path_box();
         let row = self.target(size::MENU_ROW);
         let l = self.layout();
@@ -4591,7 +4775,7 @@ impl App {
         Some((Rect::new(bar.x, l.toolbar.bottom() + self.px(spacing::SPACE_2), bar.w.max(self.px(size::SUGGEST_MIN_WIDTH)).min(self.w - bar.x - self.px(spacing::SPACE_8)), h), row))
     }
 
-    /// The recent server offered at a point, if any.
+    /// The recent server or folder offered at a point, if any.
     pub fn suggestion_at(&mut self, x: i32, y: i32) -> Option<usize> {
         let (r, row) = self.suggestions_rect()?;
         if !r.contains(x, y) {
@@ -13623,7 +13807,9 @@ mod tests {
         r.type_text("mi");
         assert_eq!(r.app.suggest.as_ref().map(|s| s.items.clone()), Some(vec!["sftp://mike@web".to_string()]), "narrowed as it's typed");
         r.key(k::KEY_Escape, "");
-        assert!(r.app.suggest.is_none() && r.app.edit == Edit::None);
+        assert!(r.app.suggest.is_none() && matches!(r.app.edit, Edit::Path(_)), "Escape closes the list first");
+        r.key(k::KEY_Escape, "");
+        assert!(r.app.suggest.is_none() && r.app.edit == Edit::None, "then the field");
     }
 
     #[test]
@@ -13834,6 +14020,198 @@ mod tests {
         // A path typed offers none.
         r.app.start_path_edit();
         assert!(r.app.suggest.is_none());
+    }
+
+    /// A window whose home holds some folders, a hidden one and a file, with the path bar open
+    /// and emptied.
+    fn folders_rig(tag: &str) -> Rig {
+        let mut r = connect_rig(tag);
+        let home = r.root.join("home");
+        for d in ["Projects", "Programs", "Public", "Music", ".config", ".cache", "Music/Live", "Projects/gannet"] {
+            fs::create_dir_all(home.join(d)).unwrap();
+        }
+        fs::write(home.join("Pro notes.txt"), "").unwrap();
+        r.app.start_path_edit();
+        assert!(r.app.suggest.is_none(), "nothing while the whole path is selected");
+        r.ctrl(k::KEY_a);
+        r.key(k::KEY_BackSpace, "");
+        r
+    }
+
+    fn offered(r: &Rig) -> Vec<String> {
+        r.app.suggest.as_ref().filter(|s| s.folders).map(|s| (0..s.items.len()).map(|i| s.label(i).to_string()).collect()).unwrap_or_default()
+    }
+
+    fn path_text(r: &Rig) -> String {
+        match &r.app.edit {
+            Edit::Path(f) => f.text.clone(),
+            _ => String::new(),
+        }
+    }
+
+    #[test]
+    fn folders_are_offered_as_a_path_is_typed() {
+        let mut r = folders_rig("folders-offered");
+        r.type_text("~/pro");
+        r.pump_until("the home folder listed", |a| a.suggest.is_some());
+        assert_eq!(offered(&r), ["Programs", "Projects"], "folders only, case ignored, in order");
+        let s = r.app.suggest.clone().unwrap();
+        assert_eq!(s.items, ["~/Programs/", "~/Projects/"], "each as typed, with a / after it");
+        assert_eq!(s.more, 0);
+        r.type_text("j");
+        assert_eq!(offered(&r), ["Projects"], "narrowed as it's typed, without listing again");
+        assert!(!r.app.path_listing);
+        for _ in 0..4 {
+            r.key(k::KEY_BackSpace, "");
+        }
+        assert_eq!(path_text(&r), "~/");
+        assert_eq!(offered(&r), ["Music", "Programs", "Projects", "Public"], "hidden ones wait for a dot");
+        r.type_text(".");
+        assert_eq!(offered(&r), [".cache", ".config"]);
+        // A path from /, and its suggestions, then one picked with the pointer.
+        r.ctrl(k::KEY_a);
+        let root = r.root.display().to_string();
+        r.type_text(&format!("{root}/home/m"));
+        r.pump_until("the folder listed", |a| a.suggest.is_some());
+        assert_eq!(r.app.suggest.as_ref().unwrap().items, [format!("{root}/home/Music/")]);
+        let (rect, row) = r.app.suggestions_rect().unwrap();
+        let (x, y) = (rect.x + 40, rect.y + r.app.px(4.0) + row / 2);
+        assert_eq!(r.app.hit(x, y), Hit::Suggestion(0));
+        r.app.pointer = (x, y);
+        r.app.button(BTN_LEFT, true);
+        assert_eq!(r.app.dir, r.root.join("home/Music"), "gone to");
+        assert!(r.app.suggest.is_none() && r.app.path_folders.is_none() && r.app.path_wanted.is_none(), "nothing kept once the field's closed");
+    }
+
+    #[test]
+    fn tab_completes_a_folder_and_then_steps_through_them() {
+        let mut r = folders_rig("folders-tab");
+        r.type_text("~/mu");
+        r.pump_until("listed", |a| a.suggest.is_some());
+        r.key(k::KEY_Tab, "");
+        assert_eq!(path_text(&r), "~/Music/", "the one that fits, and a /");
+        r.pump_until("Music listed", |a| a.suggest.is_some());
+        assert_eq!(offered(&r), ["Live"], "and what's in it is offered");
+        r.ctrl(k::KEY_a);
+        r.type_text("~/p");
+        r.pump_until("listed", |a| a.suggest.is_some());
+        r.type_text("r");
+        r.key(k::KEY_Tab, "");
+        assert_eq!(path_text(&r), "~/Pro", "what the ones that fit share, written as they are");
+        assert_eq!(offered(&r), ["Programs", "Projects"]);
+        r.key(k::KEY_Tab, "");
+        assert_eq!(path_text(&r), "~/Programs/", "a second Tab steps to the first");
+        r.key(k::KEY_Tab, "");
+        assert_eq!(path_text(&r), "~/Projects/");
+        assert_eq!(r.app.suggest.as_ref().map(|s| s.at), Some(Some(1)), "and the list stays as it was");
+        r.app.key(k::KEY_Tab, "", Mods { shift: true, ..Mods::default() });
+        assert_eq!(path_text(&r), "~/Programs/", "Shift+Tab steps back");
+        r.key(k::KEY_Down, "");
+        r.key(k::KEY_Down, "");
+        assert_eq!(path_text(&r), "~/Pro", "Down goes on past the last to what was typed");
+        r.key(k::KEY_Up, "");
+        r.key(k::KEY_Return, "");
+        assert_eq!(r.app.dir, r.root.join("home/Projects"), "Enter goes to what's in the field");
+    }
+
+    #[test]
+    fn a_tab_before_the_folder_is_listed_completes_once_it_is() {
+        let mut r = folders_rig("folders-tab-early");
+        r.type_text("~/mu");
+        assert!(r.app.path_listing && r.app.suggest.is_none(), "still being listed");
+        r.key(k::KEY_Tab, "");
+        assert_eq!(path_text(&r), "~/mu", "nothing yet");
+        r.pump_until("listed and completed", |a| matches!(&a.edit, Edit::Path(f) if f.text == "~/Music/"));
+        // Typed over meanwhile, it's dropped.
+        r.ctrl(k::KEY_a);
+        r.type_text(&format!("{}/home/Projects/g", r.root.display()));
+        assert!(r.app.path_listing && r.app.suggest.is_none(), "Projects still being listed");
+        r.key(k::KEY_Tab, "");
+        r.type_text("x");
+        r.pump_until("Projects listed", |a| !a.path_listing && a.path_folders.as_ref().is_some_and(|f| f.parent.ends_with("Projects")));
+        assert_eq!(path_text(&r), format!("{}/home/Projects/gx", r.root.display()), "the Tab was for what was there then");
+        assert!(r.app.tab_pending.is_none());
+    }
+
+    #[test]
+    fn a_tab_waits_only_for_the_folder_typed() {
+        let mut r = folders_rig("folders-tab-other");
+        r.type_text("~/");
+        r.pump_until("home listed", |a| a.suggest.is_some());
+        r.ctrl(k::KEY_a);
+        r.type_text("/etc/x");
+        assert!(r.app.path_listing, "/etc being listed");
+        r.ctrl(k::KEY_a);
+        r.type_text("~/zz");
+        assert_eq!(r.app.path_wanted, Some(r.root.join("home")), "home is wanted now, and is listed already");
+        r.key(k::KEY_Tab, "");
+        assert!(r.app.tab_pending.is_none(), "the Tab isn't held for /etc");
+        r.pump_until("/etc back", |a| !a.path_listing);
+        assert_eq!(path_text(&r), "~/zz");
+        assert_eq!(r.app.path_folders.as_ref().map(|f| f.parent.clone()), Some(r.root.join("home")), "home kept, not listed again");
+    }
+
+    #[test]
+    fn a_path_typed_over_with_an_address_isnt_listed_again() {
+        let mut r = folders_rig("folders-stale");
+        r.type_text("~/P");
+        assert!(r.app.path_listing && r.app.path_wanted.is_some());
+        r.ctrl(k::KEY_a);
+        r.type_text("smb://nas/");
+        assert!(r.app.path_wanted.is_none(), "not wanted any more");
+        r.pump_until("the listing back", |a| !a.path_listing);
+        assert!(r.app.path_folders.is_none() && r.app.path_wanted.is_none() && r.app.suggest.is_none(), "dropped, and nothing listed again");
+    }
+
+    #[test]
+    fn escape_closes_the_list_then_the_field_and_addresses_offer_no_folders() {
+        let mut r = folders_rig("folders-escape");
+        r.type_text("~/");
+        r.pump_until("listed", |a| a.suggest.is_some());
+        r.key(k::KEY_Escape, "");
+        assert!(r.app.suggest.is_none() && matches!(r.app.edit, Edit::Path(_)), "the list first");
+        r.type_text("P");
+        assert_eq!(offered(&r), ["Programs", "Projects", "Public"], "back as soon as it's typed in");
+        r.key(k::KEY_Escape, "");
+        r.key(k::KEY_Escape, "");
+        assert_eq!(r.app.edit, Edit::None, "then the field");
+        // Addresses aren't paths: no folders are listed for them, but recent servers still show.
+        servers::remember(&r.root.join("state/gannet/servers"), &address("smb://nas/photos")).unwrap();
+        r.app.start_path_edit();
+        r.ctrl(k::KEY_a);
+        r.type_text("smb://nas/");
+        assert!(r.app.path_wanted.is_none() && !r.app.path_listing, "no listing on the network");
+        assert_eq!(r.app.suggest.as_ref().map(|s| (s.folders, s.items.clone())), Some((false, vec!["smb://nas/photos".to_string()])));
+        // A caret moved back into the path offers nothing.
+        r.ctrl(k::KEY_a);
+        r.type_text("~/P");
+        r.pump_until("listed", |a| a.suggest.is_some());
+        r.key(k::KEY_Left, "");
+        assert!(r.app.suggest.is_none());
+    }
+
+    #[test]
+    fn at_most_eight_folders_show_and_how_many_more() {
+        let mut r = folders_rig("folders-more");
+        for i in 0..20 {
+            fs::create_dir_all(r.root.join(format!("home/many/d{i}"))).unwrap();
+        }
+        r.type_text("~/many/");
+        r.pump_until("listed", |a| a.suggest.is_some());
+        let s = r.app.suggest.clone().unwrap();
+        assert_eq!((s.items.len(), s.more), (SUGGESTIONS, 12));
+        assert_eq!(s.label(0), "d0");
+        assert_eq!(s.label(2), "d2", "natural order");
+        let (rect, row) = r.app.suggestions_rect().unwrap();
+        assert!(rect.h >= row * 9, "a row for the count");
+        assert_eq!(r.app.suggestion_at(rect.x + 40, rect.y + r.app.px(4.0) + row * 8 + row / 2), None, "which can't be picked");
+        let nodes = snapshot(&mut r).fixed;
+        let list = nodes.iter().find(|n| n.id == crate::a11y::SUGGESTIONS).unwrap();
+        assert_eq!((list.name.as_str(), list.children.len()), ("Folders", 8));
+        assert!(list.description.starts_with("12 more folders."), "{}", list.description);
+        r.key(k::KEY_Down, "");
+        let picked = snapshot(&mut r).fixed.into_iter().find(|n| n.id == crate::a11y::SUGGESTION0).unwrap();
+        assert!(picked.selected && picked.name == "d0", "the one picked is selected, by its name");
     }
 
     #[test]
