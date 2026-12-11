@@ -21,6 +21,10 @@
 //! [`Limits`]. bsdtar may use only so much memory, it stops before the disk is nearly full, and
 //! once it has written far more than the archive's size, it pauses while the user is asked
 //! whether to keep going. There's no limit on time: a real archive can take a long time.
+//!
+//! Before that, a zip, 7z or rar, which has an index of its sizes, is listed by `bsdtar` in the
+//! same jail, with no folder of the user's bound in. If what it says it holds won't fit, it
+//! doesn't start, and says so at once rather than partway through.
 
 use std::ffi::OsStr;
 use std::fs::File;
@@ -91,6 +95,19 @@ fn ending(name: &[u8]) -> Option<usize> {
     ENDINGS.iter().find(|e| name.len() > e.len() && name[name.len() - e.len()..].eq_ignore_ascii_case(e.as_bytes())).map(|e| e.len())
 }
 
+/// The archives whose sizes can be read from an index without unpacking them: zip, 7z and rar.
+/// A compressed tar has to be decompressed to the end to list it, as long as unpacking it.
+const INDEXED: &[&str] = &[".zip", ".7z", ".rar"];
+
+/// How long reading an archive's index may take before it's given up and the archive unpacks
+/// without the check, as it would if it had none.
+pub const INDEX_TIME: Duration = Duration::from_secs(2);
+
+/// Whether a file called `name` is an archive with an index of its sizes that's quick to read.
+pub fn has_index(name: &[u8]) -> bool {
+    INDEXED.iter().any(|e| name.len() > e.len() && name[name.len() - e.len()..].eq_ignore_ascii_case(e.as_bytes()))
+}
+
 /// Whether a file called `name` is an archive Gannet unpacks when it's opened.
 pub fn is_archive(name: &[u8]) -> bool {
     ending(name).is_some()
@@ -118,6 +135,9 @@ pub enum Failed {
     /// It has entries that would land outside its folder.
     Unsafe,
     NoSpace,
+    /// Its index says it unpacks to `needs`, and with `keep` kept free that's more than the
+    /// `free` there is on the disk, so it didn't start.
+    WontFit { needs: u64, keep: u64, free: u64 },
     /// Unpacking would leave less than `keep` free on the disk. `started` is false when there
     /// was less than that before it began.
     Full { keep: u64, started: bool },
@@ -141,6 +161,10 @@ impl Failed {
             Failed::Password => "It's protected with a password, which Gannet can't open yet, so nothing was extracted".into(),
             Failed::Unsafe => "It holds items that would land outside its folder, so nothing was extracted".into(),
             Failed::NoSpace => "There isn't enough space on the disk, so nothing was extracted".into(),
+            Failed::WontFit { needs, keep, free } => {
+                let (needs, keep, free) = (crate::listing::size(*needs), crate::listing::size(*keep), crate::listing::size(*free));
+                format!("It needs {needs}, and {keep} more kept free, but this disk only has {free} free, so nothing was extracted")
+            }
             Failed::Full { keep, started: true } => format!("Stopped: unpacking would leave less than {} free on this disk, so nothing was extracted", crate::listing::size(*keep)),
             Failed::Full { keep, started: false } => format!("Extracting keeps {} free on this disk, and there's less than that, so nothing was extracted", crate::listing::size(*keep)),
             Failed::Memory(cap) => format!("Unpacking it needs more than {} of memory, so nothing was extracted", crate::listing::size(*cap)),
@@ -159,7 +183,7 @@ impl Failed {
             Failed::JailFailed => "Gannet couldn't start bsdtar in its jail, so nothing was compressed".into(),
             Failed::CantRead(name) => format!("Gannet couldn't read “{name}”, so nothing was compressed"),
             Failed::NoSpace => "There isn't enough space on the disk, so nothing was compressed".into(),
-            Failed::Password | Failed::Unsafe | Failed::Unreadable | Failed::Full { .. } | Failed::Memory(_) => "bsdtar couldn't make the ZIP, so nothing was compressed".into(),
+            Failed::Password | Failed::Unsafe | Failed::Unreadable | Failed::WontFit { .. } | Failed::Full { .. } | Failed::Memory(_) => "bsdtar couldn't make the ZIP, so nothing was compressed".into(),
             Failed::Io(e) => crate::listing::describe(e),
         }
     }
@@ -238,18 +262,21 @@ const OUT_OF_MEMORY: &[&str] = &[
 ];
 
 /// Unpacks `archive` into the folder `into`, with the program `tool` (`BSDTAR`, but for tests),
-/// in the jail, within `limits`. `on_entry` hears each entry's name as it's written. `keep_going`
+/// in the jail, within `limits`. When `indexed`, its index is read first, and if that says it
+/// plainly won't fit on the disk it doesn't start: see [`listed_size`]. `on_entry` hears each entry's name as it's written. `keep_going`
 /// hears how far into the archive it has read, about every 50ms, and stops it by answering false.
 /// `expands` is asked, with bsdtar paused, once it has written far more than the archive holds:
 /// it hears how much, and stops it by answering false, which then reads as `Cancelled`.
 ///
 /// What it has written and the space left are checked on the same 50ms tick, never for each
 /// file or write, so unpacking runs as fast as it did without them.
+#[allow(clippy::too_many_arguments)]
 pub fn unpack(
     tool: &OsStr,
     archive: &File,
     into: &Path,
     limits: &Limits,
+    indexed: bool,
     mut on_entry: impl FnMut(&str),
     mut keep_going: impl FnMut(u64) -> bool,
     mut expands: impl FnMut(u64) -> bool,
@@ -273,6 +300,21 @@ pub fn unpack(
     let sized = disk.is_some();
     if free_at_start < keep {
         return Err(Failed::Full { keep, started: false });
+    }
+    // Only a hint: an archive can say anything about itself. The checks while it unpacks still
+    // hold one that lies; this only says no sooner, and more clearly, to one that doesn't.
+    if sized && indexed {
+        let needs = listed_size(tool, archive, limits.memory, INDEX_TIME, || keep_going(0));
+        if !keep_going(0) {
+            return Err(Failed::Cancelled);
+        }
+        if let Some(needs) = needs
+            && needs.saturating_add(keep) > free_at_start
+        {
+            return Err(Failed::WontFit { needs, keep, free: free_at_start });
+        }
+        // bsdtar reads from where the listing left off otherwise: the two share a position.
+        reading.rewind().map_err(Failed::Io)?;
     }
     let watched = out.try_clone().map_err(Failed::Io)?;
     let args = ["-x", "-v", "--no-same-owner", "--no-same-permissions", "--passphrase", "gannet", "-f", "-", "-C", JAILED_OUT];
@@ -341,6 +383,75 @@ pub fn unpack(
         Failed::Unreadable if zip_is_locked(archive) => Failed::Password,
         failed => failed,
     })
+}
+
+/// What `archive`'s index says it unpacks to, read by bsdtar in the jail within `memory`: every
+/// entry's size, with a path listed more than once, as appending to a zip can, counted at its
+/// largest. None if it couldn't be listed, or that took longer than `within`, or `keep_going`,
+/// asked about every 50ms, answered false: then bsdtar is stopped. It's only worth asking of an archive [`has_index`] says has one.
+///
+/// bsdtar reads the archive on stdin as `unpack` has it, seeking to the index and from there to
+/// each entry's header, never decompressing one. `archive`'s read position is left wherever
+/// bsdtar left it.
+pub fn listed_size(tool: &OsStr, archive: &File, memory: u64, within: Duration, mut keep_going: impl FnMut() -> bool) -> Option<u64> {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    let started = std::time::Instant::now();
+    let mut input = archive.try_clone().ok()?;
+    input.rewind().ok()?;
+    let args = ["-t", "-v", "-f", "-"];
+    let mut child = spawn_jailed(tool, None, None, &args, Stdio::from(input), Stdio::piped(), Stdio::null(), Some(memory)).ok()?;
+    let stdout = child.stdout.take()?;
+    let (tx, rx) = mpsc::channel();
+    // Read on a thread of its own, so it can be given up on when it takes too long. Each path is
+    // kept by its hash, not its name: a few bytes for each entry, however long the names are.
+    let reader = std::thread::Builder::new().name("gannet-bsdtar-index".into()).spawn(move || {
+        let hashes = BuildHasherDefault::<DefaultHasher>::default();
+        let mut largest: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+        for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
+            if let Some((name, size)) = listed_entry(&line) {
+                let at = largest.entry(hashes.hash_one(name)).or_default();
+                *at = (*at).max(size);
+            }
+        }
+        let _ = tx.send(largest.values().fold(0u64, |a, b| a.saturating_add(*b)));
+    });
+    let Ok(reader) = reader else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    // Its output ends when bsdtar does, so this waits for no longer than it takes.
+    let total = loop {
+        let left = within.saturating_sub(started.elapsed());
+        match rx.recv_timeout(left.min(Duration::from_millis(50))) {
+            Ok(total) => break Some(total),
+            Err(mpsc::RecvTimeoutError::Timeout) if !left.is_zero() && keep_going() => {}
+            Err(_) => break None,
+        }
+    };
+    if total.is_none() {
+        let _ = child.kill();
+    }
+    let status = child.wait().ok();
+    let _ = reader.join();
+    total.filter(|_| status.is_some_and(|s| s.success()))
+}
+
+/// The path and size of one line of `bsdtar -tv`, which lists an entry as `ls -l` would: mode,
+/// links, owner, group, size, three parts of date, then the name.
+fn listed_entry(line: &[u8]) -> Option<(&[u8], u64)> {
+    let mut rest = line;
+    let mut size = None;
+    for part in 0..8 {
+        rest = rest.trim_ascii_start();
+        let end = rest.iter().position(u8::is_ascii_whitespace)?;
+        if part == 4 {
+            // A device lists its numbers here, as `8,1`, and takes no space.
+            size = Some(std::str::from_utf8(&rest[..end]).ok()?.parse().unwrap_or(0));
+        }
+        rest = &rest[end..];
+    }
+    Some((rest.strip_prefix(b" ").unwrap_or(rest), size?))
 }
 
 /// Makes a zip of `names`, paths inside the folder `from`, written to `out`, with the program
@@ -505,71 +616,93 @@ struct Jailed<'a> {
     memory: Option<u64>,
 }
 
+/// Starts `tool` in the jail with `args`, and with `folder` bound in at `JAILED_OUT` and `file` at
+/// `JAILED_ZIP` when given, which needs a folder too. `memory` caps the address space bubblewrap,
+/// and bsdtar after it, may have.
+#[allow(clippy::too_many_arguments)]
+fn spawn_jailed(
+    tool: &OsStr,
+    folder: Option<(OwnedFd, bool)>,
+    file: Option<OwnedFd>,
+    args: &[&str],
+    stdin: Stdio,
+    stdout: Stdio,
+    stderr: Stdio,
+    memory: Option<u64>,
+) -> Result<std::process::Child, Failed> {
+    let mut command = Command::new("bwrap");
+    for (option, values) in crate::jail::RULES {
+        command.arg(option).args(*values);
+    }
+    if let Some((_, read_only)) = &folder {
+        command.args([if *read_only { "--ro-bind-fd" } else { "--bind-fd" }, &FD_OUT.to_string(), JAILED_OUT]);
+    }
+    if file.is_some() {
+        command.args(["--bind-fd", &FD_ZIP.to_string(), JAILED_ZIP]);
+    }
+    let first_free = if file.is_some() {
+        FD_ZIP + 1
+    } else if folder.is_some() {
+        FD_OUT + 1
+    } else {
+        FD_OUT
+    };
+    command
+        .arg("--ro-bind")
+        .arg(tool)
+        // UTF-8, or names that aren't ASCII fail to convert; C.UTF-8 keeps its messages in English.
+        .args([JAILED_TOOL, "--setenv", "LC_ALL", "C.UTF-8", "--", JAILED_TOOL])
+        .args(args)
+        .stdin(stdin)
+        .stdout(stdout)
+        .stderr(stderr);
+    // If Gannet is killed, bsdtar goes with it rather than writing on into a hidden file or
+    // folder. That follows the thread that started it, which is this one, waiting until it
+    // ends. The jail's --die-with-parent passes it on from bubblewrap to bsdtar.
+    // SAFETY: only async-signal-safe calls, on integers and descriptors this process owns. The
+    // closure owns the copies of the folder and file, so they're open until the command is
+    // spawned and dropped. Both copies are at 64 or above, so neither dup2 closes the other.
+    unsafe {
+        command.pre_exec(move || {
+            if let Some((f, _)) = &folder
+                && libc::dup2(f.as_raw_fd(), FD_OUT) < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if let Some(f) = &file
+                && libc::dup2(f.as_raw_fd(), FD_ZIP) < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::close_range(first_free as libc::c_uint, libc::c_uint::MAX, libc::CLOSE_RANGE_CLOEXEC as libc::c_int) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            // Set here, for bubblewrap, so bsdtar inherits it, and Gannet never has it.
+            if let Some(memory) = memory {
+                let mut l = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+                if libc::getrlimit(libc::RLIMIT_AS, &mut l) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let value = (memory as libc::rlim_t).min(l.rlim_cur).min(l.rlim_max);
+                l = libc::rlimit { rlim_cur: value, rlim_max: value };
+                if libc::setrlimit(libc::RLIMIT_AS, &l) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    command.spawn().map_err(|e| if e.kind() == io::ErrorKind::NotFound { Failed::NoJail } else { Failed::Io(e) })
+}
+
 impl Jailed<'_> {
     /// Runs it to the end. Each line it says on stderr goes to `line`, which hands back the ones
     /// that are problems. `keep_going` is asked about every 50ms, with bubblewrap's process ID,
     /// and stops it by answering false. Gives back None if it succeeded, or the problems it
     /// reported if not.
     fn run(self, mut line: impl FnMut(String) -> Option<String>, mut keep_going: impl FnMut(u32) -> bool) -> Result<Option<Vec<String>>, Failed> {
-        let (folder, read_only) = self.folder;
-        let file = self.file;
-        let memory = self.memory;
-        let mut command = Command::new("bwrap");
-        for (option, values) in crate::jail::RULES {
-            command.arg(option).args(*values);
-        }
-        command.args([if read_only { "--ro-bind-fd" } else { "--bind-fd" }, &FD_OUT.to_string(), JAILED_OUT]);
-        if file.is_some() {
-            command.args(["--bind-fd", &FD_ZIP.to_string(), JAILED_ZIP]);
-        }
-        let first_free = if file.is_some() { FD_ZIP + 1 } else { FD_OUT + 1 };
-        command
-            .arg("--ro-bind")
-            .arg(self.tool)
-            // UTF-8, or names that aren't ASCII fail to convert; C.UTF-8 keeps its messages in English.
-            .args([JAILED_TOOL, "--setenv", "LC_ALL", "C.UTF-8", "--", JAILED_TOOL])
-            .args(self.args)
-            .stdin(self.stdin)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        // If Gannet is killed, bsdtar goes with it rather than writing on into a hidden file or
-        // folder. That follows the thread that started it, which is this one, waiting below until
-        // it ends. The jail's --die-with-parent passes it on from bubblewrap to bsdtar.
-        // SAFETY: only async-signal-safe calls, on integers and descriptors this process owns. The
-        // closure owns the copies of the folder and file, so they're open until the command is
-        // spawned and dropped. Both copies are at 64 or above, so neither dup2 closes the other.
-        unsafe {
-            command.pre_exec(move || {
-                if libc::dup2(folder.as_raw_fd(), FD_OUT) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                if let Some(f) = &file
-                    && libc::dup2(f.as_raw_fd(), FD_ZIP) < 0
-                {
-                    return Err(io::Error::last_os_error());
-                }
-                if libc::close_range(first_free as libc::c_uint, libc::c_uint::MAX, libc::CLOSE_RANGE_CLOEXEC as libc::c_int) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-                // Set here, for bubblewrap, so bsdtar inherits it, and Gannet never has it.
-                if let Some(memory) = memory {
-                    let mut l = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-                    if libc::getrlimit(libc::RLIMIT_AS, &mut l) != 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    let value = (memory as libc::rlim_t).min(l.rlim_cur).min(l.rlim_max);
-                    l = libc::rlimit { rlim_cur: value, rlim_max: value };
-                    if libc::setrlimit(libc::RLIMIT_AS, &l) != 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                }
-                Ok(())
-            });
-        }
-        let mut child = command
-            .spawn()
-            .map_err(|e| if e.kind() == io::ErrorKind::NotFound { Failed::NoJail } else { Failed::Io(e) })?;
+        let mut child = spawn_jailed(self.tool, Some(self.folder), self.file, self.args, self.stdin, Stdio::null(), Stdio::piped(), self.memory)?;
         // Written from its own thread, so a long list can't fill the pipe while this one waits.
         // A write that fails because bsdtar has gone is fine: its exit says why.
         let stop = |child: &mut std::process::Child| {
@@ -876,7 +1009,7 @@ mod tests {
     fn unpack_bytes(bytes: &[u8]) -> Result<(), Failed> {
         let s = crate::testutil::Scratch::new();
         let archive = File::open(s.file("a.zip", bytes)).unwrap();
-        unpack(OsStr::new(BSDTAR), &archive, &s.dir("out"), &Limits::default(), |_| {}, |_| true, |_| true)
+        unpack(OsStr::new(BSDTAR), &archive, &s.dir("out"), &Limits::default(), false, |_| {}, |_| true, |_| true)
     }
 
     #[test]
@@ -928,7 +1061,7 @@ mod tests {
         );
         let tool = s.file("bin/bsdtar", script.as_bytes());
         std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let got = unpack(tool.as_os_str(), &File::open(&archive).unwrap(), &out, &Limits::default(), |_| {}, |_| true, |_| true);
+        let got = unpack(tool.as_os_str(), &File::open(&archive).unwrap(), &out, &Limits::default(), false, |_| {}, |_| true, |_| true);
         assert!(got.is_ok(), "the stand-in could reach more than it should: {got:?}");
         assert_eq!(std::fs::read_to_string(out.join("made")).unwrap(), "made\n");
     }
@@ -1013,8 +1146,78 @@ mod tests {
     fn without_bsdtar_it_says_so() {
         let s = crate::testutil::Scratch::new();
         let archive = File::open(s.file("a.zip", b"PK")).unwrap();
-        let got = unpack(s.path().join("no-such-bsdtar").as_os_str(), &archive, &s.dir("out"), &Limits::default(), |_| {}, |_| true, |_| true);
+        let got = unpack(s.path().join("no-such-bsdtar").as_os_str(), &archive, &s.dir("out"), &Limits::default(), false, |_| {}, |_| true, |_| true);
         assert!(matches!(got, Err(Failed::NoTool)), "{got:?}");
+    }
+
+    #[test]
+    fn only_zip_7z_and_rar_have_an_index_worth_reading() {
+        for n in ["a.zip", "B.ZIP", "c.7z", "d.rar"] {
+            assert!(has_index(n.as_bytes()), "{n}");
+        }
+        for n in ["a.tar.gz", "a.tar.zst", "a.tar", "a.cpio", "zip", ".7z", "notes"] {
+            assert!(!has_index(n.as_bytes()), "{n}");
+        }
+    }
+
+    #[test]
+    fn a_listed_line_gives_its_path_and_size() {
+        assert_eq!(listed_entry(b"-rw-r--r--  0 1000   1000     5000 Dec 10 22:12 ./a b/x y.txt"), Some((&b"./a b/x y.txt"[..], 5000)));
+        assert_eq!(listed_entry(b"drwxr-xr-x  0 0      0           0 Dec  1  2025 d/"), Some((&b"d/"[..], 0)));
+        assert_eq!(listed_entry(b"-rw-r--r--  0 0      0          12 Dec 10 22:12  leading space"), Some((&b" leading space"[..], 12)));
+        assert_eq!(listed_entry(b"crw-r--r--  0 0      0         8,1 Dec 10 22:12 dev"), Some((&b"dev"[..], 0)));
+        assert_eq!(listed_entry(b"bsdtar: Error opening archive"), None);
+        assert_eq!(listed_entry(b""), None);
+    }
+
+    fn bsdtar(args: &[&std::ffi::OsStr]) {
+        assert!(Command::new("bsdtar").env("LC_ALL", "C.UTF-8").args(args).status().unwrap().success(), "bsdtar {args:?}");
+    }
+
+    fn listed(tool: &OsStr, archive: &Path) -> Option<u64> {
+        listed_size(tool, &File::open(archive).unwrap(), Limits::default().memory, INDEX_TIME, || true)
+    }
+
+    #[test]
+    fn the_index_gives_what_an_archive_unpacks_to() {
+        let s = crate::testutil::Scratch::new();
+        s.file("src/zeros", &vec![0; 8 << 20]);
+        s.file("src/sub/small.txt", b"small");
+        let zip = s.path().join("a.zip");
+        bsdtar(&["-a".as_ref(), "-cf".as_ref(), zip.as_os_str(), "-C".as_ref(), s.path().join("src").as_os_str(), "zeros".as_ref(), "sub".as_ref()]);
+        assert!(std::fs::metadata(&zip).unwrap().len() < 64 << 10, "it's the listed size, not the zip's");
+        assert_eq!(listed(OsStr::new(BSDTAR), &zip), Some((8 << 20) + 5));
+        // Not an archive, or not one bsdtar reads: no answer, so no check.
+        assert_eq!(listed(OsStr::new(BSDTAR), &s.file("b.zip", b"PK\x03\x04 not really a zip")), None);
+    }
+
+    #[test]
+    fn a_path_listed_twice_counts_once_at_its_largest() {
+        let s = crate::testutil::Scratch::new();
+        s.file("src/a.txt", &[b'x'; 3000]);
+        s.file("src/b.txt", &[b'y'; 500]);
+        let tar = s.path().join("t.tar");
+        let src = s.path().join("src");
+        bsdtar(&["-cf".as_ref(), tar.as_os_str(), "-C".as_ref(), src.as_os_str(), "a.txt".as_ref(), "b.txt".as_ref()]);
+        // A smaller a.txt added after it, as a newer version is added to an archive.
+        s.file("src/a.txt", &[b'z'; 100]);
+        bsdtar(&["-rf".as_ref(), tar.as_os_str(), "-C".as_ref(), src.as_os_str(), "a.txt".as_ref()]);
+        assert_eq!(listed(OsStr::new(BSDTAR), &tar), Some(3500));
+    }
+
+    #[test]
+    fn an_index_that_takes_too_long_is_given_up_on() {
+        let s = crate::testutil::Scratch::new();
+        let tool = s.file("bin/bsdtar", b"#!/bin/sh\necho '-rw-r--r--  0 0 0 99 Dec 10 22:12 a'\nexec sleep 30\n");
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let archive = File::open(s.file("a.zip", b"PK")).unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(listed_size(tool.as_os_str(), &archive, Limits::default().memory, Duration::from_millis(300), || true), None);
+        assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
+        // Nor does it wait out the time once told to stop.
+        let started = std::time::Instant::now();
+        assert_eq!(listed_size(tool.as_os_str(), &archive, Limits::default().memory, Duration::from_secs(20), || false), None);
+        assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
     }
 
     #[test]
@@ -1046,6 +1249,7 @@ mod tests {
         assert!(matches!(one("bsdtar: error while loading shared libraries: libicudata.so.78: failed to map segment from shared object"), Failed::Memory(_)));
         assert_eq!(Failed::Memory(2 << 30).message(), "Unpacking it needs more than 2.1 GB of memory, so nothing was extracted");
         assert_eq!(Failed::Full { keep: 1 << 30, started: true }.message(), "Stopped: unpacking would leave less than 1.1 GB free on this disk, so nothing was extracted");
+        assert_eq!(Failed::WontFit { needs: 48 << 30, keep: 1 << 30, free: 12 << 30 }.message(), "It needs 51.5 GB, and 1.1 GB more kept free, but this disk only has 12.9 GB free, so nothing was extracted");
         assert_eq!(Failed::Full { keep: 10 << 30, started: false }.message(), "Extracting keeps 10.7 GB free on this disk, and there's less than that, so nothing was extracted");
     }
 }
