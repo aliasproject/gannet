@@ -232,10 +232,11 @@ BESIDE_X = 900
 
 
 def menu_choose(a, label):
-    """Chooses an item in the open menu by keyboard, wherever it is in the list."""
+    """Chooses an item in the menu the pointer opened by keyboard, wherever it is in the list.
+    Down passes over the separators, which are "-" in the list."""
     items = a.wait(lambda s: s["menu"], "the menu")["menu_items"]
     assert label in items, items
-    a.key(*["Down"] * (items.index(label) + 1), "Return")
+    a.key(*["Down"] * len([i for i in items[: items.index(label) + 1] if i != "-"]), "Return")
 
 
 @check
@@ -794,23 +795,23 @@ def open_in_terminal_asks_xdg_terminal_exec_for_the_folder(h):
     a.wait(lambda s: s["names"] == ["broken", "my project", "notes.txt"], "listed")
     # The empty space: the folder on screen.
     items = menu_at(row_y(6))
-    assert items[-1] == "Open in terminal", items
+    assert items[-3:] == ["Open in terminal", "Reload", "New window"], items
     a.shot("terminal-menu-empty")
-    a.key("Up", "Return")
+    menu_choose(a, "Open in terminal")
     assert logged(1) == [f"{fs}|--dir={fs}"], logged(1)
     # A folder: that folder.
     items = menu_at(row_y(1))
-    assert items[-1] == "Open in terminal", items
+    assert items.index("Open in terminal") < items.index("-"), items
     a.shot("terminal-menu-folder")
-    a.key("Up", "Return")
+    menu_choose(a, "Open in terminal")
     assert logged(2)[1] == f"{fs / 'my project'}|--dir={fs / 'my project'}", logged(2)
     assert a.state()["notices"] == [], a.state()["notices"]
     # Not for a file.
     assert "Open in terminal" not in menu_at(row_y(2)), "not for a file"
     a.key("Escape")
     # A terminal that can't start says so.
-    assert menu_at(row_y(0))[-1] == "Open in terminal"
-    a.key("Up", "Return")
+    assert "Open in terminal" in menu_at(row_y(0))
+    menu_choose(a, "Open in terminal")
     s = a.wait(lambda s: s["notices"], "the failure shown")
     assert s["notices"] == ["Couldn't open a terminal in “broken”: it exited with code 1"], s["notices"]
     a.shot("terminal-failed")
@@ -1666,9 +1667,11 @@ def the_trash_view_restores_and_empties_across_disks(h):
     menu_pick(3)
     s = a.wait(lambda s: s["names"] == ["b.txt"] and s["jobs"] == 0, "c.txt restored to its disk")
     assert s["notices"] == [], s["notices"]
-    # Empty Trash is sixth, and asks first.
+    # With nothing selected, Empty Trash is first, and asks first.
     pick("b.txt")
-    menu_pick(5)
+    a.key("Escape")
+    a.wait(lambda s: s["selected"] == [], "nothing selected")
+    menu_pick(0)
     a.wait(lambda s: s["dialog"] == "empty", "asks before emptying")
     a.shot("confirm-empty")
     a.key("Return")
@@ -3363,7 +3366,8 @@ def a_screen_reader_can_use_menus_and_dialogs(h):
         menu = find(d, "menu")
         items = {i["name"]: i for i in menu["children"]}
         assert items["Copy"]["role"] == "menu item" and items["Copy"]["description"] == "Ctrl+C" and items["Copy"]["action"] == "click", items["Copy"]
-        assert "enabled" not in items["Undo"]["states"], "nothing to undo"
+        assert [i["role"] for i in menu["children"]].count("separator") == 2, "where each group ends"
+        assert "Undo" not in items and "Paste" not in items, "what's done to a file, not in the folder"
         assert "focused" in items["Open"]["states"], "the keyboard is on the first item"
         files = find(d, "table", "docs")
         assert "enabled" not in files["states"] and all("enabled" not in r["states"] for r in files["children"]), "the list is behind the menu"
@@ -3372,6 +3376,24 @@ def a_screen_reader_can_use_menus_and_dialogs(h):
         assert sr.ask("focus_row 1") is False, "a row behind the menu"
         assert "enabled" not in find(d, "column header", "Name")["states"] and all("enabled" not in c["states"] for c in find(d, "list", "Path")["children"]), "the headings and path bar are behind it too"
         assert sr.ask("heading 0") is False and sr.ask("crumb 0") is False, "nor can they be used"
+        # With nothing selected, the folder's menu: Sort by is a menu of its own, which opens.
+        a.key("Escape")
+        a.wait(lambda s: not s["menu"], "closed")
+        a.key("Escape")
+        a.wait(lambda s: s["selected"] == [], "nothing selected")
+        a.key("Menu")
+        a.wait(lambda s: s["menu"] and s["menu_items"][0] == "Paste", "the folder's menu")
+        d = sr.until(f'dump ["{w}"]', lambda d: find(d, "menu item", "Paste") is not None, "the folder's menu")
+        sort = find(d, "menu", "Sort by")
+        assert "expandable" in sort["states"] and "expanded" not in sort["states"], sort
+        assert sr.ask(f'do ["{w}", "", "Sort by"]') is True
+        a.wait(lambda s: s["submenu"] == ["Name", "Size", "Modified"] and s["submenu_at"] == "Name", "its submenu, on the sort in use")
+        d = sr.until(f'dump ["{w}"]', lambda d: "expanded" in find(d, "menu", "Sort by")["states"], "expanded")
+        name = find(d, "radio menu item", "Name")
+        assert "checked" in name["states"] and "checked" not in find(d, "radio menu item", "Size")["states"], name
+        a.shot("a11y-menu-sort-by")
+        a.key("Left")
+        a.wait(lambda s: s["menu"] and s["submenu"] is None, "only the submenu closed")
         # Moving to an item picks it, and its action chooses it.
         assert sr.ask(f'grab ["{w}", "", "Show hidden files"]') is True
         sr.until(f'dump ["{w}"]', lambda d: "focused" in find(d, "menu item", "Show hidden files")["states"], "picked")
@@ -4468,6 +4490,84 @@ def dialog_buttons_menus_and_suggestions_are_44_by_default(h):
 
 
 @check
+def the_context_menu_is_what_can_be_done_to_the_files_or_in_the_folder(h):
+    """Right-clicking a file shows what can be done to it, and empty space what can be done in the
+    folder, in groups with a line between them. Sort by opens a submenu, from the pointer and the
+    keyboard, with the sort in use checked. In light and dark, at 1x and 2x (ALI-3112)."""
+    fs = fresh_fs()
+    tree(fs, {"a.txt": "aaaa", "b.txt": "bb", "c.txt": "cccccc"})
+    gtk = SCRATCH / "client/config/gtk-4.0"
+    files = ["Open", "Open with…", "Preview", "Compress to ZIP", "-", "Cut", "Copy", "Rename", "-", "Move to Trash", "Delete for good"]
+    folder = ["Paste", "New folder", "-", "Sort by", "Show hidden files", "-", "Reload", "New window"]
+    centre = lambda r: (r[0] + r[2] // 2, r[1] + r[3] // 2)
+    try:
+        for theme in ("light", "dark"):
+            if theme == "dark":
+                gtk.mkdir(parents=True, exist_ok=True)
+                (gtk / "settings.ini").write_text("[Settings]\ngtk-application-prefer-dark-theme=1\n")
+            for scale in (1, 2):
+                tag = f"{theme}-{scale}x"
+                shutil.rmtree(SCRATCH / "client/state/gannet", ignore_errors=True)
+                a = App(h, fs)
+                try:
+                    if scale == 2:
+                        a.sway("output * scale 2")
+                    s = a.wait(lambda s: s["names"] == ["a.txt", "b.txt", "c.txt"] and s["targets"]["row_h"] == scale * ROW, "listed")
+                    assert (s["base"] == 0xfafafa) == (theme == "light"), f"{tag}: {s['base']:06x}"
+                    # A file: what can be done to it. The pointer's place is in the output's
+                    # 1280 x 800, whatever its scale.
+                    a.click(ROW_X * scale, row_y(1) * scale, 0x111)
+                    s = a.wait(lambda s: s["menu"] and s["selected"] == ["b.txt"], "the file's menu")
+                    assert s["menu_items"] == files, s["menu_items"]
+                    assert all(r[3] == 44 * scale for r in s["targets"]["menu"]), s["targets"]["menu"]
+                    a.shot(f"context-menu-file-{tag}")
+                    # End picks Delete for good, scrolling to it in the 400 px tall window at 2x.
+                    a.key("End")
+                    a.wait(lambda s: s["menu_at"] == "Delete for good", "Delete for good picked")
+                    a.shot(f"context-menu-file-end-{tag}")
+                    a.key("Escape")
+                    a.wait(lambda s: not s["menu"], "closed")
+                    # Empty space: what can be done in the folder, with nothing selected.
+                    a.click(ROW_X * scale, row_y(8) * scale, 0x111)
+                    s = a.wait(lambda s: s["menu"] and s["selected"] == [], "the folder's menu")
+                    # Open in terminal joins the last group where xdg-terminal-exec is installed.
+                    assert [i for i in s["menu_items"] if i != "Open in terminal"] == folder, s["menu_items"]
+                    a.shot(f"context-menu-folder-{tag}")
+                    # The pointer on Sort by opens its submenu beside it, with Name checked.
+                    sort = s["targets"]["menu"][folder.index("Sort by") - 1]
+                    a.move(*centre(sort))
+                    s = a.wait(lambda s: s["submenu"] == ["Name", "Size", "Modified"], "the submenu")
+                    sub = s["targets"]["submenu"]
+                    # Level with it, on the right, or on the left where the right has no room.
+                    beside = sub[0][0] >= sort[0] + sort[2] - 8 * scale or sub[0][0] + sub[0][2] <= sort[0] + 8 * scale
+                    assert sub[0][1] == sort[1] and beside, (sort, sub)
+                    a.move(*centre(sub[1]))
+                    a.wait(lambda s: s["submenu_at"] == "Size", "Size picked")
+                    a.shot(f"context-menu-sort-by-{tag}")
+                    a.click(*centre(sub[1]))
+                    s = a.wait(lambda s: not s["menu"] and s["sort"] == "Size", "sorted by size")
+                    assert s["names"] == ["c.txt", "a.txt", "b.txt"], s["names"]
+                    # From the keyboard: Right opens it on the sort in use, Left closes only it.
+                    a.key("Menu")
+                    a.wait(lambda s: s["menu"] and s["menu_at"] == "Paste", "the menu, from the keyboard")
+                    a.key("Down", "Down")
+                    a.wait(lambda s: s["menu_at"] == "Sort by", "over the separator")
+                    a.key("Right")
+                    a.wait(lambda s: s["submenu_at"] == "Size", "the submenu, on Size")
+                    a.shot(f"context-menu-sort-by-keys-{tag}")
+                    a.key("Left")
+                    a.wait(lambda s: s["menu"] and s["submenu"] is None and s["menu_at"] == "Sort by", "only the submenu closed")
+                    a.key("Right", "Up", "Return")
+                    a.wait(lambda s: not s["menu"] and s["sort"] == "Name", "sorted by name")
+                finally:
+                    if scale == 2:
+                        a.sway("output * scale 1")
+                    a.close()
+    finally:
+        shutil.rmtree(gtk, ignore_errors=True)
+
+
+@check
 def larger_targets_from_the_settings_file_without_a_restart(h):
     fs = fresh_fs()
     tree(fs, {"docs/inner/" + n: "x" * i for i, n in enumerate(["a.txt", "b.txt", "c.txt", "d.txt"])})
@@ -4485,12 +4585,11 @@ def larger_targets_from_the_settings_file_without_a_restart(h):
         a.click(ROW_X, list_y + t["row_h"] + t["row_h"] - 3)
         a.wait(lambda s: s["selected"] == ["b.txt"], "the second row, 44 tall")
         a.shot("targets-large")
-        # The list's menu at 44 an item needs a taller screen than 800. In a shorter window it
-        # keeps its 44 px items and scrolls.
+        # The list's menu keeps its 44 px items, and fits in the window.
         a.click(ROW_X, list_y + 4, button=0x111)
         s = a.wait(lambda s: s["menu"] and s["targets"]["menu"], "the menu")
         items = s["targets"]["menu"]
-        assert items[-1][1] + items[-1][3] > 800 and all(h == 44 for _, _, _, h in items), items
+        assert items[-1][1] + items[-1][3] <= 800 and all(h == 44 for _, _, _, h in items), items
         a.key("Escape")
         a.wait(lambda s: not s["menu"])
         a.sway("output HEADLESS-1 resolution 1280x900")

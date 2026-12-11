@@ -8,7 +8,7 @@ use gannet_core::tokens::{radius, scale, size, spacing};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
-use crate::app::{ActiveDrag, App, Dialog, DragGhost, Edit, FileDrag, GoneButton, HAIRLINE, Hit, Pane, icon_for};
+use crate::app::{Action, ActiveDrag, App, Dialog, DragGhost, Edit, FileDrag, GoneButton, HAIRLINE, Hit, Pane, icon_for};
 use crate::canvas::{Canvas, Rect};
 use crate::field::Field;
 use crate::format;
@@ -1132,45 +1132,83 @@ impl App {
     }
 
     fn paint_menu(&mut self, c: &mut Canvas) {
-        let Some(m) = self.menu.take() else { return };
+        let Some(mut m) = self.menu.take() else { return };
+        let sub = m.sub.take();
+        self.paint_one_menu(c, &m, false);
+        // The submenu goes over the menu's edge, where they meet.
+        if let Some(s) = &sub {
+            self.paint_one_menu(c, s, true);
+        }
+        m.sub = sub;
+        self.menu = Some(m);
+    }
+
+    /// A menu or a submenu: its items, with a hairline between groups. "Sort by" has a chevron
+    /// where shortcuts go, saying it opens more, and is highlighted while its submenu is open.
+    /// The sort in use has a check mark before it. Delete for good is in the danger colour with
+    /// an alert icon after its name, so it isn't told by colour alone.
+    fn paint_one_menu(&mut self, c: &mut Canvas, m: &crate::app::Menu, sub: bool) {
         let co = self.colors;
-        let r = self.menu_rect(&m);
+        let r = self.menu_rect(m);
         c.rrect(r, self.px(radius::MENU), co.surface);
         c.frame(r, HAIRLINE, co.border);
-        let view = self.menu_view(&m);
+        let sc = self.menu_scroller(m);
+        let view = sc.view;
         let old = c.clip();
         c.set_clip(old.intersect(view));
+        let (inset, pad, icon) = (self.px(spacing::SPACE_12), self.px(spacing::SPACE_4), self.px(size::ICON));
+        let current = Action::SortBy(self.view_sort().key);
+        // A submenu's names are after the check mark's room, so they line up.
+        let text_x = r.x + inset + if sub { icon + self.px(spacing::SPACE_8) } else { 0 };
         for (i, item) in m.items.iter().enumerate() {
-            let row = self.menu_item_rect(&m, i);
+            let row = sc.item(i);
             // Only the items in view are drawn; one cut by the edge is clipped there.
             if !row.intersects(view) {
                 continue;
             }
+            if item.is_separator() {
+                c.fill(Rect::new(r.x + inset, row.y + (row.h - HAIRLINE) / 2, r.w - 2 * inset, HAIRLINE), co.border);
+                continue;
+            }
             let y = row.y;
-            if i == m.at && item.enabled {
-                let hl = Rect::new(r.x + self.px(spacing::SPACE_4), y, r.w - self.px(spacing::SPACE_8), row.h);
+            let on = i == m.at && item.enabled;
+            if on {
+                let hl = Rect::new(r.x + pad, y, r.w - 2 * pad, row.h);
                 c.rrect(hl, self.px(radius::HIGHLIGHT), co.selection);
                 // The bar a selected row has, so the highlight isn't told by colour alone.
                 c.fill(Rect::new(hl.x, hl.y + self.px(spacing::SPACE_5), self.px(size::SELECTION_BAR), hl.h - self.px(spacing::SPACE_5 * 2.0)), co.selection_mark);
             }
+            let danger = item.action == Action::DeleteForGood;
             let fg = if !item.enabled {
                 co.border
-            } else if i == m.at {
+            } else if on {
                 co.on_selection
+            } else if danger {
+                co.danger
             } else {
                 co.foreground
             };
             let by = self.baseline(y, row.h);
-            self.text.draw_str(c, item.label, (r.x + self.px(spacing::SPACE_12)) as f32, by, fg);
-            let w = self.text.measure(item.keys);
-            let keys = if !item.enabled { co.border } else if i == m.at { co.on_selection_muted } else { co.muted };
-            self.text.draw_str(c, item.keys, (r.right() - self.px(spacing::SPACE_12)) as f32 - w, by, keys);
+            let icon_y = y + (row.h - icon) / 2;
+            if sub && item.action == current {
+                self.icons.draw(c, Icon::Check, r.x + inset, icon_y, icon, fg);
+            }
+            self.text.draw_str(c, item.label, text_x as f32, by, fg);
+            if danger {
+                let after = text_x + self.text.measure(item.label).ceil() as i32 + self.px(spacing::SPACE_8);
+                self.icons.draw(c, Icon::Alert, after, icon_y, icon, fg);
+            }
+            let keys = if !item.enabled { co.border } else if on { co.on_selection_muted } else { co.muted };
+            if item.action == Action::SortMenu {
+                self.icons.draw(c, Icon::Crumb, r.right() - inset - icon, icon_y, icon, keys);
+            } else {
+                let w = self.text.measure(item.keys);
+                self.text.draw_str(c, item.keys, (r.right() - inset) as f32 - w, by, keys);
+            }
         }
         // A menu taller than the window says there's more above or below.
-        let sc = self.menu_scroller(&m);
         self.paint_scroll_cues(c, &sc);
         c.set_clip(old);
-        self.menu = Some(m);
     }
 }
 

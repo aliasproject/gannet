@@ -125,6 +125,16 @@ the small SVG itself: keep it, and render the small PNGs from it again when the 
 | Context menu, of a file or of a pin or drive in the sidebar | Menu key, F10 or Shift+F10 |
 | Reload, new window, close | F5 or Ctrl+R, Ctrl+N, Ctrl+Q or Ctrl+W |
 
+The list's context menu holds what applies to what was clicked. Right-click a file (which
+selects it), or press the Menu key with files selected, for what can be done to them: Open,
+Open with…, Preview and the like, then Cut, Copy and Rename, then Move to Trash and Delete for
+good, which is in the danger colour with an alert icon. Right-click empty space (which clears the selection)
+for what can be done in the folder: Paste and New folder, then Sort by and Show hidden files,
+then Open in terminal, Reload and New window, and Undo or Redo when there's something to undo
+or redo. Sort by opens a submenu with the sort in use checked: Right or Enter opens it, Left or
+Escape closes it, and the pointer opens it too. Recent, search results and the Trash split their
+menus the same way.
+
 While a path starting with `/` or `~/` is typed, the folders in the folder typed so far that
 start with the name after the last `/` are offered under the path bar, ignoring case, eight at
 a time with a count of the rest. Hidden folders are offered once the name starts with `.`. Tab
@@ -694,7 +704,7 @@ it marks focus or a check box, only as far towards the text color as they need t
 
 Text is in your monospace font at 13 px, the one `aliasos-font-set` picks on aliasOS, so
 Gannet matches the terminal and the bar. Pick another and Gannet uses it from its next start.
-The chevrons, drive, server, lock, speaker and scissors icons are [Lucide](https://lucide.dev)'s (ISC, see
+The chevrons, drive, server, lock, check, speaker and scissors icons are [Lucide](https://lucide.dev)'s (ISC, see
 `LICENSES/lucide.txt`); the rest are Gannet's own.
 
 ## Larger targets
