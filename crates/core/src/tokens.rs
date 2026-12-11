@@ -1014,6 +1014,9 @@ pub mod spacing {
     /// How far in from the list's or sidebar's left a menu opened from the keyboard (Menu key, Shift+F10) appears.
     pub const MENU_OFFSET: f32 = 40.0;
 
+    /// How far a submenu overlaps the menu it opens from, so its edge meets the end of the highlight on the item that opened it (the menu's padding) and the pointer crosses no gap. Its first item lines up with that item. It opens on the right, or on the left where the right has no room (ALI-3112).
+    pub const SUBMENU_OVERLAP: f32 = 4.0;
+
     /// Quick View's documents: from the view's edges to the text (crates/app/src/docview.rs).
     pub const DOC_MARGIN: f32 = 20.0;
 
@@ -1121,6 +1124,9 @@ pub mod size {
 
     /// The strip at a scrolled menu's or the path suggestions' top or bottom edge with an arrow (icon, in muted on surface) saying there's more that way, and a hairline (border) on its side towards the items. It covers the item under it, which takes no clicks there.
     pub const MENU_SCROLL_CUE: f32 = 20.0;
+
+    /// The room a separator takes between two groups of a menu's items: a hairline (border) across the items' text inset, with 4 px each side (ALI-3112). It takes no clicks, and the keyboard passes over it.
+    pub const MENU_SEPARATOR: f32 = 9.0;
 
     /// A heading row in Open With's list (Recommended, Other apps).
     pub const HEADING_ROW: f32 = 28.0;
@@ -1257,8 +1263,11 @@ pub mod size {
     /// The narrowest the path bar's suggestions get.
     pub const SUGGEST_MIN_WIDTH: f32 = 320.0;
 
-    /// A menu's width.
+    /// A menu's width, or the list menu's wider where a row's name, Delete for good's alert icon (icon, after a space-8 gap), a space-16 gap and its shortcut need more, as in a wider font (ALI-3112).
     pub const MENU_WIDTH: f32 = 250.0;
+
+    /// The width of a submenu opened from a menu's item: the list menu's Sort by (Name, Size, Modified or Date deleted), with a check mark before the current one and the shortcut at the right, wider where a row needs it as menu-width is (ALI-3112).
+    pub const SUBMENU_WIDTH: f32 = 200.0;
 
     /// A question's dialog width (Delete, Empty Trash, Replace).
     pub const DIALOG_WIDTH: f32 = 520.0;

@@ -764,7 +764,7 @@ impl App {
         let h = self.menu_row_h() * items.len() as i32 + self.px(spacing::SPACE_8);
         // It opens upwards, over the list, from the right edge of the button, scrolled to the
         // type picked if it's that long.
-        self.menu = Some(Menu { items, x: r.right() - self.px(size::MENU_WIDTH), y: r.y - h - self.px(spacing::SPACE_4), at, scroll: 0 });
+        self.menu = Some(Menu { at, ..Menu::new(items, r.right() - self.px(size::MENU_WIDTH), r.y - h - self.px(spacing::SPACE_4)) });
         self.menu_reveal();
         self.invalidate_all();
     }
@@ -906,7 +906,7 @@ fn allows(a: Action) -> bool {
     match a {
         Action::Open | Action::Preview | Action::ToggleHidden | Action::SortBy(_) | Action::Reload => true,
         Action::Rename | Action::NewFolder | Action::Trash | Action::Undo | Action::Redo => true,
-        Action::ShowInFolder | Action::OpenPin | Action::Unpin | Action::OpenDrive | Action::Unmount | Action::Eject | Action::OpenShare | Action::Disconnect | Action::ChooseFilter(_) => true,
+        Action::ShowInFolder | Action::OpenPin | Action::Unpin | Action::OpenDrive | Action::Unmount | Action::Eject | Action::OpenShare | Action::Disconnect | Action::ChooseFilter(_) | Action::SortMenu | Action::Separator => true,
         Action::NewWindow | Action::Cut | Action::Copy | Action::Paste | Action::DeleteForGood | Action::Restore | Action::EmptyTrash | Action::SetBackground | Action::Extract | Action::Compress | Action::OpenWith | Action::OpenTerminal | Action::FormatDrive => false,
     }
 }
