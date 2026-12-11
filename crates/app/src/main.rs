@@ -892,8 +892,12 @@ mod bench {
         let menu = a.menu.as_ref().map(|m| {
             (0..m.items.len()).map(|i| a.menu_item_rect(m, i)).collect()
         });
+        // A conflict's checkbox row or the passphrase field, Empty Trash, and Quick View's Open.
+        let line = matches!(a.dialog, Some(crate::app::Dialog::Conflict { .. } | crate::app::Dialog::Unlock { .. })).then(|| a.dialog_check_rect());
+        let optional = |r: Option<crate::canvas::Rect>| r.map_or_else(|| "null".to_string(), rect);
+        let (empty_trash, info_open) = (optional(a.empty_trash_rect()), optional(a.info_open_rect()));
         format!(
-            "{{\"name_field\":{},\"large\":{},\"nav\":{},\"crumbs\":{},\"row_h\":{},\"header\":{},\"places\":{},\"ejects\":{},\"closes\":{},\"menu\":{},\"gone\":{}}}",
+            "{{\"name_field\":{},\"large\":{},\"nav\":{},\"crumbs\":{},\"row_h\":{},\"header\":{},\"places\":{},\"ejects\":{},\"closes\":{},\"menu\":{},\"gone\":{},\"dialog_line\":{},\"empty_trash\":{},\"info_open\":{}}}",
             a.name_field_rect().map_or_else(|| "null".to_string(), rect),
             a.large_targets,
             rects((0..3).map(|i| a.nav_rect(i)).collect()),
@@ -905,6 +909,9 @@ mod bench {
             rects(closes),
             menu.map_or_else(|| "null".to_string(), rects),
             gone,
+            optional(line),
+            empty_trash,
+            info_open,
         )
     }
 

@@ -2901,8 +2901,10 @@ impl App {
         if b.h == 0 {
             return None;
         }
-        let w = self.text.measure("Empty Trash") as i32 + self.px(spacing::SPACE_14 * 2.0);
-        let h = self.target(size::CONTROL_HEIGHT).min(b.h);
+        let w = (self.text.measure("Empty Trash") as i32 + self.px(spacing::SPACE_14 * 2.0)).max(self.px(size::TARGET));
+        // It takes clicks over a target's 44 px each way, the strip's full height, and is drawn
+        // shorter inside that (paint_trash_bar).
+        let h = self.px(size::TARGET).max(self.target(size::CONTROL_HEIGHT)).min(b.h);
         Some(Rect::new(b.right() - self.px(spacing::SPACE_12) - w, b.y + (b.h - h) / 2, w, h))
     }
 
@@ -3932,10 +3934,10 @@ impl App {
         self.dialog_rect_sized(true)
     }
 
-    /// The same size at the default density. Larger targets make it taller by what they add to
-    /// the buttons, and to the line above them when it has one.
+    /// The size the tokens give, made taller by what the 44 px buttons have over control-height,
+    /// and what the line above them, when it has one, has over check-row.
     fn dialog_rect_sized(&self, line: bool) -> Rect {
-        let grow = self.dialog_button_h() - self.px(size::CONTROL_HEIGHT) + if line { self.target(size::CHECK_ROW) - self.px(size::CHECK_ROW) } else { 0 };
+        let grow = self.dialog_button_h() - self.px(size::CONTROL_HEIGHT) + if line { self.dialog_line_h() - self.px(size::CHECK_ROW) } else { 0 };
         let (w, h) = (self.px(size::DIALOG_WIDTH).min(self.w), (self.px(size::DIALOG_HEIGHT) + grow).min(self.h));
         Rect::new((self.w - w) / 2, (self.h - h) / 2, w, h)
     }
@@ -3954,7 +3956,7 @@ impl App {
     /// The rename dialog's size: tall enough for `rows` names, from four up to as many as fit.
     pub(crate) fn rename_rect(&self, rows: usize) -> Rect {
         // Everything but the names: title, fields, headings, the line under the names, buttons.
-        let grow = 2 * (self.target(size::CONTROL_HEIGHT) - self.px(size::CONTROL_HEIGHT)) + self.dialog_button_h() - self.px(size::CONTROL_HEIGHT);
+        let grow = 2 * (self.dialog_field_h() - self.px(size::CONTROL_HEIGHT)) + self.dialog_button_h() - self.px(size::CONTROL_HEIGHT);
         let fixed = self.px(size::RENAME_MANY_FIXED) + grow;
         let list = self.px(size::RENAME_ROW) * rows.clamp(4, 40) as i32;
         let (w, h) = (self.px(size::RENAME_MANY_WIDTH).min(self.w - self.px(spacing::DIALOG_MARGIN * 2.0)).max(1), (fixed + list).min(self.px(size::RENAME_MANY_MAX_HEIGHT)).min(self.h - self.px(spacing::DIALOG_MARGIN * 2.0)).max(1));
@@ -3976,7 +3978,7 @@ impl App {
         let r = self.rename_rect(rows);
         let pad = self.px(spacing::SPACE_16);
         let label = self.px(size::FORM_LABEL);
-        let field_h = self.target(size::CONTROL_HEIGHT);
+        let field_h = self.dialog_field_h();
         let top = r.y + self.px(spacing::SPACE_12) + self.px(size::DIALOG_LINE) + self.px(spacing::SPACE_8);
         let find = Rect::new(r.x + pad + label, top, r.w - 2 * pad - label, field_h);
         let replace = Rect::new(find.x, find.bottom() + self.px(spacing::SPACE_8), find.w, field_h);
@@ -4017,10 +4019,22 @@ impl App {
         self.target(size::BUTTON_HEIGHT)
     }
 
+    /// How tall a dialog's text fields are: a 44 px target, with larger targets on or not.
+    pub fn dialog_field_h(&self) -> i32 {
+        self.target(size::FIELD_HEIGHT)
+    }
+
+    /// How tall the line above a dialog's buttons is: a checkbox row's 44 px target, which the
+    /// passphrase field in its place is as tall as.
+    fn dialog_line_h(&self) -> i32 {
+        self.target(size::CHECK_TARGET).max(self.dialog_field_h())
+    }
+
     /// The line above a dialog's buttons: "Do the same for the rest", or the passphrase field.
+    /// The whole row takes a click on the checkbox.
     pub fn dialog_check_rect(&self) -> Rect {
         let r = self.dialog_rect();
-        let h = self.target(size::CHECK_ROW);
+        let h = self.dialog_line_h();
         let y = r.bottom() - self.px(spacing::SPACE_12) - self.dialog_button_h() - self.px(spacing::SPACE_10) - h;
         Rect::new(r.x + self.px(spacing::SPACE_16), y, r.w - self.px(spacing::SPACE_16 * 2.0), h)
     }
@@ -4443,7 +4457,7 @@ impl App {
         let max = (w - 2 * pad) as f32;
         let text = &mut self.text;
         let mut lines = crate::connect::wrap(&a.warning(), max, |s| text.measure(s));
-        let field_h = self.target(size::CONTROL_HEIGHT);
+        let field_h = self.dialog_field_h();
         let label = self.px(size::FORM_LABEL);
         let kind_h = self.target(size::FORMAT_OPTION_ROW);
         let n = gannet_core::disks::FsKind::ALL.len() as i32;
@@ -4925,10 +4939,10 @@ impl App {
         let max = (w - 2 * pad) as f32;
         let text = &mut self.text;
         let mut lines = crate::connect::wrap(&a.body(), max, |s| text.measure(s));
-        let field_h = self.target(size::CONTROL_HEIGHT);
+        let field_h = self.dialog_field_h();
         let label = self.px(size::FORM_LABEL);
         let fields = a.fields();
-        let check_h = if a.can_save() { self.target(size::CHECK_ROW) + self.px(spacing::SPACE_10) } else { 0 };
+        let check_h = if a.can_save() { self.target(size::CHECK_TARGET) + self.px(spacing::SPACE_10) } else { 0 };
         let fields_h = if fields.is_empty() { 0 } else { self.px(spacing::SPACE_8) + fields.len() as i32 * (field_h + self.px(spacing::SPACE_8)) };
         let rest = self.px(spacing::SPACE_12) + row + fields_h + check_h + self.px(spacing::SPACE_10) + self.dialog_button_h() + self.px(spacing::SPACE_12);
         // In a short window, the lines that don't fit above the fields and buttons go, the last
@@ -4948,7 +4962,7 @@ impl App {
                 (stop, name, r)
             })
             .collect();
-        let check = a.can_save().then(|| Rect::new(rect.x + pad, y + self.px(spacing::SPACE_2), w - 2 * pad, self.target(size::CHECK_ROW)));
+        let check = a.can_save().then(|| Rect::new(rect.x + pad, y + self.px(spacing::SPACE_2), w - 2 * pad, self.target(size::CHECK_TARGET)));
         ServerLayout { rect, lines, fields, check }
     }
 
@@ -13077,7 +13091,7 @@ mod tests {
         trash_names(&mut r, &["a.txt"]);
         open_trash(&mut r);
         let (b, strip) = (r.app.empty_trash_rect().unwrap(), r.app.layout().trash_bar);
-        assert!(b.y > strip.y, "the drawn button is shorter than the strip");
+        assert_eq!((b.y, b.h), (strip.y, 44), "a 44 px target, the strip's full height, though it's drawn shorter");
         assert_eq!(r.app.hit(b.x + 2, strip.y + 1), Hit::EmptyTrash, "a 44 px target, not just the drawn button");
         assert_eq!(r.app.hit(b.x + 2, strip.bottom() - 1), Hit::EmptyTrash);
         r.app.input(Input::Move { x: (b.x + 4) as f64, y: (b.y + 4) as f64 });
@@ -15310,9 +15324,9 @@ mod tests {
 
     #[test]
     fn each_kind_of_target_keeps_its_size_or_takes_44() {
-        // Menu items and dialog buttons are 44 either way (ALI-2665), so larger targets don't
-        // grow them again.
-        for (large, row, header, place, menu, panel, button, field, check) in [(false, 26, 28, 30, 44, 30, 44, 30, 24), (true, 44, 44, 44, 44, 44, 44, 44, 44)] {
+        // Menu items and dialog buttons (ALI-2665), and dialog fields and checkbox rows
+        // (ALI-2669), are 44 either way, so larger targets don't grow them again.
+        for (large, row, header, place, menu, panel, button, field, check) in [(false, 26, 28, 30, 44, 30, 44, 44, 44), (true, 44, 44, 44, 44, 44, 44, 44, 44)] {
             let mut r = target_rig(if large { "targets-kinds-large" } else { "targets-kinds" }, 3, large);
             let l = r.app.layout();
             assert_eq!((l.row_h, l.header.h, r.app.place_h(), r.app.menu_row_h(), r.app.panel_row_h()), (row, header, place, menu, panel), "large: {large}");
@@ -15358,6 +15372,104 @@ mod tests {
             }
             assert_eq!(r.app.hit(b.accept.x + 1, b.accept.y + 1), if r.app.chooser_can_accept() { Hit::ChooserAccept } else { Hit::None });
             assert_eq!(r.app.hit(b.cancel.x, b.cancel.bottom() - 1), Hit::ChooserCancel);
+        }
+    }
+
+    /// Each scale and larger-targets setting the 44 px targets are checked at, with how big
+    /// 44 px is there and a tag for the rig.
+    fn target_cases() -> [(f64, bool, i32, String); 4] {
+        [(1.0, false), (1.0, true), (2.0, false), (2.0, true)].map(|(scale, large)| (scale, large, (44.0 * scale) as i32, format!("{}x-{}", scale as i32, if large { "large" } else { "default" })))
+    }
+
+    #[test]
+    fn a_conflicts_check_row_and_the_passphrase_are_44_and_the_whole_row_takes_the_click() {
+        for (scale, large, t, tag) in target_cases() {
+            let mut r = target_rig(&format!("targets-check-{tag}"), 3, large);
+            r.app.resized((1000.0 * scale) as i32, (700.0 * scale) as i32, scale);
+            let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+            let conflict = Conflict { job: 1, source: r.work().join("f000.txt"), target: r.work().join("f001.txt"), both_folders: false, can_replace: true, reply: tx };
+            r.app.dialog = Some(Dialog::Conflict { conflict, apply_to_all: false, at: 0 });
+            let (row, dialog) = (r.app.dialog_check_rect(), r.app.dialog_rect());
+            assert_eq!(row.h, t, "{tag}");
+            // Taller by what the buttons and the row have over the sizes it's made of, once.
+            assert_eq!(dialog.h, r.app.px(170.0) + (t - r.app.px(30.0)) + (t - r.app.px(24.0)), "{tag}");
+            let d = r.app.dialog.take().unwrap();
+            let buttons = r.app.dialog_button_rects(&d);
+            r.app.dialog = Some(d);
+            assert!(dialog.contains(row.x, row.y) && row.bottom() < buttons[0].y && row.y >= dialog.y + r.app.px(12.0 + 26.0 * 2.0), "{tag}: between the text and the buttons");
+            // Any point of the row ticks the box, not just the box.
+            for (x, y) in [(row.x, row.y), (row.right() - 1, row.bottom() - 1), (row.x + row.w / 2, row.y + row.h / 2)] {
+                assert_eq!(r.app.hit(x, y), Hit::DialogCheck, "{tag}: ({x}, {y})");
+            }
+            // A drive's passphrase field is in the same place, as tall.
+            r.app.dialog = Some(Dialog::Unlock { volume: stick(&r, Some("SECRET"), None, true), field: Field::new(""), at: 0, error: None, waiting: false });
+            assert_eq!(r.app.dialog_check_rect().h, t, "{tag}");
+            let s = crate::a11y::Link::new().build(&mut r.app);
+            assert_eq!(s.fixed.iter().find(|n| n.id == crate::a11y::PASSPHRASE).map(|n| n.rect.h), Some(t), "{tag}: a screen reader finds it where it's drawn");
+        }
+    }
+
+    #[test]
+    fn dialog_fields_are_44_in_rename_many_connect_sign_in_and_format() {
+        use crate::network::{NEED_PASSWORD, NEED_USERNAME, SAVING_SUPPORTED};
+        for (scale, large, t, tag) in target_cases() {
+            let mut r = connect_rig(&format!("targets-fields-{tag}"));
+            r.app.set_large_targets(large);
+            r.app.resized((1000.0 * scale) as i32, (800.0 * scale) as i32, scale);
+            // Rename many's Find and Replace, with room for four names still.
+            let rl = r.app.rename_layout(5);
+            assert_eq!((rl.find.h, rl.replace.h), (t, t), "{tag}");
+            assert!(rl.find.bottom() <= rl.replace.y && rl.list.h >= rl.row_h * 4, "{tag}: {rl:?}", rl = rl.list);
+            // A share's sign-in: its fields and "Remember password", the whole row of which
+            // takes the click.
+            r.app.connecting = Some((7, address("sftp://nas")));
+            let _slot = ask(&mut r, 7, login(NEED_USERNAME | NEED_PASSWORD | SAVING_SUPPORTED));
+            let d = r.app.dialog.take().unwrap();
+            let Dialog::Server(a) = &d else { unreachable!() };
+            let l = r.app.server_layout(a);
+            let check = l.check.expect("Remember password");
+            assert!(l.fields.len() >= 2 && l.fields.iter().all(|f| f.2.h == t), "{tag}: {:?}", l.fields);
+            assert_eq!(check.h, t, "{tag}");
+            let buttons = r.app.dialog_button_rects(&d);
+            assert!(l.fields.iter().all(|f| l.rect.contains(f.2.x, f.2.y)) && check.bottom() < buttons[0].y && buttons[0].bottom() < l.rect.bottom(), "{tag}: all inside, in order");
+            r.app.dialog = Some(d);
+            assert_eq!(r.app.hit(check.right() - 1, check.bottom() - 1), Hit::ServerField(ServerStop::Remember), "{tag}");
+            r.app.dialog = None;
+            // Format's label.
+            let target = gannet_core::disks::FormatTarget { drive: "/d".into(), identity: gannet_core::disks::Identity { id: "x".into(), size: 1, media_detected: 1 }, whole: "/b".into(), model: "SanDisk Ultra".into(), size: 116_000_000_000, parts: vec![], missing: vec![], mkfs_args: true };
+            let f = r.app.format_layout(&FormatAsk::new(target));
+            assert_eq!(f.name.h, t, "{tag}");
+            assert!(f.rect.contains(f.name.x, f.name.y) && f.kinds.iter().all(|k| k.y >= f.name_line.bottom()), "{tag}");
+        }
+    }
+
+    #[test]
+    fn empty_trash_and_quick_views_open_take_44_px() {
+        use crate::preview::{Event, Found, Info};
+        for (scale, large, t, tag) in target_cases() {
+            let mut r = Rig::new(&format!("targets-trash-{tag}"));
+            r.app.set_large_targets(large);
+            r.app.resized((1000.0 * scale) as i32, (700.0 * scale) as i32, scale);
+            trash_names(&mut r, &["a.txt"]);
+            open_trash(&mut r);
+            let (b, strip) = (r.app.empty_trash_rect().unwrap(), r.app.layout().trash_bar);
+            assert_eq!((b.y, b.h, strip.h), (strip.y, t, t), "{tag}: the strip's full height");
+            assert!(b.w >= t, "{tag}");
+            for (x, y) in [(b.x, b.y), (b.right() - 1, b.bottom() - 1)] {
+                assert_eq!(r.app.hit(x, y), Hit::EmptyTrash, "{tag}: ({x}, {y})");
+            }
+            let s = crate::a11y::Link::new().build(&mut r.app);
+            assert_eq!(s.fixed.iter().find(|n| n.name == "Empty Trash").map(|n| n.rect), Some(b), "{tag}");
+            // Quick View's Open, under a file it can't show.
+            let mut r = viewer_rig(&format!("targets-open-{tag}"), "a");
+            r.app.set_large_targets(large);
+            r.app.resized((1000.0 * scale) as i32, (700.0 * scale) as i32, scale);
+            let generation = r.app.preview_gen;
+            let info = Info { mime: "application/octet-stream".into(), description: "Binary".into(), icon: crate::icons::Icon::Document, size: Some(1), modified: None, thumbnail: None, folder: None };
+            r.app.on_msg(Msg::Preview(Event { generation, found: Found::Info(info) }));
+            let open = r.app.info_open_rect().expect("Open");
+            assert_eq!(open.h, t, "{tag}");
+            assert!(open.w >= t && r.app.preview_rect().contains(open.x, open.y) && r.app.preview_rect().contains(open.right() - 1, open.bottom() - 1), "{tag}: {open:?}");
         }
     }
 

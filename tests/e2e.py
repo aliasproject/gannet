@@ -4468,6 +4468,115 @@ def dialog_buttons_menus_and_suggestions_are_44_by_default(h):
 
 
 @check
+def the_rest_of_the_targets_are_44_by_default(h):
+    """With the default setting, a conflict's "Do the same for the rest" row, Open With's search,
+    "Always use this app" row and apps, Empty Trash and Quick View's Open are 44 px tall, in light
+    and dark and at twice the scale (ALI-2669)."""
+    fs = fresh_fs()
+    tree(fs, {"src/a.txt": "A", "dst/a.txt": "B", "notes.md": "# hi", "doomed.txt": "bye"})
+    (fs / "blob.xyz").write_bytes(bytes(range(256)))
+    share, _ = stand_in_apps()
+    shutil.rmtree(SCRATCH / "client/home/.local/state/aliasos", ignore_errors=True)
+    gtk = SCRATCH / "client/config/gtk-4.0"
+
+    def go(a, path):
+        a.key("l", mods=["ctrl"])
+        a.wait(lambda s: s["edit"].startswith("path:"), "the path bar")
+        a.key("a", mods=["ctrl"])
+        a.type(str(path))
+        a.key("Return")
+        return a.wait(lambda s: s["dir"] == str(path) and s["edit"] == "none" and not s["loading"], f"in {path}")
+
+    def tall(r, t, what):
+        assert r and r[3] == t and r[2] >= t, f"{what}: {r}, not {t} tall"
+
+    try:
+        for theme in ("light", "dark"):
+            if theme == "dark":
+                gtk.mkdir(parents=True, exist_ok=True)
+                (gtk / "settings.ini").write_text("[Settings]\ngtk-application-prefer-dark-theme=1\n")
+            for scale in (1, 2):
+                tag = f"{theme}-{scale}x"
+                t = 44 * scale
+                a = App(h, fs / "src", extra_env={"XDG_DATA_DIRS": str(share), "LANG": "C.UTF-8"})
+                try:
+                    if scale == 2:
+                        a.sway("output * scale 2")
+                    s = a.wait(lambda s: s["names"] == ["a.txt"] and s["targets"]["row_h"] == scale * ROW, "listed")
+                    assert (s["base"] == 0xfafafa) == (theme == "light"), f"{tag}: {s['base']:06x}"
+                    assert not s["targets"]["large"]
+                    # A conflict: "Do the same for the rest" is a 44 px row.
+                    a.key("Down")
+                    a.wait(lambda s: s["selected"] == ["a.txt"], "selected")
+                    a.key("c", mods=["ctrl"])
+                    time.sleep(0.1)
+                    go(a, fs / "dst")
+                    a.key("v", mods=["ctrl"])
+                    s = a.wait(lambda s: s["dialog"] == "conflict" and s["targets"]["dialog_line"], "conflict question")
+                    tall(s["targets"]["dialog_line"], t, f"{tag}: the check row")
+                    a.shot(f"targets-rest-conflict-{tag}")
+                    time.sleep(0.45)  # A new conflict ignores input for a moment.
+                    a.key("Escape")
+                    a.wait(lambda s: s["dialog"] == "" and s["jobs"] == 0, "the paste stopped")
+                    assert (fs / "dst/a.txt").read_text() == "B", "nothing replaced"
+                    # Open With: its search, "Always use this app", its apps and its buttons.
+                    s = go(a, fs)
+                    (SCRATCH / "state.json.openwith").unlink(missing_ok=True)
+                    a.click(ROW_X * scale, row_y(s["names"].index("notes.md")) * scale, 0x111)
+                    menu_choose(a, "Open with…")
+                    h.wait_window(10)
+                    w = wait_open_with(lambda s: s["rows"] and "targets" in s, "the apps")
+                    wt = w["targets"]
+                    tall(wt["search"], t, f"{tag}: the search field")
+                    tall(wt["open"], t, f"{tag}: Open")
+                    assert wt["app_h"] == t, f"{tag}: an app's row is {wt['app_h']}"
+                    if w["can_always"]:
+                        tall(wt["always"], t, f"{tag}: Always use this app")
+                    a.shot(f"targets-rest-open-with-{tag}")
+                    a.key("Escape")
+                    time.sleep(0.3)
+                    # Quick View's Open, under a file it can't show.
+                    a.wait(lambda s: s["edit"] == "none" and not s["menu"], "back in the list")
+                    a.type("blob")
+                    a.wait(lambda s: s["selected"] == ["blob.xyz"], "the blob")
+                    a.key("space")
+                    a.wait(lambda s: preview_of(s).get("name") == "blob.xyz" and preview_of(s).get("state") == "info", "Quick View")
+                    end = time.monotonic() + 5
+                    while True:
+                        try:
+                            open_r = json.loads(a.preview_file.read_text())["targets"]["info_open"]
+                        except (OSError, ValueError, KeyError):
+                            open_r = None
+                        if open_r or time.monotonic() > end:
+                            break
+                        time.sleep(0.02)
+                    tall(open_r, t, f"{tag}: Quick View's Open")
+                    a.shot(f"targets-rest-quick-view-{tag}")
+                    a.key("Escape")
+                    a.wait(lambda s: s["preview"] is None, "Quick View closed")
+                    # The Trash bar's Empty Trash.
+                    shutil.rmtree(Path(a.env["XDG_DATA_HOME"]) / "Trash", ignore_errors=True)
+                    time.sleep(1.0)  # So "doomed" starts a new search, not one going on from "blob".
+                    a.type("doomed")
+                    a.wait(lambda s: s["selected"] == ["doomed.txt"], "doomed")
+                    a.key("Delete")
+                    a.wait(lambda s: "doomed.txt" not in s["names"] and s["jobs"] == 0, "trashed")
+                    s = go(a, Path(a.env["XDG_DATA_HOME"]) / "Trash/files")
+                    s = a.wait(lambda s: s["names"] == ["doomed.txt"] and s["targets"]["empty_trash"], "the Trash bar")
+                    tall(s["targets"]["empty_trash"], t, f"{tag}: Empty Trash")
+                    a.shot(f"targets-rest-trash-{tag}")
+                    # Put back for the next round.
+                    a.key("z", mods=["ctrl"])
+                    a.wait(lambda s: s["jobs"] == 0 and (fs / "doomed.txt").exists(), "restored")
+                finally:
+                    if scale == 2:
+                        a.sway("output * scale 1")
+                    a.close()
+    finally:
+        shutil.rmtree(gtk, ignore_errors=True)
+
+
+@check
 def larger_targets_from_the_settings_file_without_a_restart(h):
     fs = fresh_fs()
     tree(fs, {"docs/inner/" + n: "x" * i for i, n in enumerate(["a.txt", "b.txt", "c.txt", "d.txt"])})

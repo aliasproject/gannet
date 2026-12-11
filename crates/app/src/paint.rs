@@ -156,12 +156,13 @@ impl App {
         self.text.draw_fitted(c, &line, (b.x + self.px(spacing::SPACE_14)) as f32, by, (r.x - b.x - self.px(spacing::SPACE_14 * 2.0)) as f32, co.muted);
         let on = self.can_empty_trash();
         let bg = if on && self.hover == Hit::EmptyTrash { co.button_hover() } else { co.hover };
-        // Drawn inside the space that takes its clicks, so with larger targets, which make that
-        // space the strip's full height, the strip's edges still show around it.
-        let pill = Rect::new(r.x, r.y + self.px(spacing::SPACE_3), r.w, r.h - self.px(spacing::SPACE_6));
-        c.rrect(if r.h >= l.trash_bar.h { pill } else { r }, self.px(radius::CONTROL), bg);
+        // Drawn at a control's height in the middle of the strip-tall space that takes its
+        // clicks, and with larger targets as tall as leaves the strip's edges showing around it.
+        let h = self.target(size::CONTROL_HEIGHT).min(r.h - self.px(spacing::SPACE_6));
+        let pill = Rect::new(r.x, r.y + (r.h - h) / 2, r.w, h);
+        c.rrect(pill, self.px(radius::CONTROL), bg);
         let w = self.text.measure("Empty Trash");
-        self.text.draw_str(c, "Empty Trash", r.x as f32 + (r.w as f32 - w) / 2.0, self.baseline(r.y, r.h), if on { co.foreground } else { co.muted });
+        self.text.draw_str(c, "Empty Trash", r.x as f32 + (r.w as f32 - w) / 2.0, self.baseline(pill.y, pill.h), if on { co.foreground } else { co.muted });
     }
 
     /// Restore and Go to, under a gone folder's message. Restore, the way back, is filled with
