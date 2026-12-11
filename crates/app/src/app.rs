@@ -235,6 +235,24 @@ pub struct JobView {
     say_made: bool,
 }
 
+/// A trash or delete of the selection, from when it starts until its items have left the list.
+/// Then, if nothing is selected, the item that took the first one's place is, so Delete can be
+/// pressed again.
+struct Removing {
+    job: u64,
+    /// The items' keys in the list, as `Listing::key` gives them.
+    keys: std::collections::HashSet<Vec<u8>>,
+    /// And their names, which are quicker to look for: in the Trash and search results a key is
+    /// a path, made for each row asked about.
+    names: std::collections::HashSet<Vec<u8>>,
+    /// The row the first of them was on.
+    row: usize,
+    /// `App::selection_epoch` when it started: a selection the user changed since is theirs.
+    selection_epoch: u64,
+    /// The job has finished, so once the list is read again, it's settled either way.
+    finished: bool,
+}
+
 /// What a finished job means for undo and redo.
 #[derive(Clone, Copy, PartialEq)]
 enum JobKind {
@@ -949,6 +967,8 @@ pub struct App {
     /// What undo reversed, newest last. Anything new clears it.
     pub redo: Vec<Undo>,
     pending_select: Vec<Vec<u8>>,
+    /// The selection's trash or delete, until its items have left the list.
+    removing: Option<Removing>,
     /// A new folder's name, and its job, from Enter until the folder is in the list. Its row
     /// stays above the first file meanwhile, so the files don't move up and back.
     pub(crate) landing: Option<(String, u64)>,
@@ -1192,6 +1212,7 @@ impl App {
             undo: Vec::new(),
             redo: Vec::new(),
             pending_select: Vec::new(),
+            removing: None,
             landing: None,
             selection_epoch: 0,
             change_epoch: 0,
@@ -1411,6 +1432,7 @@ impl App {
         self.forget_path_folders();
         self.edit_gen += 1;
         self.pending_select.clear();
+        self.removing = None;
         self.landing = None;
         self.menu = None;
         self.load_error = None;
@@ -1675,6 +1697,13 @@ impl App {
                 self.anchor = row;
                 self.cursor_shown = true;
                 self.ensure_visible();
+            }
+        }
+        if self.removing.is_some() && l.settled {
+            if same_dir {
+                self.settle_removing();
+            } else {
+                self.removing = None;
             }
         }
         // The entry being renamed is gone, so there's nothing left to rename.
@@ -3516,7 +3545,44 @@ impl App {
             self.invalidate_all();
             return;
         }
+        let n = paths.len();
         self.start_job(Request::Trash { paths });
+        self.remember_removing(n);
+    }
+
+    /// Remembers the selection the job just started is trashing or deleting, `n` items, so the
+    /// item that takes their place can be selected once they've left the list.
+    fn remember_removing(&mut self, n: usize) {
+        let (Some(l), Some(job)) = (self.listing.clone(), self.jobs.last().map(|j| j.job.id)) else { return };
+        // A dialog is over the list while it asks, so the selection is the one it asked about.
+        let Some(row) = self.rows.iter().position(|&i| self.is_selected(i)).filter(|_| self.sel_count == n) else { return };
+        let ids: Vec<u32> = self.rows[row..].iter().copied().filter(|&i| self.is_selected(i)).collect();
+        let keys = ids.iter().map(|&i| l.key(i).into_owned()).collect();
+        let names = ids.iter().map(|&i| l.name(i).to_vec()).collect();
+        self.removing = Some(Removing { job, keys, names, row, selection_epoch: self.selection_epoch, finished: false });
+    }
+
+    /// Once the items being trashed or deleted have left the list, selects the one that took
+    /// the first one's place, or the new last one, if nothing else is selected. Called when a
+    /// list has been read in full, and when the job finishes.
+    fn settle_removing(&mut self) {
+        let Some(r) = &self.removing else { return };
+        // A selection the user made, or a file that couldn't go, stays as it is.
+        let theirs = r.selection_epoch != self.selection_epoch || self.sel_count > 0;
+        let gone = !theirs && self.listing.as_ref().is_some_and(|l| !(0..l.len() as u32).any(|i| r.names.contains(l.name(i)) && r.keys.contains(&*l.key(i))));
+        if gone {
+            let row = r.row.min(self.rows.len().saturating_sub(1));
+            self.removing = None;
+            if let Some(&id) = self.rows.get(row) {
+                self.cursor = row;
+                self.anchor = row;
+                self.cursor_shown = true;
+                self.set_selected(id, true);
+                self.ensure_visible();
+            }
+        } else if r.selection_epoch != self.selection_epoch || (r.finished && !self.loading) {
+            self.removing = None;
+        }
     }
 
     fn ask_delete(&mut self) {
@@ -3605,6 +3671,10 @@ impl App {
                     };
                     self.reload_at = None;
                     self.reload();
+                }
+                if let Some(r) = self.removing.as_mut().filter(|r| r.job == o.job) {
+                    r.finished = true;
+                    self.settle_removing();
                 }
                 self.clamp_scroll();
                 self.invalidate_all();
@@ -3804,9 +3874,14 @@ impl App {
             Dialog::Expands { question, .. } => {
                 let _ = question.reply.send(label == "Keep going");
             }
-            Dialog::ConfirmDelete { paths, .. } => {
+            Dialog::ConfirmDelete { paths, empty, .. } => {
                 if label == "Delete" || label == "Empty Trash" {
+                    let n = paths.len();
                     self.start_job(Request::Delete { paths });
+                    // Emptying the Trash leaves nothing to take their place.
+                    if !empty {
+                        self.remember_removing(n);
+                    }
                 }
             }
             Dialog::Unlock { volume, field, error, waiting: true, at } if label == "Unlock" => {
@@ -11095,6 +11170,158 @@ mod tests {
         assert!(notices.iter().any(|n| n == "Undid 1 of 2 changes. The others were left as they were"), "{notices:?}");
         assert!(notices.iter().any(|n| n.starts_with("b: ") && n.contains("stayed in the Trash")), "{notices:?}");
         assert_eq!(r.app.redo.len(), 1, "the part that was undone can be redone");
+    }
+
+    // ---- After a delete, what takes its place is selected ----
+
+    /// A folder of files `a` to `e`, open, with the cursor on `name`.
+    fn removal_rig(tag: &str, name: &str) -> Rig {
+        let mut r = Rig::new(tag);
+        for n in ["a", "b", "c", "d", "e"] {
+            fs::write(r.work().join(n), n).unwrap();
+        }
+        r.open(r.work());
+        r.select(name);
+        r
+    }
+
+    fn trashed(r: &Rig) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(r.root.join("data/Trash/files")).map(|d| d.map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn trashing_a_file_selects_the_next_so_delete_works_again() {
+        let mut r = removal_rig("removal-middle", "b");
+        r.key(k::KEY_Delete, "");
+        r.idle();
+        assert_eq!(r.selected_names(), ["c"], "the file that took its place");
+        assert_eq!(r.app.cursor, 1);
+        assert!(r.app.cursor_shown);
+        // A screen reader hears it as it would a click: the row is selected and has the keyboard.
+        let s = snapshot(&mut r);
+        let c = r.app.listing.as_ref().unwrap().find(b"c").unwrap();
+        assert!(s.rows.is_selected(c) && s.focus == crate::a11y::Focus::Row(c));
+        r.key(k::KEY_Delete, "");
+        r.idle();
+        assert_eq!(trashed(&r), ["b", "c"], "Delete again trashed the next one");
+        assert_eq!(r.selected_names(), ["d"]);
+        assert!(r.app.removing.is_none());
+    }
+
+    #[test]
+    fn trashing_the_last_file_selects_the_new_last() {
+        let mut r = removal_rig("removal-last", "e");
+        r.app.action(Action::Trash);
+        r.idle();
+        assert_eq!(r.selected_names(), ["d"]);
+        assert_eq!(r.app.cursor, 3);
+    }
+
+    #[test]
+    fn trashing_several_files_selects_what_took_the_first_ones_place() {
+        let mut r = removal_rig("removal-several", "b");
+        r.app.move_cursor(3, Mods { shift: true, ..Mods::default() });
+        assert_eq!(r.selected_names(), ["b", "c", "d"]);
+        r.key(k::KEY_Delete, "");
+        r.idle();
+        assert_eq!(r.selected_names(), ["e"]);
+        assert_eq!(r.app.cursor, 1);
+        // Files apart from each other: the first one's row is where the selection lands.
+        r.select("a");
+        r.app.move_cursor(1, Mods { ctrl: true, ..Mods::default() });
+        r.app.key(k::KEY_space, " ", Mods { ctrl: true, ..Mods::default() });
+        assert_eq!(r.selected_names(), ["a", "e"]);
+        r.key(k::KEY_Delete, "");
+        r.idle();
+        assert!(r.app.rows.is_empty() && r.app.sel_count == 0, "nothing's left to select");
+    }
+
+    #[test]
+    fn the_list_reloading_before_the_job_ends_still_selects_the_next() {
+        let mut r = removal_rig("removal-watched", "b");
+        r.watching();
+        r.app.reload();
+        r.idle();
+        r.select("b");
+        r.app.move_cursor(2, Mods { shift: true, ..Mods::default() });
+        r.key(k::KEY_Delete, "");
+        r.pump_watching("trashed and selected", |a| a.jobs.is_empty() && !a.loading && a.listing.as_ref().is_some_and(|l| l.len() == 3));
+        assert_eq!(r.selected_names(), ["d"]);
+        assert!(r.app.removing.is_none());
+    }
+
+    #[test]
+    fn a_file_that_fails_to_trash_stays_selected() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut r = removal_rig("removal-failed", "b");
+        fs::set_permissions(r.work(), fs::Permissions::from_mode(0o555)).unwrap();
+        r.key(k::KEY_Delete, "");
+        r.idle();
+        fs::set_permissions(r.work(), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(r.work().join("b").exists(), "it couldn't go");
+        assert!(!r.app.notices.is_empty(), "and that's said");
+        assert_eq!(r.selected_names(), ["b"]);
+        assert!(r.app.removing.is_none(), "nothing's waiting to be selected later");
+        // So something else taking it away later selects nothing.
+        r.app.clear_selection();
+        fs::remove_file(r.work().join("b")).unwrap();
+        r.app.reload();
+        r.idle();
+        assert!(r.selected_names().is_empty());
+    }
+
+    #[test]
+    fn a_file_removed_by_another_program_selects_nothing() {
+        let mut r = removal_rig("removal-outside", "b");
+        r.watching();
+        r.app.reload();
+        r.idle();
+        r.select("b");
+        fs::remove_file(r.work().join("b")).unwrap();
+        r.pump_watching("gone from the list", |a| !a.loading && a.listing.as_ref().is_some_and(|l| l.len() == 4));
+        assert!(r.selected_names().is_empty(), "only a delete started here selects for you");
+        assert_eq!(r.app.cursor, 1, "the cursor stays on its row");
+    }
+
+    #[test]
+    fn deleting_for_good_in_the_trash_and_in_search_results_selects_the_next() {
+        let mut r = Rig::new("removal-trash-view");
+        let files = r.root.join("data/Trash/files");
+        fs::create_dir_all(&files).unwrap();
+        for n in ["a", "b", "c"] {
+            fs::write(files.join(n), n).unwrap();
+        }
+        r.open(files.clone());
+        r.select("b");
+        r.key(k::KEY_Delete, "");
+        assert!(matches!(r.app.dialog, Some(Dialog::ConfirmDelete { .. })));
+        r.app.press_dialog_button(0);
+        r.idle();
+        assert!(!files.join("b").exists());
+        assert_eq!(r.selected_names(), ["c"]);
+        // And in search results.
+        r.open(r.work());
+        for p in ["x/one.md", "x/two.md", "y/three.md"] {
+            fs::create_dir_all(r.work().join(p).parent().unwrap()).unwrap();
+            fs::write(r.work().join(p), "x").unwrap();
+        }
+        r.search(".md");
+        let names = r.row_names();
+        assert_eq!(names.len(), 3, "{names:?}");
+        let (first, second) = (names[0].clone(), names[1].clone());
+        // From the menu: the keyboard is in the search field.
+        r.select(&first);
+        r.app.action(Action::DeleteForGood);
+        assert!(matches!(r.app.dialog, Some(Dialog::ConfirmDelete { .. })));
+        r.app.press_dialog_button(0);
+        r.pump_until("deleted", |a| a.jobs.is_empty() && !a.loading && a.listing.as_ref().is_some_and(|l| l.len() == 2 && l.search().is_some()));
+        assert_eq!(r.selected_names(), [second]);
+        // Moving to the Trash from search results too.
+        r.app.action(Action::Trash);
+        r.pump_until("trashed", |a| a.jobs.is_empty() && !a.loading && a.listing.as_ref().is_some_and(|l| l.len() == 1 && l.search().is_some()));
+        assert_eq!(r.selected_names().len(), 1);
     }
 
     #[test]
