@@ -863,7 +863,7 @@ impl App {
         let x = (r.x + self.px(spacing::SPACE_16)) as f32;
         let max = (r.w - self.px(spacing::SPACE_16 * 2.0)) as f32;
         let row = self.px(size::DIALOG_LINE);
-        let top = r.y + self.px(spacing::SPACE_12);
+        let top = l.top;
         self.text.draw_fitted(c, &a.title(), x, self.baseline(top, row), max, co.foreground);
         let color = if matches!(a.kind, AskKind::Login { again: true, .. }) { co.danger } else { co.muted };
         for (i, line) in l.lines.iter().enumerate() {
@@ -885,10 +885,10 @@ impl App {
             }
             c.frame(bx, HAIRLINE, if on { co.accent_mark } else { co.control_border });
             let label = "Remember password";
-            let lw = self.text.measure(label) as i32;
             self.text.draw_str(c, label, (cr.x + s + self.px(spacing::SPACE_8)) as f32, self.baseline(cr.y, cr.h), co.foreground);
+            // Around the whole row, which is what takes the click.
             if a.focus == ServerStop::Remember {
-                let ring = Rect::new(cr.x - self.px(spacing::SPACE_4), cr.y, s + self.px(spacing::SPACE_16) + lw, cr.h);
+                let ring = Rect::new(cr.x - self.px(spacing::SPACE_4), cr.y, cr.w + self.px(spacing::SPACE_8), cr.h);
                 c.frame(ring, self.px(size::FOCUS_OUTLINE).max(1), co.accent_mark);
             }
         }
@@ -904,7 +904,7 @@ impl App {
         let x = (r.x + self.px(spacing::SPACE_16)) as f32;
         let max = (r.w - self.px(spacing::SPACE_16 * 2.0)) as f32;
         let row = self.px(size::DIALOG_LINE);
-        let top = r.y + self.px(spacing::SPACE_12);
+        let top = l.top;
         self.text.draw_fitted(c, &a.title(), x, self.baseline(top, row), max, co.foreground);
         for (i, line) in l.lines.iter().enumerate() {
             self.text.draw_fitted(c, line, x, self.baseline(top + row * (i as i32 + 1), row), max, co.foreground);

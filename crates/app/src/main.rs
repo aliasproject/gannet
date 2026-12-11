@@ -896,8 +896,9 @@ mod bench {
         let line = matches!(a.dialog, Some(crate::app::Dialog::Conflict { .. } | crate::app::Dialog::Unlock { .. })).then(|| a.dialog_check_rect());
         let optional = |r: Option<crate::canvas::Rect>| r.map_or_else(|| "null".to_string(), rect);
         let (empty_trash, info_open) = (optional(a.empty_trash_rect()), optional(a.info_open_rect()));
+        let ticked = matches!(a.dialog, Some(crate::app::Dialog::Conflict { apply_to_all: true, .. }));
         format!(
-            "{{\"name_field\":{},\"large\":{},\"nav\":{},\"crumbs\":{},\"row_h\":{},\"header\":{},\"places\":{},\"ejects\":{},\"closes\":{},\"menu\":{},\"gone\":{},\"dialog_line\":{},\"empty_trash\":{},\"info_open\":{}}}",
+            "{{\"name_field\":{},\"large\":{},\"nav\":{},\"crumbs\":{},\"row_h\":{},\"header\":{},\"places\":{},\"ejects\":{},\"closes\":{},\"menu\":{},\"gone\":{},\"dialog_line\":{},\"empty_trash\":{},\"info_open\":{},\"dialog_ticked\":{}}}",
             a.name_field_rect().map_or_else(|| "null".to_string(), rect),
             a.large_targets,
             rects((0..3).map(|i| a.nav_rect(i)).collect()),
@@ -912,6 +913,7 @@ mod bench {
             optional(line),
             empty_trash,
             info_open,
+            ticked,
         )
     }
 

@@ -1857,6 +1857,19 @@ def drives_mount_unlock_and_eject_from_the_sidebar(h):
         disks.stop()
 
 
+def shots_in_the_smallest_window(a, name):
+    """Screenshots of what's showing in the smallest window Gannet allows, 480 x 320, at 1x and
+    at twice the scale, then the output back as it was."""
+    for mode, scale in (("480x320", 1), ("960x640", 2)):
+        a.sway(f"output * mode {mode}")
+        a.sway(f"output * scale {scale}")
+        time.sleep(0.6)
+        a.shot(f"{name}-min-window-{scale}x")
+    a.sway("output * scale 1")
+    a.sway("output * mode 1280x800")
+    time.sleep(0.6)
+
+
 def open_format_dialog(a, label):
     """Opens the Format dialog from a drive's menu in the sidebar."""
     s = a.state()
@@ -1918,6 +1931,8 @@ def a_removable_drive_is_formatted_from_the_sidebar(h):
         assert f["line"] == "Up to 11 characters (emoji count as 2), with no space at either end.", f
         assert [k[0] for k in f["kinds"]] == ["exFAT", "FAT32", "ext4"] and all(k[1] for k in f["kinds"]), f["kinds"]
         a.shot("format-dialog-light")
+        shots_in_the_smallest_window(a, "format-dialog")
+        format_focus(a, "Button(1)")
         # Enter on Cancel cancels.
         a.key("Return")
         a.wait(lambda s: s["dialog"] == "", "cancelled")
@@ -2353,6 +2368,7 @@ def connecting_to_a_server_from_the_path_bar(h):
         s = a.wait(lambda s: s["dialog"] == "server-login", "the passphrase", timeout=20)
         assert s["server"]["fields"] == [["Password", "0 characters"]] and s["server"]["title"].startswith("Connect to"), s["server"]
         a.shot("connect-password")
+        shots_in_the_smallest_window(a, "connect-password")
         time.sleep(0.5)
         a.type("wrong")
         a.key("Return")
@@ -4516,6 +4532,12 @@ def the_rest_of_the_targets_are_44_by_default(h):
                     tall(s["targets"]["dialog_line"], t, f"{tag}: the check row")
                     a.shot(f"targets-rest-conflict-{tag}")
                     time.sleep(0.45)  # A new conflict ignores input for a moment.
+                    # The whole row ticks the box: a click at its far end, past the label.
+                    x, y, w, hh = s["targets"]["dialog_line"]
+                    a.click(x + w - 2, y + hh // 2)
+                    a.wait(lambda s: s["targets"]["dialog_ticked"], f"{tag}: ticked from the row's end")
+                    a.click(x + w - 2, y + 2)
+                    a.wait(lambda s: not s["targets"]["dialog_ticked"], f"{tag}: and unticked")
                     a.key("Escape")
                     a.wait(lambda s: s["dialog"] == "" and s["jobs"] == 0, "the paste stopped")
                     assert (fs / "dst/a.txt").read_text() == "B", "nothing replaced"
@@ -4531,8 +4553,8 @@ def the_rest_of_the_targets_are_44_by_default(h):
                     tall(wt["search"], t, f"{tag}: the search field")
                     tall(wt["open"], t, f"{tag}: Open")
                     assert wt["app_h"] == t, f"{tag}: an app's row is {wt['app_h']}"
-                    if w["can_always"]:
-                        tall(wt["always"], t, f"{tag}: Always use this app")
+                    assert w["can_always"], f"{tag}: Open With from the menu offers Always use this app"
+                    tall(wt["always"], t, f"{tag}: Always use this app")
                     a.shot(f"targets-rest-open-with-{tag}")
                     a.key("Escape")
                     time.sleep(0.3)

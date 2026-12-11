@@ -294,6 +294,8 @@ pub struct RenameLayout {
 /// Where the format dialog's parts are. See [`App::format_layout`].
 pub struct FormatLayout {
     pub rect: Rect,
+    /// Where the title's line starts: less far down in a window too short for all the space.
+    pub top: i32,
     /// The warning's lines, under the title.
     pub lines: Vec<String>,
     pub name: Rect,
@@ -310,6 +312,8 @@ pub struct FormatLayout {
 /// Where a server dialog's parts are. See [`App::server_layout`].
 pub struct ServerLayout {
     pub rect: Rect,
+    /// Where the title's line starts: less far down in a window too short for all the space.
+    pub top: i32,
     /// The lines under the title.
     pub lines: Vec<String>,
     /// Each field, with its label, top to bottom.
@@ -4466,21 +4470,29 @@ impl App {
         let text = &mut self.text;
         let name_lines = crate::connect::wrap(&a.name_line(), name_w as f32, |s| text.measure(s));
         let rule_rows = gannet_core::disks::FsKind::ALL.iter().map(|k| crate::connect::wrap(k.label_rule(), name_w as f32, |s| text.measure(s)).len()).max().unwrap_or(1).max(name_lines.len()) as i32;
-        let rest = self.px(spacing::SPACE_12) + row + gap + field_h + row * rule_rows + gap + n * kind_h + self.px(spacing::SPACE_10) + self.dialog_button_h() + self.px(spacing::SPACE_12);
+        let gaps = self.px(spacing::SPACE_12) + gap + gap + self.px(spacing::SPACE_10);
+        let rest = gaps + row + field_h + row * rule_rows + n * kind_h + self.dialog_button_h() + self.px(spacing::SPACE_12);
         // In a short window, the warning's lines that don't fit go, the last kept ending in "…".
         // A screen reader still has it all.
-        let room = ((self.h - self.px(spacing::DIALOG_MARGIN * 2.0) - rest) / row.max(1)).max(0) as usize;
+        let avail = self.h - self.px(spacing::DIALOG_MARGIN * 2.0);
+        let room = ((avail - rest) / row.max(1)).max(0) as usize;
         let text = &mut self.text;
         crate::connect::cut(&mut lines, room, max, |s| text.measure(s));
-        let h = (rest + row * lines.len() as i32).min(self.h - self.px(spacing::DIALOG_MARGIN * 2.0)).max(1);
+        let h = rest + row * lines.len() as i32;
+        // Still too tall, the space between the parts shrinks, so the name, the formats and the
+        // buttons keep their 44 px and don't overlap.
+        let f = squeeze(h, avail, gaps);
+        let g = |v: i32| (v as f64 * f).round() as i32;
+        let h = h.min(avail).max(1);
         let rect = Rect::new((self.w - w) / 2, (self.h - h) / 2, w, h);
-        let y = rect.y + self.px(spacing::SPACE_12) + row * (1 + lines.len() as i32) + gap;
+        let top = rect.y + g(self.px(spacing::SPACE_12));
+        let y = top + row * (1 + lines.len() as i32) + g(gap);
         let name = Rect::new(rect.x + pad + label, y, w - 2 * pad - label, field_h);
         let name_line = Rect::new(name.x, name.bottom(), name.w, row * rule_rows);
-        let top = name_line.bottom() + gap;
-        let kinds: Vec<Rect> = (0..n).map(|i| Rect::new(name.x, top + i * kind_h, name.w, kind_h)).collect();
-        let kinds_label = Rect::new(rect.x + pad, top, label, kind_h);
-        FormatLayout { rect, lines, name, name_line, name_lines, kinds_label, kinds }
+        let kinds_top = name_line.bottom() + g(gap);
+        let kinds: Vec<Rect> = (0..n).map(|i| Rect::new(name.x, kinds_top + i * kind_h, name.w, kind_h)).collect();
+        let kinds_label = Rect::new(rect.x + pad, kinds_top, label, kind_h);
+        FormatLayout { rect, top, lines, name, name_line, name_lines, kinds_label, kinds }
     }
 
     // ---- Network shares ----
@@ -4942,28 +4954,38 @@ impl App {
         let field_h = self.dialog_field_h();
         let label = self.px(size::FORM_LABEL);
         let fields = a.fields();
-        let check_h = if a.can_save() { self.target(size::CHECK_TARGET) + self.px(spacing::SPACE_10) } else { 0 };
-        let fields_h = if fields.is_empty() { 0 } else { self.px(spacing::SPACE_8) + fields.len() as i32 * (field_h + self.px(spacing::SPACE_8)) };
-        let rest = self.px(spacing::SPACE_12) + row + fields_h + check_h + self.px(spacing::SPACE_10) + self.dialog_button_h() + self.px(spacing::SPACE_12);
+        let check = if a.can_save() { self.target(size::CHECK_TARGET) } else { 0 };
+        let n = fields.len() as i32;
+        // The space above the fields, after each field, and around the checkbox row: what a
+        // short window takes from first, below.
+        let (above, after, check_gap) = (if fields.is_empty() { 0 } else { self.px(spacing::SPACE_8) }, self.px(spacing::SPACE_8), if a.can_save() { self.px(spacing::SPACE_10) } else { 0 });
+        let gaps = self.px(spacing::SPACE_12) + above + n * after + check_gap + self.px(spacing::SPACE_10);
+        let rest = gaps + row + n * field_h + check + self.dialog_button_h() + self.px(spacing::SPACE_12);
         // In a short window, the lines that don't fit above the fields and buttons go, the last
         // one kept ending in "…". A screen reader still has them all.
-        let room = ((self.h - self.px(spacing::DIALOG_MARGIN * 2.0) - rest) / row.max(1)).max(0) as usize;
+        let avail = self.h - self.px(spacing::DIALOG_MARGIN * 2.0);
+        let room = ((avail - rest) / row.max(1)).max(0) as usize;
         let text = &mut self.text;
         crate::connect::cut(&mut lines, room, max, |s| text.measure(s));
         let h = rest + row * lines.len() as i32;
-        let h = h.min(self.h - self.px(spacing::DIALOG_MARGIN * 2.0)).max(1);
+        // Still too tall, the space between the parts shrinks, so the fields, the checkbox row
+        // and the buttons keep their 44 px and don't overlap.
+        let f = squeeze(h, avail, gaps);
+        let g = |v: i32| (v as f64 * f).round() as i32;
+        let h = h.min(avail).max(1);
         let rect = Rect::new((self.w - w) / 2, (self.h - h) / 2, w, h);
-        let mut y = rect.y + self.px(spacing::SPACE_12) + row * (1 + lines.len() as i32) + self.px(spacing::SPACE_8);
+        let top = rect.y + g(self.px(spacing::SPACE_12));
+        let mut y = top + row * (1 + lines.len() as i32) + g(above);
         let fields = fields
             .into_iter()
             .map(|(stop, name)| {
                 let r = Rect::new(rect.x + pad + label, y, w - 2 * pad - label, field_h);
-                y += field_h + self.px(spacing::SPACE_8);
+                y += field_h + g(after);
                 (stop, name, r)
             })
             .collect();
-        let check = a.can_save().then(|| Rect::new(rect.x + pad, y + self.px(spacing::SPACE_2), w - 2 * pad, self.target(size::CHECK_TARGET)));
-        ServerLayout { rect, lines, fields, check }
+        let check = a.can_save().then(|| Rect::new(rect.x + pad, y + g(self.px(spacing::SPACE_2)), w - 2 * pad, check));
+        ServerLayout { rect, top, lines, fields, check }
     }
 
     /// Where the recent servers or folders are offered, under the path bar, and how tall each
@@ -7912,6 +7934,16 @@ impl App {
 
 /// Whether something in `folder` already has `name`. Not when it's `from`, the item being
 /// renamed: on a disk that ignores case, `A.txt` finds `a.txt`, and changing only the case is fine.
+/// How much of a dialog's `gaps` px of space between its parts to keep so its `h` px fit in
+/// `avail`: all of it when they fit, less in a short window, none at the least. Its targets
+/// keep their size; only the space around them gives.
+fn squeeze(h: i32, avail: i32, gaps: i32) -> f64 {
+    if h <= avail || gaps <= 0 {
+        return 1.0;
+    }
+    ((gaps - (h - avail)) as f64 / gaps as f64).clamp(0.0, 1.0)
+}
+
 fn name_taken(folder: &Path, name: &str, from: Option<&Path>) -> bool {
     use std::os::unix::fs::MetadataExt;
     let Ok(there) = std::fs::symlink_metadata(folder.join(name)) else { return false };
@@ -15440,6 +15472,76 @@ mod tests {
             let f = r.app.format_layout(&FormatAsk::new(target));
             assert_eq!(f.name.h, t, "{tag}");
             assert!(f.rect.contains(f.name.x, f.name.y) && f.kinds.iter().all(|k| k.y >= f.name_line.bottom()), "{tag}");
+        }
+    }
+
+    #[test]
+    fn the_baselines_dialogs_and_bars_are_worked_out_from_keep_their_heights() {
+        // control-height, check-row, always-row and bar-control are now only what dialog-height,
+        // rename-many-fixed, chooser-bar and open-with-bar(-always) are worked out from: the
+        // targets themselves are button-height, field-height and check-target. Retuning one of
+        // them alone would silently change these heights, so they're pinned here together.
+        assert_eq!((size::CONTROL_HEIGHT, size::CHECK_ROW, size::ALWAYS_ROW, size::BAR_CONTROL), (30.0, 24.0, 28.0, 32.0));
+        assert_eq!((size::DIALOG_HEIGHT, size::RENAME_MANY_FIXED, size::CHOOSER_BAR, size::OPEN_WITH_BAR, size::OPEN_WITH_BAR_ALWAYS), (170.0, 228.0, 54.0, 60.0, 96.0));
+        assert_eq!((size::BUTTON_HEIGHT, size::FIELD_HEIGHT, size::CHECK_TARGET, size::TARGET), (44.0, 44.0, 44.0, 44.0));
+        for large in [false, true] {
+            let mut r = target_rig(if large { "targets-baselines-large" } else { "targets-baselines" }, 1, large);
+            r.app.resized(1280, 800, 1.0);
+            // A question, a conflict, and Rename many apart from its list of names (four rows).
+            assert_eq!((r.app.dialog_rect_sized(false).h, r.app.dialog_rect().h), (184, 204), "large: {large}");
+            assert_eq!(r.app.rename_rect(4).h, 270 + r.app.px(size::RENAME_ROW) * 4, "large: {large}");
+        }
+    }
+
+    #[test]
+    fn a_sign_in_with_every_field_and_the_format_dialog_fit_the_smallest_window() {
+        use crate::network::{NEED_DOMAIN, NEED_PASSWORD, NEED_USERNAME, SAVING_SUPPORTED};
+        let apart = |a: Rect, b: Rect| a.bottom() <= b.y || b.bottom() <= a.y;
+        for scale in [1.0, 2.0] {
+            let mut r = connect_rig(&format!("targets-min-window-{scale}"));
+            let (w, h) = ((size::MIN_WINDOW_WIDTH as f64 * scale) as i32, (size::MIN_WINDOW_HEIGHT as f64 * scale) as i32);
+            r.app.resized(w, h, scale);
+            let t = r.app.px(44.0);
+            r.app.connecting = Some((7, address("sftp://nas")));
+            let _slot = ask(&mut r, 7, login(NEED_USERNAME | NEED_DOMAIN | NEED_PASSWORD | SAVING_SUPPORTED));
+            let d = r.app.dialog.take().unwrap();
+            let Dialog::Server(a) = &d else { unreachable!() };
+            let l = r.app.server_layout(a);
+            let buttons = r.app.dialog_button_rects(&d);
+            let check = l.check.expect("Remember password");
+            let mut parts: Vec<Rect> = l.fields.iter().map(|f| f.2).collect();
+            parts.push(check);
+            assert_eq!(parts.len(), 4, "three fields and the check row");
+            assert!(parts.iter().all(|p| p.h == t), "{scale}x: still 44 px targets: {parts:?}");
+            assert!(l.rect.y >= 0 && l.rect.bottom() <= h, "{scale}x: in the window: {:?}", l.rect);
+            for (i, p) in parts.iter().enumerate() {
+                assert!(p.y >= l.rect.y && p.bottom() <= l.rect.bottom(), "{scale}x: {p:?} inside {:?}", l.rect);
+                assert!(buttons.iter().all(|b| apart(*p, *b)), "{scale}x: {p:?} clear of the buttons {buttons:?}");
+                assert!(parts[i + 1..].iter().all(|q| apart(*p, *q)), "{scale}x: {p:?} clear of the others {parts:?}");
+            }
+            assert!(buttons.iter().all(|b| b.y >= l.rect.y && b.bottom() <= l.rect.bottom()), "{scale}x: {buttons:?}");
+            let text_end = l.top + r.app.px(26.0) * (1 + l.lines.len() as i32);
+            assert!(l.top >= l.rect.y && text_end <= parts[0].y, "{scale}x: the title and its line above the fields");
+            r.app.dialog = Some(d);
+            // Format's name, its note and the three formats, as far as they go: here, with the
+            // warning cut to one line, a one-line note and no space left between them, they're
+            // 14 px taller than the smallest window has room for, so the last format runs under the buttons by that
+            // much. Before ALI-2669 it was 28 px, with its 30 px field and no squeeze.
+            let target = gannet_core::disks::FormatTarget { drive: "/d".into(), identity: gannet_core::disks::Identity { id: "x".into(), size: 1, media_detected: 1 }, whole: "/b".into(), model: "SanDisk Ultra".into(), size: 116_000_000_000, parts: vec![], missing: vec![], mkfs_args: true };
+            let ask = FormatAsk::new(target);
+            let f = r.app.format_layout(&ask);
+            let fd = Dialog::Format(Box::new(ask));
+            let buttons = r.app.dialog_button_rects(&fd);
+            assert_eq!(f.name.h, t);
+            let mut parts = vec![f.name, f.name_line];
+            parts.extend(f.kinds.iter().copied());
+            assert!(f.top >= f.rect.y && f.top + r.app.px(26.0) * (1 + f.lines.len() as i32) <= f.name.y, "{scale}x: format: the title and warning above the name");
+            for (i, p) in parts.iter().enumerate() {
+                assert!(p.y >= f.rect.y && p.bottom() <= f.rect.bottom(), "{scale}x: {p:?} inside {:?}", f.rect);
+                assert!(parts[i + 1..].iter().all(|q| apart(*p, *q)), "{scale}x: format: {p:?} clear of the others");
+            }
+            let under = parts.iter().map(|p| p.bottom() - buttons[0].y).max().unwrap();
+            assert!(under <= r.app.px(14.0), "{scale}x: format: {under} px under the buttons");
         }
     }
 

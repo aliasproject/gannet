@@ -759,6 +759,12 @@ impl Window {
         c.fill(l.bar, co.surface);
         c.fill(Rect::new(0, l.bar.y, l.bar.w, HAIRLINE), co.border);
         if let Some(r) = l.always {
+            // The whole row takes the click, so the whole row shows the pointer's over it, as an
+            // app's row does.
+            if self.hover == Hit::Always {
+                let pad = self.px(spacing::SPACE_8);
+                c.rrect(Rect::new(r.x - pad, r.y, r.w + 2 * pad, r.h), self.px(radius::CONTROL), co.hover);
+            }
             let s = self.px(size::CHECKBOX);
             let bx = Rect::new(r.x, r.y + (r.h - s) / 2, s, s);
             let on = self.picker.always;
@@ -1300,6 +1306,7 @@ mod tests {
             // once.
             let px = |v: f64| (v * scale).round() as i32;
             assert_eq!(l.bar.h, px(96.0) + (t - px(32.0)) + (t - px(28.0)), "{at}");
+            assert_eq!(l.bar.h, px(124.0), "{at}: pinned, so retuning bar-control or always-row alone shows here");
             // The whole "Always use it" row takes the click, past the end of its label.
             assert_eq!(tick.w, ww - 2 * px(16.0), "{at}");
             assert_eq!((w.hit(l.open.x, l.open.y), w.hit(tick.x, tick.y), w.hit(tick.right() - 1, tick.bottom() - 1)), (Hit::Open, Hit::Always, Hit::Always), "{at}");
