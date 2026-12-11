@@ -714,13 +714,19 @@ By default, these targets are at least 44 px:
 - Back, Forward and Up, 44 × 44 px;
 - the eject, stop and close buttons, 44 px across their row, however small their icons;
 - dialog buttons, 44 px tall and at least 44 px wide, and the buttons in the Open, Save and
-  Open With windows' bottom bars;
+  Open With windows' bottom bars, and Quick View's Open;
+- dialog fields (Rename's Find and Replace, Connect to Server's and a share's sign-in, Format's
+  label, a drive's passphrase) and Open With's search, 44 px tall;
+- checkbox rows ("Do the same for the rest", "Remember password", "Always use this app"), 44 px
+  tall, the whole row taking the click;
+- Open With's apps, 44 px tall. A list too long for the window scrolls;
+- Empty Trash, 44 px across the Trash bar's height;
 - menu items and the folders or servers suggested under the path bar, 44 px tall. A menu or
   list of suggestions taller than the window scrolls, with an arrow at each edge it goes on
   past.
 
-Other controls, such as the list's and sidebar's rows, column headings, crumbs, fields and
-checkboxes, keep their denser sizes. For those at least 44 px each way too, for a pointer
+Other controls, such as the list's and sidebar's rows, column headings, crumbs and the video
+controls, keep their denser sizes. For those at least 44 px each way too, for a pointer
 that's hard to aim or a touch screen, put this in
 `$XDG_CONFIG_HOME/gannet/config.toml` (usually `~/.config/gannet/config.toml`):
 
@@ -728,8 +734,8 @@ that's hard to aim or a touch screen, put this in
 targets = "large"
 ```
 
-Rows in the list and the sidebar, column headings, crumbs, notices, fields, checkboxes and the
-other buttons then grow to at least 44 px, while text and icons stay the size they were.
+Rows in the list and the sidebar, column headings, crumbs, notices and the other buttons
+then grow to at least 44 px, while text and icons stay the size they were.
 Without it, the list stays dense. Gannet sees the file change while it's open. Upper or lower case doesn't
 matter; any other value, or no file, is the default.
 
