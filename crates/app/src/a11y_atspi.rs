@@ -57,6 +57,8 @@ const ROLE_APPLICATION: u32 = 75;
 const STATE_ACTIVE: u32 = 1;
 const STATE_CHECKED: u32 = 4;
 const STATE_EDITABLE: u32 = 7;
+const STATE_EXPANDABLE: u32 = 9;
+const STATE_EXPANDED: u32 = 10;
 const STATE_SELECTABLE_TEXT: u32 = 38;
 const STATE_ENABLED: u32 = 8;
 const STATE_FOCUSABLE: u32 = 11;
@@ -254,6 +256,8 @@ fn role_of(r: Role) -> (u32, &'static str) {
         Role::PasswordText => (40, "password text"),
         Role::Menu => (33, "menu"),
         Role::MenuItem => (35, "menu item"),
+        Role::RadioMenuItem => (45, "radio menu item"),
+        Role::Separator => (50, "separator"),
         Role::RadioButton => (44, "radio button"),
     }
 }
@@ -614,6 +618,7 @@ impl Ctx {
                     Role::Entry => on.extend([STATE_FOCUSABLE, STATE_EDITABLE, STATE_SINGLE_LINE, STATE_SELECTABLE_TEXT]),
                     Role::PasswordText => on.extend([STATE_FOCUSABLE, STATE_EDITABLE, STATE_SINGLE_LINE]),
                     Role::MenuItem => on.extend([STATE_SELECTABLE, STATE_FOCUSABLE]),
+                    Role::RadioMenuItem => on.extend([STATE_SELECTABLE, STATE_FOCUSABLE, STATE_CHECKABLE]),
                     Role::Document => on.extend([STATE_FOCUSABLE, STATE_READ_ONLY]),
                     Role::Paragraph => on.extend([STATE_FOCUSABLE, STATE_READ_ONLY, STATE_SINGLE_LINE, STATE_SELECTABLE_TEXT]),
                     Role::Table => on.extend([STATE_FOCUSABLE, STATE_MULTISELECTABLE, STATE_MANAGES_DESCENDANTS]),
@@ -635,6 +640,13 @@ impl Ctx {
                 }
                 if n.checked == Some(true) {
                     on.push(STATE_CHECKED);
+                }
+                // A menu's item that opens a submenu, and whether it's open.
+                if let Some(open) = n.expanded {
+                    on.extend([STATE_EXPANDABLE, STATE_SELECTABLE]);
+                    if open {
+                        on.push(STATE_EXPANDED);
+                    }
                 }
                 if n.field.as_ref().is_some_and(|f| f.error.is_some()) {
                     on.push(STATE_INVALID_ENTRY);
@@ -684,6 +696,11 @@ impl Ctx {
             Target::Row(_, at) => Some(snap.rows.rect(*at)),
             Target::Cell(_, at, col) => Some(snap.rows.cell_rect(*at, *col)),
         }
+    }
+
+    /// A menu's item that opens a submenu: "Sort by".
+    fn is_submenu(n: &Node) -> bool {
+        n.parent == a11y::MENU && n.role == Role::Menu
     }
 
     fn is_place(n: &Node) -> bool {
@@ -834,7 +851,7 @@ impl Ctx {
                     Target::Fixed(n) if Self::is_place(n) => self.show_place(n, snap),
                     // A part of the menu or dialog that's open, which moving to picks, as the
                     // keyboard or pointer does.
-                    Target::Fixed(n) if snap.modal.is_some() && n.enabled && matches!(n.role, Role::MenuItem | Role::PushButton | Role::Entry | Role::RadioButton) => {
+                    Target::Fixed(n) if snap.modal.is_some() && n.enabled && (matches!(n.role, Role::MenuItem | Role::RadioMenuItem | Role::PushButton | Role::Entry | Role::RadioButton) || Self::is_submenu(n)) => {
                         self.hub.send(Msg::A11y(Act::Focus(n.id)));
                         true
                     }
@@ -912,7 +929,7 @@ impl Ctx {
                         Act::PlaceMenu(Self::place_index(n, snap).unwrap_or(usize::MAX), n.name.clone())
                     } else if Self::is_place(n) {
                         Act::OpenPlace(Self::place_index(n, snap).unwrap_or(usize::MAX))
-                    } else if matches!(n.role, Role::MenuItem) || (n.parent == a11y::DIALOG && n.role == Role::PushButton) {
+                    } else if matches!(n.role, Role::MenuItem | Role::RadioMenuItem) || Self::is_submenu(n) || (n.parent == a11y::DIALOG && n.role == Role::PushButton) {
                         // Named, so it can't press another menu's or dialog's in its place.
                         Act::Choose(n.id, n.name.clone())
                     } else if n.parent == a11y::PATH {
@@ -1324,6 +1341,9 @@ impl Ctx {
             let invalid = |n: &Node| n.field.as_ref().is_some_and(|f| f.error.is_some());
             if invalid(o) != invalid(n) {
                 state(&path, "invalid-entry", invalid(n));
+            }
+            if o.expanded != n.expanded {
+                state(&path, "expanded", n.expanded == Some(true));
             }
             if o.checked != n.checked {
                 state(&path, "checked", n.checked == Some(true));

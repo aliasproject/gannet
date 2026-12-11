@@ -889,16 +889,18 @@ mod bench {
         // A gone folder's buttons, each as its label, its place, and whether it has the keyboard.
         let focus = a.gone.as_ref().and_then(|g| g.focus);
         let gone = format!("[{}]", a.gone_buttons().into_iter().map(|(b, label, r)| format!("[{},{},{}]", esc(&label), rect(r), focus == Some(b))).collect::<Vec<_>>().join(","));
-        let menu = a.menu.as_ref().map(|m| {
-            (0..m.items.len()).map(|i| a.menu_item_rect(m, i)).collect()
-        });
+        // A menu's items, and its submenu's, but not the separators between them, which aren't
+        // targets.
+        let items = |m: &crate::app::Menu| (0..m.items.len()).filter(|&i| !m.items[i].is_separator()).map(|i| a.menu_item_rect(m, i)).collect();
+        let menu = a.menu.as_ref().map(items);
+        let submenu = a.menu.as_ref().and_then(|m| m.sub.as_deref()).map(items);
         // A conflict's checkbox row or the passphrase field, Empty Trash, and Quick View's Open.
         let line = matches!(a.dialog, Some(crate::app::Dialog::Conflict { .. } | crate::app::Dialog::Unlock { .. })).then(|| a.dialog_check_rect());
         let optional = |r: Option<crate::canvas::Rect>| r.map_or_else(|| "null".to_string(), rect);
         let (empty_trash, info_open) = (optional(a.empty_trash_rect()), optional(a.info_open_rect()));
         let ticked = matches!(a.dialog, Some(crate::app::Dialog::Conflict { apply_to_all: true, .. }));
         format!(
-            "{{\"name_field\":{},\"large\":{},\"nav\":{},\"crumbs\":{},\"row_h\":{},\"header\":{},\"places\":{},\"ejects\":{},\"closes\":{},\"menu\":{},\"gone\":{},\"dialog_line\":{},\"empty_trash\":{},\"info_open\":{},\"dialog_ticked\":{}}}",
+            "{{\"name_field\":{},\"large\":{},\"nav\":{},\"crumbs\":{},\"row_h\":{},\"header\":{},\"places\":{},\"ejects\":{},\"closes\":{},\"menu\":{},\"submenu\":{},\"gone\":{},\"dialog_line\":{},\"empty_trash\":{},\"info_open\":{},\"dialog_ticked\":{}}}",
             a.name_field_rect().map_or_else(|| "null".to_string(), rect),
             a.large_targets,
             rects((0..3).map(|i| a.nav_rect(i)).collect()),
@@ -909,6 +911,7 @@ mod bench {
             rects(ejects),
             rects(closes),
             menu.map_or_else(|| "null".to_string(), rects),
+            submenu.map_or_else(|| "null".to_string(), rects),
             gone,
             optional(line),
             empty_trash,
@@ -927,7 +930,7 @@ mod bench {
             Edit::NewFolder(f) => format!("newfolder:{}", f.text),
         };
         format!(
-            "{{\"dir\":{},\"loading\":{},\"count\":{},\"names\":{},\"sizes\":{},\"cursor\":{},\"cursor_shown\":{},\"selected\":{},\"filter\":{},\"edit\":{},\"name_error\":{},\"hidden\":{},\"sort\":{},\"desc\":{},\"scroll\":{},\"notices\":{},\"menu\":{},\"menu_items\":{},\"menu_off\":{},\"error\":{},\"base\":{},\"can_back\":{},\"can_forward\":{},\"jobs\":{},\"visible_jobs\":{},\"dialog\":{},\"undo\":{},\"redo\":{},\"panel\":{},\"preview\":{},\"previewing\":{},\"drag\":{},\"places\":{},\"headings\":{},\"side_scroll\":{},\"side_max\":{},\"chooser\":{},\"searching\":{},\"found\":{},\"locations\":{},\"status\":{},\"thumbs\":{},\"side_focus\":{},\"server\":{},\"format\":{},\"suggest\":{},\"message\":{},\"targets\":{}}}\n",
+            "{{\"dir\":{},\"loading\":{},\"count\":{},\"names\":{},\"sizes\":{},\"cursor\":{},\"cursor_shown\":{},\"selected\":{},\"filter\":{},\"edit\":{},\"name_error\":{},\"hidden\":{},\"sort\":{},\"desc\":{},\"scroll\":{},\"notices\":{},\"menu\":{},\"menu_items\":{},\"menu_off\":{},\"menu_at\":{},\"submenu\":{},\"submenu_at\":{},\"error\":{},\"base\":{},\"can_back\":{},\"can_forward\":{},\"jobs\":{},\"visible_jobs\":{},\"dialog\":{},\"undo\":{},\"redo\":{},\"panel\":{},\"preview\":{},\"previewing\":{},\"drag\":{},\"places\":{},\"headings\":{},\"side_scroll\":{},\"side_max\":{},\"chooser\":{},\"searching\":{},\"found\":{},\"locations\":{},\"status\":{},\"thumbs\":{},\"side_focus\":{},\"server\":{},\"format\":{},\"suggest\":{},\"message\":{},\"targets\":{}}}\n",
             esc(&a.dir.to_string_lossy()),
             a.loading,
             a.rows.len(),
@@ -945,8 +948,13 @@ mod bench {
             a.scroll,
             list(a.notices.iter().cloned()),
             a.menu.is_some(),
-            list(a.menu.iter().flat_map(|m| m.items.iter().map(|i| i.label.to_string()))),
-            list(a.menu.iter().flat_map(|m| m.items.iter().filter(|i| !i.enabled).map(|i| i.label.to_string()))),
+            // A separator is "-".
+            list(a.menu.iter().flat_map(|m| m.items.iter().map(|i| if i.is_separator() { "-".to_string() } else { i.label.to_string() }))),
+            list(a.menu.iter().flat_map(|m| m.items.iter().filter(|i| !i.enabled && !i.is_separator()).map(|i| i.label.to_string()))),
+            // The item picked, and the submenu open, if one is, with its picked item.
+            a.menu.as_ref().and_then(|m| m.items.get(m.at)).map_or_else(|| "null".to_string(), |i| esc(i.label)),
+            a.menu.as_ref().and_then(|m| m.sub.as_deref()).map_or_else(|| "null".to_string(), |s| list(s.items.iter().map(|i| i.label.to_string()))),
+            a.menu.as_ref().and_then(|m| m.sub.as_deref()).and_then(|s| s.items.get(s.at)).map_or_else(|| "null".to_string(), |i| esc(i.label)),
             a.load_error.as_ref().map_or_else(|| "null".to_string(), |e| esc(e)),
             a.colors.base,
             a.history.can_go_back(),

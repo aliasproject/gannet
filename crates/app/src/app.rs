@@ -363,6 +363,8 @@ pub enum Hit {
     Scrollbar(Pane),
     NoticeClose(usize),
     MenuItem(usize),
+    /// An item of the submenu open beside the menu.
+    SubmenuItem(usize),
     Outside,
     JobCancel(usize),
     DialogButton(usize),
@@ -590,6 +592,10 @@ pub enum Action {
     Disconnect,
     /// In a chooser, shows the files of the filter at this place in its list.
     ChooseFilter(usize),
+    /// Opens "Sort by"'s submenu beside the item, rather than closing the menu.
+    SortMenu,
+    /// A line between two groups of a menu's items, which does nothing.
+    Separator,
 }
 
 pub struct MenuItem {
@@ -597,6 +603,15 @@ pub struct MenuItem {
     pub keys: &'static str,
     pub action: Action,
     pub enabled: bool,
+}
+
+impl MenuItem {
+    /// The hairline between two groups of a menu's items. It can't be picked or pressed.
+    pub const SEPARATOR: MenuItem = MenuItem { label: "", keys: "", action: Action::Separator, enabled: false };
+
+    pub fn is_separator(&self) -> bool {
+        self.action == Action::Separator
+    }
 }
 
 pub struct Menu {
@@ -607,11 +622,32 @@ pub struct Menu {
     /// How far a menu taller than the window is scrolled, in device pixels. It's held to what
     /// the menu can scroll where it's used ([`App::menu_scroll`]), so a resize can't strand it.
     pub scroll: i32,
+    /// Its width, as a size token at scale 1: menus are `MENU_WIDTH`, "Sort by"'s submenu
+    /// `SUBMENU_WIDTH`.
+    pub width: f32,
+    /// The submenu open beside it, if one is: "Sort by"'s. Its place follows the item it's
+    /// opened from ([`App::place_submenu`]).
+    pub sub: Option<Box<Menu>>,
 }
 
-/// A column of rows of one height in a view that can be shorter than all of them: a menu, or
-/// the path's suggestions. Taller than its view, it scrolls, with a cue at each edge it goes
-/// on past that covers the row under it there.
+impl Menu {
+    /// A menu at a point, with nothing picked, as the pointer opens one.
+    pub fn new(items: Vec<MenuItem>, x: i32, y: i32) -> Self {
+        Menu { items, x, y, at: usize::MAX, scroll: 0, width: size::MENU_WIDTH, sub: None }
+    }
+
+    /// Which of its items are separators, one bit each, for [`Scroller`]. Only the first 64
+    /// can be: no menu has a separator past that.
+    pub fn separators(&self) -> u64 {
+        debug_assert!(!self.items.iter().skip(64).any(MenuItem::is_separator), "a separator past a menu's 64th item");
+        self.items.iter().take(64).enumerate().filter(|(_, i)| i.is_separator()).fold(0, |m, (i, _)| m | 1 << i)
+    }
+}
+
+/// A column of rows in a view that can be shorter than all of them: a menu, or the path's
+/// suggestions. Rows are one height, but for a menu's separators, which are shorter. Taller
+/// than its view, it scrolls, with a cue at each edge it goes on past that covers the row under
+/// it there.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Scroller {
     /// Where the rows show.
@@ -622,23 +658,53 @@ pub struct Scroller {
     pub scroll: i32,
     /// A cue's height.
     pub cue: i32,
+    /// Which rows are separators, a bit each for the first 64, and how tall one is.
+    pub seps: u64,
+    pub sep: i32,
 }
 
 impl Scroller {
     pub fn new(view: Rect, row: i32, n: usize, scroll: i32, cue: i32) -> Self {
-        let mut s = Scroller { view, row: row.max(1), n, scroll: 0, cue };
+        Self::grouped(view, row, n, scroll, cue, 0, 0)
+    }
+
+    /// One with separators: `seps` has a bit for each row that's one, and `sep` is how tall.
+    pub fn grouped(view: Rect, row: i32, n: usize, scroll: i32, cue: i32, seps: u64, sep: i32) -> Self {
+        let seps = if n < 64 { seps & ((1u64 << n) - 1) } else { seps };
+        let mut s = Scroller { view, row: row.max(1), n, scroll: 0, cue, seps, sep: sep.max(1) };
         s.scroll = scroll.clamp(0, s.most());
         s
     }
 
+    /// Whether row `i` is a separator.
+    pub fn is_sep(&self, i: usize) -> bool {
+        i < 64 && self.seps >> i & 1 == 1
+    }
+
+    /// How far down its rows row `i` starts, unscrolled.
+    fn top(&self, i: usize) -> i32 {
+        let k = (self.seps & if i >= 64 { u64::MAX } else { (1u64 << i) - 1 }).count_ones() as i32;
+        (i as i32 - k) * self.row + k * self.sep
+    }
+
+    /// How tall row `i` is.
+    fn height(&self, i: usize) -> i32 {
+        if self.is_sep(i) { self.sep } else { self.row }
+    }
+
+    /// How tall all its rows are.
+    pub fn total(&self) -> i32 {
+        self.top(self.n)
+    }
+
     /// How far it can scroll: none when every row shows.
     pub fn most(&self) -> i32 {
-        (self.row * self.n as i32 - self.view.h).max(0)
+        (self.total() - self.view.h).max(0)
     }
 
     /// Where row `i` is, across the view's width: above or below it when scrolled out of it.
     pub fn item(&self, i: usize) -> Rect {
-        Rect::new(self.view.x, self.view.y + i as i32 * self.row - self.scroll, self.view.w, self.row)
+        Rect::new(self.view.x, self.view.y + self.top(i) - self.scroll, self.view.w, self.height(i))
     }
 
     /// The cues showing, above and below.
@@ -655,14 +721,15 @@ impl Scroller {
         i < self.n && r.y < bottom && r.bottom() > top
     }
 
-    /// The row at a point, if one shows there and isn't under a cue.
+    /// The row at a point, if one shows there and isn't under a cue. A separator isn't one.
     pub fn at(&self, x: i32, y: i32) -> Option<usize> {
         let (above, below) = self.cues();
         if !self.view.contains(x, y) || above.is_some_and(|c| c.contains(x, y)) || below.is_some_and(|c| c.contains(x, y)) {
             return None;
         }
-        let i = ((y - self.view.y + self.scroll) / self.row) as usize;
-        (i < self.n).then_some(i)
+        let down = y - self.view.y + self.scroll;
+        let i = if self.seps == 0 { (down / self.row) as usize } else { (0..self.n).find(|&i| down < self.top(i + 1)).unwrap_or(self.n) };
+        (i < self.n && !self.is_sep(i)).then_some(i)
     }
 
     /// The scroll that shows row `i` whole, clear of the cues, moving as little as it can. The
@@ -671,9 +738,8 @@ impl Scroller {
         if i >= self.n {
             return self.scroll;
         }
-        let (n, i) = (self.n as i32, i as i32);
-        let top = i * self.row - if i > 0 { self.cue } else { 0 };
-        let bottom = (i + 1) * self.row + if i < n - 1 { self.cue } else { 0 } - self.view.h;
+        let top = self.top(i) - if i > 0 { self.cue } else { 0 };
+        let bottom = self.top(i) + self.height(i) + if i < self.n - 1 { self.cue } else { 0 } - self.view.h;
         (if self.scroll > top { top } else if self.scroll < bottom { bottom } else { self.scroll }).clamp(0, self.most())
     }
 
@@ -2364,20 +2430,44 @@ impl App {
     }
 
     /// What a screen reader asked of the menu that's open: an item chosen, as clicking it does,
-    /// or picked, as the pointer over it does.
+    /// or picked, as the pointer over it does. Choosing "Sort by" opens its submenu, with the
+    /// sort in use picked, as Right does.
     fn a11y_menu_act(&mut self, act: crate::a11y::Act) {
-        use crate::a11y::{Act, DIALOG_BUTTON0, MENU_ITEM0};
-        let Some(m) = self.menu.as_mut() else { return };
+        use crate::a11y::{Act, DIALOG_BUTTON0, MENU_ITEM0, SUBMENU_ITEM0};
+        let Some(m) = self.menu.as_ref() else { return };
         let item = |id: u64| (MENU_ITEM0..DIALOG_BUTTON0).contains(&id).then(|| (id - MENU_ITEM0) as usize).filter(|&i| m.items.get(i).is_some_and(|i| i.enabled));
+        let sub_item = |id: u64| id.checked_sub(SUBMENU_ITEM0).map(|i| i as usize).filter(|&i| m.sub.as_deref().is_some_and(|s| s.items.get(i).is_some_and(|i| i.enabled)));
         match act {
             Act::Choose(id, name) => {
-                let Some(a) = item(id).map(|i| &m.items[i]).filter(|i| i.label == name).map(|i| i.action) else { return };
+                let chosen = if let Some(i) = sub_item(id) { m.sub.as_deref().map(|s| &s.items[i]) } else { item(id).map(|i| &m.items[i]) };
+                let Some(a) = chosen.filter(|i| i.label == name).map(|i| i.action) else { return };
+                if a == Action::SortMenu {
+                    return self.open_submenu(true);
+                }
                 self.close_menu();
                 self.action(a);
             }
             Act::Focus(id) => {
-                let Some(i) = item(id) else { return };
-                m.at = i;
+                let (i, s) = (item(id), sub_item(id));
+                let Some(m) = self.menu.as_mut() else { return };
+                if let Some(i) = s {
+                    if let Some(s) = m.sub.as_deref_mut() {
+                        s.at = i;
+                    }
+                } else if let Some(i) = i {
+                    m.at = i;
+                    // Another item closes the submenu, and "Sort by" takes the keyboard back
+                    // from it, as the keys do.
+                    if m.items[i].action == Action::SortMenu {
+                        if let Some(s) = m.sub.as_deref_mut() {
+                            s.at = usize::MAX;
+                        }
+                    } else {
+                        m.sub = None;
+                    }
+                } else {
+                    return;
+                }
                 // Scrolled to, as the keyboard would, so it's on screen where it's read.
                 self.menu_reveal();
                 self.invalidate_all();
@@ -2718,6 +2808,8 @@ impl App {
             }
             Action::Restore => self.restore_selection(),
             Action::ChooseFilter(i) => self.choose_filter(i),
+            // Only in a menu, which handles them itself.
+            Action::SortMenu | Action::Separator => {}
             Action::ShowInFolder => self.show_in_folder(),
             Action::SetBackground => self.set_background(),
             Action::OpenTerminal => self.open_terminal(),
@@ -4195,7 +4287,7 @@ impl App {
             items.push(MenuItem { label: "Format…", keys: "", action: Action::FormatDrive, enabled: !formatting });
         }
         self.drive_menu = Some(v);
-        self.menu = Some(Menu { items, x, y, at: usize::MAX, scroll: 0 });
+        self.menu = Some(Menu::new(items, x, y));
         self.invalidate_all();
     }
 
@@ -4533,7 +4625,7 @@ impl App {
             MenuItem { label: "Disconnect", keys: "", action: Action::Disconnect, enabled: !busy },
         ];
         self.share_menu = Some(share);
-        self.menu = Some(Menu { items, x, y, at: usize::MAX, scroll: 0 });
+        self.menu = Some(Menu::new(items, x, y));
         self.invalidate_all();
     }
 
@@ -5257,7 +5349,7 @@ impl App {
     fn open_pin_menu(&mut self, path: PathBuf, x: i32, y: i32) {
         let items = vec![MenuItem { label: "Open", keys: "", action: Action::OpenPin, enabled: true }, MenuItem { label: "Unpin", keys: "", action: Action::Unpin, enabled: true }];
         self.pin_menu = Some(path);
-        self.menu = Some(Menu { items, x, y, at: usize::MAX, scroll: 0 });
+        self.menu = Some(Menu::new(items, x, y));
         self.invalidate_all();
     }
 
@@ -5424,30 +5516,10 @@ impl App {
         self.target(size::PLACE_ROW)
     }
 
-    /// The list's menu, with "Open with…" after Open, "Extract", "Compress to ZIP" and "Set as
-    /// background" after Preview when they apply, and "Open in terminal" last.
+    /// The list's menu. With files selected, what can be done to them; with none, what can be
+    /// done in the folder (ALI-3112). [`App::view_menu_items`] has which, and how they're grouped.
     fn context_items(&self) -> Vec<MenuItem> {
-        let mut items = self.view_menu_items();
-        if self.open_with_files().is_some() {
-            let at = items.iter().position(|m| m.action == Action::Open).map_or(0, |p| p + 1);
-            items.insert(at, MenuItem { label: "Open with…", keys: "", action: Action::OpenWith, enabled: true });
-        }
-        if self.selected_archives().is_some() {
-            let at = items.iter().position(|m| m.action == Action::Preview).map_or(items.len(), |p| p + 1);
-            items.insert(at, MenuItem { label: "Extract", keys: "", action: Action::Extract, enabled: true });
-        }
-        if self.can_compress() {
-            let at = items.iter().position(|m| m.action == Action::Extract).or_else(|| items.iter().position(|m| m.action == Action::Preview)).map_or(items.len(), |p| p + 1);
-            items.insert(at, MenuItem { label: "Compress to ZIP", keys: "", action: Action::Compress, enabled: true });
-        }
-        if self.background_picture().is_some() {
-            let at = items.iter().position(|m| m.action == Action::Preview).map_or(items.len(), |p| p + 1);
-            items.insert(at, MenuItem { label: "Set as background", keys: "", action: Action::SetBackground, enabled: true });
-        }
-        if self.terminal_folder().is_some() {
-            items.push(MenuItem { label: "Open in terminal", keys: "", action: Action::OpenTerminal, enabled: true });
-        }
-        items
+        self.view_menu_items()
     }
 
     /// The folder "Open in terminal" would open in: the one folder selected, or with nothing
@@ -5540,83 +5612,104 @@ impl App {
         crate::wallpaper::set(self.hub.clone(), address, path);
     }
 
+    /// The list's menu, in groups with a separator between them, holding only what applies.
+    ///
+    /// With files selected (a right-click on one selects it): opening them, with Open with…,
+    /// Extract, Compress to ZIP, Set as background and Open in terminal when they apply, and
+    /// Show in folder in Recent and a search | Cut, Copy and Rename | Move to Trash and Delete for
+    /// good. The Trash has Open, Preview and Copy | Restore and Delete for good, and Recent only
+    /// Copy in the second group.
+    ///
+    /// With nothing selected: Paste and New folder (Empty Trash in the Trash) | Sort by ▸ and
+    /// Show hidden files | Open in terminal, Reload (Search again in a search) and New window |
+    /// Undo and Redo, each only when there's something to undo or redo. Recent, always newest
+    /// first, has no Sort by, and nothing to paste or make.
     fn view_menu_items(&self) -> Vec<MenuItem> {
         if self.chooser.is_some() {
             return self.chooser_menu_items();
         }
-        let any = self.sel_count > 0;
-        if self.is_recent_view() {
-            return vec![
-                MenuItem { label: "Open", keys: "Enter", action: Action::Open, enabled: any },
-                MenuItem { label: "Preview", keys: "Space", action: Action::Preview, enabled: any },
-                MenuItem { label: "Show in folder", keys: "Alt+Enter", action: Action::ShowInFolder, enabled: any },
-                MenuItem { label: "Copy", keys: "Ctrl+C", action: Action::Copy, enabled: any },
-                MenuItem { label: if self.show_hidden { "Hide hidden files" } else { "Show hidden files" }, keys: "Ctrl+H", action: Action::ToggleHidden, enabled: true },
-                MenuItem { label: "Reload", keys: "F5", action: Action::Reload, enabled: true },
-                MenuItem { label: "New window", keys: "Ctrl+N", action: Action::NewWindow, enabled: true },
-            ];
+        let item = |label, keys, action| MenuItem { label, keys, action, enabled: true };
+        let (recent, search, trash) = (self.is_recent_view(), self.search_query().is_some(), self.listing.as_ref().is_some_and(|l| l.is_trash()));
+        let mut groups: Vec<Vec<MenuItem>> = Vec::with_capacity(4);
+        if self.sel_count > 0 {
+            if trash {
+                groups.push(vec![item("Open", "Enter", Action::Open), item("Preview", "Space", Action::Preview), item("Copy", "Ctrl+C", Action::Copy)]);
+                groups.push(vec![item("Restore", "", Action::Restore), item("Delete for good", "Delete", Action::DeleteForGood)]);
+            } else {
+                let mut open = vec![item("Open", "Enter", Action::Open)];
+                if self.open_with_files().is_some() {
+                    open.push(item("Open with…", "", Action::OpenWith));
+                }
+                open.push(item("Preview", "Space", Action::Preview));
+                if recent || search {
+                    open.push(item("Show in folder", "Alt+Enter", Action::ShowInFolder));
+                }
+                if self.selected_archives().is_some() {
+                    open.push(item("Extract", "", Action::Extract));
+                }
+                if self.can_compress() {
+                    open.push(item("Compress to ZIP", "", Action::Compress));
+                }
+                if self.background_picture().is_some() {
+                    open.push(item("Set as background", "", Action::SetBackground));
+                }
+                if self.terminal_folder().is_some() {
+                    open.push(item("Open in terminal", "", Action::OpenTerminal));
+                }
+                groups.push(open);
+                if recent {
+                    groups.push(vec![item("Copy", "Ctrl+C", Action::Copy)]);
+                } else {
+                    // Matches come from many folders, so they're renamed one at a time.
+                    let rename = !search || self.sel_count == 1;
+                    groups.push([item("Cut", "Ctrl+X", Action::Cut), item("Copy", "Ctrl+C", Action::Copy)].into_iter().chain(rename.then(|| item("Rename", "F2", Action::Rename))).collect());
+                    groups.push(vec![item("Move to Trash", "Delete", Action::Trash), item("Delete for good", "Shift+Delete", Action::DeleteForGood)]);
+                }
+            }
+        } else {
+            if trash {
+                groups.push(vec![MenuItem { enabled: self.can_empty_trash(), ..item("Empty Trash", "", Action::EmptyTrash) }]);
+            } else if !recent && !search {
+                groups.push(vec![item("Paste", "Ctrl+V", Action::Paste), MenuItem { enabled: self.gone.is_none(), ..item("New folder", "Ctrl+Shift+N", Action::NewFolder) }]);
+            }
+            let hidden = item(if self.show_hidden { "Hide hidden files" } else { "Show hidden files" }, "Ctrl+H", Action::ToggleHidden);
+            groups.push(if recent { vec![hidden] } else { vec![item("Sort by", "", Action::SortMenu), hidden] });
+            let mut here: Vec<MenuItem> = self.terminal_folder().map(|_| item("Open in terminal", "", Action::OpenTerminal)).into_iter().collect();
+            here.push(item(if search { "Search again" } else { "Reload" }, "F5", Action::Reload));
+            here.push(item("New window", "Ctrl+N", Action::NewWindow));
+            groups.push(here);
+            // Undo and Redo don't apply in Recent or the Trash, as their keys don't there.
+            if !recent && !trash {
+                let undo: Vec<MenuItem> = [(!self.undo.is_empty()).then(|| item("Undo", "Ctrl+Z", Action::Undo)), (!self.redo.is_empty()).then(|| item("Redo", "Ctrl+Shift+Z", Action::Redo))].into_iter().flatten().collect();
+                if !undo.is_empty() {
+                    groups.push(undo);
+                }
+            }
         }
-        if self.search_query().is_some() {
-            // Matches come from many folders, so they're renamed one at a time.
-            let one = self.sel_count == 1;
-            return vec![
-                MenuItem { label: "Open", keys: "Enter", action: Action::Open, enabled: any },
-                MenuItem { label: "Preview", keys: "Space", action: Action::Preview, enabled: any },
-                MenuItem { label: "Show in folder", keys: "Alt+Enter", action: Action::ShowInFolder, enabled: any },
-                MenuItem { label: "Cut", keys: "Ctrl+X", action: Action::Cut, enabled: any },
-                MenuItem { label: "Copy", keys: "Ctrl+C", action: Action::Copy, enabled: any },
-                MenuItem { label: "Rename", keys: "F2", action: Action::Rename, enabled: one },
-                MenuItem { label: "Move to Trash", keys: "Delete", action: Action::Trash, enabled: any },
-                MenuItem { label: "Delete for good", keys: "Shift+Delete", action: Action::DeleteForGood, enabled: any },
-                MenuItem { label: "Undo", keys: "Ctrl+Z", action: Action::Undo, enabled: !self.undo.is_empty() },
-                MenuItem { label: "Redo", keys: "Ctrl+Shift+Z", action: Action::Redo, enabled: !self.redo.is_empty() },
-                MenuItem { label: if self.show_hidden { "Hide hidden files" } else { "Show hidden files" }, keys: "Ctrl+H", action: Action::ToggleHidden, enabled: true },
-                MenuItem { label: "Sort by name", keys: "Ctrl+1", action: Action::SortBy(SortKey::Name), enabled: true },
-                MenuItem { label: "Sort by size", keys: "Ctrl+2", action: Action::SortBy(SortKey::Size), enabled: true },
-                MenuItem { label: "Sort by modified", keys: "Ctrl+3", action: Action::SortBy(SortKey::Modified), enabled: true },
-                MenuItem { label: "Search again", keys: "F5", action: Action::Reload, enabled: true },
-                MenuItem { label: "New window", keys: "Ctrl+N", action: Action::NewWindow, enabled: true },
-            ];
+        let mut items = Vec::with_capacity(groups.iter().map(|g| g.len() + 1).sum());
+        for g in groups.into_iter().filter(|g| !g.is_empty()) {
+            if !items.is_empty() {
+                items.push(MenuItem::SEPARATOR);
+            }
+            items.extend(g);
         }
-        if self.listing.as_ref().is_some_and(|l| l.is_trash()) {
-            return vec![
-                MenuItem { label: "Open", keys: "Enter", action: Action::Open, enabled: any },
-                MenuItem { label: "Preview", keys: "Space", action: Action::Preview, enabled: any },
-                MenuItem { label: "Copy", keys: "Ctrl+C", action: Action::Copy, enabled: any },
-                MenuItem { label: "Restore", keys: "", action: Action::Restore, enabled: any },
-                MenuItem { label: "Delete for good", keys: "Delete", action: Action::DeleteForGood, enabled: any },
-                MenuItem { label: "Empty Trash", keys: "", action: Action::EmptyTrash, enabled: self.can_empty_trash() },
-                MenuItem { label: if self.show_hidden { "Hide hidden files" } else { "Show hidden files" }, keys: "Ctrl+H", action: Action::ToggleHidden, enabled: true },
-                MenuItem { label: "Sort by name", keys: "Ctrl+1", action: Action::SortBy(SortKey::Name), enabled: true },
-                MenuItem { label: "Sort by size", keys: "Ctrl+2", action: Action::SortBy(SortKey::Size), enabled: true },
-                MenuItem { label: "Sort by date deleted", keys: "Ctrl+3", action: Action::SortBy(SortKey::Modified), enabled: true },
-                MenuItem { label: "Reload", keys: "F5", action: Action::Reload, enabled: true },
-                MenuItem { label: "New window", keys: "Ctrl+N", action: Action::NewWindow, enabled: true },
-            ];
-        }
-        vec![
-            MenuItem { label: "Open", keys: "Enter", action: Action::Open, enabled: any },
-            MenuItem { label: "Preview", keys: "Space", action: Action::Preview, enabled: any },
-            MenuItem { label: "Cut", keys: "Ctrl+X", action: Action::Cut, enabled: any },
-            MenuItem { label: "Copy", keys: "Ctrl+C", action: Action::Copy, enabled: any },
-            MenuItem { label: "Paste", keys: "Ctrl+V", action: Action::Paste, enabled: true },
-            MenuItem { label: "Rename", keys: "F2", action: Action::Rename, enabled: any },
-            MenuItem { label: "Move to Trash", keys: "Delete", action: Action::Trash, enabled: any },
-            MenuItem { label: "Delete for good", keys: "Shift+Delete", action: Action::DeleteForGood, enabled: any },
-            MenuItem { label: "New folder", keys: "Ctrl+Shift+N", action: Action::NewFolder, enabled: self.gone.is_none() },
-            MenuItem { label: "Undo", keys: "Ctrl+Z", action: Action::Undo, enabled: !self.undo.is_empty() },
-            MenuItem { label: "Redo", keys: "Ctrl+Shift+Z", action: Action::Redo, enabled: !self.redo.is_empty() },
-            MenuItem { label: if self.show_hidden { "Hide hidden files" } else { "Show hidden files" }, keys: "Ctrl+H", action: Action::ToggleHidden, enabled: true },
-            MenuItem { label: "Sort by name", keys: "Ctrl+1", action: Action::SortBy(SortKey::Name), enabled: true },
-            MenuItem { label: "Sort by size", keys: "Ctrl+2", action: Action::SortBy(SortKey::Size), enabled: true },
-            MenuItem { label: "Sort by modified", keys: "Ctrl+3", action: Action::SortBy(SortKey::Modified), enabled: true },
-            MenuItem { label: "Reload", keys: "F5", action: Action::Reload, enabled: true },
-            MenuItem { label: "New window", keys: "Ctrl+N", action: Action::NewWindow, enabled: true },
-        ]
+        items
+    }
+
+    /// "Sort by"'s submenu: the keys the list can be sorted by, with the current one checked.
+    /// The Trash's dates are when each item was deleted.
+    pub(crate) fn sort_menu_items(&self) -> Vec<MenuItem> {
+        let trash = self.listing.as_ref().is_some_and(|l| l.is_trash());
+        [("Name", "Ctrl+1", SortKey::Name), ("Size", "Ctrl+2", SortKey::Size), (if trash { "Date deleted" } else { "Modified" }, "Ctrl+3", SortKey::Modified)]
+            .into_iter()
+            .map(|(label, keys, key)| MenuItem { label, keys, action: Action::SortBy(key), enabled: true })
+            .collect()
     }
 
     fn open_menu(&mut self, x: i32, y: i32) {
-        self.menu = Some(Menu { items: self.context_items(), x, y, at: usize::MAX, scroll: 0 });
+        let items = self.context_items();
+        let width = self.menu_fit(&items, size::MENU_WIDTH, false);
+        self.menu = Some(Menu { width, ..Menu::new(items, x, y) });
         self.invalidate_all();
     }
 
@@ -5631,10 +5724,32 @@ impl App {
         self.target(size::MENU_ROW)
     }
 
-    /// The menu, at most as tall as the window.
+    /// How wide a menu of `items` is, as a size at scale 1: `base`, its token, or wider where a
+    /// row's name, Delete for good's alert icon, a gap and its shortcut wouldn't fit side by side,
+    /// as in a wider font. A submenu's names are after the room for a check mark.
+    fn menu_fit(&mut self, items: &[MenuItem], base: f32, sub: bool) -> f32 {
+        let (inset, gap, icon, cue) = (self.px(spacing::SPACE_12), self.px(spacing::SPACE_16), self.px(size::ICON), self.px(spacing::SPACE_8));
+        let mut most = 0;
+        for it in items.iter().filter(|i| !i.is_separator()) {
+            let label = self.text.measure(it.label).ceil() as i32;
+            let keys = if it.action == Action::SortMenu { icon } else { self.text.measure(it.keys).ceil() as i32 };
+            let alert = if it.action == Action::DeleteForGood { cue + icon } else { 0 };
+            let check = if sub { icon + cue } else { 0 };
+            most = most.max(2 * inset + check + label + alert + gap + keys);
+        }
+        base.max((most as f64 / self.scale).ceil() as f32)
+    }
+
+    /// How tall a separator between two groups of a menu's items is.
+    pub fn menu_separator_h(&self) -> i32 {
+        self.px(size::MENU_SEPARATOR)
+    }
+
+    /// The menu, at most as tall as the window, and kept inside it.
     pub fn menu_rect(&self, m: &Menu) -> Rect {
-        let (w, row) = (self.px(size::MENU_WIDTH), self.menu_row_h());
-        let h = (row * m.items.len() as i32 + self.px(spacing::SPACE_8)).min(self.h).max(0);
+        let (w, pad) = (self.px(m.width), self.px(spacing::SPACE_4));
+        let rows = Scroller::grouped(Rect::default(), self.menu_row_h(), m.items.len(), 0, 0, m.separators(), self.menu_separator_h()).total();
+        let h = (rows + 2 * pad).min(self.h).max(0);
         Rect::new(m.x.min(self.w - w).max(0), m.y.min(self.h - h).max(0), w, h)
     }
 
@@ -5642,7 +5757,7 @@ impl App {
     pub fn menu_scroller(&self, m: &Menu) -> Scroller {
         let (r, pad) = (self.menu_rect(m), self.px(spacing::SPACE_4));
         let view = Rect::new(r.x, r.y + pad, r.w, (r.h - 2 * pad).max(0));
-        Scroller::new(view, self.menu_row_h(), m.items.len(), m.scroll, self.px(size::MENU_SCROLL_CUE))
+        Scroller::grouped(view, self.menu_row_h(), m.items.len(), m.scroll, self.px(size::MENU_SCROLL_CUE), m.separators(), self.menu_separator_h())
     }
 
     /// Where a menu's items show: inside its padding.
@@ -5656,24 +5771,118 @@ impl App {
         self.menu_scroller(m).item(i)
     }
 
-    /// The item at a point, if one shows there and isn't under a cue.
+    /// The item at a point, if one shows there and isn't under a cue or a separator.
     pub fn menu_item_at(&self, m: &Menu, x: i32, y: i32) -> Option<usize> {
         self.menu_scroller(m).at(x, y)
     }
 
     /// Scrolls the menu so the item picked shows whole, clear of the cues, and holds its scroll
-    /// to what it can be, as after a resize.
+    /// to what it can be, as after a resize. A submenu open moves with the item it's beside.
     pub(crate) fn menu_reveal(&mut self) {
         let Some(m) = self.menu.as_ref() else { return };
         let to = self.menu_scroller(m).reveal(m.at);
+        let sub_to = m.sub.as_deref().map(|s| self.menu_scroller(s).reveal(s.at));
         if let Some(m) = self.menu.as_mut() {
             m.scroll = to;
+            if let (Some(s), Some(to)) = (m.sub.as_deref_mut(), sub_to) {
+                s.scroll = to;
+            }
+        }
+        self.place_submenu();
+    }
+
+    /// Opens "Sort by"'s submenu beside its item, which is picked. From the keyboard or a
+    /// screen reader, the current sort is picked in it; from the pointer, nothing is until the
+    /// pointer goes over it.
+    pub(crate) fn open_submenu(&mut self, pick: bool) {
+        let items = self.sort_menu_items();
+        let key = self.view_sort().key;
+        let Some(m) = self.menu.as_mut() else { return };
+        let Some(i) = m.items.iter().position(|it| it.action == Action::SortMenu && it.enabled) else { return };
+        m.at = i;
+        let width = self.menu_fit(&items, size::SUBMENU_WIDTH, true);
+        let Some(m) = self.menu.as_mut() else { return };
+        let mut sub = Menu { width, ..Menu::new(items, 0, 0) };
+        if pick {
+            sub.at = sub.items.iter().position(|it| it.action == Action::SortBy(key)).unwrap_or(0);
+        }
+        m.sub = Some(Box::new(sub));
+        self.menu_reveal();
+        self.invalidate_all();
+    }
+
+    /// Closes the submenu, leaving the keyboard on the item it opened from.
+    pub(crate) fn close_submenu(&mut self) {
+        if let Some(m) = self.menu.as_mut()
+            && m.sub.take().is_some()
+        {
+            self.invalidate_all();
+        }
+    }
+
+    /// Puts the submenu beside the item it opened from, its first item level with it: on the
+    /// right, overlapping the menu's padding, or on the left where the right has no room. Where
+    /// neither has, it's on the side with more, and held inside the window.
+    pub(crate) fn place_submenu(&mut self) {
+        let Some(m) = self.menu.as_ref() else { return };
+        let (Some(sub), Some(i)) = (m.sub.as_deref(), m.items.iter().position(|it| it.action == Action::SortMenu)) else { return };
+        let (r, item) = (self.menu_rect(m), self.menu_item_rect(m, i));
+        let (w, over, pad) = (self.px(sub.width), self.px(spacing::SUBMENU_OVERLAP), self.px(spacing::SPACE_4));
+        let (right, left) = (r.right() - over, r.x + over - w);
+        let x = if right + w <= self.w || (left < 0 && self.w - right >= r.x + over) { right } else { left };
+        let y = item.y - pad;
+        if let Some(s) = self.menu.as_mut().and_then(|m| m.sub.as_deref_mut()) {
+            (s.x, s.y) = (x, y);
+        }
+    }
+
+    /// Whether the pointer moving from `from` to `to` is heading for the open submenu: `to` is
+    /// inside the triangle from `from` to the submenu's near edge. Crossing the items between on
+    /// the way there leaves it open, with no timer.
+    fn toward_submenu(&self, from: (i32, i32), to: (i32, i32)) -> bool {
+        let Some(m) = self.menu.as_ref() else { return false };
+        let Some(sub) = m.sub.as_deref() else { return false };
+        let (s, r) = (self.menu_rect(sub), self.menu_rect(m));
+        let edge = if s.x >= r.x { s.x } else { s.right() };
+        let (a, b, c) = ((from.0 as i64, from.1 as i64), (edge as i64, s.y as i64), (edge as i64, s.bottom() as i64));
+        let p = (to.0 as i64, to.1 as i64);
+        let side = |u: (i64, i64), v: (i64, i64)| (v.0 - u.0) * (p.1 - u.1) - (v.1 - u.1) * (p.0 - u.0);
+        let (d1, d2, d3) = (side(a, b), side(b, c), side(c, a));
+        from != to && ((d1 > 0 && d2 > 0 && d3 > 0) || (d1 < 0 && d2 < 0 && d3 < 0))
+    }
+
+    /// The pointer over item `i` of the menu, coming from `from`: it's picked, and "Sort by"
+    /// opens its submenu, which any other item closes. Not while the pointer's heading for the
+    /// submenu across them.
+    fn menu_hover(&mut self, i: usize, from: (i32, i32)) {
+        let Some(m) = self.menu.as_ref() else { return };
+        let sort = m.items.get(i).is_some_and(|it| it.action == Action::SortMenu && it.enabled);
+        if m.sub.is_some() && !sort && self.toward_submenu(from, self.pointer) {
+            return;
+        }
+        if sort && m.sub.is_none() {
+            return self.open_submenu(false);
+        }
+        let Some(m) = self.menu.as_mut() else { return };
+        let closed = !sort && m.sub.take().is_some();
+        // Back on "Sort by" from its submenu: nothing's picked in it.
+        let left_sub = sort && m.sub.as_deref_mut().is_some_and(|s| std::mem::replace(&mut s.at, usize::MAX) != usize::MAX);
+        if m.at != i || closed || left_sub {
+            m.at = i;
+            self.invalidate_all();
         }
     }
 
     /// The wheel over an open menu scrolls it, if it's taller than the window, and picks the
-    /// item that comes under the pointer, as moving the pointer would.
+    /// item that comes under the pointer, as moving the pointer would. Any wheel over the menu
+    /// closes a submenu, whether or not the menu scrolls, so the submenu is never left beside an
+    /// item that's moved; over the submenu, the wheel does nothing.
     fn menu_wheel(&mut self, lines: f64, pixels: f64) {
+        let Some(m) = self.menu.as_ref() else { return };
+        if m.sub.as_deref().is_some_and(|s| self.menu_rect(s).contains(self.pointer.0, self.pointer.1)) {
+            return;
+        }
+        self.close_submenu();
         let Some(m) = self.menu.as_ref() else { return };
         let sc = self.menu_scroller(m);
         let to = sc.wheel(lines, pixels, self.scale);
@@ -6023,35 +6232,34 @@ impl App {
     fn menu_key(&mut self, sym: u32) {
         let Some(m) = self.menu.as_ref() else { return };
         let page = (self.menu_view(m).h / self.menu_row_h().max(1)).max(1) as usize;
-        let Some(menu) = self.menu.as_mut() else { return };
-        let n = menu.items.len();
+        // The submenu has the keyboard once something in it is picked: Right or Enter on "Sort
+        // by" does that, as the pointer over it does.
+        let in_sub = m.sub.as_deref().is_some_and(|s| s.at < s.items.len());
+        let on_sort = m.items.get(m.at).is_some_and(|it| it.action == Action::SortMenu && it.enabled);
         match sym {
-            k::KEY_Escape | k::KEY_Menu | k::KEY_F10 => return self.close_menu(),
-            k::KEY_Down => menu.at = next_enabled(&menu.items, menu.at, 1),
-            k::KEY_Up => menu.at = next_enabled(&menu.items, if menu.at == usize::MAX { n } else { menu.at }, n - 1),
-            k::KEY_Home => menu.at = next_enabled(&menu.items, usize::MAX, 1),
-            k::KEY_End => menu.at = next_enabled(&menu.items, n, n - 1),
-            k::KEY_Page_Down | k::KEY_Page_Up => {
-                // A page is as many items as show, and lands on the nearest one that can be
-                // pressed, going on that way and then back. It stops at either end.
-                let from = if menu.at >= n { 0 } else { menu.at };
-                let down = sym == k::KEY_Page_Down;
-                let to = if down { (from + page).min(n - 1) } else { from.saturating_sub(page) };
-                let ahead = |i: &usize| menu.items[*i].enabled;
-                let found = if down { (to..n).find(ahead).or_else(|| (0..to).rev().find(ahead)) } else { (0..=to).rev().find(ahead).or_else(|| (to + 1..n).find(ahead)) };
-                if let Some(i) = found {
-                    menu.at = i;
-                }
-            }
+            k::KEY_Menu | k::KEY_F10 => return self.close_menu(),
+            // Left or Escape closes only the submenu.
+            k::KEY_Escape | k::KEY_Left if m.sub.is_some() => return self.close_submenu(),
+            k::KEY_Escape => return self.close_menu(),
+            k::KEY_Right | k::KEY_Return | k::KEY_KP_Enter if on_sort && !in_sub => return self.open_submenu(true),
             k::KEY_Return | k::KEY_KP_Enter => {
-                if let Some(item) = menu.items.get(menu.at).filter(|i| i.enabled) {
-                    let a = item.action;
+                let menu = if in_sub { m.sub.as_deref() } else { Some(m) };
+                if let Some(a) = menu.and_then(|menu| menu.items.get(menu.at)).filter(|i| i.enabled).map(|i| i.action) {
                     self.close_menu();
                     self.action(a);
                 }
                 return;
             }
-            _ => return,
+            _ => {}
+        }
+        let Some(m) = self.menu.as_mut() else { return };
+        let moved = if in_sub { m.sub.as_deref_mut().is_some_and(|s| menu_step(s, sym, page)) } else { menu_step(m, sym, page) };
+        if !moved {
+            return;
+        }
+        // Moving off "Sort by" closes its submenu, as the pointer does.
+        if !in_sub && m.items.get(m.at).is_none_or(|it| it.action != Action::SortMenu) {
+            m.sub = None;
         }
         self.menu_reveal();
         self.invalidate_all();
@@ -6428,6 +6636,15 @@ impl App {
             return Hit::Popup;
         }
         if let Some(m) = &self.menu {
+            // The submenu is over the menu where they meet.
+            if let Some(sub) = m.sub.as_deref() {
+                if let Some(i) = self.menu_item_at(sub, x, y) {
+                    return Hit::SubmenuItem(i);
+                }
+                if self.menu_rect(sub).contains(x, y) {
+                    return Hit::Popup;
+                }
+            }
             if let Some(i) = self.menu_item_at(m, x, y) {
                 return Hit::MenuItem(i);
             }
@@ -6732,6 +6949,7 @@ impl App {
     }
 
     fn pointer_moved(&mut self, x: f64, y: f64) {
+        let from = self.pointer;
         self.set_pointer(x, y);
         let (px, py) = self.pointer;
         if self.preview_drag(px, py) || self.pin_drag_moved(px, py) {
@@ -6786,12 +7004,17 @@ impl App {
             return;
         }
         let h = self.hit(px, py);
-        if let Hit::MenuItem(i) = h
-            && let Some(m) = self.menu.as_mut()
-            && m.at != i
-        {
-            m.at = i;
-            self.invalidate_all();
+        match h {
+            Hit::MenuItem(i) => self.menu_hover(i, from),
+            Hit::SubmenuItem(i) => {
+                if let Some(s) = self.menu.as_mut().and_then(|m| m.sub.as_deref_mut())
+                    && s.at != i
+                {
+                    s.at = i;
+                    self.invalidate_all();
+                }
+            }
+            _ => {}
         }
         self.set_hover(h);
         // A document's text can be selected, which the pointer shows over it, but not over the
@@ -6888,7 +7111,7 @@ impl App {
         }
         // A click gives the keyboard back to the list, though not one on an item of a menu the
         // sidebar opened, which goes back to it.
-        if !matches!(hit, Hit::MenuItem(_)) {
+        if !matches!(hit, Hit::MenuItem(_) | Hit::SubmenuItem(_)) {
             self.leave_sidebar();
         }
         match button {
@@ -6945,6 +7168,20 @@ impl App {
         match hit {
             Hit::MenuItem(i) => {
                 let item = self.menu.as_ref().and_then(|m| m.items.get(i)).filter(|i| i.enabled).map(|i| i.action);
+                // "Sort by" opens its submenu, if the pointer coming over it hasn't already.
+                if item == Some(Action::SortMenu) {
+                    if self.menu.as_ref().is_some_and(|m| m.sub.is_none()) {
+                        self.open_submenu(false);
+                    }
+                    return;
+                }
+                self.close_menu();
+                if let Some(a) = item {
+                    self.action(a);
+                }
+            }
+            Hit::SubmenuItem(i) => {
+                let item = self.menu.as_ref().and_then(|m| m.sub.as_deref()).and_then(|s| s.items.get(i)).filter(|i| i.enabled).map(|i| i.action);
                 self.close_menu();
                 if let Some(a) = item {
                     self.action(a);
@@ -8012,10 +8249,39 @@ fn look_for_gone(home: &Path, uid: u32, dir: &Path, above: &Path, now_at: Option
 
 fn cursor_for(h: Hit) -> Cursor {
     match h {
-        Hit::Header(_) | Hit::Crumb(_) | Hit::Back | Hit::Forward | Hit::Up | Hit::EmptyTrash | Hit::Gone(_) | Hit::Place(_) | Hit::Eject(_) | Hit::MenuItem(_) | Hit::NoticeClose(_) | Hit::JobCancel(_) | Hit::DialogButton(_) | Hit::DialogCheck | Hit::FormatKind(_) | Hit::ChooserFilter | Hit::ChooserAccept | Hit::ChooserCancel => Cursor::Pointer,
+        Hit::Header(_) | Hit::Crumb(_) | Hit::Back | Hit::Forward | Hit::Up | Hit::EmptyTrash | Hit::Gone(_) | Hit::Place(_) | Hit::Eject(_) | Hit::MenuItem(_) | Hit::SubmenuItem(_) | Hit::NoticeClose(_) | Hit::JobCancel(_) | Hit::DialogButton(_) | Hit::DialogCheck | Hit::FormatKind(_) | Hit::ChooserFilter | Hit::ChooserAccept | Hit::ChooserCancel => Cursor::Pointer,
         Hit::PathBar | Hit::FilterBox | Hit::ChooserName | Hit::DialogField(_) | Hit::FormatName => Cursor::Text,
         _ => Cursor::Default,
     }
+}
+
+/// Up, Down, Home, End, Page Up or Page Down in a menu: picks the next item that can be
+/// pressed that way, passing over separators and items that can't. Whether it was one of them.
+fn menu_step(menu: &mut Menu, sym: u32, page: usize) -> bool {
+    let n = menu.items.len();
+    if n == 0 {
+        return false;
+    }
+    match sym {
+        k::KEY_Down => menu.at = next_enabled(&menu.items, menu.at, 1),
+        k::KEY_Up => menu.at = next_enabled(&menu.items, if menu.at == usize::MAX { n } else { menu.at }, n - 1),
+        k::KEY_Home => menu.at = next_enabled(&menu.items, usize::MAX, 1),
+        k::KEY_End => menu.at = next_enabled(&menu.items, n, n - 1),
+        k::KEY_Page_Down | k::KEY_Page_Up => {
+            // A page is as many items as show, and lands on the nearest one that can be
+            // pressed, going on that way and then back. It stops at either end.
+            let from = if menu.at >= n { 0 } else { menu.at };
+            let down = sym == k::KEY_Page_Down;
+            let to = if down { (from + page).min(n - 1) } else { from.saturating_sub(page) };
+            let ahead = |i: &usize| menu.items[*i].enabled;
+            let found = if down { (to..n).find(ahead).or_else(|| (0..to).rev().find(ahead)) } else { (0..=to).rev().find(ahead).or_else(|| (to + 1..n).find(ahead)) };
+            if let Some(i) = found {
+                menu.at = i;
+            }
+        }
+        _ => return false,
+    }
+    true
 }
 
 fn next_enabled(items: &[MenuItem], from: usize, step: usize) -> usize {
@@ -8473,8 +8739,12 @@ mod tests {
         r.app.action(Action::Paste);
         assert_eq!(r.app.notices, ["Clear the search to make a folder here", "Clear the search to paste into this folder"]);
         assert!(r.app.copies_only() && r.app.list_takes_no_drops());
+        r.select("notes.txt");
         let labels: Vec<&str> = r.app.view_menu_items().iter().map(|m| m.label).collect();
         assert!(labels.contains(&"Show in folder") && !labels.contains(&"Paste") && !labels.contains(&"New folder"), "{labels:?}");
+        r.app.clear_selection();
+        let labels: Vec<&str> = r.app.view_menu_items().iter().map(|m| m.label).collect();
+        assert!(!labels.contains(&"Paste") && !labels.contains(&"New folder"), "{labels:?}");
     }
 
     #[test]
@@ -8485,8 +8755,7 @@ mod tests {
         r.app.action(Action::Rename);
         assert!(r.app.dialog.is_none(), "no rename-several dialog over matches from several folders");
         assert_eq!(r.app.notices, ["Select one item to rename it"]);
-        let rename = r.app.view_menu_items().into_iter().find(|m| m.action == Action::Rename).unwrap();
-        assert!(!rename.enabled);
+        assert!(!r.app.view_menu_items().iter().any(|m| m.action == Action::Rename), "not offered");
     }
 
     #[test]
@@ -10827,7 +11096,8 @@ mod tests {
         r.app.start_job(Request::NewFolder { parent: r.work(), name: "other".into() });
         r.idle();
         assert_eq!((r.app.undo.len(), r.app.redo.len()), (1, 0), "something new clears redo");
-        assert!(r.app.context_items().iter().any(|m| m.label == "Redo" && !m.enabled));
+        r.app.clear_selection();
+        assert!(!r.app.context_items().iter().any(|m| m.label == "Redo"), "offered only when there's something to redo");
         // An undo still running when something new starts doesn't offer a redo when it ends.
         r.ctrl(k::KEY_z);
         r.app.start_job(Request::NewFolder { parent: r.work(), name: "third".into() });
@@ -12590,7 +12860,7 @@ mod tests {
         let items = r.app.context_items();
         let labels: Vec<_> = items.iter().map(|m| m.label).collect();
         let at = labels.iter().position(|&l| l == "Set as background").expect("offered for a picture");
-        assert_eq!(labels[at - 1], "Preview", "right after Preview");
+        assert!(at < labels.iter().position(|&l| l.is_empty()).unwrap(), "with Open and Preview: {labels:?}");
         r.select("linked.png");
         assert!(menu_has_set_as_background(&mut r), "a link to a picture is a picture too");
         for not_a_picture in ["notes.txt", "pictures.png", "photo.CR2", "favicon.ico"] {
@@ -12651,7 +12921,7 @@ mod tests {
         assert!(!menu_has_open_in_terminal(&mut r), "not without xdg-terminal-exec");
         stand_in_terminal(&mut r, 0);
         let labels: Vec<_> = r.app.context_items().iter().map(|m| m.label).collect();
-        assert_eq!(labels.last(), Some(&"Open in terminal"), "last, on the empty space");
+        assert_eq!(labels[labels.len() - 3..], ["Open in terminal", "Reload", "New window"], "with Reload, on the empty space");
         for folder in ["src", "linked"] {
             r.select(folder);
             assert!(menu_has_open_in_terminal(&mut r), "{folder}");
@@ -13037,8 +13307,11 @@ mod tests {
         trash_names(&mut r, &["a.txt"]);
         open_trash(&mut r);
         r.select("a.txt");
-        let labels: Vec<&str> = r.app.context_items().iter().map(|m| m.label).collect();
-        for want in ["Restore", "Empty Trash", "Delete for good", "Sort by date deleted"] {
+        let mut labels: Vec<&str> = r.app.context_items().iter().map(|m| m.label).collect();
+        r.app.clear_selection();
+        labels.extend(r.app.context_items().iter().map(|m| m.label));
+        labels.extend(r.app.sort_menu_items().iter().map(|m| m.label));
+        for want in ["Restore", "Empty Trash", "Delete for good", "Date deleted"] {
             assert!(labels.contains(&want), "{want} missing from {labels:?}");
         }
         for unwanted in ["Cut", "Paste", "Rename", "Move to Trash", "New folder"] {
@@ -14475,14 +14748,21 @@ mod tests {
         let items: Vec<&crate::a11y::Node> = m.children.iter().map(|&c| s.get(c).unwrap()).collect();
         let copy = items.iter().find(|n| n.name == "Copy").unwrap();
         assert_eq!((copy.role, copy.description.as_str(), copy.enabled), (Role::MenuItem, "Ctrl+C", true), "the shortcut is said after it");
-        assert!(!items.iter().find(|n| n.name == "Undo").unwrap().enabled, "nothing to undo");
+        assert_eq!(items.iter().filter(|n| n.role == Role::Separator).count(), 2, "where each group ends");
+        // The folder's menu, with nothing selected.
+        r.app.close_menu();
+        r.app.clear_selection();
+        r.app.open_menu(100, 100);
+        let s = snapshot(&mut r);
+        let items: Vec<&crate::a11y::Node> = s.get(MENU).unwrap().children.iter().map(|&c| s.get(c).unwrap()).collect();
+        assert!(!items.iter().any(|n| n.name == "Undo"), "nothing to undo");
         let hidden = items.iter().position(|n| n.name == "Show hidden files").unwrap() as u64;
         // Moving to an item picks it, and a row behind the menu can't be moved to.
         r.app.on_msg(Msg::A11y(Act::Focus(MENU_ITEM0 + hidden)));
         assert_eq!(snapshot(&mut r).focus, Has::Node(MENU_ITEM0 + hidden));
         let dir = Arc::new(r.work());
         r.app.on_msg(Msg::A11y(Act::SelectRow(dir, b"a.txt".to_vec(), false)));
-        assert!(r.app.menu.is_some() && r.app.sel_count == 1, "the menu stays, and the selection with it");
+        assert!(r.app.menu.is_some() && r.app.sel_count == 0, "the menu stays, and the selection with it");
         r.app.on_msg(Msg::A11y(Act::Choose(MENU_ITEM0 + hidden, "Copy".into())));
         assert!(r.app.menu.is_some() && !r.app.show_hidden, "not chosen under another's name");
         r.app.on_msg(Msg::A11y(Act::Choose(MENU_ITEM0 + hidden, "Show hidden files".into())));
@@ -15655,11 +15935,13 @@ mod tests {
         r.app.input(Input::Button { button: BTN_RIGHT, pressed: true });
         r.app.input(Input::Button { button: BTN_RIGHT, pressed: false });
         let m = r.app.menu.as_ref().expect("a menu");
-        let (mr, n) = (r.app.menu_rect(m), m.items.len() as i32);
-        assert_eq!(mr.h, n * 44 + r.app.px(8.0));
-        let top = mr.y + r.app.px(4.0);
-        for i in [0, n - 1] {
-            assert_eq!((r.app.hit(mr.x + 20, top + i * 44), r.app.hit(mr.x + 20, top + i * 44 + 43)), (Hit::MenuItem(i as usize), Hit::MenuItem(i as usize)));
+        let mr = r.app.menu_rect(m);
+        let (n, seps) = (m.items.iter().filter(|i| !i.is_separator()).count() as i32, m.items.iter().filter(|i| i.is_separator()).count() as i32);
+        assert_eq!(mr.h, n * 44 + seps * 9 + r.app.px(8.0));
+        let ends: Vec<(usize, Rect)> = [0, m.items.len() - 1].into_iter().map(|i| (i, r.app.menu_item_rect(m, i))).collect();
+        for (i, it) in ends {
+            assert_eq!(it.h, 44);
+            assert_eq!((r.app.hit(mr.x + 20, it.y), r.app.hit(mr.x + 20, it.y + 43)), (Hit::MenuItem(i), Hit::MenuItem(i)));
         }
         let s = crate::a11y::Link::new().build(&mut r.app);
         let items: Vec<Rect> = s.fixed.iter().filter(|n| n.role == crate::a11y::Role::MenuItem).map(|n| n.rect).collect();
@@ -15697,10 +15979,10 @@ mod tests {
     fn a_long_menu_in_a_short_window_keeps_44_px_items_and_scrolls() {
         for large in [false, true] {
             let mut r = target_rig(if large { "targets-short-menu-large" } else { "targets-short-menu" }, 3, large);
-            let (mr, n) = open_long_menu(&mut r, 900, 500);
-            assert!(n * 44 > 500, "{n} items");
+            let (mr, n) = open_long_menu(&mut r, 900, 300);
+            assert!(n * 44 > 300, "{n} items");
             assert_eq!(r.app.menu_row_h(), 44, "large: {large}");
-            assert!(mr.y >= 0 && mr.bottom() <= 500 && mr.h == 500, "as tall as the window, and in it: {mr:?}");
+            assert!(mr.y >= 0 && mr.bottom() <= 300 && mr.h == 300, "as tall as the window, and in it: {mr:?}");
             let m = r.app.menu.as_ref().unwrap();
             let (above, below) = r.app.menu_scroller(m).cues();
             assert!(above.is_none() && below.is_some(), "only the cue below, at the top");
@@ -15716,7 +15998,7 @@ mod tests {
             r.app.dirty = Rect::default();
             r.app.input(Input::Scroll { lines: 100.0, pixels: 0.0 });
             let m = r.app.menu.as_ref().unwrap();
-            let most = n as i32 * 44 - v.h;
+            let most = r.app.menu_scroller(m).total() - v.h;
             assert_eq!(r.app.menu_scroller(m).scroll, most);
             assert!(r.app.dirty.intersects(mr), "repainted");
             let (above, below) = r.app.menu_scroller(m).cues();
@@ -15731,12 +16013,12 @@ mod tests {
             // A screen reader finds each item where it is, those scrolled away not showing.
             let s = crate::a11y::Link::new().build(&mut r.app);
             let items: Vec<&crate::a11y::Node> = s.fixed.iter().filter(|n| n.role == crate::a11y::Role::MenuItem).collect();
-            assert_eq!(items.len(), n);
+            assert_eq!(items.len(), r.app.menu.as_ref().unwrap().items.iter().filter(|i| !i.is_separator()).count());
             assert!(items.iter().all(|i| i.rect.h == 44));
-            assert!(!items[0].showing && items[n - 1].showing);
+            assert!(!items[0].showing && items.last().unwrap().showing);
             // Pressing the last item does what it says.
             let action = r.app.menu.as_ref().unwrap().items[n - 1].action;
-            assert_eq!(action, Action::NewWindow);
+            assert_eq!(action, Action::DeleteForGood);
             r.app.input(Input::Move { x: (mr.x + 20) as f64, y: (last.y + 22) as f64 });
             assert_eq!(r.app.menu.as_ref().unwrap().at, n - 1, "hovered");
             // Taller, it all fits again, and isn't scrolled.
@@ -15749,7 +16031,7 @@ mod tests {
     #[test]
     fn the_keyboard_keeps_a_long_menus_item_in_view() {
         let mut r = target_rig("targets-menu-keys", 3, false);
-        let (_, n) = open_long_menu(&mut r, 900, 400);
+        let (_, n) = open_long_menu(&mut r, 900, 250);
         let in_view = |r: &mut Rig| {
             let m = r.app.menu.as_ref().unwrap();
             let (v, i, at) = (r.app.menu_view(m), r.app.menu_item_rect(m, m.at), m.at);
@@ -15812,7 +16094,7 @@ mod tests {
     #[test]
     fn a_screen_reader_focusing_a_menu_item_scrolls_it_into_view() {
         let mut r = target_rig("targets-menu-a11y", 3, false);
-        let (_, n) = open_long_menu(&mut r, 900, 400);
+        let (_, n) = open_long_menu(&mut r, 900, 250);
         r.app.a11y_menu_act(crate::a11y::Act::Focus(crate::a11y::MENU_ITEM0 + (n - 1) as u64));
         assert_eq!(r.app.menu.as_ref().unwrap().at, n - 1);
         assert_menu_pick_in_view(&mut r);
@@ -15826,7 +16108,7 @@ mod tests {
     #[test]
     fn a_menus_padding_and_cues_take_no_clicks_and_close_nothing() {
         let mut r = target_rig("targets-menu-cue-clicks", 3, false);
-        let (mr, n) = open_long_menu(&mut r, 900, 400);
+        let (mr, n) = open_long_menu(&mut r, 900, 250);
         r.key(k::KEY_End, "");
         let m = r.app.menu.as_ref().unwrap();
         let (sc, at) = (r.app.menu_scroller(m), m.at);
@@ -15870,10 +16152,10 @@ mod tests {
     #[test]
     fn a_resize_keeps_a_long_menus_pick_in_view() {
         let mut r = target_rig("targets-menu-resize", 3, false);
-        let (_, n) = open_long_menu(&mut r, 900, 500);
+        let (_, n) = open_long_menu(&mut r, 900, 300);
         r.key(k::KEY_End, "");
         assert_menu_pick_in_view(&mut r);
-        for (w, h, scale) in [(900, 400, 1.0), (900, 800, 2.0), (900, 600, 1.5), (900, 2000, 1.0), (900, 400, 1.0)] {
+        for (w, h, scale) in [(900, 250, 1.0), (900, 600, 2.0), (900, 450, 1.5), (900, 2000, 1.0), (900, 250, 1.0)] {
             r.app.resized(w, h, scale);
             assert_eq!(r.app.menu.as_ref().unwrap().at, n - 1);
             assert_menu_pick_in_view(&mut r);
@@ -16407,5 +16689,385 @@ mod tests {
         r.app.keyboard_menu();
         let item = r.app.menu.as_ref().and_then(|m| m.items.iter().find(|i| i.action == Action::NewFolder)).map(|i| i.enabled);
         assert_ne!(item, Some(true), "New folder offered in a folder that's gone");
+    }
+
+    // ---- The shorter context menu (ALI-3112) ----
+
+    /// The list's menu as it'd open now, with "-" for each separator.
+    fn menu_labels(r: &Rig) -> Vec<&'static str> {
+        r.app.context_items().iter().map(|m| if m.is_separator() { "-" } else { m.label }).collect()
+    }
+
+    /// Recent, listing `names` from the work folder.
+    fn open_recent(r: &mut Rig, names: &[&str]) {
+        let marks: String = names
+            .iter()
+            .map(|n| {
+                fs::write(r.work().join(n), "x").unwrap();
+                format!("<bookmark href=\"{}\" visited=\"2026-01-01T00:00:00Z\"/>", gannet_core::uri::to_file_uri(&r.work().join(n)))
+            })
+            .collect();
+        fs::create_dir_all(r.root.join("data")).unwrap();
+        fs::write(r.root.join("data/recently-used.xbel"), format!("<xbel>{marks}</xbel>")).unwrap();
+        let recent = r.app.recent_file.clone();
+        r.open(recent);
+        assert!(r.app.is_recent_view());
+    }
+
+    /// The menu opened by the pointer at a place, as a right-click there does.
+    fn right_click(r: &mut Rig, x: i32, y: i32) {
+        move_to(r, x, y);
+        r.app.input(Input::Button { button: BTN_RIGHT, pressed: true });
+        r.app.input(Input::Button { button: BTN_RIGHT, pressed: false });
+    }
+
+    fn move_to(r: &mut Rig, x: i32, y: i32) {
+        let s = r.app.scale;
+        r.app.input(Input::Move { x: x as f64 / s, y: y as f64 / s });
+    }
+
+    fn press_at(r: &mut Rig, x: i32, y: i32) {
+        move_to(r, x, y);
+        r.app.input(Input::Button { button: BTN_LEFT, pressed: true });
+        r.app.input(Input::Button { button: BTN_LEFT, pressed: false });
+    }
+
+    /// Where the open menu's item with `label` is.
+    fn menu_item(r: &Rig, label: &str) -> Rect {
+        let m = r.app.menu.as_ref().expect("a menu");
+        let i = m.items.iter().position(|i| i.label == label).unwrap_or_else(|| panic!("{label} not in the menu"));
+        r.app.menu_item_rect(m, i)
+    }
+
+    fn submenu_item(r: &Rig, label: &str) -> Rect {
+        let s = r.app.menu.as_ref().and_then(|m| m.sub.as_deref()).expect("a submenu");
+        let i = s.items.iter().position(|i| i.label == label).unwrap();
+        r.app.menu_item_rect(s, i)
+    }
+
+    #[test]
+    fn a_folders_menu_has_what_can_be_done_to_the_files_selected_or_in_the_folder() {
+        let mut r = Rig::new("menu-split-folder");
+        fs::write(r.work().join("a.txt"), "a").unwrap();
+        fs::write(r.work().join("b.zip"), "b").unwrap();
+        fs::create_dir(r.work().join("d")).unwrap();
+        r.open(r.work());
+        r.select("a.txt");
+        assert_eq!(menu_labels(&r), ["Open", "Open with…", "Preview", "Compress to ZIP", "-", "Cut", "Copy", "Rename", "-", "Move to Trash", "Delete for good"]);
+        r.select("b.zip");
+        assert_eq!(menu_labels(&r)[..6], ["Open", "Open with…", "Preview", "Extract", "Compress to ZIP", "-"], "Extract when it applies");
+        r.select("d");
+        assert_eq!(menu_labels(&r)[..4], ["Open", "Preview", "Compress to ZIP", "-"], "no Open with… for a folder");
+        // Several, of which one is a folder: Rename renames them together.
+        r.app.select_all();
+        assert_eq!(menu_labels(&r), ["Open", "Preview", "Compress to ZIP", "-", "Cut", "Copy", "Rename", "-", "Move to Trash", "Delete for good"]);
+        assert!(r.app.context_items().iter().all(|i| i.enabled || i.is_separator()), "nothing that can't be pressed");
+        r.app.clear_selection();
+        assert_eq!(menu_labels(&r), ["Paste", "New folder", "-", "Sort by", "Show hidden files", "-", "Reload", "New window"]);
+        // Undo once there's something to undo, and Redo once something's undone.
+        r.select("a.txt");
+        r.key(k::KEY_Delete, "");
+        r.idle();
+        r.app.clear_selection();
+        assert_eq!(menu_labels(&r)[8..], ["-", "Undo"]);
+        r.ctrl(k::KEY_z);
+        r.idle();
+        r.app.clear_selection();
+        assert_eq!(menu_labels(&r)[8..], ["-", "Redo"]);
+        r.app.show_hidden = true;
+        assert!(menu_labels(&r).contains(&"Hide hidden files"));
+    }
+
+    #[test]
+    fn open_in_terminal_is_with_the_files_for_one_folder_and_with_the_folder_otherwise() {
+        let mut r = Rig::new("menu-split-terminal");
+        let bin = r.root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let exec = bin.join("xdg-terminal-exec");
+        fs::write(&exec, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&exec, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        r.app.terminal = gannet_core::terminal::Terminal::find(Some(bin.as_os_str()), None);
+        assert!(r.app.terminal.is_some());
+        fs::create_dir(r.work().join("d")).unwrap();
+        r.open(r.work());
+        r.select("d");
+        assert_eq!(menu_labels(&r)[..4], ["Open", "Preview", "Compress to ZIP", "Open in terminal"]);
+        r.app.clear_selection();
+        assert_eq!(menu_labels(&r)[5..], ["-", "Open in terminal", "Reload", "New window"]);
+    }
+
+    #[test]
+    fn recent_search_and_the_trash_split_their_menus_too() {
+        // Recent: no Cut, Rename or Trash, and nothing to sort by, paste or make.
+        let mut r = Rig::new("menu-split-recent");
+        open_recent(&mut r, &["n.txt"]);
+        r.select("n.txt");
+        assert_eq!(menu_labels(&r), ["Open", "Open with…", "Preview", "Show in folder", "Compress to ZIP", "-", "Copy"]);
+        r.app.clear_selection();
+        assert_eq!(menu_labels(&r), ["Show hidden files", "-", "Reload", "New window"]);
+        // A search: Show in folder with the opening, Rename only for one, and Search again.
+        let mut r = search_rig("menu-split-search");
+        r.search("notes");
+        r.select("notes.txt");
+        assert_eq!(menu_labels(&r), ["Open", "Open with…", "Preview", "Show in folder", "Compress to ZIP", "-", "Cut", "Copy", "Rename", "-", "Move to Trash", "Delete for good"]);
+        r.app.select_all();
+        assert!(!menu_labels(&r).contains(&"Rename"), "matches are renamed one at a time");
+        r.app.clear_selection();
+        assert_eq!(menu_labels(&r), ["Sort by", "Show hidden files", "-", "Search again", "New window"]);
+        // The Trash: restoring and deleting for good, or emptying it.
+        let mut r = Rig::new("menu-split-trash");
+        trash_names(&mut r, &["a.txt"]);
+        open_trash(&mut r);
+        r.select("a.txt");
+        assert_eq!(menu_labels(&r), ["Open", "Preview", "Copy", "-", "Restore", "Delete for good"]);
+        r.app.clear_selection();
+        assert_eq!(menu_labels(&r), ["Empty Trash", "-", "Sort by", "Show hidden files", "-", "Reload", "New window"]);
+        assert_eq!(r.app.sort_menu_items().iter().map(|i| i.label).collect::<Vec<_>>(), ["Name", "Size", "Date deleted"]);
+    }
+
+    #[test]
+    fn a_right_click_on_a_file_or_on_empty_space_picks_the_menu() {
+        let mut r = target_rig("menu-split-click", 3, false);
+        let l = r.app.layout();
+        right_click(&mut r, l.list.x + 60, l.list.y + 10);
+        assert_eq!(r.selected_names(), ["f000.txt"], "the file clicked is selected");
+        assert_eq!(r.app.menu.as_ref().unwrap().items[0].label, "Open");
+        r.key(k::KEY_Escape, "");
+        right_click(&mut r, l.list.x + 60, l.list.bottom() - 10);
+        assert!(r.selected_names().is_empty(), "empty space clears the selection");
+        assert_eq!(r.app.menu.as_ref().unwrap().items[0].label, "Paste");
+        r.key(k::KEY_Escape, "");
+        // The Menu key uses the selection there is.
+        r.select("f001.txt");
+        r.key(k::KEY_Menu, "");
+        assert_eq!(r.app.menu.as_ref().unwrap().items[0].label, "Open");
+    }
+
+    #[test]
+    fn separators_are_9_px_take_no_clicks_and_the_keyboard_passes_over_them() {
+        for (scale, large) in [(1.0, false), (1.0, true), (2.0, false), (2.0, true)] {
+            let mut r = target_rig("menu-separators", 3, large);
+            r.app.resized(1280, 1000, scale);
+            r.select("f000.txt");
+            r.key(k::KEY_Menu, "");
+            let m = r.app.menu.as_ref().unwrap();
+            let px = |v: i32| (v as f64 * scale) as i32;
+            let (rows, seps) = (m.items.iter().filter(|i| !i.is_separator()).count() as i32, m.items.iter().filter(|i| i.is_separator()).count() as i32);
+            assert_eq!((rows, seps), (9, 2));
+            let mr = r.app.menu_rect(m);
+            assert_eq!(mr.h, rows * px(44) + seps * px(9) + px(8), "scale {scale}, large {large}");
+            let rects: Vec<(bool, Rect)> = (0..m.items.len()).map(|i| (m.items[i].is_separator(), r.app.menu_item_rect(m, i))).collect();
+            for (i, &(sep, it)) in rects.iter().enumerate() {
+                assert_eq!(it.h, if sep { px(9) } else { px(44) }, "item {i}");
+                if i > 0 {
+                    assert_eq!(it.y, rects[i - 1].1.bottom(), "item {i} follows the last");
+                }
+                let hit = r.app.hit(it.x + 20, it.y + it.h / 2);
+                assert_eq!(hit, if sep { Hit::Popup } else { Hit::MenuItem(i) }, "item {i}");
+            }
+            // A click on a separator leaves the menu open.
+            let it = rects.iter().find(|(sep, _)| *sep).unwrap().1;
+            press_at(&mut r, it.x + 20, it.y + 4);
+            assert!(r.app.menu.is_some());
+            // Down from Preview goes to Cut, over the separator, and End to Delete for good.
+            let pos = |r: &Rig, l: &str| r.app.menu.as_ref().unwrap().items.iter().position(|i| i.label == l).unwrap();
+            r.app.menu.as_mut().unwrap().at = pos(&r, "Compress to ZIP");
+            r.key(k::KEY_Down, "");
+            assert_eq!(r.app.menu.as_ref().unwrap().at, pos(&r, "Cut"));
+            r.key(k::KEY_Up, "");
+            assert_eq!(r.app.menu.as_ref().unwrap().at, pos(&r, "Compress to ZIP"));
+            r.key(k::KEY_End, "");
+            assert_eq!(r.app.menu.as_ref().unwrap().at, pos(&r, "Delete for good"));
+            r.key(k::KEY_Page_Up, "");
+            assert!(!r.app.menu.as_ref().unwrap().items[r.app.menu.as_ref().unwrap().at].is_separator());
+            // A screen reader hears each separator.
+            let s = crate::a11y::Link::new().build(&mut r.app);
+            let roles: Vec<_> = s.fixed.iter().filter(|n| n.parent == crate::a11y::MENU).map(|n| n.role).collect();
+            assert_eq!(roles.iter().filter(|&&r| r == crate::a11y::Role::Separator).count(), 2);
+            assert_eq!(roles.len(), 11);
+        }
+    }
+
+    #[test]
+    fn the_menus_are_shorter_than_before() {
+        let mut r = target_rig("menu-heights", 3, false);
+        r.select("f000.txt");
+        r.key(k::KEY_Menu, "");
+        let files = r.app.menu_rect(r.app.menu.as_ref().unwrap()).h;
+        r.key(k::KEY_Escape, "");
+        r.app.clear_selection();
+        r.key(k::KEY_Menu, "");
+        let folder = r.app.menu_rect(r.app.menu.as_ref().unwrap()).h;
+        // 9 items and 2 separators for a file, and 6 items and 2 separators for the folder,
+        // against 17 items for either before.
+        assert_eq!((files, folder), (9 * 44 + 2 * 9 + 8, 6 * 44 + 2 * 9 + 8));
+        assert!(files < 17 * 44 + 8 - 300 && folder < (17 * 44 + 8) / 2, "{files} {folder}");
+    }
+
+    #[test]
+    fn sort_by_opens_its_submenu_from_the_keyboard_and_closes_it_alone() {
+        let mut r = target_rig("menu-sub-keys", 3, false);
+        r.key(k::KEY_Menu, "");
+        r.app.clear_selection();
+        r.app.close_menu();
+        r.key(k::KEY_Menu, "");
+        let m = r.app.menu.as_ref().unwrap();
+        assert_eq!(m.items[m.at].label, "Paste");
+        r.key(k::KEY_Down, "");
+        r.key(k::KEY_Down, "");
+        assert_eq!(r.app.menu.as_ref().map(|m| m.items[m.at].label), Some("Sort by"), "over the separator");
+        assert!(r.app.menu.as_ref().unwrap().sub.is_none(), "not open until asked");
+        // Right opens it, with the sort in use picked and checked.
+        r.key(k::KEY_Right, "");
+        let sub = r.app.menu.as_ref().unwrap().sub.as_deref().expect("open");
+        assert_eq!(sub.items.iter().map(|i| i.label).collect::<Vec<_>>(), ["Name", "Size", "Modified"]);
+        assert_eq!(sub.items[sub.at].label, "Name");
+        let s = crate::a11y::Link::new().build(&mut r.app);
+        let sort = s.fixed.iter().find(|n| n.name == "Sort by").unwrap();
+        assert_eq!((sort.role, sort.expanded, sort.children.len()), (crate::a11y::Role::Menu, Some(true), 3));
+        let name = s.fixed.iter().find(|n| n.id == sort.children[0]).unwrap();
+        assert_eq!((name.role, name.checked, name.parent), (crate::a11y::Role::RadioMenuItem, Some(true), sort.id));
+        assert_eq!(s.fixed.iter().find(|n| n.id == sort.children[1]).unwrap().checked, Some(false));
+        assert_eq!(s.focus, crate::a11y::Focus::Node(sort.children[0]), "the keyboard's in the submenu");
+        // Left closes only the submenu, and Escape too.
+        r.key(k::KEY_Left, "");
+        let m = r.app.menu.as_ref().expect("the menu stays");
+        assert!(m.sub.is_none() && m.items[m.at].label == "Sort by");
+        let s = crate::a11y::Link::new().build(&mut r.app);
+        assert_eq!(s.fixed.iter().find(|n| n.name == "Sort by").unwrap().expanded, Some(false));
+        r.key(k::KEY_Return, "");
+        assert!(r.app.menu.as_ref().unwrap().sub.is_some(), "Enter opens it too");
+        r.key(k::KEY_Escape, "");
+        assert!(r.app.menu.as_ref().is_some_and(|m| m.sub.is_none()));
+        // Down and Enter in it sort, and close the menu.
+        r.key(k::KEY_Right, "");
+        r.key(k::KEY_Down, "");
+        r.key(k::KEY_Return, "");
+        assert!(r.app.menu.is_none());
+        assert_eq!(r.app.sort.key, SortKey::Size);
+        // Opened again, Size is checked and picked; Up passes to Name, and wraps.
+        r.key(k::KEY_Menu, "");
+        r.app.open_submenu(true);
+        let sub = r.app.menu.as_ref().unwrap().sub.as_deref().unwrap();
+        assert_eq!(sub.items[sub.at].label, "Size");
+        r.key(k::KEY_Up, "");
+        r.key(k::KEY_Up, "");
+        let sub = r.app.menu.as_ref().unwrap().sub.as_deref().unwrap();
+        assert_eq!(sub.items[sub.at].label, "Modified");
+        // Moving off Sort by in the menu closes it.
+        r.key(k::KEY_Left, "");
+        r.key(k::KEY_Down, "");
+        assert!(r.app.menu.as_ref().unwrap().sub.is_none());
+    }
+
+    #[test]
+    fn the_pointer_opens_sort_by_and_crosses_the_items_on_the_way_to_it() {
+        let mut r = target_rig("menu-sub-pointer", 3, false);
+        let l = r.app.layout();
+        right_click(&mut r, l.list.x + 60, l.list.bottom() - 10);
+        let sort = menu_item(&r, "Sort by");
+        move_to(&mut r, sort.x + 40, sort.y + sort.h / 2);
+        let m = r.app.menu.as_ref().unwrap();
+        let sub = m.sub.as_deref().expect("hover opens it");
+        assert_eq!(sub.at, usize::MAX, "nothing picked in it yet");
+        let (mr, sr) = (r.app.menu_rect(m), r.app.menu_rect(sub));
+        assert_eq!((sr.x, sr.w), (mr.right() - 4, 200), "on the right, overlapping the menu's padding");
+        assert_eq!(r.app.menu_item_rect(sub, 0).y, sort.y, "its first item level with Sort by");
+        // Heading down and right for it across Show hidden files leaves it open.
+        let hidden = menu_item(&r, "Show hidden files");
+        move_to(&mut r, sort.right() - 30, hidden.y + 6);
+        assert!(r.app.menu.as_ref().unwrap().sub.is_some(), "on the way");
+        let name = submenu_item(&r, "Name");
+        let size = submenu_item(&r, "Size");
+        move_to(&mut r, size.x + 30, size.y + size.h / 2);
+        let sub = r.app.menu.as_ref().unwrap().sub.as_deref().unwrap();
+        assert_eq!(sub.items[sub.at].label, "Size");
+        assert_eq!(r.app.hit(name.x + 30, name.y + 2), Hit::SubmenuItem(0));
+        // Straight down onto another item closes it.
+        move_to(&mut r, sort.x + 40, sort.y + sort.h / 2);
+        move_to(&mut r, sort.x + 40, hidden.y + hidden.h / 2);
+        let m = r.app.menu.as_ref().unwrap();
+        assert!(m.sub.is_none() && m.items[m.at].label == "Show hidden files");
+        // A click on Sort by opens it too, and a click in it sorts and closes the menu.
+        press_at(&mut r, sort.x + 40, sort.y + sort.h / 2);
+        assert!(r.app.menu.as_ref().unwrap().sub.is_some());
+        let size = submenu_item(&r, "Size");
+        press_at(&mut r, size.x + 30, size.y + size.h / 2);
+        assert!(r.app.menu.is_none());
+        assert_eq!(r.app.sort.key, SortKey::Size);
+    }
+
+    #[test]
+    fn the_wheel_over_a_menu_that_fits_closes_its_submenu() {
+        let mut r = target_rig("menu-sub-wheel", 3, false);
+        let l = r.app.layout();
+        right_click(&mut r, l.list.x + 60, l.list.bottom() - 10);
+        let sort = menu_item(&r, "Sort by");
+        move_to(&mut r, sort.x + 40, sort.y + sort.h / 2);
+        let m = r.app.menu.as_ref().unwrap();
+        assert!(m.sub.is_some() && r.app.menu_scroller(m).most() == 0, "open, on a menu that fits");
+        // Over the submenu, the wheel does nothing.
+        let name = submenu_item(&r, "Name");
+        move_to(&mut r, name.x + 30, name.y + name.h / 2);
+        r.app.input(Input::Scroll { lines: 3.0, pixels: 0.0 });
+        assert!(r.app.menu.as_ref().unwrap().sub.is_some());
+        // Over the menu, it closes it, though the menu doesn't scroll.
+        let hidden = menu_item(&r, "Show hidden files");
+        r.app.pointer = (hidden.x + 40, hidden.y + hidden.h / 2);
+        r.app.input(Input::Scroll { lines: 3.0, pixels: 0.0 });
+        let m = r.app.menu.as_ref().expect("the menu stays");
+        assert!(m.sub.is_none() && m.scroll == 0);
+    }
+
+    #[test]
+    fn the_submenu_opens_on_the_left_where_the_right_has_no_room_and_stays_in_the_window() {
+        for scale in [1.0, 2.0] {
+            let mut r = target_rig("menu-sub-flip", 3, false);
+            r.app.resized(1280, 800, scale);
+            let (w, h) = (r.app.w, r.app.h);
+            // Low and to the right: the menu's held in the window, and the submenu goes left.
+            let l = r.app.layout();
+            let x = l.list.right() - r.app.px(30.0);
+            right_click(&mut r, x, l.list.bottom() - 5);
+            assert!(r.selected_names().is_empty());
+            let sort = menu_item(&r, "Sort by");
+            move_to(&mut r, sort.x + 40, sort.y + sort.h / 2);
+            let m = r.app.menu.as_ref().unwrap();
+            let (mr, sr) = (r.app.menu_rect(m), r.app.menu_rect(m.sub.as_deref().expect("open")));
+            assert_eq!(sr.right(), mr.x + r.app.px(4.0), "on the left, at scale {scale}");
+            assert!(sr.x >= 0 && sr.right() <= w && sr.y >= 0 && sr.bottom() <= h, "{sr:?}");
+            assert_eq!(sr.w, r.app.px(200.0));
+        }
+        // In a window too narrow for either side, it's held inside it.
+        let mut r = target_rig("menu-sub-narrow", 3, false);
+        r.app.resized(400, 600, 1.0);
+        let l = r.app.layout();
+        right_click(&mut r, l.list.x + 60, l.list.bottom() - 10);
+        r.app.open_submenu(true);
+        let m = r.app.menu.as_ref().unwrap();
+        let sr = r.app.menu_rect(m.sub.as_deref().unwrap());
+        assert!(sr.x >= 0 && sr.right() <= 400, "{sr:?}");
+    }
+
+    #[test]
+    fn a_screen_reader_opens_sort_by_and_sorts_from_it() {
+        use crate::a11y::{Act, MENU_ITEM0, SUBMENU_ITEM0};
+        let mut r = target_rig("menu-sub-a11y", 3, false);
+        r.app.keyboard_menu();
+        r.app.clear_selection();
+        r.app.close_menu();
+        r.app.keyboard_menu();
+        let i = r.app.menu.as_ref().unwrap().items.iter().position(|i| i.action == Action::SortMenu).unwrap();
+        r.app.a11y_menu_act(Act::Choose(MENU_ITEM0 + i as u64, "Sort by".into()));
+        let sub = r.app.menu.as_ref().unwrap().sub.as_deref().expect("opened");
+        assert_eq!(sub.items[sub.at].label, "Name");
+        r.app.a11y_menu_act(Act::Focus(SUBMENU_ITEM0 + 2));
+        let sub = r.app.menu.as_ref().unwrap().sub.as_deref().unwrap();
+        assert_eq!(sub.at, 2);
+        r.app.a11y_menu_act(Act::Choose(SUBMENU_ITEM0 + 1, "Name".into()));
+        assert!(r.app.menu.is_some(), "a name that isn't the item's does nothing");
+        r.app.a11y_menu_act(Act::Choose(SUBMENU_ITEM0 + 2, "Modified".into()));
+        assert!(r.app.menu.is_none());
+        assert_eq!(r.app.sort.key, SortKey::Modified);
     }
 }
