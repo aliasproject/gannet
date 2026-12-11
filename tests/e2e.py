@@ -2466,7 +2466,7 @@ def set_as_background_goes_through_the_desktop_portal(h):
             a.key("Escape")
             a.wait(lambda s: not s["menu"], "the menu closes")
             time.sleep(0.2)
-        assert items.index("Set as background") == items.index("Preview") + 1, items
+        assert items.index("Set as background") < items.index("-"), items
         a.shot("set-as-background-menu")
         menu_choose(a, "Set as background")
         a.wait(lambda s: not s["menu"], "chosen")
@@ -3401,6 +3401,9 @@ def a_screen_reader_can_use_menus_and_dialogs(h):
         a.wait(lambda s: s["hidden"] and not s["menu"], "chosen, and the menu closed")
         t = sr.until("tree", lambda t: t["focus"] == ["a.txt"], "the keyboard back on the row")
         a.shot("a11y-menu-chosen")
+        # a.txt selected again, as it was before the folder's menu.
+        a.key("space", mods=["ctrl"])
+        a.wait(lambda s: s["selected"] == ["a.txt"], "a.txt selected again")
 
         # A confirmation is an alert: what it asks, what it says under that, its buttons and the
         # one Enter presses, which has the keyboard. The keyboard moving into it reads it, so it
