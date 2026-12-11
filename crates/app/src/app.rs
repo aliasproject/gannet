@@ -4482,7 +4482,7 @@ impl App {
         // Still too tall, the space between the parts shrinks, so the name, the formats and the
         // buttons keep their 44 px and don't overlap.
         let f = squeeze(h, avail, gaps);
-        let g = |v: i32| (v as f64 * f).round() as i32;
+        let g = |v: i32| kept_gap(v, f);
         let h = h.min(avail).max(1);
         let rect = Rect::new((self.w - w) / 2, (self.h - h) / 2, w, h);
         let top = rect.y + g(self.px(spacing::SPACE_12));
@@ -4971,7 +4971,7 @@ impl App {
         // Still too tall, the space between the parts shrinks, so the fields, the checkbox row
         // and the buttons keep their 44 px and don't overlap.
         let f = squeeze(h, avail, gaps);
-        let g = |v: i32| (v as f64 * f).round() as i32;
+        let g = |v: i32| kept_gap(v, f);
         let h = h.min(avail).max(1);
         let rect = Rect::new((self.w - w) / 2, (self.h - h) / 2, w, h);
         let top = rect.y + g(self.px(spacing::SPACE_12));
@@ -7932,11 +7932,10 @@ impl App {
     }
 }
 
-/// Whether something in `folder` already has `name`. Not when it's `from`, the item being
-/// renamed: on a disk that ignores case, `A.txt` finds `a.txt`, and changing only the case is fine.
 /// How much of a dialog's `gaps` px of space between its parts to keep so its `h` px fit in
 /// `avail`: all of it when they fit, less in a short window, none at the least. Its targets
-/// keep their size; only the space around them gives.
+/// keep their size; only the space around them gives. Each gap is rounded down
+/// (`kept_gap`), so together they never take more than the room left for them.
 fn squeeze(h: i32, avail: i32, gaps: i32) -> f64 {
     if h <= avail || gaps <= 0 {
         return 1.0;
@@ -7944,6 +7943,14 @@ fn squeeze(h: i32, avail: i32, gaps: i32) -> f64 {
     ((gaps - (h - avail)) as f64 / gaps as f64).clamp(0.0, 1.0)
 }
 
+/// What's kept of a `v` px gap squeezed by `f`: rounded down, so the gaps' sum stays within
+/// what [`squeeze`] left for them. 1.0 keeps it whole.
+fn kept_gap(v: i32, f: f64) -> i32 {
+    if f >= 1.0 { v } else { (v as f64 * f).floor() as i32 }
+}
+
+/// Whether something in `folder` already has `name`. Not when it's `from`, the item being
+/// renamed: on a disk that ignores case, `A.txt` finds `a.txt`, and changing only the case is fine.
 fn name_taken(folder: &Path, name: &str, from: Option<&Path>) -> bool {
     use std::os::unix::fs::MetadataExt;
     let Ok(there) = std::fs::symlink_metadata(folder.join(name)) else { return false };
@@ -15494,12 +15501,32 @@ mod tests {
     }
 
     #[test]
+    fn squeezed_gaps_never_take_more_than_the_room_left_for_them() {
+        // The sign-in's gaps with three fields and "Remember password", and the format
+        // dialog's, at 1x, 1.5x and 2x, over every amount too tall they can be squeezed by.
+        for base in [[12.0, 8.0, 8.0, 8.0, 8.0, 10.0, 10.0].as_slice(), [12.0, 8.0, 8.0, 10.0].as_slice()] {
+            for scale in [1.0, 1.25, 1.5, 2.0] {
+                let gaps: Vec<i32> = base.iter().map(|v: &f64| (v * scale).round() as i32).collect();
+                let all: i32 = gaps.iter().sum();
+                for over in 0..=all {
+                    let f = squeeze(1000 + over, 1000, all);
+                    let kept: i32 = gaps.iter().map(|&g| kept_gap(g, f)).sum();
+                    assert!(kept <= all - over, "{scale}x, {over} px over: kept {kept} of {all}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_sign_in_with_every_field_and_the_format_dialog_fit_the_smallest_window() {
         use crate::network::{NEED_DOMAIN, NEED_PASSWORD, NEED_USERNAME, SAVING_SUPPORTED};
         let apart = |a: Rect, b: Rect| a.bottom() <= b.y || b.bottom() <= a.y;
-        for scale in [1.0, 2.0] {
-            let mut r = connect_rig(&format!("targets-min-window-{scale}"));
-            let (w, h) = ((size::MIN_WINDOW_WIDTH as f64 * scale) as i32, (size::MIN_WINDOW_HEIGHT as f64 * scale) as i32);
+        // The smallest window, and every height from it to where all fits with room to spare,
+        // a device pixel at a time, so no rounding of the squeezed gaps lets parts touch.
+        let cases: Vec<(f64, i32)> = (320..=360).map(|h| (1.0, h)).chain((640..=720).map(|h| (2.0, h))).collect();
+        for (scale, h) in cases {
+            let mut r = connect_rig(&format!("targets-min-window-{scale}-{h}"));
+            let w = (size::MIN_WINDOW_WIDTH as f64 * scale) as i32;
             r.app.resized(w, h, scale);
             let t = r.app.px(44.0);
             r.app.connecting = Some((7, address("sftp://nas")));
@@ -15512,16 +15539,16 @@ mod tests {
             let mut parts: Vec<Rect> = l.fields.iter().map(|f| f.2).collect();
             parts.push(check);
             assert_eq!(parts.len(), 4, "three fields and the check row");
-            assert!(parts.iter().all(|p| p.h == t), "{scale}x: still 44 px targets: {parts:?}");
-            assert!(l.rect.y >= 0 && l.rect.bottom() <= h, "{scale}x: in the window: {:?}", l.rect);
+            assert!(parts.iter().all(|p| p.h == t), "{scale}x {h}: still 44 px targets: {parts:?}");
+            assert!(l.rect.y >= 0 && l.rect.bottom() <= h, "{scale}x {h}: in the window: {:?}", l.rect);
             for (i, p) in parts.iter().enumerate() {
-                assert!(p.y >= l.rect.y && p.bottom() <= l.rect.bottom(), "{scale}x: {p:?} inside {:?}", l.rect);
-                assert!(buttons.iter().all(|b| apart(*p, *b)), "{scale}x: {p:?} clear of the buttons {buttons:?}");
-                assert!(parts[i + 1..].iter().all(|q| apart(*p, *q)), "{scale}x: {p:?} clear of the others {parts:?}");
+                assert!(p.y >= l.rect.y && p.bottom() <= l.rect.bottom(), "{scale}x {h}: {p:?} inside {:?}", l.rect);
+                assert!(buttons.iter().all(|b| apart(*p, *b)), "{scale}x {h}: {p:?} clear of the buttons {buttons:?}");
+                assert!(parts[i + 1..].iter().all(|q| apart(*p, *q)), "{scale}x {h}: {p:?} clear of the others {parts:?}");
             }
-            assert!(buttons.iter().all(|b| b.y >= l.rect.y && b.bottom() <= l.rect.bottom()), "{scale}x: {buttons:?}");
+            assert!(buttons.iter().all(|b| b.y >= l.rect.y && b.bottom() <= l.rect.bottom()), "{scale}x {h}: {buttons:?}");
             let text_end = l.top + r.app.px(26.0) * (1 + l.lines.len() as i32);
-            assert!(l.top >= l.rect.y && text_end <= parts[0].y, "{scale}x: the title and its line above the fields");
+            assert!(l.top >= l.rect.y && text_end <= parts[0].y, "{scale}x {h}: the title and its line above the fields");
             r.app.dialog = Some(d);
             // Format's name, its note and the three formats, as far as they go: here, with the
             // warning cut to one line, a one-line note and no space left between them, they're
@@ -15535,13 +15562,13 @@ mod tests {
             assert_eq!(f.name.h, t);
             let mut parts = vec![f.name, f.name_line];
             parts.extend(f.kinds.iter().copied());
-            assert!(f.top >= f.rect.y && f.top + r.app.px(26.0) * (1 + f.lines.len() as i32) <= f.name.y, "{scale}x: format: the title and warning above the name");
+            assert!(f.top >= f.rect.y && f.top + r.app.px(26.0) * (1 + f.lines.len() as i32) <= f.name.y, "{scale}x {h}: format: the title and warning above the name");
             for (i, p) in parts.iter().enumerate() {
-                assert!(p.y >= f.rect.y && p.bottom() <= f.rect.bottom(), "{scale}x: {p:?} inside {:?}", f.rect);
-                assert!(parts[i + 1..].iter().all(|q| apart(*p, *q)), "{scale}x: format: {p:?} clear of the others");
+                assert!(p.y >= f.rect.y && p.bottom() <= f.rect.bottom(), "{scale}x {h}: {p:?} inside {:?}", f.rect);
+                assert!(parts[i + 1..].iter().all(|q| apart(*p, *q)), "{scale}x {h}: format: {p:?} clear of the others");
             }
             let under = parts.iter().map(|p| p.bottom() - buttons[0].y).max().unwrap();
-            assert!(under <= r.app.px(14.0), "{scale}x: format: {under} px under the buttons");
+            assert!(under <= r.app.px(14.0), "{scale}x {h}: format: {under} px under the buttons");
         }
     }
 
