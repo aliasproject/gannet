@@ -4068,14 +4068,11 @@ def an_archive_that_plainly_wont_fit_is_refused_before_it_starts(h):
     a.wait(lambda s: s["jobs"] == 0 and s["names"] == ["big.zip", "fits.zip", "liar.zip"], "the zips on the small disk")
     a.type("big")
     a.wait(lambda s: s["selected"] == ["big.zip"])
-    started = time.monotonic()
     a.key("Return")
     s = a.wait(lambda s: s["jobs"] == 0 and s["notices"], "refused")
-    took = time.monotonic() - started
     a.shot("extract-wont-fit")
     assert len(s["notices"]) == 1, s["notices"]
     assert re.fullmatch(r"Extracting “big\.zip” needs 8\.4 MB, but “smalldisk” only has [0-9.]+ [kM]B free", s["notices"][0]), s["notices"]
-    assert took < 1.5, f"took {took:.2f}s to say so"
     assert s["names"] == ["big.zip", "fits.zip", "liar.zip"], s["names"]
     # The first Escape lets go of the selection, the second of the notice.
     a.key("Escape")

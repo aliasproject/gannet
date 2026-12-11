@@ -263,8 +263,9 @@ const OUT_OF_MEMORY: &[&str] = &[
 
 /// Unpacks `archive` into the folder `into`, with the program `tool` (`BSDTAR`, but for tests),
 /// in the jail, within `limits`. When `indexed`, its index is read first, and if that says it
-/// plainly won't fit on the disk it doesn't start: see [`listed_size`]. `on_entry` hears each entry's name as it's written. `keep_going`
-/// hears how far into the archive it has read, about every 50ms, and stops it by answering false.
+/// plainly won't fit on the disk it doesn't start: see [`listed_size`]. `on_entry` hears each
+/// entry's name as it's written. `keep_going` hears how far into the archive it has read, about
+/// every 50ms, and stops it by answering false.
 /// `expands` is asked, with bsdtar paused, once it has written far more than the archive holds:
 /// it hears how much, and stops it by answering false, which then reads as `Cancelled`.
 ///
@@ -394,7 +395,7 @@ pub fn unpack(
 /// each entry's header, never decompressing one. `archive`'s read position is left wherever
 /// bsdtar left it.
 pub fn listed_size(tool: &OsStr, archive: &File, memory: u64, within: Duration, mut keep_going: impl FnMut() -> bool) -> Option<u64> {
-    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    use std::hash::{BuildHasher, RandomState};
     let started = std::time::Instant::now();
     let mut input = archive.try_clone().ok()?;
     input.rewind().ok()?;
@@ -404,14 +405,16 @@ pub fn listed_size(tool: &OsStr, archive: &File, memory: u64, within: Duration, 
     let (tx, rx) = mpsc::channel();
     // Read on a thread of its own, so it can be given up on when it takes too long. Each path is
     // kept by its hash, not its name: a few bytes for each entry, however long the names are.
+    // The hash's keys are random, so an archive can't be made with paths that collide on purpose
+    // to hide what they hold.
     let reader = std::thread::Builder::new().name("gannet-bsdtar-index".into()).spawn(move || {
-        let hashes = BuildHasherDefault::<DefaultHasher>::default();
+        let hashes = RandomState::new();
         let mut largest: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
         for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
-            if let Some((name, size)) = listed_entry(&line) {
-                let at = largest.entry(hashes.hash_one(name)).or_default();
-                *at = (*at).max(size);
-            }
+            // A line that can't be read means the sizes can't be trusted, so there's no answer.
+            let Some((name, size)) = listed_entry(&line) else { return };
+            let at = largest.entry(hashes.hash_one(name)).or_default();
+            *at = (*at).max(size);
         }
         let _ = tx.send(largest.values().fold(0u64, |a, b| a.saturating_add(*b)));
     });
@@ -426,6 +429,7 @@ pub fn listed_size(tool: &OsStr, archive: &File, memory: u64, within: Duration, 
         match rx.recv_timeout(left.min(Duration::from_millis(50))) {
             Ok(total) => break Some(total),
             Err(mpsc::RecvTimeoutError::Timeout) if !left.is_zero() && keep_going() => {}
+            // Out of time, stopped, or a line it couldn't read.
             Err(_) => break None,
         }
     };
@@ -438,20 +442,25 @@ pub fn listed_size(tool: &OsStr, archive: &File, memory: u64, within: Duration, 
 }
 
 /// The path and size of one line of `bsdtar -tv`, which lists an entry as `ls -l` would: mode,
-/// links, owner, group, size, three parts of date, then the name.
+/// links, owner, group, size, three parts of date, then the name. None if the line isn't laid out
+/// that way, as when an owner or group has a space in its name and every part after it moves
+/// along one: the size read then would be the wrong one.
 fn listed_entry(line: &[u8]) -> Option<(&[u8], u64)> {
+    const MONTHS: [&[u8]; 12] = [b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov", b"Dec"];
     let mut rest = line;
-    let mut size = None;
-    for part in 0..8 {
+    let mut parts = [&b""[..]; 8];
+    for part in &mut parts {
         rest = rest.trim_ascii_start();
         let end = rest.iter().position(u8::is_ascii_whitespace)?;
-        if part == 4 {
-            // A device lists its numbers here, as `8,1`, and takes no space.
-            size = Some(std::str::from_utf8(&rest[..end]).ok()?.parse().unwrap_or(0));
-        }
+        *part = &rest[..end];
         rest = &rest[end..];
     }
-    Some((rest.strip_prefix(b" ").unwrap_or(rest), size?))
+    if !MONTHS.contains(&parts[5]) {
+        return None;
+    }
+    // A device lists its numbers where the size goes, as `8,1`, and takes no space.
+    let size = if matches!(parts[0].first(), Some(b'c' | b'b')) { 0 } else { std::str::from_utf8(parts[4]).ok()?.parse().ok()? };
+    Some((rest.strip_prefix(b" ").unwrap_or(rest), size))
 }
 
 /// Makes a zip of `names`, paths inside the folder `from`, written to `out`, with the program
@@ -1166,6 +1175,11 @@ mod tests {
         assert_eq!(listed_entry(b"drwxr-xr-x  0 0      0           0 Dec  1  2025 d/"), Some((&b"d/"[..], 0)));
         assert_eq!(listed_entry(b"-rw-r--r--  0 0      0          12 Dec 10 22:12  leading space"), Some((&b" leading space"[..], 12)));
         assert_eq!(listed_entry(b"crw-r--r--  0 0      0         8,1 Dec 10 22:12 dev"), Some((&b"dev"[..], 0)));
+        // An owner or group with a space moves every part after it along one, so nothing in the
+        // line can be trusted, even when what lands in the size's place is a number.
+        assert_eq!(listed_entry(b"-rw-r--r--  0 alice  Domain Users  5000 Dec 10 22:12 a.txt"), None);
+        assert_eq!(listed_entry(b"-rw-r--r--  0 alice  Group 42   5000 Dec 10 22:12 a.txt"), None);
+        assert_eq!(listed_entry(b"-rw-r--r--  0 0      0      lots Dec 10 22:12 a.txt"), None);
         assert_eq!(listed_entry(b"bsdtar: Error opening archive"), None);
         assert_eq!(listed_entry(b""), None);
     }

@@ -325,10 +325,12 @@ everything in the archive is inside one folder, that folder comes out as itself,
 another one. Extract is also in the right-click menu. It runs as a job you can stop, and Undo
 moves the folder to the Trash. A damaged archive, one with a password, or one with items that
 would land outside its folder or links that point outside it leaves nothing behind and says why.
+In Open and Save dialogs, opening an archive picks it, as any other file. To open one in another
+app, use Open with….
+
 A zip, 7z or rar archive lists the sizes of what it holds, so one that says it needs more than
 the folder's disk has free is refused before it starts, naming both sizes. Gannet reads that
-list for up to 2 seconds and treats it only as a hint: the checks while it unpacks still apply. In Open and Save dialogs,
-opening an archive picks it, as any other file. To open one in another app, use Open with….
+list for up to 2 seconds and treats it only as a hint: the checks while it unpacks still apply.
 
 **Compress to ZIP**, next to Extract in the right-click menu, makes a zip of what's selected
 and, in a folder, selects it. From Recent, which isn't a folder it can show in, it says where
