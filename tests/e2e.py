@@ -233,10 +233,14 @@ BESIDE_X = 900
 
 def menu_choose(a, label):
     """Chooses an item in the menu the pointer opened by keyboard, wherever it is in the list.
-    Down passes over the separators, which are "-" in the list."""
-    items = a.wait(lambda s: s["menu"], "the menu")["menu_items"]
-    assert label in items, items
-    a.key(*["Down"] * len([i for i in items[: items.index(label) + 1] if i != "-"]), "Return")
+    Down passes over the separators, which are "-" in the list, and the items that can't be
+    used, which are in "menu_off"."""
+    s = a.wait(lambda s: s["menu"], "the menu")
+    items, off = s["menu_items"], set(s["menu_off"])
+    assert label in items and label not in off, (items, off)
+    a.key(*["Down"] * len([i for i in items[: items.index(label) + 1] if i != "-" and i not in off]))
+    a.wait(lambda s: s["menu_at"] == label, f"{label} picked")
+    a.key("Return")
 
 
 @check
@@ -4412,7 +4416,9 @@ def dialog_buttons_menus_and_suggestions_are_44_by_default(h):
                     s = a.wait(lambda s: s["names"] == ["a.txt"] and s["targets"]["row_h"] == scale * ROW, "listed")
                     assert (s["base"] == 0xfafafa) == (theme == "light"), f"{tag}: {s['base']:06x}"
                     assert not s["targets"]["large"]
-                    # The list's menu, from the keyboard: 44 an item, scrolled at the end.
+                    # The list's menu, from the keyboard: 44 an item, and its last item in the
+                    # window. A menu taller than the window scrolling is in the unit test
+                    # a_long_menu_in_a_short_window_keeps_44_px_items_and_scrolls.
                     a.key("Menu")
                     s = a.wait(lambda s: s["menu"] and s["targets"]["menu"], "the menu")
                     items = s["targets"]["menu"]

@@ -635,6 +635,7 @@ impl Menu {
     /// Which of its items are separators, one bit each, for [`Scroller`]. Only the first 64
     /// can be: no menu has a separator past that.
     pub fn separators(&self) -> u64 {
+        debug_assert!(!self.items.iter().skip(64).any(MenuItem::is_separator), "a separator past a menu's 64th item");
         self.items.iter().take(64).enumerate().filter(|(_, i)| i.is_separator()).fold(0, |m, (i, _)| m | 1 << i)
     }
 }
@@ -5837,20 +5838,21 @@ impl App {
     }
 
     /// The wheel over an open menu scrolls it, if it's taller than the window, and picks the
-    /// item that comes under the pointer, as moving the pointer would. It closes a submenu, which
-    /// would be left beside an item that's moved; over the submenu, it does nothing.
+    /// item that comes under the pointer, as moving the pointer would. Any wheel over the menu
+    /// closes a submenu, whether or not the menu scrolls, so the submenu is never left beside an
+    /// item that's moved; over the submenu, the wheel does nothing.
     fn menu_wheel(&mut self, lines: f64, pixels: f64) {
         let Some(m) = self.menu.as_ref() else { return };
         if m.sub.as_deref().is_some_and(|s| self.menu_rect(s).contains(self.pointer.0, self.pointer.1)) {
             return;
         }
+        self.close_submenu();
+        let Some(m) = self.menu.as_ref() else { return };
         let sc = self.menu_scroller(m);
         let to = sc.wheel(lines, pixels, self.scale);
         if to == sc.scroll {
             return;
         }
-        self.close_submenu();
-        let Some(m) = self.menu.as_ref() else { return };
         let (r, (px, py)) = (self.menu_rect(m), self.pointer);
         if let Some(m) = self.menu.as_mut() {
             m.scroll = to;
@@ -16752,6 +16754,28 @@ mod tests {
         press_at(&mut r, size.x + 30, size.y + size.h / 2);
         assert!(r.app.menu.is_none());
         assert_eq!(r.app.sort.key, SortKey::Size);
+    }
+
+    #[test]
+    fn the_wheel_over_a_menu_that_fits_closes_its_submenu() {
+        let mut r = target_rig("menu-sub-wheel", 3, false);
+        let l = r.app.layout();
+        right_click(&mut r, l.list.x + 60, l.list.bottom() - 10);
+        let sort = menu_item(&r, "Sort by");
+        move_to(&mut r, sort.x + 40, sort.y + sort.h / 2);
+        let m = r.app.menu.as_ref().unwrap();
+        assert!(m.sub.is_some() && r.app.menu_scroller(m).most() == 0, "open, on a menu that fits");
+        // Over the submenu, the wheel does nothing.
+        let name = submenu_item(&r, "Name");
+        move_to(&mut r, name.x + 30, name.y + name.h / 2);
+        r.app.input(Input::Scroll { lines: 3.0, pixels: 0.0 });
+        assert!(r.app.menu.as_ref().unwrap().sub.is_some());
+        // Over the menu, it closes it, though the menu doesn't scroll.
+        let hidden = menu_item(&r, "Show hidden files");
+        r.app.pointer = (hidden.x + 40, hidden.y + hidden.h / 2);
+        r.app.input(Input::Scroll { lines: 3.0, pixels: 0.0 });
+        let m = r.app.menu.as_ref().expect("the menu stays");
+        assert!(m.sub.is_none() && m.scroll == 0);
     }
 
     #[test]
