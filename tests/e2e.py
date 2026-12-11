@@ -4525,7 +4525,8 @@ def the_rest_of_the_targets_are_44_by_default(h):
                     a.click(ROW_X * scale, row_y(s["names"].index("notes.md")) * scale, 0x111)
                     menu_choose(a, "Open with…")
                     h.wait_window(10)
-                    w = wait_open_with(lambda s: s["rows"] and "targets" in s, "the apps")
+                    # The window can first draw at 1x, before it hears its output's scale.
+                    w = wait_open_with(lambda s: s["rows"] and "targets" in s and s["targets"]["open"][3] == t, "the apps, at the output's scale")
                     wt = w["targets"]
                     tall(wt["search"], t, f"{tag}: the search field")
                     tall(wt["open"], t, f"{tag}: Open")
