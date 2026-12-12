@@ -4713,6 +4713,52 @@ def the_rest_of_the_targets_are_44_by_default(h):
 
 
 @check
+def the_trash_headings_fit_a_narrow_window(h):
+    """In a window 640 x 400, at 1x and at twice the scale, in light and dark, the Trash's
+    "Original location" heading is shortened to its column instead of running on under "Size",
+    and a screen reader still hears it whole (ALI-3114). The unit check
+    the_trash_headings_stay_in_their_columns_when_narrow checks the pixels at every width."""
+    assert REGISTRYD.exists(), "needs at-spi2-core"
+    fs = fresh_fs()
+    tree(fs, {"home/a-file-with-a-rather-long-name.txt": "a", "home/deep/er/still/notes.md": "n"})
+    data = SCRATCH / "client/data"
+    shutil.rmtree(data / "Trash", ignore_errors=True)
+    trash_by_hand(data, fs / "home/a-file-with-a-rather-long-name.txt")
+    trash_by_hand(data, fs / "home/deep/er/still/notes.md")
+    shutil.rmtree(SCRATCH / "client/home/.local/state/aliasos", ignore_errors=True)
+    gtk = SCRATCH / "client/config/gtk-4.0"
+    sr = ScreenReader()
+    try:
+        for theme in ("light", "dark"):
+            if theme == "dark":
+                gtk.mkdir(parents=True, exist_ok=True)
+                (gtk / "settings.ini").write_text("[Settings]\ngtk-application-prefer-dark-theme=1\n")
+            for scale in (1, 2):
+                tag = f"{theme}-{scale}x"
+                a = App(h, data / "Trash/files", extra_env={"DBUS_SESSION_BUS_ADDRESS": sr.session.address})
+                try:
+                    a.sway(f"output * mode {640 * scale}x{400 * scale}")
+                    a.sway(f"output * scale {scale}")
+                    s = a.wait(lambda s: sorted(s["names"]) == ["a-file-with-a-rather-long-name.txt", "notes.md"] and s["targets"]["row_h"] == scale * ROW, "the Trash, at the scale")
+                    s = a.wait(lambda s: (s["base"] == 0xfafafa) == (theme == "light"), f"{tag}: the {theme} theme")
+                    time.sleep(0.4)
+                    a.shot(f"trash-headings-640-{tag}")
+                    if (theme, scale) == ("light", 1):
+                        sr.screen_reader(True)
+                        sr.until("apps", lambda x: x == ["Gannet"], "registered once a screen reader is on")
+                        t = sr.until("table", lambda t: len(t["rows"]) == 2, "the Trash's table")
+                        names = [c["name"] for c in t["columns"]]
+                        assert names == ["Name", "Original location", "Size", "Deleted"], names
+                finally:
+                    a.sway("output * scale 1")
+                    a.sway("output * mode 1280x800")
+                    a.close()
+    finally:
+        shutil.rmtree(gtk, ignore_errors=True)
+        sr.stop()
+
+
+@check
 def the_context_menu_is_what_can_be_done_to_the_files_or_in_the_folder(h):
     """Right-clicking a file shows what can be done to it, and empty space what can be done in the
     folder, in groups with a line between them. Sort by opens a submenu, from the pointer and the

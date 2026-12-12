@@ -337,26 +337,44 @@ impl Text {
     }
 
     /// Draws text that must fit in `max_w`, cutting from the middle so the end of a
-    /// file name (usually the extension or a number) stays visible.
-    pub fn draw_fitted(&mut self, canvas: &mut Canvas, s: &str, x: f32, y: i32, max_w: f32, color: u32) {
-        let run = self.shape(s);
-        if run.width <= max_w {
-            self.draw(canvas, &run, x, y, color);
-            return;
-        }
-        let fitted = self.fit(&run, max_w);
-        self.draw(canvas, &fitted, x, y, color);
+    /// file name (usually the extension or a number) stays visible. Says how wide it's drawn.
+    pub fn draw_fitted(&mut self, canvas: &mut Canvas, s: &str, x: f32, y: i32, max_w: f32, color: u32) -> f32 {
+        let run = self.fitted(s, max_w, Cut::Middle);
+        self.draw(canvas, &run, x, y, color);
+        run.width
     }
 
-    /// A copy of `run` with the middle replaced by an ellipsis, at most `max_w` wide.
-    fn fit(&mut self, run: &Run, max_w: f32) -> Run {
+    /// Draws text that must fit in `max_w`, cutting from the end, for words such as a column's
+    /// heading, which read from their start. Says how wide it's drawn.
+    pub fn draw_fitted_end(&mut self, canvas: &mut Canvas, s: &str, x: f32, y: i32, max_w: f32, color: u32) -> f32 {
+        let run = self.fitted(s, max_w, Cut::End);
+        self.draw(canvas, &run, x, y, color);
+        run.width
+    }
+
+    /// How wide `draw_fitted_end` draws `s` in `max_w`, to place it before drawing it.
+    pub fn fitted_end_width(&mut self, s: &str, max_w: f32) -> f32 {
+        self.fitted(s, max_w, Cut::End).width
+    }
+
+    /// `s` shaped, and cut to fit `max_w` if it's wider.
+    fn fitted(&mut self, s: &str, max_w: f32, cut: Cut) -> Arc<Run> {
+        let run = self.shape(s);
+        if run.width <= max_w { run } else { Arc::new(self.fit(&run, max_w, cut)) }
+    }
+
+    /// A copy of `run` with the middle, or the end, replaced by an ellipsis, at most `max_w` wide.
+    fn fit(&mut self, run: &Run, max_w: f32, cut: Cut) -> Run {
         let ell = self.shape("…");
         // Too narrow even for the ellipsis: drawing nothing beats running into the next column.
         if max_w < ell.width {
             return Run { glyphs: Vec::new(), width: 0.0 };
         }
         let keep = (max_w - ell.width).max(0.0);
-        let tail_w = (keep * 0.33).min(keep);
+        let tail_w = match cut {
+            Cut::Middle => keep * 0.33,
+            Cut::End => 0.0,
+        };
         let head_w = keep - tail_w;
         let mut glyphs = Vec::new();
         for g in &run.glyphs {
@@ -385,7 +403,10 @@ impl Text {
                 glyphs.push(Glyph { x: g.x + s, ..*g });
             }
         }
-        Run { glyphs, width: max_w.min(run.width) }
+        // As wide as what's drawn, which can be a little short of `max_w`: whatever comes
+        // after a cut text, like a sort arrow, then sits right after it.
+        let width = shift.map_or(after_ell, |s| run.width + s);
+        Run { glyphs, width: width.min(max_w) }
     }
 
     fn next_x(&self, run: &Run, i: usize) -> f32 {
@@ -429,6 +450,13 @@ fn map_file(path: &Path) -> Option<&'static [u8]> {
         let p = mmap(std::ptr::null_mut(), len, ProtFlags::READ, MapFlags::PRIVATE, &file, 0).ok()?;
         Some(std::slice::from_raw_parts(p as *const u8, len))
     }
+}
+
+/// Which part of a text too long for its room gives way to an ellipsis.
+#[derive(Clone, Copy)]
+enum Cut {
+    Middle,
+    End,
 }
 
 /// Asks fontconfig for a font, through `fc-match` so startup doesn't pay to load it
@@ -536,12 +564,35 @@ mod tests {
         let Some(mut t) = text() else { return };
         let long = format!("{}-ending.pdf", "a".repeat(200));
         let run = t.shape(&long);
-        let fitted = t.fit(&run, 120.0);
+        let fitted = t.fit(&run, 120.0, Cut::Middle);
         assert!(fitted.width <= 120.0);
         let last = fitted.glyphs.last().unwrap();
         assert!(last.x < 120.0, "last glyph at {}", last.x);
         // Tail glyphs came through: the final glyph is the final glyph of the original.
         assert_eq!(last.id, run.glyphs.last().unwrap().id);
+        // Its width is where that glyph ends, not the room it was given.
+        let end = last.x + run.width - run.glyphs.last().unwrap().x;
+        assert!((fitted.width - end).abs() < 0.01, "{} wide, drawn to {end}", fitted.width);
+    }
+
+    #[test]
+    fn an_end_cut_keeps_the_start_and_ends_in_an_ellipsis() {
+        let Some(mut t) = text() else { return };
+        let run = t.shape("Original location");
+        let start = t.shape("Original");
+        let ell = t.shape("…");
+        let fitted = t.fit(&run, start.width + ell.width, Cut::End);
+        assert!(fitted.width <= start.width + ell.width);
+        let ids: Vec<_> = fitted.glyphs.iter().map(|g| g.id).collect();
+        let want: Vec<_> = start.glyphs.iter().chain(&ell.glyphs).map(|g| g.id).collect();
+        assert_eq!(ids, want, "\"Original…\"");
+        // Given a little more room than that, it's still only as wide as "Original…".
+        let roomy = t.fit(&run, start.width + ell.width + 1.0, Cut::End);
+        assert_eq!(roomy.glyphs.len(), fitted.glyphs.len());
+        assert!((roomy.width - (start.width + ell.width)).abs() < 0.5, "{} wide", roomy.width);
+        // The middle cut, by contrast, keeps the end.
+        let middle = t.fit(&run, start.width + ell.width, Cut::Middle);
+        assert_eq!(middle.glyphs.last().unwrap().id, run.glyphs.last().unwrap().id);
     }
 
     #[test]
@@ -549,10 +600,10 @@ mod tests {
         let Some(mut t) = text() else { return };
         let run = t.shape("something long enough");
         for w in [0.0, 1.0] {
-            let f = t.fit(&run, w);
+            let f = t.fit(&run, w, Cut::Middle);
             assert!(f.glyphs.is_empty(), "nothing fits in {w}");
         }
-        let _ = t.fit(&run, 8.0);
+        let _ = t.fit(&run, 8.0, Cut::Middle);
     }
 
     #[test]

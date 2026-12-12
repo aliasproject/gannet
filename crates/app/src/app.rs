@@ -8878,6 +8878,120 @@ mod tests {
         assert!(!r.app.search_below, "nor does Ctrl+F in the box turn it into one");
     }
 
+    /// No column heading runs into the next, in the Trash, whose "Original location" is the
+    /// longest, at any width down to the narrowest window, at 1x and 2x (ALI-3114). The space
+    /// between the columns stays the header's own colour, and a heading too long for its column
+    /// is cut at its end, so it still starts with its own words. A sorted heading's arrow stays in
+    /// its column too, just after the heading, whole or cut, and goes when the heading does.
+    #[test]
+    fn the_trash_headings_stay_in_their_columns_when_narrow() {
+        let Some((path, index)) = crate::text::fc_match("sans") else { return };
+        let mut r = Rig::new("trash-headings");
+        assert!(r.app.text.add_font(&path, index));
+        let t = r.app.trash_dir.clone();
+        fs::create_dir_all(&t).unwrap();
+        r.open(t);
+        assert!(r.app.listing.as_ref().is_some_and(|l| l.is_trash()));
+        let mut narrowed = 0;
+        let (mut cut, mut hidden) = (0, 0);
+        // At 1x and 2x, and with text twice the size, where a sorted heading can be cut too.
+        for (scale, big) in [(1, 1), (2, 1), (1, 2)] {
+            // From wide to narrow, so each heading's whole-text gap to its arrow is known first,
+            // and on a little past the narrowest window, where the names' column has no room left
+            // for its heading and arrow.
+            let mut whole_gap = [None; 3];
+            for logical in (420..=1280).rev().step_by(4) {
+                let (w, h) = (logical * scale, 400 * scale);
+                r.app.resized(w, h, scale as f64);
+                r.app.text.set_size(crate::text::UI_PX * (scale * big) as f32, false);
+                let shot = |app: &mut App| {
+                    app.invalidate_all();
+                    let mut px = vec![0u32; (w * h) as usize];
+                    let mut canvas = crate::canvas::Canvas::new(&mut px, w, h);
+                    canvas.set_clip(Rect::new(0, 0, w, h));
+                    app.paint(&mut canvas);
+                    px
+                };
+                r.app.sort = SortSpec { key: SortKey::Name, descending: false };
+                let px = shot(&mut r.app);
+                let l = r.app.layout();
+                let date_x = l.header.right() - r.app.px(spacing::SPACE_14) - l.col_date;
+                let size_x = date_x - l.col_size;
+                let origin = r.app.origin_column(l.header, size_x);
+                let gap = r.app.px(spacing::SPACE_10);
+                let name_end = origin.map_or(size_x, |(ox, _)| ox) - gap;
+                // Between the names and the locations, the locations and the sizes, and the
+                // sizes and the dates.
+                let bg = px[(l.header.y * w + l.header.x + 1) as usize];
+                let mut gaps = vec![(name_end, name_end + gap), (date_x - gap, date_x)];
+                if let Some((ox, ow)) = origin {
+                    gaps.push((ox + ow, size_x));
+                    if r.app.text.measure("Original location") > ow as f32 {
+                        narrowed += 1;
+                        // Cut at its end, so it starts with its real text: the column looks just
+                        // as the end-cut heading drawn there alone does.
+                        let mut want = vec![bg; (w * h) as usize];
+                        let mut alone = crate::canvas::Canvas::new(&mut want, w, h);
+                        alone.set_clip(Rect::new(0, 0, w, h));
+                        let by = r.app.baseline(l.header.y, l.header.h);
+                        r.app.text.draw_fitted_end(&mut alone, "Original location", ox as f32, by, ow as f32, r.app.colors.muted);
+                        for y in l.header.y..l.header.bottom() - HAIRLINE {
+                            for x in ox..ox + ow {
+                                let i = (y * w + x) as usize;
+                                assert_eq!(px[i], want[i], "{logical} px at {scale}x, text {big}x: the heading isn't \"Original…\" at {x},{y}");
+                            }
+                        }
+                    }
+                }
+                for (a, b) in gaps {
+                    for y in l.header.y..l.header.bottom() - HAIRLINE {
+                        for x in a.max(l.header.x)..b.min(l.header.right()) {
+                            assert_eq!(px[(y * w + x) as usize], bg, "{logical} px at {scale}x, text {big}x: a heading is drawn at {x},{y}, between columns {a}..{b}");
+                        }
+                    }
+                }
+                // Sorted by each column in turn, its arrow stays in the column and sits just after
+                // its heading, whole or cut; with no room for the heading, there's no arrow either.
+                let room = r.app.px(spacing::SPACE_3) + r.app.px(size::SORT_ARROW);
+                let right = l.header.right();
+                let cols = [
+                    (SortKey::Name, "Name", l.header.x + r.app.px(spacing::SPACE_14), name_end, origin.map_or(size_x, |(ox, _)| ox)),
+                    (SortKey::Size, "Size", size_x, date_x - r.app.px(spacing::SPACE_16), date_x),
+                    (SortKey::Modified, "Deleted", date_x, right - r.app.px(spacing::SPACE_14), right),
+                ];
+                for (i, (key, label, from, end, to)) in cols.into_iter().enumerate() {
+                    let [up, down] = [false, true].map(|descending| {
+                        r.app.sort = SortSpec { key, descending };
+                        shot(&mut r.app)
+                    });
+                    let rows = l.header.y..l.header.bottom() - HAIRLINE;
+                    let inked: Vec<i32> = (from..to).filter(|&x| rows.clone().any(|y| up[(y * w + x) as usize] != bg)).collect();
+                    // Only the arrow differs between up and down.
+                    let arrow: Vec<i32> = (from..to).filter(|&x| rows.clone().any(|y| up[(y * w + x) as usize] != down[(y * w + x) as usize])).collect();
+                    let Some(&last) = inked.last() else {
+                        hidden += 1;
+                        continue;
+                    };
+                    assert!(last < end, "{logical} px at {scale}x, text {big}x, by {label}: drawn at {last}, past the column's end at {end}");
+                    let Some(&arrow_x) = arrow.first() else { panic!("{logical} px at {scale}x, text {big}x, by {label}: a heading with no arrow") };
+                    let Some(&text_end) = inked.iter().rev().find(|&&x| x < arrow_x) else {
+                        panic!("{logical} px at {scale}x, text {big}x, by {label}: an arrow with no heading before it")
+                    };
+                    let gap = arrow_x - text_end;
+                    if r.app.text.measure(label) <= (end - from - room) as f32 {
+                        whole_gap[i].get_or_insert(gap);
+                    } else {
+                        cut += 1;
+                        let whole = whole_gap[i].expect("the widest window has room for every whole heading");
+                        assert!((gap - whole).abs() <= 2 * scale * big, "{logical} px at {scale}x, text {big}x, by {label}: the arrow is {gap} px after the cut heading, not about {whole}");
+                    }
+                }
+            }
+        }
+        assert!(narrowed > 0, "some width is too narrow for the whole heading");
+        assert!(cut > 0 && hidden > 0, "some width cuts a sorted heading ({cut}), and some has no room for one ({hidden})");
+    }
+
     #[test]
     fn recent_lists_used_files_newest_first_and_only_shows_them() {
         let mut r = Rig::new("recent");
