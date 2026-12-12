@@ -5713,44 +5713,50 @@ impl App {
     /// Show hidden files | Open in terminal, Reload (Search again in a search) and New window |
     /// Undo and Redo, each only when there's something to undo or redo. Recent, always newest
     /// first, has no Sort by, and nothing to paste or make.
+    ///
+    /// An Open or Save dialog's menu is this one, holding only what [`App::chooser_allows`]
+    /// (ALI-3119): it renames one item at a time, and Open is "Open folder" where only folders
+    /// are picked, left out when no folder is selected there.
     fn view_menu_items(&self) -> Vec<MenuItem> {
-        if self.chooser.is_some() {
-            return self.chooser_menu_items();
-        }
         let item = |label, keys, action| MenuItem { label, keys, action, enabled: true };
+        let chooser = self.chooser.is_some();
+        // Asked before what's costly to work out, so a chooser skips what it can't offer.
+        let ok = |a: Action| !chooser || self.chooser_allows(a);
+        let open_label = self.chooser_open_label();
         let (recent, search, trash) = (self.is_recent_view(), self.search_query().is_some(), self.listing.as_ref().is_some_and(|l| l.is_trash()));
         let mut groups: Vec<Vec<MenuItem>> = Vec::with_capacity(4);
         if self.sel_count > 0 {
             if trash {
-                groups.push(vec![item("Open", "Enter", Action::Open), item("Preview", "Space", Action::Preview), item("Copy", "Ctrl+C", Action::Copy)]);
+                groups.push(vec![item(open_label, "Enter", Action::Open), item("Preview", "Space", Action::Preview), item("Copy", "Ctrl+C", Action::Copy)]);
                 groups.push(vec![item("Restore", "", Action::Restore), item("Delete for good", "Delete", Action::DeleteForGood)]);
             } else {
-                let mut open = vec![item("Open", "Enter", Action::Open)];
-                if self.open_with_files().is_some() {
+                let mut open = vec![item(open_label, "Enter", Action::Open)];
+                if ok(Action::OpenWith) && self.open_with_files().is_some() {
                     open.push(item("Open with…", "", Action::OpenWith));
                 }
                 open.push(item("Preview", "Space", Action::Preview));
                 if recent || search {
                     open.push(item("Show in folder", "Alt+Enter", Action::ShowInFolder));
                 }
-                if self.selected_archives().is_some() {
+                if ok(Action::Extract) && self.selected_archives().is_some() {
                     open.push(item("Extract", "", Action::Extract));
                 }
-                if self.can_compress() {
+                if ok(Action::Compress) && self.can_compress() {
                     open.push(item("Compress to ZIP", "", Action::Compress));
                 }
-                if self.background_picture().is_some() {
+                if ok(Action::SetBackground) && self.background_picture().is_some() {
                     open.push(item("Set as background", "", Action::SetBackground));
                 }
-                if self.terminal_folder().is_some() {
+                if ok(Action::OpenTerminal) && self.terminal_folder().is_some() {
                     open.push(item("Open in terminal", "", Action::OpenTerminal));
                 }
                 groups.push(open);
                 if recent {
                     groups.push(vec![item("Copy", "Ctrl+C", Action::Copy)]);
                 } else {
-                    // Matches come from many folders, so they're renamed one at a time.
-                    let rename = !search || self.sel_count == 1;
+                    // Matches come from many folders, so they're renamed one at a time, as they
+                    // are in a chooser.
+                    let rename = (!search && !chooser) || self.sel_count == 1;
                     groups.push([item("Cut", "Ctrl+X", Action::Cut), item("Copy", "Ctrl+C", Action::Copy)].into_iter().chain(rename.then(|| item("Rename", "F2", Action::Rename))).collect());
                     groups.push(vec![item("Move to Trash", "Delete", Action::Trash), item("Delete for good", "Shift+Delete", Action::DeleteForGood)]);
                 }
@@ -5763,7 +5769,7 @@ impl App {
             }
             let hidden = item(if self.show_hidden { "Hide hidden files" } else { "Show hidden files" }, "Ctrl+H", Action::ToggleHidden);
             groups.push(if recent { vec![hidden] } else { vec![item("Sort by", "", Action::SortMenu), hidden] });
-            let mut here: Vec<MenuItem> = self.terminal_folder().map(|_| item("Open in terminal", "", Action::OpenTerminal)).into_iter().collect();
+            let mut here: Vec<MenuItem> = ok(Action::OpenTerminal).then(|| self.terminal_folder()).flatten().map(|_| item("Open in terminal", "", Action::OpenTerminal)).into_iter().collect();
             here.push(item(if search { "Search again" } else { "Reload" }, "F5", Action::Reload));
             here.push(item("New window", "Ctrl+N", Action::NewWindow));
             groups.push(here);
@@ -5776,7 +5782,15 @@ impl App {
             }
         }
         let mut items = Vec::with_capacity(groups.iter().map(|g| g.len() + 1).sum());
-        for g in groups.into_iter().filter(|g| !g.is_empty()) {
+        for mut g in groups {
+            // The backstop: items above are guarded only where that saves a costly check, and
+            // this drops whatever else the chooser doesn't allow, such as Open on a file.
+            if chooser {
+                g.retain(|i| ok(i.action));
+            }
+            if g.is_empty() {
+                continue;
+            }
             if !items.is_empty() {
                 items.push(MenuItem::SEPARATOR);
             }
@@ -17269,6 +17283,170 @@ mod tests {
         // against 17 items for either before.
         assert_eq!((files, folder), (9 * 44 + 2 * 9 + 8, 6 * 44 + 2 * 9 + 8));
         assert!(files < 17 * 44 + 8 - 300 && folder < (17 * 44 + 8) / 2, "{files} {folder}");
+    }
+
+    /// A rig showing its work folder in a chooser for `mode`, with a.txt, b.zip and c.txt.
+    fn chooser_menu_rig(name: &str, mode: crate::chooser::Mode) -> Rig {
+        let mut r = Rig::new(name);
+        for (f, body) in [("a.txt", "a"), ("b.zip", "bb"), ("c.txt", "ccc")] {
+            fs::write(r.work().join(f), body).unwrap();
+        }
+        let spec = crate::chooser::Spec { mode, ..crate::chooser::Spec::default() };
+        r.app.chooser = Some(crate::chooser::Chooser::new(spec, &[], None));
+        r.open(r.work());
+        r
+    }
+
+    #[test]
+    fn an_open_or_save_dialogs_menu_is_split_the_same_way_with_only_what_it_allows() {
+        use crate::chooser::Mode;
+        for mode in [Mode::Open, Mode::Save] {
+            let mut r = chooser_menu_rig(&format!("menu-split-chooser-{mode:?}"), mode);
+            r.select("a.txt");
+            assert_eq!(menu_labels(&r), ["Open", "Preview", "-", "Rename", "-", "Move to Trash"], "{mode:?}");
+            r.select("b.zip");
+            assert_eq!(menu_labels(&r), ["Open", "Preview", "-", "Rename", "-", "Move to Trash"], "{mode:?}: no Extract or Compress");
+            // Several: a dialog renames one at a time, so Rename and its group go.
+            r.app.select_all();
+            assert_eq!(menu_labels(&r), ["Open", "Preview", "-", "Move to Trash"], "{mode:?}");
+            assert!(r.app.context_items().iter().all(|i| i.enabled || i.is_separator()), "{mode:?}: nothing that can't be pressed");
+            r.app.clear_selection();
+            assert_eq!(menu_labels(&r), ["New folder", "-", "Sort by", "Show hidden files", "-", "Reload"], "{mode:?}");
+            assert!(r.app.context_items().iter().all(|i| i.is_separator() || r.app.chooser_allows(i.action)));
+            // Undo once there's something to undo, and Redo once it's undone.
+            // From the menu, as a Save dialog's name field has the keys.
+            r.select("c.txt");
+            r.app.action(Action::Trash);
+            r.idle();
+            r.app.clear_selection();
+            assert_eq!(menu_labels(&r)[6..], ["-", "Undo"], "{mode:?}");
+            r.app.action(Action::Undo);
+            r.idle();
+            r.app.clear_selection();
+            assert_eq!(menu_labels(&r)[6..], ["-", "Redo"], "{mode:?}");
+        }
+        // Where folders are picked, Open is "Open folder".
+        let mut r = chooser_menu_rig("menu-split-chooser-folder", Mode::Folder);
+        fs::create_dir(r.work().join("d")).unwrap();
+        r.open(r.work());
+        r.select("d");
+        assert_eq!(menu_labels(&r)[0], "Open folder");
+    }
+
+    /// A menu's labels, checked for separators only between groups that have something.
+    fn split_menu_labels(r: &Rig) -> Vec<&'static str> {
+        let m = menu_labels(r);
+        assert!(m.first() != Some(&"-") && m.last() != Some(&"-") && !m.windows(2).any(|w| w == ["-", "-"]), "{m:?}");
+        m
+    }
+
+    #[test]
+    fn an_open_or_save_dialogs_menu_in_recent_a_search_and_the_trash() {
+        use crate::chooser::Mode;
+        let chooser = |r: &mut Rig, mode| r.app.chooser = Some(crate::chooser::Chooser::new(crate::chooser::Spec { mode, ..crate::chooser::Spec::default() }, &[], None));
+        for mode in [Mode::Open, Mode::Save] {
+            // Recent: Show in folder, and nothing that changes a folder, so no Copy group.
+            let mut r = Rig::new(&format!("menu-chooser-recent-{mode:?}"));
+            chooser(&mut r, mode);
+            open_recent(&mut r, &["n.txt"]);
+            r.select("n.txt");
+            assert_eq!(split_menu_labels(&r), ["Open", "Preview", "Show in folder"], "{mode:?}");
+            r.app.clear_selection();
+            assert_eq!(split_menu_labels(&r), ["Show hidden files", "-", "Reload"], "{mode:?}");
+            // A search: Show in folder, Rename for one match, and no New folder.
+            let mut r = search_rig(&format!("menu-chooser-search-{mode:?}"));
+            chooser(&mut r, mode);
+            r.search("notes");
+            r.select("notes.txt");
+            assert_eq!(split_menu_labels(&r), ["Open", "Preview", "Show in folder", "-", "Rename", "-", "Move to Trash"], "{mode:?}");
+            r.app.select_all();
+            assert_eq!(split_menu_labels(&r), ["Open", "Preview", "Show in folder", "-", "Move to Trash"], "{mode:?}");
+            r.app.clear_selection();
+            assert_eq!(split_menu_labels(&r), ["Sort by", "Show hidden files", "-", "Search again"], "{mode:?}");
+            // The Trash: nothing to restore, delete or empty from a dialog.
+            let mut r = Rig::new(&format!("menu-chooser-trash-{mode:?}"));
+            trash_names(&mut r, &["a.txt"]);
+            chooser(&mut r, mode);
+            open_trash(&mut r);
+            r.select("a.txt");
+            assert_eq!(split_menu_labels(&r), ["Open", "Preview"], "{mode:?}");
+            r.app.clear_selection();
+            assert_eq!(split_menu_labels(&r), ["Sort by", "Show hidden files", "-", "Reload"], "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_folder_pickers_menu_offers_open_folder_only_for_a_folder() {
+        use crate::chooser::Mode;
+        for mode in [Mode::Folder, Mode::SaveFiles] {
+            // Files are hidden where folders are picked, so the dialog comes after the listing
+            // to hold one: the menu shouldn't rest on that alone.
+            let mut r = Rig::new(&format!("menu-chooser-open-folder-{mode:?}"));
+            fs::write(r.work().join("a.txt"), "a").unwrap();
+            fs::create_dir(r.work().join("d")).unwrap();
+            let w = r.work();
+            r.open(w.clone());
+            r.app.chooser = Some(crate::chooser::Chooser::new(crate::chooser::Spec { mode, ..crate::chooser::Spec::default() }, &[], None));
+            // A file has nothing to open where folders are picked, by menu or by Enter.
+            r.select("a.txt");
+            assert_eq!(split_menu_labels(&r), ["Preview", "-", "Rename", "-", "Move to Trash"], "{mode:?}");
+            r.key(k::KEY_Return, "");
+            r.idle();
+            assert_eq!(r.app.dir, w, "{mode:?}: Enter on a file stays");
+            assert!(r.app.chooser.is_some(), "{mode:?}: and picks nothing");
+            // With a folder among them, Open folder goes into it.
+            r.app.select_all();
+            assert_eq!(split_menu_labels(&r)[0], "Open folder", "{mode:?}");
+            r.select("d");
+            assert_eq!(split_menu_labels(&r)[0], "Open folder", "{mode:?}");
+            r.key(k::KEY_Return, "");
+            r.idle();
+            assert_eq!(r.app.dir, w.join("d"), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_dialogs_menu_is_as_short_as_the_lists_and_sorts_through_its_submenu() {
+        let mut r = chooser_menu_rig("menu-sub-chooser", crate::chooser::Mode::Open);
+        r.select("a.txt");
+        r.key(k::KEY_Menu, "");
+        let files = r.app.menu_rect(r.app.menu.as_ref().unwrap()).h;
+        r.key(k::KEY_Escape, "");
+        r.app.clear_selection();
+        r.key(k::KEY_Menu, "");
+        let folder = r.app.menu_rect(r.app.menu.as_ref().unwrap()).h;
+        // 4 items and 2 separators for a file, and 4 items and 2 separators for the folder,
+        // against 10 items for either before.
+        assert_eq!((files, folder), (4 * 44 + 2 * 9 + 8, 4 * 44 + 2 * 9 + 8));
+        let m = r.app.menu.as_ref().unwrap();
+        assert_eq!(m.items[m.at].label, "New folder");
+        r.key(k::KEY_Down, "");
+        assert_eq!(r.app.menu.as_ref().map(|m| m.items[m.at].label), Some("Sort by"), "over the separator");
+        // Right opens the same submenu as the list's, with the sort in use picked.
+        r.key(k::KEY_Right, "");
+        let sub = r.app.menu.as_ref().unwrap().sub.as_deref().expect("open");
+        assert_eq!(sub.items.iter().map(|i| i.label).collect::<Vec<_>>(), ["Name", "Size", "Modified"]);
+        assert_eq!(sub.items[sub.at].label, "Name");
+        let s = crate::a11y::Link::new().build(&mut r.app);
+        let sort = s.fixed.iter().find(|n| n.name == "Sort by").unwrap();
+        assert_eq!((sort.role, sort.expanded, sort.children.len()), (crate::a11y::Role::Menu, Some(true), 3));
+        assert!(s.fixed.iter().any(|n| n.role == crate::a11y::Role::Separator), "separators are there for a screen reader");
+        r.key(k::KEY_Left, "");
+        assert!(r.app.menu.as_ref().is_some_and(|m| m.sub.is_none()), "Left closes only the submenu");
+        r.key(k::KEY_Return, "");
+        r.key(k::KEY_Down, "");
+        r.key(k::KEY_Return, "");
+        assert!(r.app.menu.is_none());
+        assert_eq!(r.app.view_sort().key, SortKey::Size, "sorted in the dialog");
+        // The pointer opens it too.
+        r.key(k::KEY_Menu, "");
+        let at = menu_item(&r, "Sort by");
+        move_to(&mut r, at.x + 10, at.y + at.h / 2);
+        assert!(r.app.menu.as_ref().is_some_and(|m| m.sub.is_some()), "hover opens it");
+        let modified = submenu_item(&r, "Modified");
+        press_at(&mut r, modified.x + 10, modified.y + modified.h / 2);
+        assert!(r.app.menu.is_none());
+        assert_eq!(r.app.view_sort().key, SortKey::Modified);
     }
 
     #[test]

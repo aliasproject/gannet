@@ -4837,6 +4837,79 @@ def the_context_menu_is_what_can_be_done_to_the_files_or_in_the_folder(h):
 
 
 @check
+def the_open_and_save_dialogs_menu_is_split_like_the_lists(h):
+    """An Open or Save dialog's menu has the list's groups, separators and Sort by submenu,
+    holding only what a dialog can do, and sorts through the submenu from the pointer and the
+    keyboard. In light and dark (ALI-3119)."""
+    fs = fresh_fs()
+    tree(fs, {"docs/a.txt": "aaaa", "docs/b.txt": "bb", "docs/c.txt": "cccccc"})
+    docs = fs / "docs"
+    gtk = SCRATCH / "client/config/gtk-4.0"
+    files = ["Open", "Preview", "-", "Rename", "-", "Move to Trash"]
+    folder = ["New folder", "-", "Sort by", "Show hidden files", "-", "Reload"]
+    by_name, by_size = ["a.txt", "b.txt", "c.txt"], ["c.txt", "a.txt", "b.txt"]
+    # No theme left by another check, so the GTK setting picks light or dark.
+    shutil.rmtree(SCRATCH / "client", ignore_errors=True)
+    try:
+        for theme in ("light", "dark"):
+            if theme == "dark":
+                gtk.mkdir(parents=True, exist_ok=True)
+                (gtk / "settings.ini").write_text("[Settings]\ngtk-application-prefer-dark-theme=1\n")
+            p = Portal(h)
+            try:
+                for method, opts in (("OpenFile", {}), ("SaveFile", {"current_name": ("s", "new.txt")})):
+                    tag = f"{'open' if method == 'OpenFile' else 'save'}-{theme}"
+                    a = p.ask(method, "Pick", current_folder=ay(docs), **opts)
+                    s = a.wait(lambda s: s["dir"] == str(docs) and not s["loading"] and s["chooser"] and s["names"] == by_name, f"{tag}: listed")
+                    assert (s["base"] == 0xfafafa) == (theme == "light"), f"{tag}: {s['base']:06x}"
+                    bar(a, "accept")
+                    # A file: what a dialog can do to it, in 44 px rows.
+                    a.click(ROW_X, row_y(1), 0x111)
+                    s = a.wait(lambda s: s["menu"] and s["selected"] == ["b.txt"], f"{tag}: the file's menu")
+                    assert s["menu_items"] == files, (tag, s["menu_items"])
+                    assert all(r[3] == 44 for r in s["targets"]["menu"]), s["targets"]["menu"]
+                    a.shot(f"chooser-menu-file-{tag}")
+                    a.key("Escape")
+                    a.wait(lambda s: not s["menu"], f"{tag}: closed")
+                    # Empty space: what can be done in the folder.
+                    a.click(ROW_X, row_y(8), 0x111)
+                    s = a.wait(lambda s: s["menu"] and s["selected"] == [], f"{tag}: the folder's menu")
+                    assert s["menu_items"] == folder, (tag, s["menu_items"])
+                    assert all(r[3] == 44 for r in s["targets"]["menu"]), s["targets"]["menu"]
+                    a.shot(f"chooser-menu-folder-{tag}")
+                    # The pointer on Sort by opens its submenu beside it, and sorts from there.
+                    sort = s["targets"]["menu"][folder.index("Sort by") - 1]
+                    a.move(*center(sort))
+                    s = a.wait(lambda s: s["submenu"] == ["Name", "Size", "Modified"], f"{tag}: the submenu")
+                    sub = s["targets"]["submenu"]
+                    assert sub[0][1] == sort[1] and all(r[3] == 44 for r in sub), (sort, sub)
+                    a.move(*center(sub[1]))
+                    a.wait(lambda s: s["submenu_at"] == "Size", f"{tag}: Size picked")
+                    a.shot(f"chooser-menu-sort-by-{tag}")
+                    a.click(*center(sub[1]))
+                    a.wait(lambda s: not s["menu"] and s["names"] == by_size, f"{tag}: sorted by size")
+                    # From the keyboard: Right opens it on the sort in use, Left closes only it,
+                    # and Up and Enter sort by name again.
+                    a.click(ROW_X, row_y(8), 0x111)
+                    a.wait(lambda s: s["menu"] and s["selected"] == [], f"{tag}: the menu again")
+                    a.key("Down", "Down")
+                    a.wait(lambda s: s["menu_at"] == "Sort by", f"{tag}: over the separator")
+                    a.key("Right")
+                    a.wait(lambda s: s["submenu_at"] == "Size", f"{tag}: the submenu, on Size")
+                    a.shot(f"chooser-menu-sort-by-keys-{tag}")
+                    a.key("Left")
+                    a.wait(lambda s: s["menu"] and s["submenu"] is None and s["menu_at"] == "Sort by", f"{tag}: only the submenu closed")
+                    a.key("Right", "Up", "Return")
+                    a.wait(lambda s: not s["menu"] and s["names"] == by_name, f"{tag}: sorted by name")
+                    a.key("Escape")
+                    assert p.answer() == (1, {}), f"{tag}: cancelled"
+            finally:
+                p.stop()
+    finally:
+        shutil.rmtree(gtk, ignore_errors=True)
+
+
+@check
 def larger_targets_from_the_settings_file_without_a_restart(h):
     fs = fresh_fs()
     tree(fs, {"docs/inner/" + n: "x" * i for i, n in enumerate(["a.txt", "b.txt", "c.txt", "d.txt"])})
