@@ -82,7 +82,7 @@ def on_event(e):
 
 
 listener = Atspi.EventListener.new(on_event)
-for t in ["object:state-changed:focused", "object:state-changed:selected", "object:state-changed:showing", "object:state-changed:checked", "object:state-changed:sensitive", "object:selection-changed", "object:children-changed", "object:property-change:accessible-name", "object:property-change:accessible-description", "object:active-descendant-changed", "window:activate", "object:text-changed", "object:text-caret-moved", "object:text-selection-changed", "object:announcement", "object:property-change:accessible-value", "object:row-reordered"]:
+for t in ["object:state-changed:focused", "object:state-changed:selected", "object:state-changed:showing", "object:state-changed:checked", "object:state-changed:expanded", "object:state-changed:sensitive", "object:selection-changed", "object:children-changed", "object:property-change:accessible-name", "object:property-change:accessible-description", "object:active-descendant-changed", "window:activate", "object:text-changed", "object:text-caret-moved", "object:text-selection-changed", "object:announcement", "object:property-change:accessible-value", "object:row-reordered"]:
     listener.register(t)
 
 
@@ -182,6 +182,7 @@ def describe(f):
 
 STATES = {"focused": Atspi.StateType.FOCUSED, "selected": Atspi.StateType.SELECTED, "enabled": Atspi.StateType.SENSITIVE, "showing": Atspi.StateType.SHOWING, "checked": Atspi.StateType.CHECKED, "editable": Atspi.StateType.EDITABLE, "active": Atspi.StateType.ACTIVE}
 STATES |= {"default": Atspi.StateType.IS_DEFAULT, "modal": Atspi.StateType.MODAL, "invalid": Atspi.StateType.INVALID_ENTRY}
+STATES |= {"expandable": Atspi.StateType.EXPANDABLE, "expanded": Atspi.StateType.EXPANDED}
 
 
 def window(sub):

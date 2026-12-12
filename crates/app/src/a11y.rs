@@ -112,6 +112,8 @@ pub const FORMAT_KINDS: u64 = 41;
 pub const FORMAT_KIND0: u64 = 42;
 pub const SUGGESTION0: u64 = 1 << 21;
 pub const MENU_ITEM0: u64 = 1 << 17;
+/// The items of the submenu open beside the menu, by their place in it.
+pub const SUBMENU_ITEM0: u64 = 1 << 22;
 pub const DIALOG_BUTTON0: u64 = 1 << 18;
 pub const RENAME_NAME0: u64 = 1 << 19;
 
@@ -144,8 +146,14 @@ pub enum Role {
     Alert,
     /// A passphrase being typed. Its `field` has a dot for each character, never the text.
     PasswordText,
+    /// A menu, or a menu's item that opens a submenu ("Sort by"), whose items are its children
+    /// while it's open, and which is expandable.
     Menu,
     MenuItem,
+    /// One of a submenu's choices, of which one is in use: its `checked`.
+    RadioMenuItem,
+    /// The line between two groups of a menu's items.
+    Separator,
     /// One of a group of choices, of which one is picked: its `checked`.
     RadioButton,
 }
@@ -187,6 +195,8 @@ pub struct Node {
     pub more: Option<Action>,
     /// A check box's state.
     pub checked: Option<bool>,
+    /// Whether a part that opens more, as "Sort by" does its submenu, has it open.
+    pub expanded: Option<bool>,
     /// An entry's text, caret and selection.
     pub field: Option<crate::field::Field>,
 }
@@ -194,7 +204,7 @@ pub struct Node {
 impl Node {
     /// A part with nothing selected, checked or typed in, enabled and showing.
     pub fn new(id: u64, role: Role, name: impl Into<String>, rect: Rect, parent: u64) -> Self {
-        Node { id, role, name: name.into(), description: String::new(), rect, children: Vec::new(), parent, selected: false, enabled: true, showing: true, action: None, more: None, checked: None, field: None }
+        Node { id, role, name: name.into(), description: String::new(), rect, children: Vec::new(), parent, selected: false, enabled: true, showing: true, action: None, more: None, checked: None, expanded: None, field: None }
     }
 
     pub fn described(mut self, d: impl Into<String>) -> Self {
@@ -1079,21 +1089,52 @@ pub struct CaretLine {
 }
 
 /// The menu open, if one is: its parts, the menu first, and the part with the keyboard. That's
-/// the item picked, or the menu while none is, as when the pointer opened it.
+/// the item picked, in the submenu if one is, or the menu while none is, as when the pointer
+/// opened it. Separators are parts too, so a screen reader hears where the groups end. "Sort by"
+/// is a menu of its own, expandable, with the submenu's items as its children while it's open.
 fn menu(app: &App) -> Option<(Vec<Node>, Modal, u64)> {
     let m = app.menu.as_ref()?;
+    let item_rect = |r: Rect, at: Rect| Rect::new(r.x + app.px(spacing::SPACE_4), at.y, r.w - app.px(spacing::SPACE_8), at.h);
+    let sub = m.sub.as_deref().map(|s| {
+        let (r, sc) = (app.menu_rect(s), app.menu_scroller(s));
+        let current = crate::app::Action::SortBy(app.view_sort().key);
+        s.items.iter().enumerate().map(|(i, item)| {
+                let mut n = Node::new(SUBMENU_ITEM0 + i as u64, Role::RadioMenuItem, item.label, item_rect(r, sc.item(i)), 0).described(item.keys).enabled(item.enabled).selected(i == s.at && item.enabled).showing(sc.shows(i)).doing(click("Choose it", ""));
+                n.checked = Some(item.action == current);
+                n
+            })
+            .collect::<Vec<_>>()
+    });
+    let in_sub = m.sub.as_deref().filter(|s| s.items.get(s.at).is_some_and(|i| i.enabled)).map(|s| SUBMENU_ITEM0 + s.at as u64);
     let (r, sc) = (app.menu_rect(m), app.menu_scroller(m));
+    let mut subs = Vec::new();
     let items: Vec<Node> = m.items.iter().enumerate().map(|(i, item)| {
             let at = sc.item(i);
-            let rect = Rect::new(r.x + app.px(spacing::SPACE_4), at.y, r.w - app.px(spacing::SPACE_8), at.h);
+            if item.is_separator() {
+                return Node::new(MENU_ITEM0 + i as u64, Role::Separator, "", Rect::new(r.x, at.y, r.w, at.h), MENU).enabled(false).showing(sc.shows(i));
+            }
+            if item.action == crate::app::Action::SortMenu {
+                let id = MENU_ITEM0 + i as u64;
+                let mut n = Node::new(id, Role::Menu, item.label, item_rect(r, at), MENU).enabled(item.enabled).selected(i == m.at && item.enabled && in_sub.is_none()).showing(sc.shows(i)).doing(click("Open it", "Right"));
+                n.expanded = Some(sub.is_some());
+                if let Some(sub) = &sub {
+                    n.children = sub.iter().map(|c| c.id).collect();
+                    subs.extend(sub.iter().cloned().map(|mut c| {
+                        c.parent = id;
+                        c
+                    }));
+                }
+                return n;
+            }
             // The shortcut is said after the name, as it's drawn after it. An item a long menu
             // has scrolled out of view keeps where it would be, and isn't showing.
-            Node::new(MENU_ITEM0 + i as u64, Role::MenuItem, item.label, rect, MENU).described(item.keys).enabled(item.enabled).selected(i == m.at && item.enabled).showing(sc.shows(i)).doing(click("Choose it", ""))
+            Node::new(MENU_ITEM0 + i as u64, Role::MenuItem, item.label, item_rect(r, at), MENU).described(item.keys).enabled(item.enabled).selected(i == m.at && item.enabled).showing(sc.shows(i)).doing(click("Choose it", ""))
         })
         .collect();
-    let picked = m.items.get(m.at).filter(|i| i.enabled).map_or(MENU, |_| MENU_ITEM0 + m.at as u64);
+    let picked = in_sub.unwrap_or_else(|| m.items.get(m.at).filter(|i| i.enabled).map_or(MENU, |_| MENU_ITEM0 + m.at as u64));
     let mut parts = vec![Node::new(MENU, Role::Menu, "", r, FRAME).with_children(items.iter().map(|n| n.id).collect())];
     parts.extend(items);
+    parts.extend(subs);
     Some((parts, Modal { id: MENU, default: None, asked: None }, picked))
 }
 

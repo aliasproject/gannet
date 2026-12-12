@@ -2488,18 +2488,21 @@ impl App {
         // A whole multiple of the icons' grid, so the file's icon is as sharp as the small ones.
         let unit = self.px(size::ICON).max(1);
         let side = (side / unit).max(1) * unit;
-        let (gap, line, button) = (self.px(spacing::SPACE_18), self.px(size::INFO_LINE), self.target(size::BAR_CONTROL));
+        let (gap, line, button) = (self.px(spacing::SPACE_18), self.px(size::INFO_LINE), self.target(size::BUTTON_HEIGHT));
         let top = area.y + (area.h - (side + gap + line * 2 + gap + button)).max(0) / 2;
         let picture = Rect::new(area.x + (area.w - side) / 2, top, side, side);
         let first = Rect::new(area.x, picture.bottom() + gap, area.w, line);
         let second = Rect::new(area.x, first.bottom(), area.w, line);
         let open_w = self.px(size::INFO_OPEN_WIDTH);
-        let open = Rect::new(area.x + (area.w - open_w) / 2, second.bottom() + gap, open_w, button);
+        // In a short area it goes no lower than the area's bottom, over the lines if it must,
+        // so all of what takes its clicks is in the area.
+        let y = (second.bottom() + gap).min(area.bottom() - button).max(area.y);
+        let open = Rect::new(area.x + (area.w - open_w) / 2, y, open_w, button.min(area.bottom() - y).max(0));
         InfoLayout { picture, lines: [first, second], open }
     }
 
     /// The Open button, when the view for any file is showing.
-    fn info_open_rect(&self) -> Option<Rect> {
+    pub(crate) fn info_open_rect(&self) -> Option<Rect> {
         let p = self.preview.as_ref()?;
         matches!(p.content, Content::Info(_)).then(|| self.info_layout(self.preview_geometry().area).open)
     }
@@ -2732,7 +2735,18 @@ mod tests {
                 assert!(frame.rect.contains(b.x, b.y) && b.bottom() == frame.rect.bottom());
             }
             assert!(c.play.right() < c.time_x && c.seek.x > c.time_x && c.seek.right() < c.mute.x && c.mute.right() < c.volume.x, "none overlapping: {:?} {:?} {:?} {:?}", c.play, c.seek, c.mute, c.volume);
-            assert_eq!(app.info_layout(frame.area).open.h, foot.max(32), "the Open button");
+            assert_eq!(app.info_layout(frame.area).open.h, 44, "the Open button, 44 either way (ALI-2669)");
+        }
+    }
+
+    #[test]
+    fn quick_views_open_stays_in_a_short_area() {
+        let app = bare_app(960, 720);
+        for h in [500, 176, 120, 60, 44] {
+            let area = Rect::new(10, 20, 600, h);
+            let open = app.info_layout(area).open;
+            assert_eq!(open.h, 44, "{h}: a 44 px target");
+            assert!(open.y >= area.y && open.bottom() <= area.bottom(), "{h}: {open:?} in {area:?}");
         }
     }
 

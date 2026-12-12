@@ -48,6 +48,8 @@ pub enum Icon {
     Muted,
     /// On a cut file's icon, so being cut isn't told by its quieter name alone.
     Scissors,
+    /// A tick before the option a menu's in now, such as the sort, so it isn't told by colour.
+    Check,
 }
 
 // Each drawn pixel by pixel on a 16x16 grid: every pixel is fully on or off, so they're sharp
@@ -108,13 +110,15 @@ fn path_of(i: Icon) -> &'static str {
         Icon::Crumb => "M9 18l6-6-6-6",
         // Lucide's circle-alert.
         Icon::Alert => "M22 12a10 10 0 1 1-20 0a10 10 0 1 1 20 0ZM12 8L12 12M12 16L12.01 16",
+        // Lucide's check.
+        Icon::Check => "M20 6L9 17l-5-5",
     }
 }
 
-/// The chevrons, the drive, the server, the plus, the lock, the alert, the speakers and the scissors are Lucide's (https://lucide.dev, ISC; see LICENSES/lucide.txt): outlines on a
+/// The chevrons, the drive, the server, the plus, the lock, the alert, the check, the speakers and the scissors are Lucide's (https://lucide.dev, ISC; see LICENSES/lucide.txt): outlines on a
 /// 24-unit grid, stroked 2 units wide with round ends, as Lucide draws them. The rest are solid.
 fn stroked(i: Icon) -> bool {
-    matches!(i, Icon::Back | Icon::Forward | Icon::Up | Icon::Crumb | Icon::ArrowUp | Icon::ArrowDown | Icon::Disk | Icon::Server | Icon::Connect | Icon::Lock | Icon::Alert | Icon::Speaker | Icon::Muted | Icon::Scissors)
+    matches!(i, Icon::Back | Icon::Forward | Icon::Up | Icon::Crumb | Icon::ArrowUp | Icon::ArrowDown | Icon::Disk | Icon::Server | Icon::Connect | Icon::Lock | Icon::Alert | Icon::Speaker | Icon::Muted | Icon::Scissors | Icon::Check)
 }
 /// Lucide's grid and stroke, in its units.
 const LUCIDE_GRID: f32 = 24.0;
@@ -201,7 +205,7 @@ mod tests {
     #[test]
     fn every_icon_draws_something() {
         use Icon::*;
-        for i in [Folder, FolderLink, File, FileLink, Image, Video, Archive, Code, Document, Back, Forward, Up, Home, Trash, Disk, ArrowUp, ArrowDown, Close, Download, Recent, Crumb, Alert, Audio, Play, Pause, Speaker, Muted, Scissors] {
+        for i in [Folder, FolderLink, File, FileLink, Image, Video, Archive, Code, Document, Back, Forward, Up, Home, Trash, Disk, ArrowUp, ArrowDown, Close, Download, Recent, Crumb, Alert, Audio, Play, Pause, Speaker, Muted, Scissors, Check] {
             let mut px = vec![0u32; 32 * 32];
             let mut c = Canvas::new(&mut px, 32, 32);
             Icons::default().draw(&mut c, i, 0, 0, 32, 0xffffff);
