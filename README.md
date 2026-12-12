@@ -257,7 +257,10 @@ the bottom: the name to save as, a list of file types if the program gave any, a
 buttons that finish it. Enter on a folder goes into it, and Enter or a double click on a file
 picks it. Escape or closing the window cancels. Saving over a file that's there asks first,
 and typing a folder's name goes into that folder. Gannet only hands back the paths: the
-program does the opening and saving.
+program does the opening and saving. The dialog's context menu is the list's, split the same
+way, with only what a dialog can do: Open, Preview, Rename (one item at a time) and Move to
+Trash for the files selected, and New folder, Sort by, Show hidden files, Reload, and Undo or
+Redo for the folder.
 
 This goes through xdg-desktop-portal's file chooser, which GTK apps, Chromium-based browsers
 and Electron apps use. Firefox, and browsers built on it like Zen, use the portal only in
