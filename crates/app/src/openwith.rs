@@ -413,11 +413,11 @@ impl Window {
     fn layout(&mut self) -> Layout {
         let pad = self.px(spacing::SPACE_16);
         let title = Rect::new(pad, self.px(spacing::SPACE_12), self.w - 2 * pad, self.px(size::DIALOG_LINE));
-        let search = Rect::new(pad, title.bottom() + self.px(spacing::SPACE_8), self.w - 2 * pad, self.target(size::BAR_CONTROL));
+        let search = Rect::new(pad, title.bottom() + self.px(spacing::SPACE_8), self.w - 2 * pad, self.target(size::FIELD_HEIGHT));
         // "Always use it" has a line of its own above the buttons, as the type's name can be long.
         let offer = self.picker.can_always();
-        // Open and Cancel are 44 px targets.
-        let (h, always_h) = (self.target(size::BUTTON_HEIGHT), self.target(size::ALWAYS_ROW));
+        // Open and Cancel, and the "Always use it" row, are 44 px targets.
+        let (h, always_h) = (self.target(size::BUTTON_HEIGHT), self.target(size::CHECK_TARGET));
         let grow = h - self.px(size::BAR_CONTROL) + if offer { always_h - self.px(size::ALWAYS_ROW) } else { 0 };
         let bar_h = self.px(if offer { size::OPEN_WITH_BAR_ALWAYS } else { size::OPEN_WITH_BAR }) + grow;
         let bar = Rect::new(0, self.h - bar_h, self.w, bar_h);
@@ -429,9 +429,8 @@ impl Window {
         let open = Rect::new(self.w - pad - w, y, w, h);
         let w = button_w(self, "Cancel");
         let cancel = Rect::new(open.x - self.px(spacing::SPACE_8) - w, y, w, h);
-        // Only the box and its label take a click.
-        let label_w = self.text.measure(&self.picker.always_label()) as i32 + self.px(spacing::SPACE_22);
-        let always = offer.then(|| Rect::new(pad, bar.y + self.px(spacing::SPACE_10), label_w.min(self.w - 2 * pad), always_h));
+        // The whole row takes a click, as a dialog's checkbox row does.
+        let always = offer.then(|| Rect::new(pad, bar.y + self.px(spacing::SPACE_10), self.w - 2 * pad, always_h));
         Layout { title, search, list, bar, always, cancel, open }
     }
 
@@ -760,6 +759,12 @@ impl Window {
         c.fill(l.bar, co.surface);
         c.fill(Rect::new(0, l.bar.y, l.bar.w, HAIRLINE), co.border);
         if let Some(r) = l.always {
+            // The whole row takes the click, so the whole row shows the pointer's over it, as an
+            // app's row does.
+            if self.hover == Hit::Always {
+                let pad = self.px(spacing::SPACE_8);
+                c.rrect(Rect::new(r.x - pad, r.y, r.w + 2 * pad, r.h), self.px(radius::CONTROL), co.hover);
+            }
             let s = self.px(size::CHECKBOX);
             let bx = Rect::new(r.x, r.y + (r.h - s) / 2, s, s);
             let on = self.picker.always;
@@ -898,7 +903,7 @@ pub fn main() -> ! {
             }
         }
         #[cfg(feature = "bench")]
-        bench.idle(&win);
+        bench.idle(&mut win);
         if let Err(e) = wl.conn.flush()
             && !matches!(&e, wayland_client::backend::WaylandError::Io(io) if io.kind() == std::io::ErrorKind::WouldBlock)
         {
@@ -1055,21 +1060,35 @@ mod bench {
             Self { path: std::env::var("GANNET_STATE").ok().map(|p| format!("{p}.openwith")), last: String::new() }
         }
 
-        pub fn idle(&mut self, w: &Window) {
+        pub fn idle(&mut self, w: &mut Window) {
             let Some(path) = self.path.clone() else { return };
             let esc = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
             let rows: Vec<String> = w.picker.rows.iter().map(|r| match r {
                 Row::Heading(h) => esc(&format!("# {h}")),
                 Row::App(c) => esc(&format!("{}|{}{}", c.id, c.name, if c.default { "|default" } else { "" })),
             }).collect();
+            // The targets, each as [x, y, w, h]: the search field, "Always use it", Cancel, Open,
+            // and how tall an app's row is.
+            let rect = |r: crate::canvas::Rect| format!("[{},{},{},{}]", r.x, r.y, r.w, r.h);
+            let l = w.layout();
+            let targets = format!(
+                "{{\"search\":{},\"always\":{},\"cancel\":{},\"open\":{},\"app_h\":{},\"list\":{}}}",
+                rect(l.search),
+                l.always.map_or_else(|| "null".to_string(), rect),
+                rect(l.cancel),
+                rect(l.open),
+                w.picker.rows.iter().find(|r| matches!(r, Row::App(_))).map_or(0, |r| w.row_h(r)),
+                rect(l.list),
+            );
             let state = format!(
-                "{{\"title\":{},\"search\":{},\"rows\":[{}],\"picked\":{},\"always\":{},\"can_always\":{}}}\n",
+                "{{\"title\":{},\"search\":{},\"rows\":[{}],\"picked\":{},\"always\":{},\"can_always\":{},\"targets\":{}}}\n",
                 esc(&w.picker.spec.title()),
                 esc(&w.picker.search.text),
                 rows.join(","),
                 w.picker.picked().map_or_else(|| "null".to_string(), |c| esc(&c.id)),
                 w.picker.always,
                 w.picker.can_always(),
+                targets,
             );
             if state != self.last {
                 let tmp = format!("{path}.tmp");
@@ -1266,27 +1285,66 @@ mod tests {
     }
 
     #[test]
-    fn with_larger_targets_the_apps_buttons_and_box_are_44_tall() {
-        // Open and Cancel are 44 either way (ALI-2665); the search box grows with larger targets.
-        for (large, row, button, search, always) in [(false, 30, 44, 32, 28), (true, 44, 44, 44, 44)] {
+    fn the_apps_buttons_search_and_box_are_44_tall_at_any_scale_with_larger_targets_or_not() {
+        // Every target is 44 either way (ALI-2665, ALI-2669), so larger targets grow nothing
+        // again.
+        for (scale, large) in [(1.0, false), (1.0, true), (2.0, false), (2.0, true)] {
+            let t = (44.0 * scale) as i32;
             let (dir, apps) = installed();
             let db = mime_db(&dir);
             let spec = Spec { types: vec!["text/markdown".into()], offer_always: true, ..Spec::default() };
             let picker = Picker::new(spec, &apps, Some(&db), None);
-            let mut w = Window { picker, apps, text: Text::new(crate::text::UI_PX, false), colors: theme::builtin(true), scale: 1.0, large_targets: large, w: 520, h: 560, scroll: 0, pointer: (0, 0), hover: Hit::None, last_click: None, dirty: false, finish: None, has_keyboard: true, a11y_ids: HashMap::new() };
+            let (ww, wh) = ((520.0 * scale) as i32, (560.0 * scale) as i32);
+            let mut w = Window { picker, apps, text: Text::new(crate::text::UI_PX * scale as f32, false), colors: theme::builtin(true), scale, large_targets: large, w: ww, h: wh, scroll: 0, pointer: (0, 0), hover: Hit::None, last_click: None, dirty: false, finish: None, has_keyboard: true, a11y_ids: HashMap::new() };
             let l = w.layout();
             let tick = l.always.unwrap();
-            assert_eq!((l.open.h, l.cancel.h, l.search.h, tick.h), (button, button, search, always), "large: {large}");
-            assert!(l.open.w >= 44 && l.cancel.w >= 44);
-            assert!(l.bar.contains(tick.x, tick.y) && tick.bottom() < l.open.y && l.open.bottom() < l.bar.bottom(), "all in the bar, the box above the buttons");
-            assert_eq!((w.hit(l.open.x, l.open.y), w.hit(tick.x, tick.bottom() - 1)), (Hit::Open, Hit::Always));
+            let at = format!("scale {scale}, large: {large}");
+            assert_eq!((l.open.h, l.cancel.h, l.search.h, tick.h), (t, t, t, t), "{at}");
+            assert!(l.open.w >= t && l.cancel.w >= t, "{at}");
+            assert!(l.bar.contains(tick.x, tick.y) && tick.bottom() < l.open.y && l.open.bottom() < l.bar.bottom(), "all in the bar, the box above the buttons: {at}");
+            // The bar grows by what the 44 px buttons and row have over the sizes it's made of,
+            // once.
+            let px = |v: f64| (v * scale).round() as i32;
+            assert_eq!(l.bar.h, px(96.0) + (t - px(32.0)) + (t - px(28.0)), "{at}");
+            assert_eq!(l.bar.h, px(124.0), "{at}: pinned, so retuning bar-control or always-row alone shows here");
+            // The whole "Always use it" row takes the click, past the end of its label.
+            assert_eq!(tick.w, ww - 2 * px(16.0), "{at}");
+            assert_eq!((w.hit(l.open.x, l.open.y), w.hit(tick.x, tick.y), w.hit(tick.right() - 1, tick.bottom() - 1)), (Hit::Open, Hit::Always, Hit::Always), "{at}");
+            assert!(l.search.y >= l.title.bottom() && l.search.bottom() < l.list.y, "{at}");
             // The first app, under its heading.
-            let (tops, _) = w.row_tops();
-            assert_eq!(tops[2] - tops[1], row);
+            let (tops, total) = w.row_tops();
+            assert_eq!(tops[2] - tops[1], t, "{at}");
             let top = l.list.y + tops[1];
-            assert_eq!((w.hit(l.list.x + 20, top), w.hit(l.list.x + 20, top + row - 1)), (Hit::Row(1), Hit::Row(1)));
+            assert_eq!((w.hit(l.list.x + 20, top), w.hit(l.list.x + 20, top + t - 1)), (Hit::Row(1), Hit::Row(1)), "{at}");
+            // A list taller than its room scrolls, and the last app can be brought into view.
+            if total > l.list.h {
+                let last = w.picker.rows.len() - 1;
+                w.picker.cursor = Some(last);
+                w.reveal();
+                let (tops, _) = w.row_tops();
+                assert!(w.scroll > 0 && tops[last] + t <= w.scroll + l.list.h, "{at}");
+            }
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn a_short_window_scrolls_the_44_px_apps() {
+        let (dir, apps) = installed();
+        let db = mime_db(&dir);
+        let spec = Spec { types: vec!["text/markdown".into()], offer_always: true, ..Spec::default() };
+        let picker = Picker::new(spec, &apps, Some(&db), None);
+        let mut w = Window { picker, apps, text: Text::new(crate::text::UI_PX, false), colors: theme::builtin(true), scale: 1.0, large_targets: false, w: 520, h: 300, scroll: 0, pointer: (0, 0), hover: Hit::None, last_click: None, dirty: false, finish: None, has_keyboard: true, a11y_ids: HashMap::new() };
+        let l = w.layout();
+        let (_, total) = w.row_tops();
+        assert!(total > l.list.h && l.list.h > 0, "more apps than room: {total} in {}", l.list.h);
+        let last = w.picker.rows.len() - 1;
+        w.picker.cursor = Some(last);
+        w.reveal();
+        let (tops, _) = w.row_tops();
+        assert_eq!(w.scroll, tops[last] + 44 - l.list.h, "scrolled so the last app shows whole");
+        assert_eq!(w.hit(l.list.x + 20, l.list.bottom() - 1), Hit::Row(last));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
