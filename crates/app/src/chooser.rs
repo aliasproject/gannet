@@ -453,9 +453,19 @@ impl App {
     /// Whether a chooser lets its list do `a` here, by menu or key alike. What changes the
     /// folder needs one it can change: not Recent, and not the Trash, where Delete would
     /// delete for good.
+    ///
+    /// Where only folders are picked, Open goes into a folder and does nothing with a file, so
+    /// it needs a folder among the rows it would take, by menu, Enter or double click alike.
     pub(crate) fn chooser_allows(&self, a: Action) -> bool {
         let changes_folder = matches!(a, Action::Rename | Action::NewFolder | Action::Trash);
-        allows(a) && (!changes_folder || self.chooser_folder_ok())
+        allows(a) && (!changes_folder || self.chooser_folder_ok()) && (a != Action::Open || self.chooser_opens())
+    }
+
+    /// Whether Open does anything with the rows it would take: in a folder picker, only when
+    /// one of them is a folder to go into.
+    fn chooser_opens(&self) -> bool {
+        let (Some(c), Some(l)) = (&self.chooser, &self.listing) else { return true };
+        matches!(c.spec.mode, Mode::Open | Mode::Save) || self.chooser_targets().iter().any(|&i| l.kind(i).is_dirlike())
     }
 
     pub fn chooser_can_accept(&self) -> bool {
@@ -779,7 +789,8 @@ impl App {
         self.invalidate_all();
     }
 
-    /// What Open is called in a chooser's menu: "Open folder" where only folders are picked.
+    /// What Open is called in a chooser's menu: "Open folder" where only folders are picked,
+    /// and there only with a folder to go into ([`App::chooser_allows`]).
     /// The menu itself is the list's ([`App::view_menu_items`]), holding only what
     /// [`App::chooser_allows`]: what helps pick, and nothing that would surprise the program
     /// waiting on it.

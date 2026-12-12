@@ -5716,7 +5716,7 @@ impl App {
     ///
     /// An Open or Save dialog's menu is this one, holding only what [`App::chooser_allows`]
     /// (ALI-3119): it renames one item at a time, and Open is "Open folder" where only folders
-    /// are picked.
+    /// are picked, left out when no folder is selected there.
     fn view_menu_items(&self) -> Vec<MenuItem> {
         let item = |label, keys, action| MenuItem { label, keys, action, enabled: true };
         let chooser = self.chooser.is_some();
@@ -5783,6 +5783,8 @@ impl App {
         }
         let mut items = Vec::with_capacity(groups.iter().map(|g| g.len() + 1).sum());
         for mut g in groups {
+            // The backstop: items above are guarded only where that saves a costly check, and
+            // this drops whatever else the chooser doesn't allow, such as Open on a file.
             if chooser {
                 g.retain(|i| ok(i.action));
             }
@@ -17215,6 +17217,78 @@ mod tests {
         r.open(r.work());
         r.select("d");
         assert_eq!(menu_labels(&r)[0], "Open folder");
+    }
+
+    /// A menu's labels, checked for separators only between groups that have something.
+    fn split_menu_labels(r: &Rig) -> Vec<&'static str> {
+        let m = menu_labels(r);
+        assert!(m.first() != Some(&"-") && m.last() != Some(&"-") && !m.windows(2).any(|w| w == ["-", "-"]), "{m:?}");
+        m
+    }
+
+    #[test]
+    fn an_open_or_save_dialogs_menu_in_recent_a_search_and_the_trash() {
+        use crate::chooser::Mode;
+        let chooser = |r: &mut Rig, mode| r.app.chooser = Some(crate::chooser::Chooser::new(crate::chooser::Spec { mode, ..crate::chooser::Spec::default() }, &[], None));
+        for mode in [Mode::Open, Mode::Save] {
+            // Recent: Show in folder, and nothing that changes a folder, so no Copy group.
+            let mut r = Rig::new(&format!("menu-chooser-recent-{mode:?}"));
+            chooser(&mut r, mode);
+            open_recent(&mut r, &["n.txt"]);
+            r.select("n.txt");
+            assert_eq!(split_menu_labels(&r), ["Open", "Preview", "Show in folder"], "{mode:?}");
+            r.app.clear_selection();
+            assert_eq!(split_menu_labels(&r), ["Show hidden files", "-", "Reload"], "{mode:?}");
+            // A search: Show in folder, Rename for one match, and no New folder.
+            let mut r = search_rig(&format!("menu-chooser-search-{mode:?}"));
+            chooser(&mut r, mode);
+            r.search("notes");
+            r.select("notes.txt");
+            assert_eq!(split_menu_labels(&r), ["Open", "Preview", "Show in folder", "-", "Rename", "-", "Move to Trash"], "{mode:?}");
+            r.app.select_all();
+            assert_eq!(split_menu_labels(&r), ["Open", "Preview", "Show in folder", "-", "Move to Trash"], "{mode:?}");
+            r.app.clear_selection();
+            assert_eq!(split_menu_labels(&r), ["Sort by", "Show hidden files", "-", "Search again"], "{mode:?}");
+            // The Trash: nothing to restore, delete or empty from a dialog.
+            let mut r = Rig::new(&format!("menu-chooser-trash-{mode:?}"));
+            trash_names(&mut r, &["a.txt"]);
+            chooser(&mut r, mode);
+            open_trash(&mut r);
+            r.select("a.txt");
+            assert_eq!(split_menu_labels(&r), ["Open", "Preview"], "{mode:?}");
+            r.app.clear_selection();
+            assert_eq!(split_menu_labels(&r), ["Sort by", "Show hidden files", "-", "Reload"], "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_folder_pickers_menu_offers_open_folder_only_for_a_folder() {
+        use crate::chooser::Mode;
+        for mode in [Mode::Folder, Mode::SaveFiles] {
+            // Files are hidden where folders are picked, so the dialog comes after the listing
+            // to hold one: the menu shouldn't rest on that alone.
+            let mut r = Rig::new(&format!("menu-chooser-open-folder-{mode:?}"));
+            fs::write(r.work().join("a.txt"), "a").unwrap();
+            fs::create_dir(r.work().join("d")).unwrap();
+            let w = r.work();
+            r.open(w.clone());
+            r.app.chooser = Some(crate::chooser::Chooser::new(crate::chooser::Spec { mode, ..crate::chooser::Spec::default() }, &[], None));
+            // A file has nothing to open where folders are picked, by menu or by Enter.
+            r.select("a.txt");
+            assert_eq!(split_menu_labels(&r), ["Preview", "-", "Rename", "-", "Move to Trash"], "{mode:?}");
+            r.key(k::KEY_Return, "");
+            r.idle();
+            assert_eq!(r.app.dir, w, "{mode:?}: Enter on a file stays");
+            assert!(r.app.chooser.is_some(), "{mode:?}: and picks nothing");
+            // With a folder among them, Open folder goes into it.
+            r.app.select_all();
+            assert_eq!(split_menu_labels(&r)[0], "Open folder", "{mode:?}");
+            r.select("d");
+            assert_eq!(split_menu_labels(&r)[0], "Open folder", "{mode:?}");
+            r.key(k::KEY_Return, "");
+            r.idle();
+            assert_eq!(r.app.dir, w.join("d"), "{mode:?}");
+        }
     }
 
     #[test]
