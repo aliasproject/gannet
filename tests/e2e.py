@@ -1579,6 +1579,31 @@ def trash_undo_and_delete_for_good(h):
 
 
 @check
+def delete_twice_trashes_two_files(h):
+    # After a delete the file that takes its place is selected, so Delete works again.
+    fs = fresh_fs()
+    tree(fs, {"a.txt": "a", "b.txt": "b", "c.txt": "c", "d.txt": "d"})
+    trash = SCRATCH / "client/data/Trash"
+    shutil.rmtree(trash, ignore_errors=True)
+    a = App(h, fs)
+    a.wait(lambda s: s["count"] == 4)
+    a.type("b")
+    a.wait(lambda s: s["selected"] == ["b.txt"])
+    a.key("Delete")
+    a.wait(lambda s: s["count"] == 3 and s["jobs"] == 0 and s["selected"] == ["c.txt"], "the next file selected")
+    a.shot("delete-selects-next")
+    a.key("Delete")
+    a.wait(lambda s: s["count"] == 2 and s["jobs"] == 0 and s["selected"] == ["d.txt"], "Delete again trashed it")
+    assert sorted(p.name for p in (trash / "files").iterdir()) == ["b.txt", "c.txt"]
+    # The last file gone, the new last one is selected.
+    a.key("Delete")
+    a.wait(lambda s: s["count"] == 1 and s["jobs"] == 0 and s["selected"] == ["a.txt"], "the new last file selected")
+    a.shot("delete-last-selects-new-last")
+    assert sorted(p.name for p in (trash / "files").iterdir()) == ["b.txt", "c.txt", "d.txt"]
+    a.close()
+
+
+@check
 def trash_on_another_disk_and_a_real_cross_disk_move(h):
     fs = fresh_fs()
     disk = SCRATCH / "otherdisk"
