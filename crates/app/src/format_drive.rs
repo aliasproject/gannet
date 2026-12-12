@@ -39,13 +39,16 @@ pub struct FormatAsk {
     pub name: Field,
     pub kind: FsKind,
     pub focus: Stop,
+    /// How far the formats are scrolled, in device pixels, where the dialog is too short to
+    /// show them all. Held to how far they can be where it's used (`App::format_layout`).
+    pub scroll: i32,
 }
 
 impl FormatAsk {
     /// Starts on Cancel, with exFAT picked, or the first format that can be made here.
     pub fn new(target: FormatTarget) -> Self {
         let kind = FsKind::ALL.into_iter().find(|k| !target.missing.iter().any(|(m, _)| m == k)).unwrap_or(FsKind::Exfat);
-        let mut a = Self { target, name: Field::new(""), kind, focus: Stop::Button(CANCEL) };
+        let mut a = Self { target, name: Field::new(""), kind, focus: Stop::Button(CANCEL), scroll: 0 };
         a.check();
         a
     }

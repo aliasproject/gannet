@@ -318,12 +318,17 @@ pub struct FormatLayout {
     pub lines: Vec<String>,
     pub name: Rect,
     /// The lines under the name: why it can't be used, or the format's rule for names, wrapped
-    /// to its width. It's as tall as the longest rule, so it doesn't jump as formats are picked.
+    /// to its width. It's as tall as the rule of the format picked, which is never shorter than
+    /// why a name can't be used, so it doesn't jump as a name is typed.
     pub name_line: Rect,
     pub name_lines: Vec<String>,
     /// Where the formats' heading is drawn, beside the first.
     pub kinds_label: Rect,
-    /// Each format's row, in `FsKind::ALL`'s order.
+    /// The formats' rows, in `FsKind::ALL`'s order, in a view that scrolls when the dialog is
+    /// too short for them all. No cues: a thin scroll bar beside them says there's more.
+    pub kinds_view: Scroller,
+    /// Each format's row, in `FsKind::ALL`'s order, where it is scrolled to: above or below the
+    /// view when it's scrolled out of it.
     pub kinds: Vec<Rect>,
 }
 
@@ -1324,6 +1329,9 @@ impl App {
                 m.scroll = (m.scroll as f64 * by).round() as i32;
             }
             self.suggest_scroll = (self.suggest_scroll as f64 * by).round() as i32;
+            if let Some(Dialog::Format(a)) = self.dialog.as_mut() {
+                a.scroll = (a.scroll as f64 * by).round() as i32;
+            }
         }
         self.scale = scale;
         self.text.set_size(crate::text::UI_PX * scale as f32, crate::text::UI_HINTED && scale < 1.5);
@@ -1335,6 +1343,7 @@ impl App {
         // A menu or the suggestions keep the item picked in view, at the new size.
         self.menu_reveal();
         self.suggest_reveal();
+        self.format_reveal();
         self.stats_range = (0, 0);
         self.request_stats();
         self.preview_rescale();
@@ -2454,6 +2463,10 @@ impl App {
                 }
             }
             _ => return,
+        }
+        // A format picked, or the formats given the keyboard, shows the one picked.
+        if matches!(&self.dialog, Some(Dialog::Format(a)) if a.focus == FormatStop::Kind) {
+            self.format_reveal();
         }
         self.invalidate_all();
     }
@@ -4630,12 +4643,22 @@ impl App {
             }
             _ => return,
         }
+        // Moving among the formats, or onto them, brings the one picked into view.
+        if focus == FormatStop::Kind || matches!(&self.dialog, Some(Dialog::Format(a)) if a.focus == FormatStop::Kind) {
+            self.format_reveal();
+        }
         self.invalidate_all();
     }
 
     /// Where the format dialog's parts are: the warning's lines wrapped under the title, the
     /// name field with its label and the line under it, and each format's row, two lines tall.
+    ///
+    /// In a window too short for it all, what gives first is how many formats show at once: they
+    /// scroll, down to one showing. Then the warning's lines go, the last kept ending in "…";
+    /// then the space between the parts; and last the note's lines. A screen reader still has all
+    /// of the warning and the note.
     pub fn format_layout(&mut self, a: &FormatAsk) -> FormatLayout {
+        use gannet_core::disks::FsKind;
         let w = self.px(size::FORMAT_DIALOG_WIDTH).min(self.w - self.px(spacing::DIALOG_MARGIN * 2.0)).max(1);
         let pad = self.px(spacing::SPACE_16);
         let row = self.px(size::DIALOG_LINE);
@@ -4645,35 +4668,66 @@ impl App {
         let field_h = self.dialog_field_h();
         let label = self.px(size::FORM_LABEL);
         let kind_h = self.target(size::FORMAT_OPTION_ROW);
-        let n = gannet_core::disks::FsKind::ALL.len() as i32;
+        let n = FsKind::ALL.len() as i32;
         let gap = self.px(spacing::SPACE_8);
         let name_w = (w - 2 * pad - label).max(1);
         let text = &mut self.text;
-        let name_lines = crate::connect::wrap(&a.name_line(), name_w as f32, |s| text.measure(s));
-        let rule_rows = gannet_core::disks::FsKind::ALL.iter().map(|k| crate::connect::wrap(k.label_rule(), name_w as f32, |s| text.measure(s)).len()).max().unwrap_or(1).max(name_lines.len()) as i32;
+        let mut name_lines = crate::connect::wrap(&a.name_line(), name_w as f32, |s| text.measure(s));
+        // The note has room for the picked format's rule, which says more than any reason a name
+        // can't be used (`a_names_errors_never_wrap_longer_than_its_formats_rule`), so typing
+        // doesn't move the formats. Only picking another format can, and then only what's under
+        // the note: the dialog keeps its top where it'd be with the longest rule.
+        let rule_rows = |k: FsKind, text: &mut crate::text::Text| crate::connect::wrap(k.label_rule(), name_w as f32, |s| text.measure(s)).len() as i32;
+        let mut note_rows = rule_rows(a.kind, text).max(name_lines.len() as i32);
+        let tallest = FsKind::ALL.into_iter().map(|k| rule_rows(k, text)).max().unwrap_or(1).max(note_rows);
         let gaps = self.px(spacing::SPACE_12) + gap + gap + self.px(spacing::SPACE_10);
-        let rest = gaps + row + field_h + row * rule_rows + n * kind_h + self.dialog_button_h() + self.px(spacing::SPACE_12);
-        // In a short window, the warning's lines that don't fit go, the last kept ending in "…".
-        // A screen reader still has it all.
+        // The title, the name field, the buttons and the padding under them.
+        let fixed = row + field_h + self.dialog_button_h() + self.px(spacing::SPACE_12);
+        let all_kinds = n * kind_h;
+        let least = kind_h.min(all_kinds);
         let avail = self.h - self.px(spacing::DIALOG_MARGIN * 2.0);
-        let room = ((avail - rest) / row.max(1)).max(0) as usize;
+        // The warning and the space between the parts are worked out as if the longest rule
+        // showed, so picking a format never moves the name: only the formats' view gives or
+        // takes the difference.
+        let room = ((avail - gaps - fixed - row * tallest - least) / row.max(1)).max(0) as usize;
         let text = &mut self.text;
         crate::connect::cut(&mut lines, room, max, |s| text.measure(s));
-        let h = rest + row * lines.len() as i32;
-        // Still too tall, the space between the parts shrinks, so the name, the formats and the
-        // buttons keep their 44 px and don't overlap.
-        let f = squeeze(h, avail, gaps);
+        let f = squeeze(gaps + fixed + row * (lines.len() as i32 + tallest) + least, avail, gaps);
         let g = |v: i32| kept_gap(v, f);
-        let h = h.min(avail).max(1);
-        let rect = Rect::new((self.w - w) / 2, (self.h - h) / 2, w, h);
+        let gaps = g(self.px(spacing::SPACE_12)) + g(gap) + g(gap) + g(self.px(spacing::SPACE_10));
+        let left = avail - gaps - fixed - row * lines.len() as i32 - least;
+        if left < row * note_rows {
+            note_rows = (left / row.max(1)).max(1);
+            let text = &mut self.text;
+            crate::connect::cut(&mut name_lines, note_rows as usize, name_w as f32, |s| text.measure(s));
+        }
+        let other = gaps + fixed + row * (lines.len() as i32 + note_rows);
+        let view_h = (avail - other).min(all_kinds).max(0);
+        let h = (other + view_h).min(avail).max(1);
+        let steady = (h + row * (tallest - note_rows)).min(avail);
+        let rect = Rect::new((self.w - w) / 2, (self.h - steady) / 2, w, h);
         let top = rect.y + g(self.px(spacing::SPACE_12));
         let y = top + row * (1 + lines.len() as i32) + g(gap);
         let name = Rect::new(rect.x + pad + label, y, w - 2 * pad - label, field_h);
-        let name_line = Rect::new(name.x, name.bottom(), name.w, row * rule_rows);
+        let name_line = Rect::new(name.x, name.bottom(), name.w, row * note_rows);
         let kinds_top = name_line.bottom() + g(gap);
-        let kinds: Vec<Rect> = (0..n).map(|i| Rect::new(name.x, kinds_top + i * kind_h, name.w, kind_h)).collect();
+        let kinds_view = Scroller::new(Rect::new(name.x, kinds_top, name.w, view_h), kind_h, n as usize, a.scroll, 0);
+        let kinds: Vec<Rect> = (0..n as usize).map(|i| kinds_view.item(i)).collect();
         let kinds_label = Rect::new(rect.x + pad, kinds_top, label, kind_h);
-        FormatLayout { rect, top, lines, name, name_line, name_lines, kinds_label, kinds }
+        FormatLayout { rect, top, lines, name, name_line, name_lines, kinds_label, kinds_view, kinds }
+    }
+
+    /// Scrolls the formats so the one picked shows whole, and holds their scroll to what it
+    /// can be, as after a resize.
+    pub(crate) fn format_reveal(&mut self) {
+        if !matches!(self.dialog, Some(Dialog::Format(_))) {
+            return;
+        }
+        let Some(Dialog::Format(mut a)) = self.dialog.take() else { return };
+        let l = self.format_layout(&a);
+        let i = gannet_core::disks::FsKind::ALL.iter().position(|k| *k == a.kind).unwrap_or(0);
+        a.scroll = l.kinds_view.reveal(i);
+        self.dialog = Some(Dialog::Format(a));
     }
 
     // ---- Network shares ----
@@ -6048,6 +6102,12 @@ impl App {
                         d.clamp_scroll(shown);
                     }
                     self.invalidate_all();
+                } else if matches!(self.dialog, Some(Dialog::Format(_))) {
+                    // The formats, where they don't all show. Nothing under the dialog scrolls.
+                    let Some(Dialog::Format(mut a)) = self.dialog.take() else { return };
+                    a.scroll = self.format_layout(&a).kinds_view.wheel(lines, pixels, self.scale);
+                    self.dialog = Some(Dialog::Format(a));
+                    self.invalidate_all();
                 } else if self.preview.is_some() {
                     self.preview_scroll(lines, pixels);
                 } else if self.menu.is_some() {
@@ -6689,7 +6749,7 @@ impl App {
             let format = match &d {
                 Dialog::Format(a) => {
                     let l = self.format_layout(a);
-                    if l.name.contains(x, y) { Some(Hit::FormatName) } else { l.kinds.iter().position(|r| r.contains(x, y)).map(Hit::FormatKind) }
+                    if l.name.contains(x, y) { Some(Hit::FormatName) } else { l.kinds_view.at(x, y).map(Hit::FormatKind) }
                 }
                 _ => None,
             };
@@ -7173,6 +7233,10 @@ impl App {
                             if a.focus != to {
                                 a.focus = to;
                                 self.edit_gen += 1;
+                            }
+                            // One partly scrolled out of view comes into it whole.
+                            if hit != Hit::FormatName {
+                                self.format_reveal();
                             }
                             self.invalidate_all();
                         }
@@ -16083,25 +16147,204 @@ mod tests {
             let text_end = l.top + r.app.px(26.0) * (1 + l.lines.len() as i32);
             assert!(l.top >= l.rect.y && text_end <= parts[0].y, "{scale}x {h}: the title and its line above the fields");
             r.app.dialog = Some(d);
-            // Format's name, its note and the three formats, as far as they go: here, with the
-            // warning cut to one line, a one-line note and no space left between them, they're
-            // 14 px taller than the smallest window has room for, so the last format runs under the buttons by that
-            // much. Before ALI-2669 it was 28 px, with its 30 px field and no squeeze.
-            let target = gannet_core::disks::FormatTarget { drive: "/d".into(), identity: gannet_core::disks::Identity { id: "x".into(), size: 1, media_detected: 1 }, whole: "/b".into(), model: "SanDisk Ultra".into(), size: 116_000_000_000, parts: vec![], missing: vec![], mkfs_args: true };
-            let ask = FormatAsk::new(target);
+            // Format's name, its note, and the formats, which scroll where they don't all fit:
+            // all clear of each other and of the buttons. Before ALI-3116 the last format ran
+            // under the buttons here, by 14 px with this test's fonts, about 40 with real ones.
+            let ask = FormatAsk::new(format_target());
             let f = r.app.format_layout(&ask);
             let fd = Dialog::Format(Box::new(ask));
             let buttons = r.app.dialog_button_rects(&fd);
             assert_eq!(f.name.h, t);
-            let mut parts = vec![f.name, f.name_line];
-            parts.extend(f.kinds.iter().copied());
+            let parts = [f.name, f.name_line, f.kinds_view.view];
             assert!(f.top >= f.rect.y && f.top + r.app.px(26.0) * (1 + f.lines.len() as i32) <= f.name.y, "{scale}x {h}: format: the title and warning above the name");
             for (i, p) in parts.iter().enumerate() {
                 assert!(p.y >= f.rect.y && p.bottom() <= f.rect.bottom(), "{scale}x {h}: {p:?} inside {:?}", f.rect);
                 assert!(parts[i + 1..].iter().all(|q| apart(*p, *q)), "{scale}x {h}: format: {p:?} clear of the others");
+                assert!(buttons.iter().all(|b| apart(*p, *b)), "{scale}x {h}: format: {p:?} clear of the buttons {buttons:?}");
             }
-            let under = parts.iter().map(|p| p.bottom() - buttons[0].y).max().unwrap();
-            assert!(under <= r.app.px(14.0), "{scale}x {h}: format: {under} px under the buttons");
+            assert!(f.kinds_view.view.h >= t, "{scale}x {h}: a whole format shows: {:?}", f.kinds_view.view);
+        }
+    }
+
+    /// The drive the format dialog's layout tests format.
+    fn format_target() -> FormatTarget {
+        use gannet_core::disks::Part;
+        let part = |label: &str, size: u64, stored: Option<u64>| Part { label: Some(label.into()), size, stored, locked: false };
+        FormatTarget { drive: "/d".into(), identity: gannet_core::disks::Identity { id: "x".into(), size: 1, media_detected: 1 }, whole: "/b".into(), model: "SanDisk Ultra".into(), size: 16_000_000_000, parts: vec![part("ARCH_202512", 1_300_000_000, Some(5_000)), part("ARCHISO_EF1", 8_000_000_000, None)], missing: vec![], mkfs_args: true }
+    }
+
+    /// The format dialog open in `r`, as the e2e checks open it, its layout and buttons.
+    fn format_open(r: &mut Rig) -> (FormatLayout, Vec<Rect>) {
+        let Some(d) = r.app.dialog.take() else { panic!("no dialog") };
+        let Dialog::Format(a) = &d else { panic!("not the format dialog") };
+        let l = r.app.format_layout(a);
+        let b = r.app.dialog_button_rects(&d);
+        r.app.dialog = Some(d);
+        (l, b)
+    }
+
+    /// Where the format dialog's box, title, name, note and formats' view are, and each format.
+    fn format_rects(l: &FormatLayout) -> (Rect, i32, Rect, Rect, Rect, Vec<Rect>) {
+        (l.rect, l.top, l.name, l.name_line, l.kinds_view.view, l.kinds.clone())
+    }
+
+    fn format_ask(r: &mut Rig) -> &mut FormatAsk {
+        match r.app.dialog.as_mut() {
+            Some(Dialog::Format(a)) => a,
+            _ => panic!("not the format dialog"),
+        }
+    }
+
+    /// The window sizes the format dialog is checked at: 1280 x 800 and the smallest, at 1x and
+    /// 2x, and at 1x with its text twice the size, as 200% text would make it.
+    fn format_sizes() -> Vec<(String, i32, i32, f64, bool)> {
+        let mut out = Vec::new();
+        for (w, h) in [(1280, 800), (480, 320)] {
+            for (scale, big) in [(1.0, false), (2.0, false), (1.0, true)] {
+                out.push((format!("{w}x{h} {scale}x{}", if big { " 200% text" } else { "" }), (w as f64 * scale) as i32, (h as f64 * scale) as i32, scale, big));
+            }
+        }
+        out
+    }
+
+    /// The format dialog open at a size, with a real font where there is one, so its lines wrap
+    /// as they do in the app. The rig's own text has none, and measures nothing.
+    fn format_rig(tag: &str, w: i32, h: i32, scale: f64, big: bool) -> Rig {
+        let mut r = connect_rig(tag);
+        if let Some((path, index)) = crate::text::fc_match("sans") {
+            r.app.text.add_font(&path, index);
+        }
+        r.app.resized(w, h, scale);
+        if big {
+            r.app.text.set_size(crate::text::UI_PX * 2.0 * scale as f32, false);
+        }
+        r.app.dialog = Some(Dialog::Format(Box::new(FormatAsk::new(format_target()))));
+        r
+    }
+
+    #[test]
+    fn the_format_dialogs_name_note_has_the_usual_gap_and_doesnt_move_as_a_name_is_typed() {
+        for (tag, w, h, scale, big) in format_sizes() {
+            let mut r = format_rig(&format!("format-gap-{w}-{h}-{scale}-{big}"), w, h, scale, big);
+            let row = r.app.px(size::DIALOG_LINE);
+            let (l, _) = format_open(&mut r);
+            let first = format_rects(&l);
+            // No room past what the note says: the formats are the usual 8 px under it.
+            let text = &mut r.app.text;
+            let said = crate::connect::wrap(FsKind::Exfat.label_rule(), l.name_line.w as f32, |s| text.measure(s)).len() as i32;
+            if h == (800.0 * scale) as i32 {
+                // With a font, exFAT's rule is shorter than FAT32's, which the room was before.
+                let fat = crate::connect::wrap(FsKind::Fat32.label_rule(), l.name_line.w as f32, |s| text.measure(s)).len() as i32;
+                assert!(text.measure("x") == 0.0 || said < fat, "{tag}: exFAT's rule {said} lines, FAT32's {fat}");
+                assert_eq!(l.name_line.h, row * said, "{tag}: the note's room is what it says");
+                assert_eq!(l.kinds_view.view.y - l.name_line.bottom(), r.app.px(spacing::SPACE_8), "{tag}");
+            }
+            // Names the note says can't be used, then one that can: nothing moves.
+            for name in ["Holiday photos 2026", "a/b", " x", "Fine"] {
+                let a = format_ask(&mut r);
+                a.name = Field::new(name);
+                a.check();
+                assert_eq!(a.name.error.is_some(), name != "Fine", "{tag}: {name}");
+                let (l, _) = format_open(&mut r);
+                assert_eq!(format_rects(&l), first, "{tag}: {name:?} moved the dialog");
+                assert!(l.name_lines.len() as i32 * row <= l.name_line.h, "{tag}: {name:?} fits its room");
+            }
+            // Picking another format moves only what's under the note: the title stays.
+            for kind in [FsKind::Fat32, FsKind::Ext4] {
+                format_ask(&mut r).pick(kind);
+                let (l, _) = format_open(&mut r);
+                assert_eq!((l.rect.y, l.top, l.name), (first.0.y, first.1, first.2), "{tag}: {kind:?}");
+                assert_eq!(l.kinds_view.view.y - l.name_line.bottom(), first.4.y - first.3.bottom(), "{tag}: {kind:?}: the same gap");
+            }
+        }
+    }
+
+    #[test]
+    fn a_names_errors_never_wrap_longer_than_its_formats_rule() {
+        // The note's room is the picked format's rule, so a name's error must never need more.
+        let names = ["a/b", "a\u{7}", " a", "a ", &"a".repeat(1000), "café", "NO NAME", "Holiday photos 2026"];
+        for (tag, w, h, scale, big) in format_sizes() {
+            let mut r = format_rig(&format!("format-errors-{w}-{h}-{scale}-{big}"), w, h, scale, big);
+            let (l, _) = format_open(&mut r);
+            let width = l.name_line.w as f32;
+            let text = &mut r.app.text;
+            for kind in FsKind::ALL {
+                let rule = crate::connect::wrap(kind.label_rule(), width, |s| text.measure(s)).len();
+                for name in names {
+                    if let Err(e) = kind.label(name) {
+                        let said = crate::connect::wrap(&e, width, |s| text.measure(s)).len();
+                        assert!(said <= rule, "{tag}: {kind:?}: {e:?} takes {said} lines, its rule {rule}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_format_dialogs_scrolling_leaves_other_dialogs_alone() {
+        // A resize and the wheel look for the format dialog's formats; any other dialog stays.
+        let mut r = format_rig("format-others", 480, 320, 1.0, false);
+        r.app.dialog = Some(Dialog::ConfirmQuit { at: 0 });
+        r.app.resized(500, 340, 1.0);
+        r.app.input(Input::Scroll { lines: 1.0, pixels: 0.0 });
+        assert!(matches!(r.app.dialog, Some(Dialog::ConfirmQuit { .. })), "kept");
+    }
+
+    #[test]
+    fn every_format_can_be_seen_and_picked_in_the_smallest_window() {
+        for (tag, w, h, scale, big) in format_sizes() {
+            let mut r = format_rig(&format!("format-fit-{w}-{h}-{scale}-{big}"), w, h, scale, big);
+            let t = r.app.px(44.0);
+            let small = w < 1000;
+            // From the keyboard: Tab to the formats, and down through them and round.
+            r.key(k::KEY_Tab, "");
+            r.key(k::KEY_Tab, "");
+            assert_eq!(format_ask(&mut r).focus, FormatStop::Kind, "{tag}");
+            for (step, kind) in [FsKind::Exfat, FsKind::Fat32, FsKind::Ext4, FsKind::Exfat, FsKind::Ext4, FsKind::Fat32].into_iter().enumerate() {
+                if step > 0 {
+                    r.key(if step < 4 { k::KEY_Down } else { k::KEY_Up }, "");
+                }
+                assert_eq!(format_ask(&mut r).kind, kind, "{tag}: step {step}");
+                let i = FsKind::ALL.iter().position(|k| *k == kind).unwrap();
+                let (l, buttons) = format_open(&mut r);
+                let (v, row) = (l.kinds_view.view, l.kinds[i]);
+                assert!(row.h == t && row.y >= v.y && row.bottom() <= v.bottom(), "{tag}: {kind:?} shows whole: {row:?} in {v:?}");
+                assert!(v.y >= l.name_line.bottom() && v.bottom() <= l.rect.bottom() && buttons.iter().all(|b| v.bottom() <= b.y), "{tag}: {v:?} clear of the note and the buttons {buttons:?}");
+                assert!(l.rect.y >= 0 && l.rect.bottom() <= h, "{tag}: in the window");
+                // And by the pointer, where it shows.
+                assert_eq!(r.app.hit(row.x + row.w / 2, row.y + row.h / 2), Hit::FormatKind(i), "{tag}: {kind:?}");
+                if !small {
+                    assert_eq!(l.kinds_view.most(), 0, "{tag}: all show, nothing scrolls");
+                }
+            }
+            if !small {
+                continue;
+            }
+            // The wheel scrolls them, over the dialog, and a row partly shown comes into view
+            // whole when it's clicked.
+            r.app.input(Input::Scroll { lines: -10.0, pixels: 0.0 });
+            let (l, buttons) = format_open(&mut r);
+            assert!(l.kinds_view.most() > 0 && l.kinds_view.scroll == 0, "{tag}: the formats scroll, back at the top");
+            let last = l.kinds.len() - 1;
+            assert!(!l.kinds_view.shows(last) || l.kinds[last].bottom() > l.kinds_view.view.bottom(), "{tag}: ext4 isn't all in view");
+            r.app.input(Input::Scroll { lines: 10.0, pixels: 0.0 });
+            let (l, _) = format_open(&mut r);
+            assert_eq!(l.kinds_view.scroll, l.kinds_view.most(), "{tag}");
+            assert!(l.kinds[last].bottom() == l.kinds_view.view.bottom(), "{tag}: ext4 at the bottom");
+            // A click on the buttons still presses them: nothing of the formats is over them.
+            let b = buttons[crate::format_drive::CANCEL];
+            assert_eq!(r.app.hit(b.x + b.w / 2, b.y + 1), Hit::DialogButton(crate::format_drive::CANCEL), "{tag}");
+            r.app.input(Input::Scroll { lines: -10.0, pixels: 0.0 });
+            let (l, _) = format_open(&mut r);
+            let v = l.kinds_view.view;
+            let partly = (0..l.kinds.len()).find(|&i| l.kinds[i].y < v.bottom() && l.kinds[i].bottom() > v.bottom()).expect("one cut by the view's bottom");
+            let y = (v.bottom() - 2).max(l.kinds[partly].y);
+            r.app.input(Input::Move { x: (v.x + 20) as f64 / scale, y: y as f64 / scale });
+            r.app.input(Input::Button { button: BTN_LEFT, pressed: true });
+            r.app.input(Input::Button { button: BTN_LEFT, pressed: false });
+            assert_eq!(format_ask(&mut r).kind, FsKind::ALL[partly], "{tag}: picked");
+            let (l, _) = format_open(&mut r);
+            assert!(l.kinds[partly].y >= l.kinds_view.view.y && l.kinds[partly].bottom() <= l.kinds_view.view.bottom(), "{tag}: now whole");
         }
     }
 
