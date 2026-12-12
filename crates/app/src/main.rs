@@ -277,6 +277,11 @@ fn main() {
         if let Some(bytes) = std::env::var("GANNET_EXTRACT_ASK_AFTER").ok().and_then(|v| v.parse().ok()) {
             app.engine.extract_limits.ask_after = bytes;
         }
+        // So they can extract onto a disk of a few MiB, which keeping 1 GiB free would refuse.
+        if let Some(bytes) = std::env::var("GANNET_EXTRACT_KEEP_FREE").ok().and_then(|v| v.parse().ok()) {
+            app.engine.extract_limits.keep_free = bytes;
+            app.engine.extract_limits.keep_free_percent = 0;
+        }
     }
     // Saving a file again starts on it.
     let saving_over = choosing.as_ref().and_then(|s| s.file.as_ref()).filter(|f| f.parent() == Some(start_dir.as_path()) && f.exists()).and_then(|f| f.file_name()).map(|n| n.as_encoded_bytes().to_vec());
