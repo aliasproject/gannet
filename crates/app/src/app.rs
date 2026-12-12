@@ -3540,7 +3540,16 @@ impl App {
         self.invalidate_all();
     }
 
+    /// The selection is the one a trash or delete is already removing: it stays selected until
+    /// the list is read again, and a second press would only find the files gone.
+    fn already_removing(&self) -> bool {
+        self.removing.as_ref().is_some_and(|r| r.selection_epoch == self.selection_epoch)
+    }
+
     fn trash_selection(&mut self) {
+        if self.already_removing() {
+            return;
+        }
         let paths = self.selected_paths();
         if paths.is_empty() {
             return;
@@ -3584,6 +3593,8 @@ impl App {
                 self.anchor = row;
                 self.cursor_shown = true;
                 self.set_selected(id, true);
+                // A selection change like any other: a job that finishes later leaves it be.
+                self.selection_epoch += 1;
                 self.ensure_visible();
             }
         } else if r.selection_epoch != self.selection_epoch || (r.finished && !self.loading) {
@@ -3592,6 +3603,9 @@ impl App {
     }
 
     fn ask_delete(&mut self) {
+        if self.already_removing() {
+            return;
+        }
         let paths = self.selected_paths();
         if !paths.is_empty() {
             // Cancel has the focus: Enter shouldn't destroy anything by reflex.
@@ -11261,6 +11275,18 @@ mod tests {
         assert_eq!(trashed(&r), ["b", "c"], "Delete again trashed the next one");
         assert_eq!(r.selected_names(), ["d"]);
         assert!(r.app.removing.is_none());
+    }
+
+    #[test]
+    fn a_second_delete_before_the_list_is_read_again_does_nothing() {
+        let mut r = removal_rig("removal-twice", "b");
+        // Pressed twice before the first trash's result is in: b is still the selection.
+        r.key(k::KEY_Delete, "");
+        r.key(k::KEY_Delete, "");
+        r.idle();
+        assert_eq!(trashed(&r), ["b"]);
+        assert!(r.app.notices.is_empty(), "no complaint that b is gone: {:?}", r.app.notices);
+        assert_eq!(r.selected_names(), ["c"]);
     }
 
     #[test]
