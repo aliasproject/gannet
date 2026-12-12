@@ -4111,6 +4111,63 @@ def a_copy_too_big_for_the_disk_never_starts(h):
     a.close()
 
 
+def zip_of_zeros(path, size, claims=None):
+    """A zip of one file of `size` zeros, whose index says it holds `claims` bytes when given.
+    Its own header still says `size`, as a zip changed by hand to look smaller would."""
+    import zipfile
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("zeros", bytes(size))
+    if claims is not None:
+        b = bytearray(path.read_bytes())
+        central = b.index(b"PK\x01\x02")
+        struct.pack_into("<I", b, central + 24, claims)
+        path.write_bytes(bytes(b))
+
+
+@check
+def an_archive_that_plainly_wont_fit_is_refused_before_it_starts(h):
+    fs = fresh_fs()
+    disk = SCRATCH / "smalldisk"
+    zip_of_zeros(fs / "big.zip", 8 << 20)
+    zip_of_zeros(fs / "fits.zip", 1 << 20)
+    zip_of_zeros(fs / "liar.zip", 8 << 20, claims=1024)
+    # Keeps 256 KiB free there, rather than the 1 GiB that would refuse anything on 4 MiB.
+    a = AppWithSmallDisk(h, fs, disk, extra_env={"GANNET_EXTRACT_KEEP_FREE": str(256 << 10)})
+    a.wait(lambda s: s["count"] == 3)
+    paste_into(a, disk)
+    a.wait(lambda s: s["jobs"] == 0 and s["names"] == ["big.zip", "fits.zip", "liar.zip"], "the zips on the small disk")
+    a.type("big")
+    a.wait(lambda s: s["selected"] == ["big.zip"])
+    a.key("Return")
+    s = a.wait(lambda s: s["jobs"] == 0 and s["notices"], "refused")
+    a.shot("extract-wont-fit")
+    assert len(s["notices"]) == 1, s["notices"]
+    assert re.fullmatch(r"Extracting “big\.zip” needs 8\.4 MB, but “smalldisk” only has [0-9.]+ [kM]B free", s["notices"][0]), s["notices"]
+    assert s["names"] == ["big.zip", "fits.zip", "liar.zip"], s["names"]
+    # The first Escape lets go of the selection, the second of the notice.
+    a.key("Escape")
+    a.key("Escape")
+    a.wait(lambda s: not s["notices"])
+    # One that fits extracts as ever.
+    time.sleep(1.0)  # So the name typed before has run out.
+    a.type("fits")
+    a.wait(lambda s: s["selected"] == ["fits.zip"])
+    a.key("Return")
+    s = a.wait(lambda s: "fits" in s["names"] and s["selected"] == ["fits"] and not s["jobs"], "extracted")
+    assert s["notices"] == [], s["notices"]
+    # One whose index says 1 kB still starts, and is stopped as the disk fills, leaving nothing.
+    time.sleep(1.0)  # So the name typed before has run out.
+    a.type("liar")
+    a.wait(lambda s: s["selected"] == ["liar.zip"])
+    a.key("Return")
+    s = a.wait(lambda s: s["jobs"] == 0 and s["notices"], "stopped as it unpacked", timeout=20)
+    a.shot("extract-liar-stopped")
+    # bsdtar writes 4 MiB faster than the 50ms the space left is checked on, so the disk can fill first.
+    assert s["notices"] in (["liar.zip: Stopped: unpacking would leave less than 262 kB free on this disk, so nothing was extracted"], ["liar.zip: There isn't enough space on the disk, so nothing was extracted"]), s["notices"]
+    assert s["names"] == ["fits", "big.zip", "fits.zip", "liar.zip"], s["names"]
+    a.close()
+
+
 @check
 def a_copy_that_fills_the_disk_is_undone_even_in_a_merge(h):
     fs = fresh_fs()

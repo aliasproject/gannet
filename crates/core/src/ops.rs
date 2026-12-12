@@ -991,6 +991,7 @@ impl Run {
             &file,
             &tmp,
             &self.extract_limits,
+            crate::archive::has_index(archive.file_name().map_or(&b""[..], |n| n.as_bytes())),
             |name| {
                 if let Ok(mut c) = progress.current.lock() {
                     *c = name.trim_end_matches('/').rsplit('/').next().unwrap_or(name).to_string();
@@ -1030,8 +1031,16 @@ impl Run {
         self.asked_expands = asked;
         if let Err(why) = unpacked {
             remove_partial(&tmp);
-            if !matches!(why, crate::archive::Failed::Cancelled) {
-                self.report(archive, why.message());
+            match why {
+                crate::archive::Failed::Cancelled => {}
+                // Said in full, as a copy that won't fit is, since it names the folder too.
+                crate::archive::Failed::WontFit { needs, keep, free } => {
+                    let what = format!("Extracting {} needs {}", quoted(archive), crate::listing::size(needs));
+                    // The archive alone would fit, so what's kept free is why it doesn't start.
+                    let kept = if needs <= free { format!(" plus {} kept free", crate::listing::size(keep)) } else { String::new() };
+                    self.report(Path::new(""), format!("{what}{kept}, but {} only has {} free", quoted(parent), crate::listing::size(free)));
+                }
+                why => self.report(archive, why.message()),
             }
             return;
         }
@@ -4279,9 +4288,19 @@ mod tests {
     }
 
     /// A stand-in bsdtar that reads the archive, then writes `pieces` of 64 KiB to `big` with the
-    /// shell's own printf, so the writes are its own, waiting `pause` seconds after each.
+    /// shell's own printf, so the writes are its own, waiting `pause` seconds after each. Asked
+    /// to list the archive, it can't.
     fn writing_tool(s: &Scratch, pieces: u32, pause: &str) -> OsString {
-        let script = format!("#!/bin/sh\nwhile [ \"$1\" != -C ]; do shift; done\ncat >/dev/null\ni=0\nwhile [ $i -lt {pieces} ]; do printf '%065536d' 0 >> \"$2/big\"; i=$((i+1)); sleep {pause}; done\n");
+        writing_tool_listing(s, pieces, pause, None)
+    }
+
+    /// As `writing_tool`, but asked to list the archive it says `big` is `listed` bytes.
+    fn writing_tool_listing(s: &Scratch, pieces: u32, pause: &str, listed: Option<u64>) -> OsString {
+        let list = match listed {
+            Some(n) => format!("cat >/dev/null; echo '-rw-r--r--  0 0      0     {n} Dec 10 22:15 big'; exit 0"),
+            None => "exit 1".into(),
+        };
+        let script = format!("#!/bin/sh\nif [ \"$1\" = -t ]; then {list}; fi\nwhile [ \"$1\" != -C ]; do shift; done\ncat >/dev/null\ni=0\nwhile [ $i -lt {pieces} ]; do printf '%065536d' 0 >> \"$2/big\"; i=$((i+1)); sleep {pause}; done\n");
         let tool = s.file("bin/bsdtar", script.as_bytes());
         fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
         tool.into_os_string()
@@ -4812,7 +4831,7 @@ mod tests {
         let s = Scratch::new();
         let (mut e, rx) = engine(&s);
         // A stand-in that writes something, then takes its time.
-        let tool = s.file("slow-bsdtar", b"#!/bin/sh\nwhile [ \"$1\" != -C ]; do shift; done\nmkdir -p \"$2/half\" && echo x > \"$2/half/file\"\nexec sleep 30\n");
+        let tool = s.file("slow-bsdtar", b"#!/bin/sh\n[ \"$1\" = -t ] && exit 1\nwhile [ \"$1\" != -C ]; do shift; done\nmkdir -p \"$2/half\" && echo x > \"$2/half/file\"\nexec sleep 30\n");
         fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
         e.extractor = tool.into_os_string();
         let zip = s.file("work/big.zip", b"PK");
@@ -5094,6 +5113,61 @@ mod tests {
         assert!(said.starts_with("“Big Folder” needs 6.3 MB, but “refuse” only has ") && said.ends_with(" free"), "{said}");
         assert!(contents(&disk).is_empty(), "nothing was started");
         assert_eq!(done.outcome.undo, None);
+    }
+
+    /// An engine whose extracts keep `keep` bytes free, rather than at least a GiB.
+    fn engine_keeping(s: &Scratch, keep: u64) -> (Engine, Receiver<Event>) {
+        let (mut e, rx) = engine(s);
+        e.extract_limits.keep_free = keep;
+        e.extract_limits.keep_free_percent = 0;
+        (e, rx)
+    }
+
+    #[test]
+    fn an_archive_whose_index_says_it_wont_fit_is_refused_at_once() {
+        let s = Scratch::new();
+        let disk = small_disk("unzip");
+        let src = s.path().join("src");
+        for (name, size) in [("zeros", 8 << 20), ("three", 3 << 20), ("one", 1 << 20)] {
+            s.file(&format!("src/{name}"), &vec![0; size]);
+            pack(&src, &disk.join(format!("{name}.zip")), &[name]);
+        }
+        let said = |keep: u64, zip: &str| {
+            let (e, rx) = engine_keeping(&s, keep);
+            let started = Instant::now();
+            e.start(Request::Extract { archives: vec![disk.join(zip)] });
+            let done = finish(&rx, vec![]);
+            assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
+            done.errors
+        };
+        let errors = said(0, "zeros.zip");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let (path, said_) = &errors[0];
+        assert_eq!(path, Path::new(""));
+        assert!(said_.starts_with("Extracting “zeros.zip” needs 8.4 MB, but “unzip” only has ") && said_.ends_with(" free"), "{said_}");
+        // It would fit, but not with what's kept free, so that's said too.
+        let errors = said(1 << 20, "three.zip");
+        assert!(errors.len() == 1 && errors[0].1.starts_with("Extracting “three.zip” needs 3.1 MB plus 1.0 MB kept free, but “unzip” only has "), "{errors:?}");
+        assert_eq!(contents(&disk), ["one.zip", "three.zip", "zeros.zip"], "nothing was started");
+        // One that fits extracts as ever.
+        assert!(said(1 << 20, "one.zip").is_empty());
+        assert_eq!(fs::metadata(disk.join("one/one")).unwrap().len(), 1 << 20);
+    }
+
+    #[test]
+    fn an_archive_whose_index_lies_is_still_stopped_as_it_unpacks() {
+        let s = Scratch::new();
+        let disk = small_disk("unziplie");
+        let (mut e, rx) = engine_keeping(&s, 1 << 20);
+        // It says it holds 1 KiB, then writes 8 MiB.
+        e.extractor = writing_tool_listing(&s, 128, "0.01", Some(1024));
+        let zip = disk.join("small.zip");
+        fs::write(&zip, b"PK").unwrap();
+        e.start(Request::Extract { archives: vec![zip] });
+        let done = finish(&rx, vec![]);
+        assert_eq!(done.errors.len(), 1, "{:?}", done.errors);
+        assert!(done.errors[0].1.starts_with("Stopped: unpacking would leave less than 1.0 MB free"), "{:?}", done.errors);
+        assert_eq!(contents(&disk), ["small.zip"]);
     }
 
     #[test]
