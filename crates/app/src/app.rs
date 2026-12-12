@@ -4711,7 +4711,10 @@ impl App {
             let text = &mut self.text;
             crate::connect::cut(&mut lines, rows as usize, max, |s| text.measure(s));
         }
-        let note_room = (rows - lines.len() as i32).clamp(0, tallest);
+        // A name that can't be used always keeps a line to say why, even if the formats' view
+        // has to give it up: Format stays off, and the reason must be on screen, not only read.
+        let keep = i32::from(a.name.error.is_some());
+        let note_room = (rows - lines.len() as i32).clamp(keep, tallest.max(keep));
         let shown = note_rows.min(note_room);
         if shown == 0 {
             name_lines.clear();
@@ -16440,6 +16443,14 @@ mod tests {
                 let t = r.app.px(44.0);
                 assert!(l.rect.y >= 0 && l.rect.bottom() <= h && l.top + r.app.px(26.0) * (1 + l.lines.len() as i32) <= l.name.y, "{tag}: {l:?}", l = l.rect);
                 assert!(l.kinds_view.view.h >= t && l.kinds_view.view.y >= l.name_line.bottom() && buttons.iter().all(|b| l.kinds_view.view.bottom() <= b.y), "{tag}: {:?}", l.kinds_view.view);
+                // A name that can't be used still says why on screen, whatever else gives way.
+                let a = format_ask(&mut r);
+                a.name.text = "a/b".into();
+                a.check();
+                let why = a.name.error.clone().unwrap();
+                let (l, buttons) = format_open(&mut r);
+                assert!(!l.name_lines.is_empty() && why.starts_with(l.name_lines[0].trim_end_matches('…')), "{tag}: the reason shows: {:?}", l.name_lines);
+                assert!(l.rect.bottom() <= h && buttons.iter().all(|b| l.name_line.bottom() <= b.y && l.kinds_view.view.bottom() <= b.y), "{tag}: still nothing under the buttons");
             }
         }
     }
