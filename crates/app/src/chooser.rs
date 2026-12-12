@@ -453,9 +453,19 @@ impl App {
     /// Whether a chooser lets its list do `a` here, by menu or key alike. What changes the
     /// folder needs one it can change: not Recent, and not the Trash, where Delete would
     /// delete for good.
+    ///
+    /// Where only folders are picked, Open goes into a folder and does nothing with a file, so
+    /// it needs a folder among the rows it would take, by menu, Enter or double click alike.
     pub(crate) fn chooser_allows(&self, a: Action) -> bool {
         let changes_folder = matches!(a, Action::Rename | Action::NewFolder | Action::Trash);
-        allows(a) && (!changes_folder || self.chooser_folder_ok())
+        allows(a) && (!changes_folder || self.chooser_folder_ok()) && (a != Action::Open || self.chooser_opens())
+    }
+
+    /// Whether Open does anything with the rows it would take: in a folder picker, only when
+    /// one of them is a folder to go into.
+    fn chooser_opens(&self) -> bool {
+        let (Some(c), Some(l)) = (&self.chooser, &self.listing) else { return true };
+        matches!(c.spec.mode, Mode::Open | Mode::Save) || self.chooser_targets().iter().any(|&i| l.kind(i).is_dirlike())
     }
 
     pub fn chooser_can_accept(&self) -> bool {
@@ -779,24 +789,13 @@ impl App {
         self.invalidate_all();
     }
 
-    /// The menu in a chooser: what helps pick, and nothing that would surprise the program
+    /// What Open is called in a chooser's menu: "Open folder" where only folders are picked,
+    /// and there only with a folder to go into ([`App::chooser_allows`]).
+    /// The menu itself is the list's ([`App::view_menu_items`]), holding only what
+    /// [`App::chooser_allows`]: what helps pick, and nothing that would surprise the program
     /// waiting on it.
-    pub(crate) fn chooser_menu_items(&self) -> Vec<MenuItem> {
-        let any = self.sel_count > 0;
-        let label = self.chooser.as_ref().map_or("Open", |c| if matches!(c.spec.mode, Mode::Open | Mode::Save) { "Open" } else { "Open folder" });
-        let can = |a| self.chooser_allows(a);
-        vec![
-            MenuItem { label, keys: "Enter", action: Action::Open, enabled: any },
-            MenuItem { label: "Preview", keys: "Space", action: Action::Preview, enabled: any },
-            MenuItem { label: "Rename", keys: "F2", action: Action::Rename, enabled: self.sel_count == 1 && can(Action::Rename) },
-            MenuItem { label: "New folder", keys: "Ctrl+Shift+N", action: Action::NewFolder, enabled: can(Action::NewFolder) },
-            MenuItem { label: "Move to Trash", keys: "Delete", action: Action::Trash, enabled: any && can(Action::Trash) },
-            MenuItem { label: if self.show_hidden { "Hide hidden files" } else { "Show hidden files" }, keys: "Ctrl+H", action: Action::ToggleHidden, enabled: true },
-            MenuItem { label: "Sort by name", keys: "Ctrl+1", action: Action::SortBy(gannet_core::listing::SortKey::Name), enabled: true },
-            MenuItem { label: "Sort by size", keys: "Ctrl+2", action: Action::SortBy(gannet_core::listing::SortKey::Size), enabled: true },
-            MenuItem { label: "Sort by modified", keys: "Ctrl+3", action: Action::SortBy(gannet_core::listing::SortKey::Modified), enabled: true },
-            MenuItem { label: "Reload", keys: "F5", action: Action::Reload, enabled: true },
-        ]
+    pub(crate) fn chooser_open_label(&self) -> &'static str {
+        self.chooser.as_ref().map_or("Open", |c| if matches!(c.spec.mode, Mode::Open | Mode::Save) { "Open" } else { "Open folder" })
     }
 
     /// The bar along the bottom, in place of the status line.

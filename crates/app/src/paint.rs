@@ -520,9 +520,16 @@ impl App {
         let trash = self.listing.as_ref().is_some_and(|l| l.is_trash());
         let recent = self.listing.as_ref().is_some_and(|l| l.is_recent());
         let search = self.listing.as_ref().is_some_and(|l| l.search().is_some());
-        if let Some((ox, _)) = self.origin_column(l.header, size_x).filter(|_| trash || recent || search) {
-            self.text.draw_str(c, if trash { "Original location" } else { "Location" }, ox as f32, y, co.muted);
+        // Each heading stays in its column, so none runs into the next. One too long for it is cut
+        // at its end, "Original lo…", as words read from their start; the values under it are
+        // cut in the middle, which keeps a name's extension.
+        let origin = self.origin_column(l.header, size_x).filter(|_| trash || recent || search);
+        if let Some((ox, ow)) = origin {
+            self.text.draw_fitted_end(c, if trash { "Original location" } else { "Location" }, ox as f32, y, ow as f32, co.muted);
         }
+        let name_end = origin.map_or(size_x, |(ox, _)| ox) - self.px(spacing::SPACE_10);
+        let size_end = date_x - self.px(spacing::SPACE_16);
+        let date_end = l.header.right() - self.px(spacing::SPACE_14);
         let sort = self.view_sort();
         let date = if trash {
             "Deleted"
@@ -531,15 +538,17 @@ impl App {
         } else {
             "Modified"
         };
-        let cols = [(SortKey::Name, "Name", name_x), (SortKey::Size, "Size", size_x), (SortKey::Modified, date, date_x)];
-        for (key, label, x) in cols {
+        let cols = [(SortKey::Name, "Name", name_x, name_end), (SortKey::Size, "Size", size_x, size_end), (SortKey::Modified, date, date_x, date_end)];
+        for (key, label, x, end) in cols {
             let on = sort.key == key;
             let color = if on || self.hover == Hit::Header(key) { co.foreground } else { co.muted };
-            // Size figures sit to the right of their column, so its label does too.
-            let w = self.text.measure(label) as i32;
-            let x = if key == SortKey::Size { date_x - self.px(spacing::SPACE_16) - w - if on { arrow } else { 0 } } else { x };
-            self.text.draw_str(c, label, x as f32, y, color);
-            if on {
+            let room = if on { self.px(spacing::SPACE_3) + arrow } else { 0 };
+            let max = (end - x - room) as f32;
+            // Size figures sit to the right of their column, so its label, and its arrow, do too.
+            let x = if key == SortKey::Size { size_end - self.text.fitted_end_width(label, max) as i32 - room } else { x };
+            let w = self.text.draw_fitted_end(c, label, x as f32, y, max, color) as i32;
+            // No arrow without a heading to sit after, nor one that would leave the column.
+            if on && w > 0 && x + w + room <= end {
                 let ic = if sort.descending { Icon::ArrowDown } else { Icon::ArrowUp };
                 self.icons.draw(c, ic, x + w + self.px(spacing::SPACE_3), l.header.y + (l.header.h - arrow) / 2, arrow, co.muted);
             }

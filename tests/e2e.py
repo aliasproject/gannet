@@ -4844,6 +4844,52 @@ def the_rest_of_the_targets_are_44_by_default(h):
 
 
 @check
+def the_trash_headings_fit_a_narrow_window(h):
+    """In a window 640 x 400, at 1x and at twice the scale, in light and dark, the Trash's
+    "Original location" heading is shortened to its column instead of running on under "Size",
+    and a screen reader still hears it whole (ALI-3114). The unit check
+    the_trash_headings_stay_in_their_columns_when_narrow checks the pixels at every width."""
+    assert REGISTRYD.exists(), "needs at-spi2-core"
+    fs = fresh_fs()
+    tree(fs, {"home/a-file-with-a-rather-long-name.txt": "a", "home/deep/er/still/notes.md": "n"})
+    data = SCRATCH / "client/data"
+    shutil.rmtree(data / "Trash", ignore_errors=True)
+    trash_by_hand(data, fs / "home/a-file-with-a-rather-long-name.txt")
+    trash_by_hand(data, fs / "home/deep/er/still/notes.md")
+    shutil.rmtree(SCRATCH / "client/home/.local/state/aliasos", ignore_errors=True)
+    gtk = SCRATCH / "client/config/gtk-4.0"
+    sr = ScreenReader()
+    try:
+        for theme in ("light", "dark"):
+            if theme == "dark":
+                gtk.mkdir(parents=True, exist_ok=True)
+                (gtk / "settings.ini").write_text("[Settings]\ngtk-application-prefer-dark-theme=1\n")
+            for scale in (1, 2):
+                tag = f"{theme}-{scale}x"
+                a = App(h, data / "Trash/files", extra_env={"DBUS_SESSION_BUS_ADDRESS": sr.session.address})
+                try:
+                    a.sway(f"output * mode {640 * scale}x{400 * scale}")
+                    a.sway(f"output * scale {scale}")
+                    s = a.wait(lambda s: sorted(s["names"]) == ["a-file-with-a-rather-long-name.txt", "notes.md"] and s["targets"]["row_h"] == scale * ROW, "the Trash, at the scale")
+                    s = a.wait(lambda s: (s["base"] == 0xfafafa) == (theme == "light"), f"{tag}: the {theme} theme")
+                    time.sleep(0.4)
+                    a.shot(f"trash-headings-640-{tag}")
+                    if (theme, scale) == ("light", 1):
+                        sr.screen_reader(True)
+                        sr.until("apps", lambda x: x == ["Gannet"], "registered once a screen reader is on")
+                        t = sr.until("table", lambda t: len(t["rows"]) == 2, "the Trash's table")
+                        names = [c["name"] for c in t["columns"]]
+                        assert names == ["Name", "Original location", "Size", "Deleted"], names
+                finally:
+                    a.sway("output * scale 1")
+                    a.sway("output * mode 1280x800")
+                    a.close()
+    finally:
+        shutil.rmtree(gtk, ignore_errors=True)
+        sr.stop()
+
+
+@check
 def the_context_menu_is_what_can_be_done_to_the_files_or_in_the_folder(h):
     """Right-clicking a file shows what can be done to it, and empty space what can be done in the
     folder, in groups with a line between them. Sort by opens a submenu, from the pointer and the
@@ -4917,6 +4963,79 @@ def the_context_menu_is_what_can_be_done_to_the_files_or_in_the_folder(h):
                     if scale == 2:
                         a.sway("output * scale 1")
                     a.close()
+    finally:
+        shutil.rmtree(gtk, ignore_errors=True)
+
+
+@check
+def the_open_and_save_dialogs_menu_is_split_like_the_lists(h):
+    """An Open or Save dialog's menu has the list's groups, separators and Sort by submenu,
+    holding only what a dialog can do, and sorts through the submenu from the pointer and the
+    keyboard. In light and dark (ALI-3119)."""
+    fs = fresh_fs()
+    tree(fs, {"docs/a.txt": "aaaa", "docs/b.txt": "bb", "docs/c.txt": "cccccc"})
+    docs = fs / "docs"
+    gtk = SCRATCH / "client/config/gtk-4.0"
+    files = ["Open", "Preview", "-", "Rename", "-", "Move to Trash"]
+    folder = ["New folder", "-", "Sort by", "Show hidden files", "-", "Reload"]
+    by_name, by_size = ["a.txt", "b.txt", "c.txt"], ["c.txt", "a.txt", "b.txt"]
+    # No theme left by another check, so the GTK setting picks light or dark.
+    shutil.rmtree(SCRATCH / "client", ignore_errors=True)
+    try:
+        for theme in ("light", "dark"):
+            if theme == "dark":
+                gtk.mkdir(parents=True, exist_ok=True)
+                (gtk / "settings.ini").write_text("[Settings]\ngtk-application-prefer-dark-theme=1\n")
+            p = Portal(h)
+            try:
+                for method, opts in (("OpenFile", {}), ("SaveFile", {"current_name": ("s", "new.txt")})):
+                    tag = f"{'open' if method == 'OpenFile' else 'save'}-{theme}"
+                    a = p.ask(method, "Pick", current_folder=ay(docs), **opts)
+                    s = a.wait(lambda s: s["dir"] == str(docs) and not s["loading"] and s["chooser"] and s["names"] == by_name, f"{tag}: listed")
+                    assert (s["base"] == 0xfafafa) == (theme == "light"), f"{tag}: {s['base']:06x}"
+                    bar(a, "accept")
+                    # A file: what a dialog can do to it, in 44 px rows.
+                    a.click(ROW_X, row_y(1), 0x111)
+                    s = a.wait(lambda s: s["menu"] and s["selected"] == ["b.txt"], f"{tag}: the file's menu")
+                    assert s["menu_items"] == files, (tag, s["menu_items"])
+                    assert all(r[3] == 44 for r in s["targets"]["menu"]), s["targets"]["menu"]
+                    a.shot(f"chooser-menu-file-{tag}")
+                    a.key("Escape")
+                    a.wait(lambda s: not s["menu"], f"{tag}: closed")
+                    # Empty space: what can be done in the folder.
+                    a.click(ROW_X, row_y(8), 0x111)
+                    s = a.wait(lambda s: s["menu"] and s["selected"] == [], f"{tag}: the folder's menu")
+                    assert s["menu_items"] == folder, (tag, s["menu_items"])
+                    assert all(r[3] == 44 for r in s["targets"]["menu"]), s["targets"]["menu"]
+                    a.shot(f"chooser-menu-folder-{tag}")
+                    # The pointer on Sort by opens its submenu beside it, and sorts from there.
+                    sort = s["targets"]["menu"][folder.index("Sort by") - 1]
+                    a.move(*center(sort))
+                    s = a.wait(lambda s: s["submenu"] == ["Name", "Size", "Modified"], f"{tag}: the submenu")
+                    sub = s["targets"]["submenu"]
+                    assert sub[0][1] == sort[1] and all(r[3] == 44 for r in sub), (sort, sub)
+                    a.move(*center(sub[1]))
+                    a.wait(lambda s: s["submenu_at"] == "Size", f"{tag}: Size picked")
+                    a.shot(f"chooser-menu-sort-by-{tag}")
+                    a.click(*center(sub[1]))
+                    a.wait(lambda s: not s["menu"] and s["names"] == by_size, f"{tag}: sorted by size")
+                    # From the keyboard: Right opens it on the sort in use, Left closes only it,
+                    # and Up and Enter sort by name again.
+                    a.click(ROW_X, row_y(8), 0x111)
+                    a.wait(lambda s: s["menu"] and s["selected"] == [], f"{tag}: the menu again")
+                    a.key("Down", "Down")
+                    a.wait(lambda s: s["menu_at"] == "Sort by", f"{tag}: over the separator")
+                    a.key("Right")
+                    a.wait(lambda s: s["submenu_at"] == "Size", f"{tag}: the submenu, on Size")
+                    a.shot(f"chooser-menu-sort-by-keys-{tag}")
+                    a.key("Left")
+                    a.wait(lambda s: s["menu"] and s["submenu"] is None and s["menu_at"] == "Sort by", f"{tag}: only the submenu closed")
+                    a.key("Right", "Up", "Return")
+                    a.wait(lambda s: not s["menu"] and s["names"] == by_name, f"{tag}: sorted by name")
+                    a.key("Escape")
+                    assert p.answer() == (1, {}), f"{tag}: cancelled"
+            finally:
+                p.stop()
     finally:
         shutil.rmtree(gtk, ignore_errors=True)
 
