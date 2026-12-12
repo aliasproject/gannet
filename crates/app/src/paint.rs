@@ -544,10 +544,11 @@ impl App {
             let color = if on || self.hover == Hit::Header(key) { co.foreground } else { co.muted };
             let room = if on { self.px(spacing::SPACE_3) + arrow } else { 0 };
             let max = (end - x - room) as f32;
-            // Size figures sit to the right of their column, so its label does too.
-            let x = if key == SortKey::Size { size_end - self.text.measure(label).min(max).max(0.0) as i32 - if on { arrow } else { 0 } } else { x };
+            // Size figures sit to the right of their column, so its label, and its arrow, do too.
+            let x = if key == SortKey::Size { size_end - self.text.fitted_end_width(label, max) as i32 - room } else { x };
             let w = self.text.draw_fitted_end(c, label, x as f32, y, max, color) as i32;
-            if on {
+            // No arrow without a heading to sit after, nor one that would leave the column.
+            if on && w > 0 && x + w + room <= end {
                 let ic = if sort.descending { Icon::ArrowDown } else { Icon::ArrowUp };
                 self.icons.draw(c, ic, x + w + self.px(spacing::SPACE_3), l.header.y + (l.header.h - arrow) / 2, arrow, co.muted);
             }

@@ -352,6 +352,11 @@ impl Text {
         run.width
     }
 
+    /// How wide `draw_fitted_end` draws `s` in `max_w`, to place it before drawing it.
+    pub fn fitted_end_width(&mut self, s: &str, max_w: f32) -> f32 {
+        self.fitted(s, max_w, Cut::End).width
+    }
+
     /// `s` shaped, and cut to fit `max_w` if it's wider.
     fn fitted(&mut self, s: &str, max_w: f32, cut: Cut) -> Arc<Run> {
         let run = self.shape(s);
@@ -398,7 +403,10 @@ impl Text {
                 glyphs.push(Glyph { x: g.x + s, ..*g });
             }
         }
-        Run { glyphs, width: max_w.min(run.width) }
+        // As wide as what's drawn, which can be a little short of `max_w`: whatever comes
+        // after a cut text, like a sort arrow, then sits right after it.
+        let width = shift.map_or(after_ell, |s| run.width + s);
+        Run { glyphs, width: width.min(max_w) }
     }
 
     fn next_x(&self, run: &Run, i: usize) -> f32 {
@@ -562,6 +570,9 @@ mod tests {
         assert!(last.x < 120.0, "last glyph at {}", last.x);
         // Tail glyphs came through: the final glyph is the final glyph of the original.
         assert_eq!(last.id, run.glyphs.last().unwrap().id);
+        // Its width is where that glyph ends, not the room it was given.
+        let end = last.x + run.width - run.glyphs.last().unwrap().x;
+        assert!((fitted.width - end).abs() < 0.01, "{} wide, drawn to {end}", fitted.width);
     }
 
     #[test]
@@ -575,6 +586,10 @@ mod tests {
         let ids: Vec<_> = fitted.glyphs.iter().map(|g| g.id).collect();
         let want: Vec<_> = start.glyphs.iter().chain(&ell.glyphs).map(|g| g.id).collect();
         assert_eq!(ids, want, "\"Original…\"");
+        // Given a little more room than that, it's still only as wide as "Original…".
+        let roomy = t.fit(&run, start.width + ell.width + 1.0, Cut::End);
+        assert_eq!(roomy.glyphs.len(), fitted.glyphs.len());
+        assert!((roomy.width - (start.width + ell.width)).abs() < 0.5, "{} wide", roomy.width);
         // The middle cut, by contrast, keeps the end.
         let middle = t.fit(&run, start.width + ell.width, Cut::Middle);
         assert_eq!(middle.glyphs.last().unwrap().id, run.glyphs.last().unwrap().id);
