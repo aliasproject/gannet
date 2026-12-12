@@ -8878,6 +8878,56 @@ mod tests {
         assert!(!r.app.search_below, "nor does Ctrl+F in the box turn it into one");
     }
 
+    /// No column heading runs into the next, in the Trash, whose "Original location" is the
+    /// longest, at any width down to the narrowest window, at 1x and 2x (ALI-3114). The space
+    /// between the columns stays the header's own colour.
+    #[test]
+    fn the_trash_headings_stay_in_their_columns_when_narrow() {
+        let Some((path, index)) = crate::text::fc_match("sans") else { return };
+        let mut r = Rig::new("trash-headings");
+        assert!(r.app.text.add_font(&path, index));
+        let t = r.app.trash_dir.clone();
+        fs::create_dir_all(&t).unwrap();
+        r.open(t);
+        assert!(r.app.listing.as_ref().is_some_and(|l| l.is_trash()));
+        let mut narrowed = 0;
+        for scale in [1, 2] {
+            for logical in (480..=1280).step_by(4) {
+                let (w, h) = (logical * scale, 400 * scale);
+                r.app.resized(w, h, scale as f64);
+                r.app.invalidate_all();
+                let mut px = vec![0u32; (w * h) as usize];
+                let mut canvas = crate::canvas::Canvas::new(&mut px, w, h);
+                canvas.set_clip(Rect::new(0, 0, w, h));
+                r.app.paint(&mut canvas);
+                let l = r.app.layout();
+                let date_x = l.header.right() - r.app.px(spacing::SPACE_14) - l.col_date;
+                let size_x = date_x - l.col_size;
+                let origin = r.app.origin_column(l.header, size_x);
+                let gap = r.app.px(spacing::SPACE_10);
+                let name_end = origin.map_or(size_x, |(ox, _)| ox) - gap;
+                // Between the names and the locations, the locations and the sizes, and the
+                // sizes and the dates.
+                let mut gaps = vec![(name_end, name_end + gap), (date_x - gap, date_x)];
+                if let Some((ox, ow)) = origin {
+                    gaps.push((ox + ow, size_x));
+                    if r.app.text.measure("Original location") > ow as f32 {
+                        narrowed += 1;
+                    }
+                }
+                let bg = px[(l.header.y * w + l.header.x + 1) as usize];
+                for (a, b) in gaps {
+                    for y in l.header.y..l.header.bottom() - HAIRLINE {
+                        for x in a.max(l.header.x)..b.min(l.header.right()) {
+                            assert_eq!(px[(y * w + x) as usize], bg, "{logical} px at {scale}x: a heading is drawn at {x},{y}, between columns {a}..{b}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(narrowed > 0, "some width is too narrow for the whole heading");
+    }
+
     #[test]
     fn recent_lists_used_files_newest_first_and_only_shows_them() {
         let mut r = Rig::new("recent");

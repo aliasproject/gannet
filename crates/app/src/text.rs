@@ -337,15 +337,16 @@ impl Text {
     }
 
     /// Draws text that must fit in `max_w`, cutting from the middle so the end of a
-    /// file name (usually the extension or a number) stays visible.
-    pub fn draw_fitted(&mut self, canvas: &mut Canvas, s: &str, x: f32, y: i32, max_w: f32, color: u32) {
+    /// file name (usually the extension or a number) stays visible. Says how wide it's drawn.
+    pub fn draw_fitted(&mut self, canvas: &mut Canvas, s: &str, x: f32, y: i32, max_w: f32, color: u32) -> f32 {
         let run = self.shape(s);
         if run.width <= max_w {
             self.draw(canvas, &run, x, y, color);
-            return;
+            return run.width;
         }
         let fitted = self.fit(&run, max_w);
         self.draw(canvas, &fitted, x, y, color);
+        fitted.width
     }
 
     /// A copy of `run` with the middle replaced by an ellipsis, at most `max_w` wide.
