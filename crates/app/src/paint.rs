@@ -520,11 +520,12 @@ impl App {
         let trash = self.listing.as_ref().is_some_and(|l| l.is_trash());
         let recent = self.listing.as_ref().is_some_and(|l| l.is_recent());
         let search = self.listing.as_ref().is_some_and(|l| l.search().is_some());
-        // Each heading stays in its column, shortened as the values under it are when the window
-        // is too narrow for it, so none runs into the next.
+        // Each heading stays in its column, so none runs into the next. One too long for it is cut
+        // at its end, "Original lo…", as words read from their start; the values under it are
+        // cut in the middle, which keeps a name's extension.
         let origin = self.origin_column(l.header, size_x).filter(|_| trash || recent || search);
         if let Some((ox, ow)) = origin {
-            self.text.draw_fitted(c, if trash { "Original location" } else { "Location" }, ox as f32, y, ow as f32, co.muted);
+            self.text.draw_fitted_end(c, if trash { "Original location" } else { "Location" }, ox as f32, y, ow as f32, co.muted);
         }
         let name_end = origin.map_or(size_x, |(ox, _)| ox) - self.px(spacing::SPACE_10);
         let size_end = date_x - self.px(spacing::SPACE_16);
@@ -545,7 +546,7 @@ impl App {
             let max = (end - x - room) as f32;
             // Size figures sit to the right of their column, so its label does too.
             let x = if key == SortKey::Size { size_end - self.text.measure(label).min(max).max(0.0) as i32 - if on { arrow } else { 0 } } else { x };
-            let w = self.text.draw_fitted(c, label, x as f32, y, max, color) as i32;
+            let w = self.text.draw_fitted_end(c, label, x as f32, y, max, color) as i32;
             if on {
                 let ic = if sort.descending { Icon::ArrowDown } else { Icon::ArrowUp };
                 self.icons.draw(c, ic, x + w + self.px(spacing::SPACE_3), l.header.y + (l.header.h - arrow) / 2, arrow, co.muted);
