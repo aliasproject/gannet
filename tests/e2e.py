@@ -2122,10 +2122,11 @@ def a_removable_drive_is_formatted_from_the_sidebar(h):
 
 @check
 def the_format_dialog_fits_and_its_formats_scroll(h):
-    """The Format dialog's formats sit the usual 8 px under the name's note, and don't move as a
-    name is typed (ALI-3115). In the smallest window, 480 x 320 at 1x and 2x, the formats scroll
-    inside the dialog, clear of its buttons, and each can be reached by the keyboard, the wheel
-    and a screen reader (ALI-3116). Light and dark."""
+    """The Format dialog's formats sit the usual 8 px under the name's note, whatever it says,
+    and typing a name or picking another format moves neither the dialog nor its buttons
+    (ALI-3115). In the smallest window, 480 x 320 at 1x and 2x, the formats scroll inside the
+    dialog, clear of its buttons, and each can be reached by the keyboard, the wheel and a
+    screen reader (ALI-3116). Light and dark."""
     assert REGISTRYD.exists(), "needs at-spi2-core"
     fs = fresh_fs()
     media = SCRATCH / "media"
@@ -2133,6 +2134,8 @@ def the_format_dialog_fits_and_its_formats_scroll(h):
     disks = StandIn(media)
     gtk = SCRATCH / "client/config/gtk-4.0"
     shutil.rmtree(gtk, ignore_errors=True)
+    # An aliasOS theme left by another check would be neither light nor dark.
+    shutil.rmtree(SCRATCH / "client/home/.local/state/aliasos", ignore_errors=True)
     sr = ScreenReader()
 
     def geom(s):
@@ -2184,6 +2187,19 @@ def the_format_dialog_fits_and_its_formats_scroll(h):
                     a.key("a", mods=["ctrl"])
                     a.key("BackSpace")
                     a.wait(lambda s: not s["format"]["error"] and s["format"]["name"] == "", "the name cleared")
+                    # Picking another format moves neither the dialog nor its buttons, and the
+                    # formats stay the usual gap under the note, whatever its length.
+                    a.key("Tab")
+                    format_focus(a, "Kind")
+                    for key, kind in (("Down", "FAT32"), ("Down", "ext4"), ("Up", "FAT32"), ("Up", "exFAT")):
+                        a.key(key)
+                        g2 = geom(a.wait(lambda s: s["format"]["kind"] == kind, f"{tag}: {kind} picked"))
+                        assert (g2["rect"], g2["buttons"]) == (g["rect"], g["buttons"]), f"{tag}: {kind} moved the dialog: {g} then {g2}"
+                        assert g2["view"][1] - (g2["note"][1] + g2["note"][3]) == 8 * scale, f"{tag}: {kind}: {g2}"
+                        if kind == "FAT32":
+                            a.shot(f"format-fit-fat32-{tag}")
+                    a.key("ISO_Left_Tab", mods=["shift"])
+                    format_focus(a, "Name")
                     # ALI-3116: the smallest window.
                     a.sway(f"output * mode {480 * scale}x{320 * scale}")
                     s = a.wait(lambda s: s["targets"]["format"]["rect"][3] <= (320 - 24) * scale, f"{tag}: the smallest window")

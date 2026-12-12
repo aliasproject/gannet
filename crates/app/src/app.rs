@@ -4534,6 +4534,8 @@ impl App {
         // A paste asked for before mustn't land in its name.
         self.edit_gen += 1;
         self.dialog = Some(Dialog::Format(Box::new(FormatAsk::new(target))));
+        // Where exFAT can't be made, the format picked instead may start out of view.
+        self.format_reveal();
     }
 
     /// Formats the drive, as a job: the window lets go of every folder on it first, and nothing
@@ -4653,10 +4655,16 @@ impl App {
     /// Where the format dialog's parts are: the warning's lines wrapped under the title, the
     /// name field with its label and the line under it, and each format's row, two lines tall.
     ///
+    /// The dialog is as tall, and its buttons where they are, whichever format is picked and
+    /// whatever the note says: it has room for the longest format's rule. The formats sit the
+    /// usual gap under the note as it is, and what the note doesn't need is left under them,
+    /// above the buttons, so picking another format moves only what's under the note.
+    ///
     /// In a window too short for it all, what gives first is how many formats show at once: they
-    /// scroll, down to one showing. Then the warning's lines go, the last kept ending in "…";
-    /// then the space between the parts; and last the note's lines. A screen reader still has all
-    /// of the warning and the note.
+    /// scroll, down to one showing. Then the warning's partitions go, leaving that the drive will
+    /// be erased and that it can't be undone; then the space between the parts; then the note's
+    /// lines, all of them if need be; and only then the rest of the warning, the last line kept
+    /// ending in "…". A screen reader still has all of the warning and the note.
     pub fn format_layout(&mut self, a: &FormatAsk) -> FormatLayout {
         use gannet_core::disks::FsKind;
         let w = self.px(size::FORMAT_DIALOG_WIDTH).min(self.w - self.px(spacing::DIALOG_MARGIN * 2.0)).max(1);
@@ -4664,7 +4672,7 @@ impl App {
         let row = self.px(size::DIALOG_LINE);
         let max = (w - 2 * pad) as f32;
         let text = &mut self.text;
-        let mut lines = crate::connect::wrap(&a.warning(), max, |s| text.measure(s));
+        let full = crate::connect::wrap(&a.warning(), max, |s| text.measure(s));
         let field_h = self.dialog_field_h();
         let label = self.px(size::FORM_LABEL);
         let kind_h = self.target(size::FORMAT_OPTION_ROW);
@@ -4675,10 +4683,9 @@ impl App {
         let mut name_lines = crate::connect::wrap(&a.name_line(), name_w as f32, |s| text.measure(s));
         // The note has room for the picked format's rule, which says more than any reason a name
         // can't be used (`a_names_errors_never_wrap_longer_than_its_formats_rule`), so typing
-        // doesn't move the formats. Only picking another format can, and then only what's under
-        // the note: the dialog keeps its top where it'd be with the longest rule.
+        // doesn't move the formats. The dialog has room for the longest rule.
         let rule_rows = |k: FsKind, text: &mut crate::text::Text| crate::connect::wrap(k.label_rule(), name_w as f32, |s| text.measure(s)).len() as i32;
-        let mut note_rows = rule_rows(a.kind, text).max(name_lines.len() as i32);
+        let note_rows = rule_rows(a.kind, text).max(name_lines.len() as i32);
         let tallest = FsKind::ALL.into_iter().map(|k| rule_rows(k, text)).max().unwrap_or(1).max(note_rows);
         let gaps = self.px(spacing::SPACE_12) + gap + gap + self.px(spacing::SPACE_10);
         // The title, the name field, the buttons and the padding under them.
@@ -4686,30 +4693,41 @@ impl App {
         let all_kinds = n * kind_h;
         let least = kind_h.min(all_kinds);
         let avail = self.h - self.px(spacing::DIALOG_MARGIN * 2.0);
-        // The warning and the space between the parts are worked out as if the longest rule
-        // showed, so picking a format never moves the name: only the formats' view gives or
-        // takes the difference.
+        // The whole warning where it fits with the longest rule, one format and the space
+        // between the parts, or else only what must be seen of it.
         let room = ((avail - gaps - fixed - row * tallest - least) / row.max(1)).max(0) as usize;
-        let text = &mut self.text;
-        crate::connect::cut(&mut lines, room, max, |s| text.measure(s));
+        let mut lines = if full.len() <= room {
+            full
+        } else {
+            let text = &mut self.text;
+            crate::connect::wrap(&a.warning_brief(), max, |s| text.measure(s))
+        };
         let f = squeeze(gaps + fixed + row * (lines.len() as i32 + tallest) + least, avail, gaps);
         let g = |v: i32| kept_gap(v, f);
         let gaps = g(self.px(spacing::SPACE_12)) + g(gap) + g(gap) + g(self.px(spacing::SPACE_10));
-        let left = avail - gaps - fixed - row * lines.len() as i32 - least;
-        if left < row * note_rows {
-            note_rows = (left / row.max(1)).max(1);
+        // The rows left for the warning and the note: the note gives them up before the warning.
+        let rows = ((avail - gaps - fixed - least) / row.max(1)).max(1);
+        if lines.len() as i32 > rows {
             let text = &mut self.text;
-            crate::connect::cut(&mut name_lines, note_rows as usize, name_w as f32, |s| text.measure(s));
+            crate::connect::cut(&mut lines, rows as usize, max, |s| text.measure(s));
         }
-        let other = gaps + fixed + row * (lines.len() as i32 + note_rows);
+        let note_room = (rows - lines.len() as i32).clamp(0, tallest);
+        let shown = note_rows.min(note_room);
+        if shown == 0 {
+            name_lines.clear();
+        } else if name_lines.len() as i32 > shown {
+            let text = &mut self.text;
+            crate::connect::cut(&mut name_lines, shown as usize, name_w as f32, |s| text.measure(s));
+        }
+        // The formats' view is as tall whichever is picked, so it's the same size under any note.
+        let other = gaps + fixed + row * (lines.len() as i32 + note_room);
         let view_h = (avail - other).min(all_kinds).max(0);
         let h = (other + view_h).min(avail).max(1);
-        let steady = (h + row * (tallest - note_rows)).min(avail);
-        let rect = Rect::new((self.w - w) / 2, (self.h - steady) / 2, w, h);
+        let rect = Rect::new((self.w - w) / 2, (self.h - h) / 2, w, h);
         let top = rect.y + g(self.px(spacing::SPACE_12));
         let y = top + row * (1 + lines.len() as i32) + g(gap);
         let name = Rect::new(rect.x + pad + label, y, w - 2 * pad - label, field_h);
-        let name_line = Rect::new(name.x, name.bottom(), name.w, row * note_rows);
+        let name_line = Rect::new(name.x, name.bottom(), name.w, row * shown);
         let kinds_top = name_line.bottom() + g(gap);
         let kinds_view = Scroller::new(Rect::new(name.x, kinds_top, name.w, view_h), kind_h, n as usize, a.scroll, 0);
         let kinds: Vec<Rect> = (0..n as usize).map(|i| kinds_view.item(i)).collect();
@@ -16227,17 +16245,16 @@ mod tests {
         for (tag, w, h, scale, big) in format_sizes() {
             let mut r = format_rig(&format!("format-gap-{w}-{h}-{scale}-{big}"), w, h, scale, big);
             let row = r.app.px(size::DIALOG_LINE);
-            let (l, _) = format_open(&mut r);
+            let roomy = h == (800.0 * scale) as i32;
+            let (l, first_buttons) = format_open(&mut r);
             let first = format_rects(&l);
-            // No room past what the note says: the formats are the usual 8 px under it.
-            let text = &mut r.app.text;
-            let said = crate::connect::wrap(FsKind::Exfat.label_rule(), l.name_line.w as f32, |s| text.measure(s)).len() as i32;
-            if h == (800.0 * scale) as i32 {
+            let first_gap = l.kinds_view.view.y - l.name_line.bottom();
+            if roomy {
                 // With a font, exFAT's rule is shorter than FAT32's, which the room was before.
+                let text = &mut r.app.text;
+                let said = crate::connect::wrap(FsKind::Exfat.label_rule(), l.name_line.w as f32, |s| text.measure(s)).len() as i32;
                 let fat = crate::connect::wrap(FsKind::Fat32.label_rule(), l.name_line.w as f32, |s| text.measure(s)).len() as i32;
                 assert!(text.measure("x") == 0.0 || said < fat, "{tag}: exFAT's rule {said} lines, FAT32's {fat}");
-                assert_eq!(l.name_line.h, row * said, "{tag}: the note's room is what it says");
-                assert_eq!(l.kinds_view.view.y - l.name_line.bottom(), r.app.px(spacing::SPACE_8), "{tag}");
             }
             // Names the note says can't be used, then one that can: nothing moves.
             for name in ["Holiday photos 2026", "a/b", " x", "Fine"] {
@@ -16245,16 +16262,74 @@ mod tests {
                 a.name = Field::new(name);
                 a.check();
                 assert_eq!(a.name.error.is_some(), name != "Fine", "{tag}: {name}");
-                let (l, _) = format_open(&mut r);
-                assert_eq!(format_rects(&l), first, "{tag}: {name:?} moved the dialog");
+                let (l, buttons) = format_open(&mut r);
+                assert_eq!((format_rects(&l), buttons), (first.clone(), first_buttons.clone()), "{tag}: {name:?} moved the dialog");
                 assert!(l.name_lines.len() as i32 * row <= l.name_line.h, "{tag}: {name:?} fits its room");
             }
-            // Picking another format moves only what's under the note: the title stays.
-            for kind in [FsKind::Fat32, FsKind::Ext4] {
-                format_ask(&mut r).pick(kind);
+            // Picking another format, with a name it can use or one it can't: the dialog, its
+            // title, the name, the formats' view's size and the buttons stay. The formats are
+            // the usual gap under the note, whatever it says.
+            for kind in [FsKind::Fat32, FsKind::Ext4, FsKind::Exfat] {
+                for name in ["", "a/b"] {
+                    let a = format_ask(&mut r);
+                    a.pick(kind);
+                    a.name = Field::new(name);
+                    a.check();
+                    let error = a.name.error.is_some();
+                    let (l, buttons) = format_open(&mut r);
+                    let tag = format!("{tag}: {kind:?} {name:?}");
+                    assert_eq!((l.rect, l.top, l.name, l.kinds_view.view.h), (first.0, first.1, first.2, first.4.h), "{tag}");
+                    assert_eq!(buttons, first_buttons, "{tag}: the buttons moved");
+                    let gap = l.kinds_view.view.y - l.name_line.bottom();
+                    assert_eq!(gap, first_gap, "{tag}: the same gap");
+                    assert!(l.kinds_view.view.bottom() <= buttons[0].y, "{tag}: the formats clear of the buttons");
+                    if roomy {
+                        assert_eq!(gap, r.app.px(spacing::SPACE_8), "{tag}: the usual gap");
+                        let said = format_ask(&mut r).name_line();
+                        let text = &mut r.app.text;
+                        let shown = crate::connect::wrap(&said, l.name_line.w as f32, |s| text.measure(s)).len().max(crate::connect::wrap(kind.label_rule(), l.name_line.w as f32, |s| text.measure(s)).len()) as i32;
+                        assert_eq!(l.name_line.h, row * shown, "{tag}: the note's room is what it says (error: {error})");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_format_warning_always_says_the_drive_will_be_erased_and_cant_be_undone() {
+        // A drive with a long name, in the smallest window at 1x and 2x, and with text twice the
+        // size: the partitions may go, and the note, but never what the warning must say.
+        for (tag, w, h, scale, big) in format_sizes().into_iter().filter(|s| s.1 < 1000 * s.3 as i32) {
+            for model in ["SanDisk Ultra", "Generic Mass-Storage USB3.0 Multi-Card Reader Device"] {
+                let mut r = format_rig(&format!("format-warning-{w}-{h}-{scale}-{big}"), w, h, scale, big);
+                format_ask(&mut r).target.model = model.into();
+                let (l, buttons) = format_open(&mut r);
+                let drawn = l.lines.join(" ");
+                let tag = format!("{tag}: {model}");
+                assert!(drawn.contains("erased") && drawn.contains("can't be undone."), "{tag}: {drawn:?}");
+                assert!(!drawn.contains('…'), "{tag}: nothing of it cut: {drawn:?}");
+                // Still all inside, in order, with a whole format showing.
+                let t = r.app.px(44.0);
+                assert!(l.rect.y >= 0 && l.rect.bottom() <= h && l.top + r.app.px(26.0) * (1 + l.lines.len() as i32) <= l.name.y, "{tag}: {l:?}", l = l.rect);
+                assert!(l.kinds_view.view.h >= t && l.kinds_view.view.y >= l.name_line.bottom() && buttons.iter().all(|b| l.kinds_view.view.bottom() <= b.y), "{tag}: {:?}", l.kinds_view.view);
+            }
+        }
+    }
+
+    #[test]
+    fn the_format_picked_where_exfat_cant_be_made_shows_when_the_dialog_opens() {
+        for (tag, w, h, scale, big) in format_sizes() {
+            for (missing, kind) in [(vec![FsKind::Exfat], FsKind::Fat32), (vec![FsKind::Exfat, FsKind::Fat32], FsKind::Ext4)] {
+                let mut r = format_rig(&format!("format-open-{w}-{h}-{scale}-{big}"), w, h, scale, big);
+                r.app.dialog = None;
+                let mut target = format_target();
+                target.missing = missing.into_iter().map(|k| (k, "needs a package".to_string())).collect();
+                r.app.open_format(target);
+                assert_eq!(format_ask(&mut r).kind, kind, "{tag}");
                 let (l, _) = format_open(&mut r);
-                assert_eq!((l.rect.y, l.top, l.name), (first.0.y, first.1, first.2), "{tag}: {kind:?}");
-                assert_eq!(l.kinds_view.view.y - l.name_line.bottom(), first.4.y - first.3.bottom(), "{tag}: {kind:?}: the same gap");
+                let i = FsKind::ALL.iter().position(|k| *k == kind).unwrap();
+                let (v, k) = (l.kinds_view.view, l.kinds[i]);
+                assert!(k.y >= v.y && k.bottom() <= v.bottom(), "{tag}: {kind:?} shows whole: {k:?} in {v:?}");
             }
         }
     }

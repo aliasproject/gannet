@@ -105,6 +105,12 @@ impl FormatAsk {
         format!("Everything on “{}” will be erased{what}. This can't be undone.", self.drive_name())
     }
 
+    /// The warning without its partitions, drawn where the whole of it doesn't fit: what must
+    /// always be seen, that the drive will be erased and that it can't be undone.
+    pub fn warning_brief(&self) -> String {
+        format!("Everything on “{}” will be erased. This can't be undone.", self.drive_name())
+    }
+
     /// The line under the name: why it can't be used, or the format's rule for names.
     pub fn name_line(&self) -> String {
         self.name.error.clone().unwrap_or_else(|| self.kind.label_rule().to_string())
