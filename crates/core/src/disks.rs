@@ -537,51 +537,51 @@ impl FsKind {
     /// What its names can be, in a few words, for under the name field.
     pub fn label_rule(self) -> &'static str {
         match self {
-            FsKind::Exfat => "Up to 11 characters (emoji count as 2), with no space at either end.",
-            FsKind::Fat32 => "Up to 11 of A–Z, 0–9, spaces and ! # $ % & ' ( ) - @ ^ _ ` { } ~, with no space at either end. Kept in capitals.",
-            FsKind::Ext4 => "Up to 16 bytes, with no space at either end. Accented letters take 2 or more.",
+            FsKind::Exfat => "Up to 11 characters. Emoji count as 2.",
+            FsKind::Fat32 => "Up to 11 characters, saved in capitals.",
+            FsKind::Ext4 => "Up to 16 bytes. Accents and emoji take more.",
         }
     }
 
     /// The name as it'll be written, or why it can't be. FAT32 keeps names in capitals, and takes
-    /// only the characters its rule lists (`FAT_SYMBOLS`). None can have a slash, as the name
+    /// only A–Z, 0–9, spaces and the symbols in `FAT_SYMBOLS`. None can have a slash, as the name
     /// becomes the folder it's mounted at, or start or end with a space, which shows as nothing
     /// and some systems drop; so a name of spaces alone can't be used either. An empty name is
     /// allowed: the drive then has none.
     pub fn label(self, typed: &str) -> Result<String, String> {
         if let Some(c) = typed.chars().find(|c| c.is_control() || *c == '/') {
-            return Err(if c == '/' { "Names can't have “/” in them.".to_string() } else { "Names can't have control characters.".to_string() });
+            return Err(if c == '/' { "Names can't have “/”.".to_string() } else { "No control characters.".to_string() });
         }
         if typed.starts_with(' ') || typed.ends_with(' ') {
-            return Err("Names can't start or end with a space.".to_string());
+            return Err("No space at the start or end.".to_string());
         }
         match self {
             FsKind::Exfat => {
                 // mkfs.exfat takes 11 UTF-16 code units, as the volume label's entry holds.
                 let n = typed.encode_utf16().count();
                 if n > 11 {
-                    return Err(format!("exFAT allows 11 characters. This has {n}."));
+                    return Err(format!("11 characters at most. This has {n}."));
                 }
                 Ok(typed.to_string())
             }
             FsKind::Fat32 => {
                 if let Some(c) = typed.chars().find(|c| !(c.is_ascii_alphanumeric() || *c == ' ' || FAT_SYMBOLS.contains(*c))) {
-                    return Err(format!("FAT32 names can't have “{c}”. Use A–Z, 0–9, spaces and ! # $ % & ' ( ) - @ ^ _ ` {{ }} ~"));
+                    return Err(format!("“{c}” can't be used on FAT32."));
                 }
                 let n = typed.len();
                 if n > 11 {
-                    return Err(format!("FAT32 allows 11 characters. This has {n}."));
+                    return Err(format!("11 characters at most. This has {n}."));
                 }
                 // mkfs.fat writes no name at all for this one, as it's what FAT calls a drive with none.
                 if typed.eq_ignore_ascii_case("NO NAME") {
-                    return Err("“NO NAME” means no name on FAT32. Leave the name empty, or choose another.".to_string());
+                    return Err("“NO NAME” means no name on FAT32.".to_string());
                 }
                 Ok(typed.to_ascii_uppercase())
             }
             FsKind::Ext4 => {
                 let n = typed.len();
                 if n > 16 {
-                    return Err(format!("ext4 allows 16 bytes. This has {n}."));
+                    return Err(format!("16 bytes at most. This has {n}."));
                 }
                 Ok(typed.to_string())
             }
@@ -1393,27 +1393,27 @@ mod tests {
     #[test]
     fn names_fit_the_format() {
         assert_eq!(FsKind::Exfat.label("Holiday 26"), Ok("Holiday 26".into()));
-        assert_eq!(FsKind::Exfat.label("Holiday photos"), Err("exFAT allows 11 characters. This has 14.".into()));
-        assert_eq!(FsKind::Exfat.label("😀😀😀😀😀😀"), Err("exFAT allows 11 characters. This has 12.".into()), "emoji count as 2");
-        assert_eq!(FsKind::Exfat.label("Fotos férias"), Err("exFAT allows 11 characters. This has 12.".into()));
+        assert_eq!(FsKind::Exfat.label("Holiday photos"), Err("11 characters at most. This has 14.".into()));
+        assert_eq!(FsKind::Exfat.label("😀😀😀😀😀😀"), Err("11 characters at most. This has 12.".into()), "emoji count as 2");
+        assert_eq!(FsKind::Exfat.label("Fotos férias"), Err("11 characters at most. This has 12.".into()));
         assert_eq!(FsKind::Exfat.label("Fotos féria"), Ok("Fotos féria".into()), "characters, not bytes");
         assert_eq!(FsKind::Fat32.label("photos 2026"), Ok("PHOTOS 2026".into()), "in capitals");
-        assert_eq!(FsKind::Fat32.label("photos 20266"), Err("FAT32 allows 11 characters. This has 12.".into()));
-        assert_eq!(FsKind::Fat32.label("fotos.old"), Err("FAT32 names can't have “.”. Use A–Z, 0–9, spaces and ! # $ % & ' ( ) - @ ^ _ ` { } ~".into()));
-        assert_eq!(FsKind::Fat32.label("férias"), Err("FAT32 names can't have “é”. Use A–Z, 0–9, spaces and ! # $ % & ' ( ) - @ ^ _ ` { } ~".into()));
-        assert_eq!(FsKind::Fat32.label("a+b"), Err("FAT32 names can't have “+”. Use A–Z, 0–9, spaces and ! # $ % & ' ( ) - @ ^ _ ` { } ~".into()));
-        assert_eq!(FsKind::Fat32.label("my-cam_(2)"), Ok("MY-CAM_(2)".into()), "every symbol the rule lists");
-        assert_eq!(FsKind::Fat32.label("no name"), Err("“NO NAME” means no name on FAT32. Leave the name empty, or choose another.".into()));
+        assert_eq!(FsKind::Fat32.label("photos 20266"), Err("11 characters at most. This has 12.".into()));
+        assert_eq!(FsKind::Fat32.label("fotos.old"), Err("“.” can't be used on FAT32.".into()));
+        assert_eq!(FsKind::Fat32.label("férias"), Err("“é” can't be used on FAT32.".into()));
+        assert_eq!(FsKind::Fat32.label("a+b"), Err("“+” can't be used on FAT32.".into()));
+        assert_eq!(FsKind::Fat32.label("my-cam_(2)"), Ok("MY-CAM_(2)".into()), "every symbol FAT allows");
+        assert_eq!(FsKind::Fat32.label("no name"), Err("“NO NAME” means no name on FAT32.".into()));
         assert_eq!(FsKind::Exfat.label("NO NAME"), Ok("NO NAME".into()), "only FAT32 reads it so");
         for kind in FsKind::ALL {
-            assert_eq!(kind.label("   "), Err("Names can't start or end with a space.".into()), "{kind:?}: spaces alone");
-            assert_eq!(kind.label(" a"), Err("Names can't start or end with a space.".into()));
-            assert_eq!(kind.label("a "), Err("Names can't start or end with a space.".into()));
+            assert_eq!(kind.label("   "), Err("No space at the start or end.".into()), "{kind:?}: spaces alone");
+            assert_eq!(kind.label(" a"), Err("No space at the start or end.".into()));
+            assert_eq!(kind.label("a "), Err("No space at the start or end.".into()));
             assert!(kind.label("a b").is_ok());
         }
         assert_eq!(FsKind::Ext4.label("sixteen-letters!"), Ok("sixteen-letters!".into()));
-        assert_eq!(FsKind::Ext4.label("dezasseis-férias"), Err("ext4 allows 16 bytes. This has 17.".into()));
-        assert_eq!(FsKind::Ext4.label("a/b"), Err("Names can't have “/” in them.".into()));
+        assert_eq!(FsKind::Ext4.label("dezasseis-férias"), Err("16 bytes at most. This has 17.".into()));
+        assert_eq!(FsKind::Ext4.label("a/b"), Err("Names can't have “/”.".into()));
         assert_eq!(FsKind::Fat32.label(""), Ok(String::new()), "no name at all is fine");
         assert_eq!(package_for("mkfs.exfat"), "exfatprogs");
         assert_eq!(package_for("mkfs.vfat"), "dosfstools");

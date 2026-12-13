@@ -16381,13 +16381,6 @@ mod tests {
             let roomy = h == (800.0 * scale) as i32;
             let (l, first_buttons) = format_open(&mut r);
             let first = format_rects(&l);
-            if roomy {
-                // With a font, exFAT's rule is shorter than FAT32's, which the room was before.
-                let text = &mut r.app.text;
-                let said = crate::connect::wrap(FsKind::Exfat.label_rule(), l.name_line.w as f32, |s| text.measure(s)).len() as i32;
-                let fat = crate::connect::wrap(FsKind::Fat32.label_rule(), l.name_line.w as f32, |s| text.measure(s)).len() as i32;
-                assert!(text.measure("x") == 0.0 || said < fat, "{tag}: exFAT's rule {said} lines, FAT32's {fat}");
-            }
             // Names the note says can't be used, then one that can: nothing moves.
             for name in ["Holiday photos 2026", "a/b", " x", "Fine"] {
                 let a = format_ask(&mut r);

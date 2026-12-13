@@ -1958,9 +1958,9 @@ def a_removable_drive_is_formatted_from_the_sidebar(h):
         s = open_format_dialog(a, "ARCH_202512")
         f = s["format"]
         assert f["title"] == "Format “SanDisk Ultra, 16.0 GB”?", f
-        assert re.fullmatch(r"Everything on “SanDisk Ultra, 16.0 GB” will be erased: the “ARCH_202512” partition, with [0-9.]+ [kMGT]?B of files, and the 8\.0 GB “ARCHISO_EF1” partition\. This can't be undone\.", f["warning"]), f["warning"]
+        assert re.fullmatch(r"Everything on this drive will be erased: “ARCH_202512” \([0-9.]+ [kMGT]?B of files\) and “ARCHISO_EF1” \(8\.0 GB\)\. This can't be undone\.", f["warning"]), f["warning"]
         assert (f["focus"], f["kind"], f["name"], f["ready"]) == ("Button(1)", "exFAT", "", True), f
-        assert f["line"] == "Up to 11 characters (emoji count as 2), with no space at either end.", f
+        assert f["line"] == "Up to 11 characters. Emoji count as 2.", f
         assert [k[0] for k in f["kinds"]] == ["exFAT", "FAT32", "ext4"] and all(k[1] for k in f["kinds"]), f["kinds"]
         a.shot("format-dialog-light")
         shots_in_the_smallest_window(a, "format-dialog")
@@ -1998,8 +1998,8 @@ def a_removable_drive_is_formatted_from_the_sidebar(h):
         a.key("ISO_Left_Tab", mods=["shift"])
         format_focus(a, "Name")
         a.type(" photos")
-        s = a.wait(lambda s: s["format"]["error"], "too long for FAT32")
-        assert s["format"]["line"] == "FAT32 allows 11 characters. This has 14." and not s["format"]["ready"], s["format"]
+        s = a.wait(lambda s: s["format"]["name"] == "Holiday photos" and s["format"]["error"], "too long for FAT32")
+        assert s["format"]["line"] == "11 characters at most. This has 14." and not s["format"]["ready"], s["format"]
         a.shot("format-name-error-light")
         # Erase and Format pressed with a name that can't be used goes back to the name.
         a.key("Tab", "Tab")
@@ -2016,12 +2016,12 @@ def a_removable_drive_is_formatted_from_the_sidebar(h):
         assert s["format"]["line"].startswith("Up to 16 bytes"), s["format"]
         a.key("Down")
         s = a.wait(lambda s: s["format"]["kind"] == "exFAT" and s["format"]["error"], "too long for exFAT, round past ext4")
-        assert s["format"]["line"] == "exFAT allows 11 characters. This has 14.", s["format"]
+        assert s["format"]["line"] == "11 characters at most. This has 14.", s["format"]
         a.key("ISO_Left_Tab", mods=["shift"])
         format_focus(a, "Name")
         a.type(" 2026")
-        s = a.wait(lambda s: s["format"]["error"], "too long for exFAT")
-        assert s["format"]["line"] == "exFAT allows 11 characters. This has 19.", s["format"]
+        s = a.wait(lambda s: s["format"]["name"] == "Holiday photos 2026" and s["format"]["error"], "too long for exFAT")
+        assert s["format"]["line"] == "11 characters at most. This has 19.", s["format"]
         a.key("a", mods=["ctrl"])
         a.type("Holiday")
 
@@ -2047,7 +2047,7 @@ def a_removable_drive_is_formatted_from_the_sidebar(h):
 
         # FAT32, its name kept in capitals.
         s = open_format_dialog(a, "Holiday")
-        assert re.fullmatch(r"Everything on “SanDisk Ultra, 16.0 GB” will be erased: the “Holiday” partition, with .+ of files\. This can't be undone\.", s["format"]["warning"]), s["format"]
+        assert re.fullmatch(r"Everything on this drive will be erased: “Holiday” \(.+ of files\)\. This can't be undone\.", s["format"]["warning"]), s["format"]
         a.key("Tab")
         a.type("camera")
         a.key("Tab", "Down")
@@ -2271,10 +2271,10 @@ def a_screen_reader_hears_the_format_warning(h):
         # An alert, described by its warning, which a screen reader reads as it opens.
         w = sr.until(f"dump {win}", lambda w: a11y_find(w, title, "alert"), "the dialog, as an alert")
         alert = a11y_find(w, title, "alert")
-        assert alert["description"] == warning and warning.startswith("Everything on “SanDisk Ultra, 16.0 GB” will be erased"), alert
+        assert alert["description"] == warning and warning.startswith("Everything on this drive will be erased"), alert
         assert "modal" in alert["states"], alert
         name = a11y_find(alert, "Name", "entry")
-        assert name and name["description"] == "Up to 11 characters (emoji count as 2), with no space at either end." and "invalid" not in name["states"], name
+        assert name and name["description"] == "Up to 11 characters. Emoji count as 2." and "invalid" not in name["states"], name
         radios = [a11y_find(alert, k, "radio button") for k in ("exFAT", "FAT32", "ext4")]
         assert all(radios), alert
         assert "checked" in radios[0]["states"] and "enabled" in radios[0]["states"], radios[0]
@@ -2287,7 +2287,7 @@ def a_screen_reader_hears_the_format_warning(h):
         a.type("Sixteen letters!")
         w = sr.until(f"dump {win}", lambda w: "invalid" in (a11y_find(w, "Name", "entry") or {"states": []})["states"], "the name marked as invalid")
         name = a11y_find(w, "Name", "entry")
-        assert name["description"] == "exFAT allows 11 characters. This has 16.", name
+        assert name["description"] == "11 characters at most. This has 16.", name
         assert "enabled" not in a11y_find(w, "Erase and Format", "button")["states"], "can't go ahead"
         assert "default" not in a11y_find(w, "Cancel", "button")["states"], "Enter presses nothing from the name"
         # A format picked with the screen reader, and Cancel pressed with it.
