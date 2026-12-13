@@ -4657,8 +4657,8 @@ impl App {
     ///
     /// The dialog is as tall, and its buttons where they are, whichever format is picked and
     /// whatever the note says: it has room for the longest format's rule. The formats sit the
-    /// usual gap under the note as it is, and what the note doesn't need is left under them,
-    /// above the buttons, so picking another format moves only what's under the note.
+    /// usual gap under that room, and a shorter note leaves its spare lines blank above them, so
+    /// picking another format moves nothing.
     ///
     /// In a window too short for it all, what gives first is how many formats show at once: they
     /// scroll, down to one showing. Then the warning's partitions go, leaving that the drive will
@@ -4731,7 +4731,9 @@ impl App {
         let y = top + row * (1 + lines.len() as i32) + g(gap);
         let name = Rect::new(rect.x + pad + label, y, w - 2 * pad - label, field_h);
         let name_line = Rect::new(name.x, name.bottom(), name.w, row * shown);
-        let kinds_top = name_line.bottom() + g(gap);
+        // The formats sit under the room for the longest note, not under the note as it is, so
+        // picking another format, or a name that can't be used, moves nothing.
+        let kinds_top = name.bottom() + row * note_room + g(gap);
         let kinds_view = Scroller::new(Rect::new(name.x, kinds_top, name.w, view_h), kind_h, n as usize, a.scroll, 0);
         let kinds: Vec<Rect> = (0..n as usize).map(|i| kinds_view.item(i)).collect();
         let kinds_label = Rect::new(rect.x + pad, kinds_top, label, kind_h);
@@ -16379,7 +16381,6 @@ mod tests {
             let roomy = h == (800.0 * scale) as i32;
             let (l, first_buttons) = format_open(&mut r);
             let first = format_rects(&l);
-            let first_gap = l.kinds_view.view.y - l.name_line.bottom();
             if roomy {
                 // With a font, exFAT's rule is shorter than FAT32's, which the room was before.
                 let text = &mut r.app.text;
@@ -16398,8 +16399,8 @@ mod tests {
                 assert!(l.name_lines.len() as i32 * row <= l.name_line.h, "{tag}: {name:?} fits its room");
             }
             // Picking another format, with a name it can use or one it can't: the dialog, its
-            // title, the name, the formats' view's size and the buttons stay. The formats are
-            // the usual gap under the note, whatever it says.
+            // title, the name, the formats and the buttons stay. The formats are at least the
+            // usual gap under the note, whatever it says.
             for kind in [FsKind::Fat32, FsKind::Ext4, FsKind::Exfat] {
                 for name in ["", "a/b"] {
                     let a = format_ask(&mut r);
@@ -16409,13 +16410,14 @@ mod tests {
                     let error = a.name.error.is_some();
                     let (l, buttons) = format_open(&mut r);
                     let tag = format!("{tag}: {kind:?} {name:?}");
-                    assert_eq!((l.rect, l.top, l.name, l.kinds_view.view.h), (first.0, first.1, first.2, first.4.h), "{tag}");
+                    assert_eq!((l.rect, l.top, l.name, l.kinds_view.view), (first.0, first.1, first.2, first.4), "{tag}: the formats moved");
+                    assert_eq!(l.kinds, first.5, "{tag}: a format moved");
                     assert_eq!(buttons, first_buttons, "{tag}: the buttons moved");
                     let gap = l.kinds_view.view.y - l.name_line.bottom();
-                    assert_eq!(gap, first_gap, "{tag}: the same gap");
+                    assert!(gap >= 0, "{tag}: the note clear of the formats");
                     assert!(l.kinds_view.view.bottom() <= buttons[0].y, "{tag}: the formats clear of the buttons");
                     if roomy {
-                        assert_eq!(gap, r.app.px(spacing::SPACE_8), "{tag}: the usual gap");
+                        assert!(gap >= r.app.px(spacing::SPACE_8), "{tag}: at least the usual gap");
                         let said = format_ask(&mut r).name_line();
                         let text = &mut r.app.text;
                         let shown = crate::connect::wrap(&said, l.name_line.w as f32, |s| text.measure(s)).len().max(crate::connect::wrap(kind.label_rule(), l.name_line.w as f32, |s| text.measure(s)).len()) as i32;
