@@ -386,6 +386,11 @@ struct Window {
     /// Each app's and heading's number for screen readers, kept while the window's open, so
     /// one keeps its object as a search comes and goes.
     a11y_ids: HashMap<String, u64>,
+    /// The title's text, as a dialog's title is in the main window: the bold of the interface's
+    /// font, bigger. Made when it's first drawn. See [`Window::title_text`].
+    title_text: Option<Text>,
+    /// The bold fontconfig gave last time, if it's been asked.
+    bold: Option<(PathBuf, u32)>,
 }
 
 impl Window {
@@ -545,6 +550,17 @@ impl Window {
         }
     }
 
+    /// The title's text, at dialog-title's size to body's, in the bold remembered from last time,
+    /// or with none, the body's font. The window is open for a moment, so it doesn't wait for
+    /// fontconfig: the lookup only remembers the bold for next time.
+    fn title_text(&mut self) -> &mut Text {
+        use gannet_core::tokens::type_scale::ui;
+        let (px, hinted) = (self.text.px() * ui::DIALOG_TITLE / ui::BODY, self.text.hinted());
+        let t = self.title_text.get_or_insert_with(|| crate::text::title_text(px, hinted, self.colors.dark, self.bold.clone(), &self.text));
+        t.set_size(px, hinted);
+        t
+    }
+
     fn resized(&mut self, w: i32, h: i32, scale: f64) {
         self.w = w;
         self.h = h;
@@ -662,8 +678,9 @@ impl Window {
         let l = self.layout();
         c.fill(Rect::new(0, 0, self.w, self.h), co.base);
         let title = self.picker.spec.title();
-        let by = self.baseline(l.title.y, l.title.h);
-        self.text.draw_fitted(c, &title, l.title.x as f32, by, l.title.w as f32, co.foreground);
+        let t = self.title_text();
+        let by = l.title.y + ((l.title.h as f32 + t.ascent - t.descent) / 2.0).round() as i32;
+        t.draw_fitted(c, &title, l.title.x as f32, by, l.title.w as f32, co.foreground);
         self.paint_search(c, l.search);
         self.paint_list(c, l.list);
         self.paint_bar(c, &l);
@@ -831,12 +848,15 @@ pub fn main() -> ! {
         }
         None => eprintln!("gannet: no font found; is fontconfig installed?"),
     }
+    let bold = crate::text::cached_font(&d.cache, crate::docview::Role::Bold.cache_name());
+    // Off this thread, and only so the next window has it: this one draws with what's above.
+    crate::docview::find_fonts(Some(d.cache.clone()), &[crate::docview::Role::Bold], |_, _, _| {});
     let (db, apps) = loading.join().unwrap_or_default();
     let picker = Picker::new(spec, &apps, db.as_ref(), lang.as_deref());
     let (w, h) = wl.physical_size();
     // Read once: the window is only open for a moment.
     let large_targets = gannet_core::settings::read(&d.config.join(gannet_core::settings::FILE)).large_targets;
-    let mut win = Window { picker, apps, text, colors, scale: 1.0, large_targets, w, h, scroll: 0, pointer: (0, 0), hover: Hit::None, last_click: None, dirty: true, finish: None, has_keyboard: false, a11y_ids: HashMap::new() };
+    let mut win = Window { picker, apps, text, colors, scale: 1.0, large_targets, w, h, scroll: 0, pointer: (0, 0), hover: Hit::None, last_click: None, dirty: true, finish: None, has_keyboard: false, a11y_ids: HashMap::new(), title_text: None, bold };
     win.resized(w, h, wl.scale());
     win.reveal();
 
@@ -1295,7 +1315,7 @@ mod tests {
             let spec = Spec { types: vec!["text/markdown".into()], offer_always: true, ..Spec::default() };
             let picker = Picker::new(spec, &apps, Some(&db), None);
             let (ww, wh) = ((520.0 * scale) as i32, (560.0 * scale) as i32);
-            let mut w = Window { picker, apps, text: Text::new(crate::text::UI_PX * scale as f32, false), colors: theme::builtin(true), scale, large_targets: large, w: ww, h: wh, scroll: 0, pointer: (0, 0), hover: Hit::None, last_click: None, dirty: false, finish: None, has_keyboard: true, a11y_ids: HashMap::new() };
+            let mut w = Window { picker, apps, text: Text::new(crate::text::UI_PX * scale as f32, false), colors: theme::builtin(true), scale, large_targets: large, w: ww, h: wh, scroll: 0, pointer: (0, 0), hover: Hit::None, last_click: None, dirty: false, finish: None, has_keyboard: true, a11y_ids: HashMap::new(), title_text: None, bold: None };
             let l = w.layout();
             let tick = l.always.unwrap();
             let at = format!("scale {scale}, large: {large}");
@@ -1334,7 +1354,7 @@ mod tests {
         let db = mime_db(&dir);
         let spec = Spec { types: vec!["text/markdown".into()], offer_always: true, ..Spec::default() };
         let picker = Picker::new(spec, &apps, Some(&db), None);
-        let mut w = Window { picker, apps, text: Text::new(crate::text::UI_PX, false), colors: theme::builtin(true), scale: 1.0, large_targets: false, w: 520, h: 300, scroll: 0, pointer: (0, 0), hover: Hit::None, last_click: None, dirty: false, finish: None, has_keyboard: true, a11y_ids: HashMap::new() };
+        let mut w = Window { picker, apps, text: Text::new(crate::text::UI_PX, false), colors: theme::builtin(true), scale: 1.0, large_targets: false, w: 520, h: 300, scroll: 0, pointer: (0, 0), hover: Hit::None, last_click: None, dirty: false, finish: None, has_keyboard: true, a11y_ids: HashMap::new(), title_text: None, bold: None };
         let l = w.layout();
         let (_, total) = w.row_tops();
         assert!(total > l.list.h && l.list.h > 0, "more apps than room: {total} in {}", l.list.h);
@@ -1354,7 +1374,7 @@ mod tests {
         let db = mime_db(&dir);
         let spec = Spec { types: vec!["text/markdown".into()], offer_always: true, ..Spec::default() };
         let picker = Picker::new(spec, &apps, Some(&db), None);
-        let mut w = Window { picker, apps, text: Text::new(crate::text::UI_PX, false), colors: theme::builtin(true), scale: 1.0, large_targets: false, w: 520, h: 560, scroll: 0, pointer: (0, 0), hover: Hit::None, last_click: None, dirty: false, finish: None, has_keyboard: true, a11y_ids: HashMap::new() };
+        let mut w = Window { picker, apps, text: Text::new(crate::text::UI_PX, false), colors: theme::builtin(true), scale: 1.0, large_targets: false, w: 520, h: 560, scroll: 0, pointer: (0, 0), hover: Hit::None, last_click: None, dirty: false, finish: None, has_keyboard: true, a11y_ids: HashMap::new(), title_text: None, bold: None };
         let snap = w.a11y_snapshot(a11y::Rows::default(), None);
         let list = snap.get(a11y::OPEN_WITH_APPS).unwrap();
         let items: Vec<(Role, &str, &str)> = list.children.iter().map(|&id| snap.get(id).unwrap()).map(|n| (n.role, n.name.as_str(), n.description.as_str())).collect();

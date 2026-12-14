@@ -53,7 +53,7 @@ impl Role {
     }
 
     /// The cache file that remembers what fontconfig said, so the next document doesn't wait.
-    fn cache_name(self) -> &'static str {
+    pub(crate) fn cache_name(self) -> &'static str {
         match self {
             Role::Mono => "font-mono",
             // Named for the font asked for, so one remembered when another was asked for isn't used.
@@ -163,11 +163,11 @@ impl Fonts {
     }
 }
 
-/// Looks up the document fonts with fontconfig, off the UI thread, keeping what it finds for the
-/// next time. `send` gets each one that's changed.
-pub fn find_fonts(cache_home: Option<PathBuf>, send: impl Fn(Role, PathBuf, u32) + Send + 'static) {
+/// Looks up the fonts for `roles` with fontconfig, off the UI thread, keeping what it finds for
+/// the next time. `send` gets each one that's changed.
+pub fn find_fonts(cache_home: Option<PathBuf>, roles: &'static [Role], send: impl Fn(Role, PathBuf, u32) + Send + 'static) {
     let _ = std::thread::Builder::new().name("gannet-fonts".into()).spawn(move || {
-        for role in Role::ALL {
+        for &role in roles {
             let Some(found) = text::fc_match(role.pattern()) else { continue };
             let cached = cache_home.as_deref().and_then(|home| text::cached_font(home, role.cache_name()));
             if cached.as_ref() != Some(&found) {

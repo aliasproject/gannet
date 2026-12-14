@@ -430,6 +430,7 @@ fn main() {
             }
             let mut missing = app.text.take_missing();
             missing.extend(app.doc_fonts.as_mut().map(|f| f.take_missing()).unwrap_or_default());
+            missing.extend(app.title_text.as_mut().map(|t| t.take_missing()).unwrap_or_default());
             if !missing.is_empty() {
                 find_fallback_fonts(&hub, missing);
             }

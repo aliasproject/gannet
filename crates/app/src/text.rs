@@ -183,6 +183,15 @@ impl Text {
         self.reset_caches();
     }
 
+    /// The pixel size, for text in another size to follow this one's.
+    pub fn px(&self) -> f32 {
+        self.px
+    }
+
+    pub fn hinted(&self) -> bool {
+        self.hinted
+    }
+
     pub fn line_height(&self) -> f32 {
         self.ascent + self.descent
     }
@@ -480,6 +489,20 @@ fn parse_fc_match(text: &str) -> Option<(PathBuf, u32)> {
 /// Whether the font in `bytes` has a glyph for `ch`.
 pub fn font_has(bytes: &[u8], index: u32, ch: char) -> bool {
     FontRef::from_index(bytes, index as usize).is_some_and(|f| f.charmap().map(ch) != 0)
+}
+
+/// Text for a dialog's title, at `px`: `bold` in front, and the body's fonts behind it, its
+/// regular first, for anything the bold hasn't. With no bold, the body's fonts alone.
+pub fn title_text(px: f32, hinted: bool, light_on_dark: bool, bold: Option<(PathBuf, u32)>, body: &Text) -> Text {
+    let mut t = Text::new(px, hinted);
+    t.set_contrast(light_on_dark);
+    if let Some((path, index)) = bold {
+        t.add_font(&path, index);
+    }
+    for (path, index) in body.fonts() {
+        t.add_font(&path, index);
+    }
+    t
 }
 
 /// The interface's font: the desktop's monospace font, which aliasOS's font menu
