@@ -916,7 +916,7 @@ impl App {
         let top = l.top;
         self.text.draw_fitted(c, &a.title(), x, self.baseline(top, row), max, co.foreground);
         for (i, line) in l.lines.iter().enumerate() {
-            self.text.draw_fitted(c, line, x, self.baseline(top + row * (i as i32 + 1), row), max, co.foreground);
+            self.text.draw_fitted(c, line, x, self.baseline(l.warning_top + row * i as i32, row), max, co.foreground);
         }
         let label_max = (l.name.x - r.x) as f32 - self.px(spacing::SPACE_24) as f32;
         self.text.draw_fitted(c, "Name", x, self.baseline(l.name.y, l.name.h), label_max, co.muted);

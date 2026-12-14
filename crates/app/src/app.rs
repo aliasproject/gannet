@@ -314,6 +314,8 @@ pub struct FormatLayout {
     pub rect: Rect,
     /// Where the title's line starts: less far down in a window too short for all the space.
     pub top: i32,
+    /// Where the warning starts: a gap under the title, so the title reads as its heading.
+    pub warning_top: i32,
     /// The warning's lines, under the title.
     pub lines: Vec<String>,
     pub name: Rect,
@@ -4687,7 +4689,8 @@ impl App {
         let rule_rows = |k: FsKind, text: &mut crate::text::Text| crate::connect::wrap(k.label_rule(), name_w as f32, |s| text.measure(s)).len() as i32;
         let note_rows = rule_rows(a.kind, text).max(name_lines.len() as i32);
         let tallest = FsKind::ALL.into_iter().map(|k| rule_rows(k, text)).max().unwrap_or(1).max(note_rows);
-        let gaps = self.px(spacing::SPACE_12) + gap + gap + self.px(spacing::SPACE_10);
+        // Above the title, under it, under the warning, under the note, and above the buttons.
+        let gaps = self.px(spacing::SPACE_12) + gap + gap + gap + self.px(spacing::SPACE_10);
         // The title, the name field, the buttons and the padding under them.
         let fixed = row + field_h + self.dialog_button_h() + self.px(spacing::SPACE_12);
         let all_kinds = n * kind_h;
@@ -4704,7 +4707,7 @@ impl App {
         };
         let f = squeeze(gaps + fixed + row * (lines.len() as i32 + tallest) + least, avail, gaps);
         let g = |v: i32| kept_gap(v, f);
-        let gaps = g(self.px(spacing::SPACE_12)) + g(gap) + g(gap) + g(self.px(spacing::SPACE_10));
+        let gaps = g(self.px(spacing::SPACE_12)) + g(gap) + g(gap) + g(gap) + g(self.px(spacing::SPACE_10));
         // The rows left for the warning and the note: the note gives them up before the warning.
         let rows = ((avail - gaps - fixed - least) / row.max(1)).max(1);
         if lines.len() as i32 > rows {
@@ -4728,7 +4731,8 @@ impl App {
         let h = (other + view_h).min(avail).max(1);
         let rect = Rect::new((self.w - w) / 2, (self.h - h) / 2, w, h);
         let top = rect.y + g(self.px(spacing::SPACE_12));
-        let y = top + row * (1 + lines.len() as i32) + g(gap);
+        let warning_top = top + row + g(gap);
+        let y = warning_top + row * lines.len() as i32 + g(gap);
         let name = Rect::new(rect.x + pad + label, y, w - 2 * pad - label, field_h);
         let name_line = Rect::new(name.x, name.bottom(), name.w, row * shown);
         // The formats sit under the room for the longest note, not under the note as it is, so
@@ -4737,7 +4741,7 @@ impl App {
         let kinds_view = Scroller::new(Rect::new(name.x, kinds_top, name.w, view_h), kind_h, n as usize, a.scroll, 0);
         let kinds: Vec<Rect> = (0..n as usize).map(|i| kinds_view.item(i)).collect();
         let kinds_label = Rect::new(rect.x + pad, kinds_top, label, kind_h);
-        FormatLayout { rect, top, lines, name, name_line, name_lines, kinds_label, kinds_view, kinds }
+        FormatLayout { rect, top, warning_top, lines, name, name_line, name_lines, kinds_label, kinds_view, kinds }
     }
 
     /// Scrolls the formats so the one picked shows whole, and holds their scroll to what it
@@ -16252,7 +16256,7 @@ mod tests {
     fn squeezed_gaps_never_take_more_than_the_room_left_for_them() {
         // The sign-in's gaps with three fields and "Remember password", and the format
         // dialog's, at 1x, 1.5x and 2x, over every amount too tall they can be squeezed by.
-        for base in [[12.0, 8.0, 8.0, 8.0, 8.0, 10.0, 10.0].as_slice(), [12.0, 8.0, 8.0, 10.0].as_slice()] {
+        for base in [[12.0, 8.0, 8.0, 8.0, 8.0, 10.0, 10.0].as_slice(), [12.0, 8.0, 8.0, 8.0, 10.0].as_slice()] {
             for scale in [1.0, 1.25, 1.5, 2.0] {
                 let gaps: Vec<i32> = base.iter().map(|v: &f64| (v * scale).round() as i32).collect();
                 let all: i32 = gaps.iter().sum();
@@ -16381,6 +16385,9 @@ mod tests {
             let roomy = h == (800.0 * scale) as i32;
             let (l, first_buttons) = format_open(&mut r);
             let first = format_rects(&l);
+            if roomy {
+                assert_eq!(l.warning_top - l.top, row + r.app.px(spacing::SPACE_8), "{tag}: a gap under the title");
+            }
             // Names the note says can't be used, then one that can: nothing moves.
             for name in ["Holiday photos 2026", "a/b", " x", "Fine"] {
                 let a = format_ask(&mut r);
@@ -16436,7 +16443,7 @@ mod tests {
                 assert!(!drawn.contains('…'), "{tag}: nothing of it cut: {drawn:?}");
                 // Still all inside, in order, with a whole format showing.
                 let t = r.app.px(44.0);
-                assert!(l.rect.y >= 0 && l.rect.bottom() <= h && l.top + r.app.px(26.0) * (1 + l.lines.len() as i32) <= l.name.y, "{tag}: {l:?}", l = l.rect);
+                assert!(l.rect.y >= 0 && l.rect.bottom() <= h && l.top + r.app.px(26.0) <= l.warning_top && l.warning_top + r.app.px(26.0) * l.lines.len() as i32 <= l.name.y, "{tag}: {l:?}", l = l.rect);
                 assert!(l.kinds_view.view.h >= t && l.kinds_view.view.y >= l.name_line.bottom() && buttons.iter().all(|b| l.kinds_view.view.bottom() <= b.y), "{tag}: {:?}", l.kinds_view.view);
                 // A name that can't be used still says why on screen, whatever else gives way.
                 let a = format_ask(&mut r);
