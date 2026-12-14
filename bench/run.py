@@ -286,7 +286,8 @@ def measure_dialog(h, results, runs):
     Then Open With, which draws its title in the bold too: launch to its window."""
     timed = {k: [] for k in ("first", "later", "first paint", "later paint", "cold", "cold paint", "cold bold")}
     for _ in range(runs):
-        for cold in (False, True):
+        # Nothing remembered first: its run remembers the bold, so the next is warm.
+        for cold in (True, False):
             log, env = log_env(h, "dialog")
             remembered = Path(env["XDG_CACHE_HOME"]) / "gannet/font-bold-monospace"
             if cold:
@@ -325,6 +326,8 @@ def measure_dialog(h, results, runs):
     results["paint of that frame, nothing remembered"] = median(timed["cold paint"])
     if timed["cold bold"]:
         results["first dialog's bold, nothing remembered"] = median(timed["cold bold"])
+    else:
+        print("note: the title was never drawn again in the bold; fine before ALI-3175, a bug after")
     v = []
     for _ in range(runs):
         p, t = first_window(h, [str(PLAIN), "--open-with", "--what", "“notes.md”", "--type", "text/markdown"], env_for(h, "openwith"))

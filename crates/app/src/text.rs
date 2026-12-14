@@ -491,8 +491,6 @@ pub fn font_has(bytes: &[u8], index: u32, ch: char) -> bool {
     FontRef::from_index(bytes, index as usize).is_some_and(|f| f.charmap().map(ch) != 0)
 }
 
-/// The interface's font: the desktop's monospace font, which aliasOS's font menu
-/// (`aliasos-font-set`) sets, so Gannet matches the terminal, the bar and the launcher.
 /// Text for a dialog's title, at `px`: `bold` in front, and the body's fonts behind it, its
 /// regular first, for anything the bold hasn't. With no bold, the body's fonts alone.
 pub fn title_text(px: f32, hinted: bool, light_on_dark: bool, bold: Option<(PathBuf, u32)>, body: &Text) -> Text {
@@ -507,6 +505,8 @@ pub fn title_text(px: f32, hinted: bool, light_on_dark: bool, bold: Option<(Path
     t
 }
 
+/// The interface's font: the desktop's monospace font, which aliasOS's font menu
+/// (`aliasos-font-set`) sets, so Gannet matches the terminal, the bar and the launcher.
 pub const UI_FONT: &str = gannet_core::tokens::FONT_UI;
 /// Its size, in pixels at scale 1.
 pub const UI_PX: f32 = gannet_core::tokens::type_scale::ui::BODY;

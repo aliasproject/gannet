@@ -1995,20 +1995,23 @@ impl App {
             Msg::ServerAskGone { connect } => self.server_ask_gone(connect),
             Msg::Connected { connect, address, result } => self.connected(connect, address, result),
             Msg::DocFont(role, path, index) => {
-                // Titles are made again on the next paint, in front of the body's fonts.
-                let for_titles = role == crate::docview::Role::Bold && self.title_bold.as_ref() != Some(&(path.clone(), index));
-                if for_titles {
+                // Titles are made again on the next paint, in front of the body's fonts. With none
+                // made yet, the next one starts from it, and there's nothing to redraw.
+                let for_titles = role == crate::docview::Role::Bold && self.title_bold.as_ref() != Some(&(path.clone(), index)) && {
                     self.title_bold = Some((path.clone(), index));
-                    self.title_text = None;
-                }
+                    self.title_text.take().is_some()
+                };
                 if self.doc_fonts.as_mut().is_some_and(|f| f.set_role(role, &path, index)) | for_titles {
                     self.invalidate_all();
                 }
             }
             Msg::PrimaryFont(path, index) => {
                 if self.text.set_primary(&path, index) {
-                    // Titles are made again on the next paint, with the new font behind the bold.
+                    // Titles are made again on the next paint, with the new font behind the bold,
+                    // and the new font's bold is asked for: the one known is the old font's.
                     self.title_text = None;
+                    self.title_bold = None;
+                    self.title_bold_asked = false;
                     self.invalidate_all();
                 }
             }
@@ -16290,12 +16293,17 @@ mod tests {
                 }
                 r.app.dialog = None;
             }
-            // Another body font: the titles are made again, with it behind the bold.
+            // Another body font: the titles are made again with it, and its bold is asked for,
+            // then put in front of it.
             if let Some(sans) = crate::text::fc_match("sans").filter(|s| *s != (path.clone(), index)) {
                 r.app.on_msg(Msg::PrimaryFont(sans.0.clone(), sans.1));
-                let fonts = r.app.title_text().fonts();
-                let want: Vec<_> = bold.clone().into_iter().chain([sans]).collect();
-                assert_eq!(fonts[..want.len()], want[..], "{scale}x, text {big}x: the new body font behind the bold");
+                assert!(!r.app.title_bold_asked, "{scale}x, text {big}x: the new font's bold to be asked for");
+                assert_eq!(r.app.title_text().fonts()[0], sans, "{scale}x, text {big}x: the new body font, until its bold is known");
+                assert!(r.app.title_bold_asked);
+                if let Some(sans_bold) = crate::text::fc_match("sans:bold").filter(|b| *b != sans) {
+                    r.app.on_msg(Msg::DocFont(crate::docview::Role::Bold, sans_bold.0.clone(), sans_bold.1));
+                    assert_eq!(r.app.title_text().fonts()[..2], [sans_bold, sans], "{scale}x, text {big}x: the new font's bold, then the new font");
+                }
             }
         }
     }
