@@ -556,17 +556,7 @@ impl Window {
     fn title_text(&mut self) -> &mut Text {
         use gannet_core::tokens::type_scale::ui;
         let (px, hinted) = (self.text.px() * ui::DIALOG_TITLE / ui::BODY, self.text.hinted());
-        let t = self.title_text.get_or_insert_with(|| {
-            let mut t = Text::new(px, hinted);
-            t.set_contrast(self.colors.dark);
-            for (path, index) in self.text.fonts() {
-                t.add_font(&path, index);
-            }
-            if let Some((path, index)) = &self.bold {
-                t.set_primary(path, *index);
-            }
-            t
-        });
+        let t = self.title_text.get_or_insert_with(|| crate::text::title_text(px, hinted, self.colors.dark, self.bold.clone(), &self.text));
         t.set_size(px, hinted);
         t
     }

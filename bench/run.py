@@ -39,6 +39,10 @@ BUDGETS = [
     ("Shift+Delete to a later dialog's frame", 25, "ms"),
     ("paint of the first dialog's frame", 4, "ms"),
     ("paint of a later dialog's frame", 4, "ms"),
+    ("first dialog's frame, nothing remembered", 25, "ms"),
+    ("paint of that frame, nothing remembered", 4, "ms"),
+    ("first dialog's bold, nothing remembered", 100, "ms"),
+    ("Open With's first window", 25, "ms"),
     ("copy 1 GiB across disks, vs cp", 1.10, "x cp"),
     ("move 5,000 files to Trash", 1000, "ms"),
     ("Space to the preview window", 25, "ms"),
@@ -275,32 +279,59 @@ def png(w, h):
 
 def measure_dialog(h, results, runs):
     """Shift+Delete on a folder's items: until the "Delete for good?" dialog's first frame, and how
-    long that frame took to paint. The first dialog a window shows loads the title's bold
-    (ALI-3175); a later one draws with what's loaded. Escape closes each."""
-    first, later, first_paint, later_paint = [], [], [], []
+    long that frame took to paint. The first dialog a window shows makes the title's text, from
+    the bold remembered last time (ALI-3175); a later one draws with what's made. With nothing
+    remembered, as on the first run ever, the first title is drawn in the regular and again in
+    the bold once fontconfig answers: that's timed too, to the bold's frame. Escape closes each.
+    Then Open With, which draws its title in the bold too: launch to its window."""
+    timed = {k: [] for k in ("first", "later", "first paint", "later paint", "cold", "cold paint", "cold bold")}
     for _ in range(runs):
-        log, env = log_env(h, "dialog")
-        p = subprocess.Popen([str(BENCH), str(SMALL)], env=env, stderr=subprocess.DEVNULL)
-        h.wait_window(30)
-        wait_log(log, "rows")
-        time.sleep(0.2)
-        key(env, "a", mods=("ctrl",))
-        for i in range(4):
+        for cold in (False, True):
+            log, env = log_env(h, "dialog")
+            remembered = Path(env["XDG_CACHE_HOME"]) / "gannet/font-bold-monospace"
+            if cold:
+                remembered.unlink(missing_ok=True)
+            p = subprocess.Popen([str(BENCH), str(SMALL)], env=env, stderr=subprocess.DEVNULL)
+            h.wait_window(30)
+            wait_log(log, "rows")
             time.sleep(0.2)
-            before = len([l for l in read_log(log) if l.startswith("paint")])
-            t0 = time.monotonic() * 1000
-            key(env, "Delete", mods=("shift",))
-            f = wait_log(log, "paint", after=before)
-            (first if i == 0 else later).append(float(f[2]) - t0)
-            (first_paint if i == 0 else later_paint).append(int(f[1]) / 1000)
-            time.sleep(0.2)
-            key(env, "Escape")
+            key(env, "a", mods=("ctrl",))
+            for i in range(1 if cold else 4):
+                time.sleep(0.2)
+                before = len([l for l in read_log(log) if l.startswith("paint")])
+                t0 = time.monotonic() * 1000
+                key(env, "Delete", mods=("shift",))
+                f = wait_log(log, "paint", after=before)
+                name = "cold" if cold else "first" if i == 0 else "later"
+                timed[name].append(float(f[2]) - t0)
+                timed[name + " paint"].append(int(f[1]) / 1000)
+                if cold:
+                    # The bold's frame: fontconfig's answer repaints the dialog. A build with no
+                    # bold title, such as main before ALI-3175, has none.
+                    try:
+                        f = wait_log(log, "paint", after=before + 1, timeout=2)
+                        timed["cold bold"].append(float(f[2]) - t0)
+                    except AssertionError:
+                        pass
+                time.sleep(0.2)
+                key(env, "Escape")
+            stop(p)
+            time.sleep(0.3)
+    results["Shift+Delete to the first dialog's frame"] = median(timed["first"])
+    results["Shift+Delete to a later dialog's frame"] = median(timed["later"])
+    results["paint of the first dialog's frame"] = median(timed["first paint"])
+    results["paint of a later dialog's frame"] = median(timed["later paint"])
+    results["first dialog's frame, nothing remembered"] = median(timed["cold"])
+    results["paint of that frame, nothing remembered"] = median(timed["cold paint"])
+    if timed["cold bold"]:
+        results["first dialog's bold, nothing remembered"] = median(timed["cold bold"])
+    v = []
+    for _ in range(runs):
+        p, t = first_window(h, [str(PLAIN), "--open-with", "--what", "“notes.md”", "--type", "text/markdown"], env_for(h, "openwith"))
+        v.append(t)
         stop(p)
-        time.sleep(0.3)
-    results["Shift+Delete to the first dialog's frame"] = median(first)
-    results["Shift+Delete to a later dialog's frame"] = median(later)
-    results["paint of the first dialog's frame"] = median(first_paint)
-    results["paint of a later dialog's frame"] = median(later_paint)
+        time.sleep(0.2)
+    results["Open With's first window"] = median(v)
 
 
 def measure_preview(h, results, runs):

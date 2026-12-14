@@ -1059,6 +1059,10 @@ pub struct App {
     /// A dialog's title: the bold of the interface's font, bigger. Made when the first dialog is
     /// drawn. See [`App::title_text`].
     pub title_text: Option<Text>,
+    /// The bold fontconfig named while this window is open, for titles made from now on, and
+    /// whether it's been asked: once a window, when the first title is made.
+    title_bold: Option<(PathBuf, u32)>,
+    title_bold_asked: bool,
     /// Where other programs keep thumbnails.
     pub cache_home: Option<PathBuf>,
     pub slow_preview: Option<Duration>,
@@ -1264,6 +1268,8 @@ impl App {
             kinds: Arc::new(preview::Kinds::default()),
             doc_fonts: None,
             title_text: None,
+            title_bold: None,
+            title_bold_asked: false,
             cache_home: None,
             slow_preview: None,
             key_is_repeat: false,
@@ -1989,17 +1995,20 @@ impl App {
             Msg::ServerAskGone { connect } => self.server_ask_gone(connect),
             Msg::Connected { connect, address, result } => self.connected(connect, address, result),
             Msg::DocFont(role, path, index) => {
-                let for_titles = role == crate::docview::Role::Bold && self.title_text.as_mut().is_some_and(|t| t.set_primary(&path, index));
+                // Titles are made again on the next paint, in front of the body's fonts.
+                let for_titles = role == crate::docview::Role::Bold && self.title_bold.as_ref() != Some(&(path.clone(), index));
+                if for_titles {
+                    self.title_bold = Some((path.clone(), index));
+                    self.title_text = None;
+                }
                 if self.doc_fonts.as_mut().is_some_and(|f| f.set_role(role, &path, index)) | for_titles {
                     self.invalidate_all();
                 }
             }
             Msg::PrimaryFont(path, index) => {
-                // Titles keep their bold, with the new font behind it for what the bold hasn't.
-                if let Some(t) = self.title_text.as_mut() {
-                    t.add_font(&path, index);
-                }
                 if self.text.set_primary(&path, index) {
+                    // Titles are made again on the next paint, with the new font behind the bold.
+                    self.title_text = None;
                     self.invalidate_all();
                 }
             }
@@ -3756,28 +3765,24 @@ impl App {
 
     /// The text a dialog's title is drawn in: the bold of the interface's font, as many times the
     /// body text's size as dialog-title is to body, so it follows the window's scale and larger
-    /// text. Made the first time a dialog is drawn, so a window that never shows one never loads
-    /// the bold. Until fontconfig has said which file the bold is, the one it said last time is
-    /// used, or with none, the body text's font.
+    /// text, with the body's fonts behind it for what the bold hasn't. Made the first time a
+    /// dialog is drawn, so a window that never shows one never loads the bold, and again when the
+    /// bold or the body's font changes. Until fontconfig has said which file the bold is, the one
+    /// it said last time is used, or with none, the body's fonts alone.
     pub(crate) fn title_text(&mut self) -> &mut Text {
         use gannet_core::tokens::type_scale::ui;
         let px = self.text.px() * ui::DIALOG_TITLE / ui::BODY;
         let hinted = self.text.hinted();
         let t = self.title_text.get_or_insert_with(|| {
-            let mut t = Text::new(px, hinted);
-            t.set_contrast(self.colors.dark);
-            for (path, index) in self.text.fonts() {
-                t.add_font(&path, index);
-            }
             const BOLD: crate::docview::Role = crate::docview::Role::Bold;
-            if let Some(home) = &self.cache_home {
-                if let Some((path, index)) = crate::text::cached_font(home, BOLD.cache_name()) {
-                    t.set_primary(&path, index);
-                }
+            let bold = self.title_bold.clone().or_else(|| self.cache_home.as_deref().and_then(|home| crate::text::cached_font(home, BOLD.cache_name())));
+            // A bold that isn't the one remembered reaches `title_bold`, and the titles are made
+            // again with it.
+            if !std::mem::replace(&mut self.title_bold_asked, true) && let Some(home) = &self.cache_home {
                 let hub = self.hub.clone();
                 crate::docview::find_fonts(Some(home.clone()), &[BOLD], move |role, path, index| hub.send(Msg::DocFont(role, path, index)));
             }
-            t
+            crate::text::title_text(px, hinted, self.colors.dark, bold, &self.text)
         });
         t.set_size(px, hinted);
         t
@@ -16205,12 +16210,14 @@ mod tests {
 
     /// Every dialog's title is in the title text: bold, and as many times the body text's size
     /// as 16 is to 13, at 1x and 2x and with text twice the size, so it stands out from the
-    /// message under it. The bold fontconfig names reaches the titles already drawn (ALI-3175).
+    /// message under it. The bold fontconfig names reaches the titles already drawn, with the
+    /// body's regular kept behind it, and so does a change of the body's font (ALI-3175).
     #[test]
     fn a_dialogs_title_is_bold_and_bigger_than_its_message() {
         use crate::network::{NEED_PASSWORD, NEED_USERNAME};
         let Some((path, index)) = crate::text::fc_match("monospace") else { return };
-        let bold = crate::text::fc_match("monospace:bold");
+        // Where the desktop has no bold apart from its regular, only the size can be checked.
+        let bold = crate::text::fc_match("monospace:bold").filter(|b| *b != (path.clone(), index));
         for (scale, big) in [(1, 1), (2, 1), (1, 2)] {
             let mut r = connect_rig(&format!("dialog-titles-{scale}-{big}"));
             assert!(r.app.text.add_font(&path, index));
@@ -16221,7 +16228,7 @@ mod tests {
                 // Drawn once before fontconfig answers, in the body's font.
                 assert_eq!(r.app.title_text().fonts()[0], (path.clone(), index));
                 r.app.on_msg(Msg::DocFont(crate::docview::Role::Bold, b.clone(), i));
-                assert_eq!(r.app.title_text().fonts()[0], (b, i), "{scale}x, text {big}x: the bold fontconfig named");
+                assert_eq!(r.app.title_text().fonts()[..2], [(b, i), (path.clone(), index)], "{scale}x, text {big}x: the bold fontconfig named, then the regular");
             }
             let px = r.app.title_text().px();
             assert!((px - r.app.text.px() * 16.0 / 13.0).abs() < 0.01, "{scale}x, text {big}x: {px} px");
@@ -16268,7 +16275,27 @@ mod tests {
                 // With text twice the size, as body text does, the title runs past its row's edges,
                 // so only its width is compared there.
                 assert!((big > 1 || drawn.0 > body.0) && drawn.1 > body.1, "{scale}x, text {big}x, “{title}”: the title is {drawn:?} px tall and wide, the same words in body text {body:?}");
+                // Bold: more ink than the same words at the title's size in the regular.
+                if bold.is_some() {
+                    let count = |px: &[u32]| (top..top + row).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| px[(y * w + x) as usize] != surface).count();
+                    let mut regular = crate::text::Text::new(px, false);
+                    regular.add_font(&path, index);
+                    let mut alone = vec![surface; (w * h) as usize];
+                    let mut canvas = crate::canvas::Canvas::new(&mut alone, w, h);
+                    canvas.set_clip(Rect::new(0, 0, w, h));
+                    let by = top + ((row as f32 + regular.ascent - regular.descent) / 2.0).round() as i32;
+                    regular.draw_fitted(&mut canvas, &title, x, by, (rect.w - r.app.px(spacing::SPACE_16 * 2.0)) as f32, r.app.colors.foreground);
+                    let (inked, thin) = (count(&shot), count(&alone));
+                    assert!(inked * 10 > thin * 11, "{scale}x, text {big}x, “{title}”: {inked} px of ink, and {thin} for the same words at its size in the regular");
+                }
                 r.app.dialog = None;
+            }
+            // Another body font: the titles are made again, with it behind the bold.
+            if let Some(sans) = crate::text::fc_match("sans").filter(|s| *s != (path.clone(), index)) {
+                r.app.on_msg(Msg::PrimaryFont(sans.0.clone(), sans.1));
+                let fonts = r.app.title_text().fonts();
+                let want: Vec<_> = bold.clone().into_iter().chain([sans]).collect();
+                assert_eq!(fonts[..want.len()], want[..], "{scale}x, text {big}x: the new body font behind the bold");
             }
         }
     }
