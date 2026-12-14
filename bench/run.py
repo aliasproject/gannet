@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Measure Gannet against its performance budgets, in a headless compositor.
 
-  python3 -B bench/run.py [--runs N] [--no-nautilus]
+  python3 -B bench/run.py [--runs N] [--no-nautilus] [--only compress|dialog|listing]
 
 Prints every budget and exits non-zero if any is missed. The fixture is 100,000 empty
 files on the project's own disk (btrfs on Mike's desktop). Times are warm page cache,
@@ -16,8 +16,9 @@ sys.path.insert(0, str(ROOT / "bench/harness"))
 from hl import Headless, cpu_seconds, median, pss_kib, tree
 from isolate import host_root_or_exit, isolate
 
-PLAIN = ROOT / "target/release/gannet"
-BENCH = ROOT / "target/bench/release/gannet"
+# GANNET_PLAIN_BIN and GANNET_BENCH_BIN run other builds the same way, such as main's, to compare.
+PLAIN = Path(os.environ.get("GANNET_PLAIN_BIN") or ROOT / "target/release/gannet")
+BENCH = Path(os.environ.get("GANNET_BENCH_BIN") or ROOT / "target/bench/release/gannet")
 DATA = ROOT / ".bench"
 BIG = DATA / "fixture-100k"
 SMALL = DATA / "fixture-small"
@@ -34,6 +35,10 @@ BUDGETS = [
     ("paint scrolling 100k p99, 3840x2160", 8.3, "ms"),
     ("longest UI stall, slow folder", 16, "ms"),
     ("theme change to new frame", 100, "ms"),
+    ("Shift+Delete to the first dialog's frame", 25, "ms"),
+    ("Shift+Delete to a later dialog's frame", 25, "ms"),
+    ("paint of the first dialog's frame", 4, "ms"),
+    ("paint of a later dialog's frame", 4, "ms"),
     ("copy 1 GiB across disks, vs cp", 1.10, "x cp"),
     ("move 5,000 files to Trash", 1000, "ms"),
     ("Space to the preview window", 25, "ms"),
@@ -266,6 +271,36 @@ def png(w, h):
         return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
     rows = b"".join(b"\0" + bytes((x * 7 + y * 3) % 256 for x in range(w * 3)) for y in range(h))
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows, 6)) + chunk(b"IEND", b"")
+
+
+def measure_dialog(h, results, runs):
+    """Shift+Delete on a folder's items: until the "Delete for good?" dialog's first frame, and how
+    long that frame took to paint. The first dialog a window shows loads the title's bold
+    (ALI-3175); a later one draws with what's loaded. Escape closes each."""
+    first, later, first_paint, later_paint = [], [], [], []
+    for _ in range(runs):
+        log, env = log_env(h, "dialog")
+        p = subprocess.Popen([str(BENCH), str(SMALL)], env=env, stderr=subprocess.DEVNULL)
+        h.wait_window(30)
+        wait_log(log, "rows")
+        time.sleep(0.2)
+        key(env, "a", mods=("ctrl",))
+        for i in range(4):
+            time.sleep(0.2)
+            before = len([l for l in read_log(log) if l.startswith("paint")])
+            t0 = time.monotonic() * 1000
+            key(env, "Delete", mods=("shift",))
+            f = wait_log(log, "paint", after=before)
+            (first if i == 0 else later).append(float(f[2]) - t0)
+            (first_paint if i == 0 else later_paint).append(int(f[1]) / 1000)
+            time.sleep(0.2)
+            key(env, "Escape")
+        stop(p)
+        time.sleep(0.3)
+    results["Shift+Delete to the first dialog's frame"] = median(first)
+    results["Shift+Delete to a later dialog's frame"] = median(later)
+    results["paint of the first dialog's frame"] = median(first_paint)
+    results["paint of a later dialog's frame"] = median(later_paint)
 
 
 def measure_preview(h, results, runs):
@@ -685,19 +720,27 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--runs", type=int, default=7)
     ap.add_argument("--no-nautilus", action="store_true")
-    ap.add_argument("--only", choices=["compress"], help="run just this measure and print it")
+    ap.add_argument("--only", choices=["compress", "dialog", "listing"], help="run just this measure and print it")
     a = ap.parse_args()
-    if a.only == "compress":
+    if a.only:
         results = {}
+        if a.only in ("dialog", "listing"):
+            fixture()
         h = Headless("/tmp/gnbench-h")
         try:
-            measure_compress(h, results)
+            if a.only == "dialog":
+                measure_dialog(h, results, a.runs)
+            elif a.only == "listing":
+                measure(a.runs, results, h)
+            else:
+                measure_compress(h, results)
         finally:
             h.stop()
         for metric, limit, unit in BUDGETS:
             if metric in results:
                 print(f"{metric:44s} {results[metric]:10.2f} {limit:>8} {unit:6s} {'ok' if results[metric] <= limit else 'OVER BUDGET'}")
-        print_compress(results)
+        if a.only == "compress":
+            print_compress(results)
         return
     fixture()
     results = {}
@@ -707,6 +750,7 @@ def main():
         results["paint scrolling 100k p99, 1280x800"] = p99(scroll_paints(h, "scroll"))
         measure_stall(h, results)
         measure_theme(h, results, a.runs)
+        measure_dialog(h, results, a.runs)
         measure_preview(h, results, a.runs)
         measure_preview_documents(h, results, a.runs)
         measure_preview_pdf(h, results, a.runs)

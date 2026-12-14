@@ -183,6 +183,15 @@ impl Text {
         self.reset_caches();
     }
 
+    /// The pixel size, for text in another size to follow this one's.
+    pub fn px(&self) -> f32 {
+        self.px
+    }
+
+    pub fn hinted(&self) -> bool {
+        self.hinted
+    }
+
     pub fn line_height(&self) -> f32 {
         self.ascent + self.descent
     }

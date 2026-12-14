@@ -933,10 +933,14 @@ pub const FONT_UI: &str = "monospace";
 
 /// Font sizes in px, by group; `<NAME>_WEIGHT` is the weight (400 regular, 700 bold).
 pub mod type_scale {
-    /// Gannet's one interface text size (crates/app/src/text.rs UI_PX). The weight is the font's regular.
+    /// Gannet's interface text (crates/app/src/text.rs UI_PX): one size for everything but a dialog's title. The weight is the font's regular unless it says otherwise.
     pub mod ui {
-        /// Everything: names, sizes, dates, menus, dialogs, the status bar. In pixels at scale 1, times the window's scale.
+        /// Everything but a dialog's title: names, sizes, dates, menus, a dialog's message and fields, the status bar. In pixels at scale 1, times the window's scale.
         pub const BODY: f32 = 13.0;
+
+        /// A dialog's title, the question it asks, in the bold of the ui family, on the dialog-line row its title always had. The message under it is body in muted (ALI-3175). Drawn as many times body's size as 16 is to 13, so it grows with the window's scale and with larger text.
+        pub const DIALOG_TITLE: f32 = 16.0;
+        pub const DIALOG_TITLE_WEIGHT: f32 = 700.0;
     }
 
     /// Quick View's documents (Markdown and text), in the desktop's sans, serif and monospace fonts (crates/app/src/docview.rs).
@@ -1284,7 +1288,7 @@ pub mod size {
     /// The Connect to Server dialog's and a share's password dialog's width.
     pub const SERVER_DIALOG_WIDTH: f32 = 560.0;
 
-    /// A line of a dialog's text and its title.
+    /// A line of a dialog's text, and its title's row: the title is dialog-title, the lines under it body.
     pub const DIALOG_LINE: f32 = 26.0;
 
     /// A dialog's field label column (Find, Replace with, User, Password).

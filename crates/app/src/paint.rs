@@ -127,6 +127,15 @@ impl App {
         self.text.draw_fitted(c, &label, x, by, max, co.on_accent);
     }
 
+    /// A dialog's title, in the title text (bold, and bigger than the message under it), centred
+    /// in its row as any line is.
+    fn draw_dialog_title(&mut self, c: &mut Canvas, title: &str, x: f32, top: i32, row: i32, max: f32) {
+        let color = self.colors.foreground;
+        let t = self.title_text();
+        let by = top + ((row as f32 + t.ascent - t.descent) / 2.0).round() as i32;
+        t.draw_fitted(c, title, x, by, max, color);
+    }
+
     /// The baseline that centers a line of text in a row.
     pub(crate) fn baseline(&self, top: i32, h: i32) -> i32 {
         top + ((h as f32 + self.text.ascent - self.text.descent) / 2.0).round() as i32
@@ -826,7 +835,7 @@ impl App {
         let max = (r.w - self.px(spacing::SPACE_16 * 2.0)) as f32;
         let row = self.px(size::DIALOG_LINE);
         let top = r.y + self.px(spacing::SPACE_12);
-        self.text.draw_fitted(c, &title, x, self.baseline(top, row), max, co.foreground);
+        self.draw_dialog_title(c, &title, x, top, row, max);
         let line2_color = if matches!(&d, Dialog::Unlock { error: Some(_), waiting: false, .. }) { co.danger } else { co.muted };
         for (i, line) in line2.split('\n').enumerate() {
             self.text.draw_fitted(c, line, x, self.baseline(top + row * (i as i32 + 1), row), max, line2_color);
@@ -873,7 +882,7 @@ impl App {
         let max = (r.w - self.px(spacing::SPACE_16 * 2.0)) as f32;
         let row = self.px(size::DIALOG_LINE);
         let top = l.top;
-        self.text.draw_fitted(c, &a.title(), x, self.baseline(top, row), max, co.foreground);
+        self.draw_dialog_title(c, &a.title(), x, top, row, max);
         let color = if matches!(a.kind, AskKind::Login { again: true, .. }) { co.danger } else { co.muted };
         for (i, line) in l.lines.iter().enumerate() {
             self.text.draw_fitted(c, line, x, self.baseline(top + row * (i as i32 + 1), row), max, color);
@@ -914,9 +923,9 @@ impl App {
         let max = (r.w - self.px(spacing::SPACE_16 * 2.0)) as f32;
         let row = self.px(size::DIALOG_LINE);
         let top = l.top;
-        self.text.draw_fitted(c, &a.title(), x, self.baseline(top, row), max, co.foreground);
+        self.draw_dialog_title(c, &a.title(), x, top, row, max);
         for (i, line) in l.lines.iter().enumerate() {
-            self.text.draw_fitted(c, line, x, self.baseline(top + row * (i as i32 + 1), row), max, co.foreground);
+            self.text.draw_fitted(c, line, x, self.baseline(top + row * (i as i32 + 1), row), max, co.muted);
         }
         let label_max = (l.name.x - r.x) as f32 - self.px(spacing::SPACE_24) as f32;
         self.text.draw_fitted(c, "Name", x, self.baseline(l.name.y, l.name.h), label_max, co.muted);
@@ -1044,7 +1053,7 @@ impl App {
         let l = self.rename_layout(d.names.len());
         let x = (r.x + self.px(spacing::SPACE_16)) as f32;
         let max = (r.w - self.px(spacing::SPACE_16 * 2.0)) as f32;
-        self.text.draw_fitted(c, &d.title(), x, self.baseline(r.y + self.px(spacing::SPACE_12), self.px(size::DIALOG_LINE)), max, co.foreground);
+        self.draw_dialog_title(c, &d.title(), x, r.y + self.px(spacing::SPACE_12), self.px(size::DIALOG_LINE), max);
         for (label, field, focus) in [("Find", &l.find, Focus::Find), ("Replace with", &l.replace, Focus::Replace)] {
             self.text.draw_fitted(c, label, x, self.baseline(field.y, field.h), (field.x - r.x) as f32 - self.px(spacing::SPACE_24) as f32, co.muted);
             let f = if focus == Focus::Find { &d.find } else { &d.replace };

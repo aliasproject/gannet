@@ -1407,7 +1407,7 @@ impl App {
                 if self.doc_fonts.is_none() {
                     self.doc_fonts = Some(docview::Fonts::new(&self.text, self.scale, self.colors.dark, self.cache_home.as_deref()));
                     let hub = self.hub.clone();
-                    docview::find_fonts(self.cache_home.clone(), move |role, path, index| hub.send(Msg::DocFont(role, path, index)));
+                    docview::find_fonts(self.cache_home.clone(), &docview::Role::ALL, move |role, path, index| hub.send(Msg::DocFont(role, path, index)));
                 }
             }
             Found::Picture { image, by } => {
