@@ -1213,12 +1213,15 @@ fn dialog(app: &mut App) -> Option<(Vec<Node>, Modal, u64)> {
                 .zip(&l.kinds)
                 .enumerate()
                 .map(|(i, (kind, rect))| {
-                    let mut n = Node::new(FORMAT_KIND0 + i as u64, Role::RadioButton, kind.name(), *rect, FORMAT_KINDS).described(a.note(kind)).enabled(a.missing(kind).is_none()).doing(click("Choose it", ""));
+                    let mut n = Node::new(FORMAT_KIND0 + i as u64, Role::RadioButton, kind.name(), *rect, FORMAT_KINDS).described(a.note(kind)).enabled(a.missing(kind).is_none()).showing(l.kinds_view.shows(i)).doing(click("Choose it", ""));
                     n.checked = Some(a.kind == kind);
                     n
                 })
                 .collect();
-            let group = Rect::new(l.kinds_label.x, l.kinds_label.y, l.name.right() - l.kinds_label.x, l.kinds.iter().map(|r| r.h).sum());
+            // Where the formats show, with their heading. One scrolled out of view keeps where
+            // it would be, and isn't showing; choosing it, or moving to it, brings it into view.
+            let view = l.kinds_view.view;
+            let group = Rect::new(l.kinds_label.x, view.y, view.right() - l.kinds_label.x, view.h);
             parts.extend([name, Node::new(FORMAT_KINDS, Role::Panel, "Format", group, DIALOG).with_children(kinds.iter().map(|n| n.id).collect())]);
             parts.extend(kinds);
             has = match a.focus {

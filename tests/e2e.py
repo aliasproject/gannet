@@ -1958,9 +1958,9 @@ def a_removable_drive_is_formatted_from_the_sidebar(h):
         s = open_format_dialog(a, "ARCH_202512")
         f = s["format"]
         assert f["title"] == "Format “SanDisk Ultra, 16.0 GB”?", f
-        assert re.fullmatch(r"Everything on “SanDisk Ultra, 16.0 GB” will be erased: the “ARCH_202512” partition, with [0-9.]+ [kMGT]?B of files, and the 8\.0 GB “ARCHISO_EF1” partition\. This can't be undone\.", f["warning"]), f["warning"]
+        assert re.fullmatch(r"Everything on this drive will be erased: “ARCH_202512” \([0-9.]+ [kMGT]?B of files\) and “ARCHISO_EF1” \(8\.0 GB\)\. This can't be undone\.", f["warning"]), f["warning"]
         assert (f["focus"], f["kind"], f["name"], f["ready"]) == ("Button(1)", "exFAT", "", True), f
-        assert f["line"] == "Up to 11 characters (emoji count as 2), with no space at either end.", f
+        assert f["line"] == "Up to 11 characters. Emoji count as 2.", f
         assert [k[0] for k in f["kinds"]] == ["exFAT", "FAT32", "ext4"] and all(k[1] for k in f["kinds"]), f["kinds"]
         a.shot("format-dialog-light")
         shots_in_the_smallest_window(a, "format-dialog")
@@ -1998,8 +1998,8 @@ def a_removable_drive_is_formatted_from_the_sidebar(h):
         a.key("ISO_Left_Tab", mods=["shift"])
         format_focus(a, "Name")
         a.type(" photos")
-        s = a.wait(lambda s: s["format"]["error"], "too long for FAT32")
-        assert s["format"]["line"] == "FAT32 allows 11 characters. This has 14." and not s["format"]["ready"], s["format"]
+        s = a.wait(lambda s: s["format"]["name"] == "Holiday photos" and s["format"]["error"], "too long for FAT32")
+        assert s["format"]["line"] == "11 characters at most. This has 14." and not s["format"]["ready"], s["format"]
         a.shot("format-name-error-light")
         # Erase and Format pressed with a name that can't be used goes back to the name.
         a.key("Tab", "Tab")
@@ -2016,12 +2016,12 @@ def a_removable_drive_is_formatted_from_the_sidebar(h):
         assert s["format"]["line"].startswith("Up to 16 bytes"), s["format"]
         a.key("Down")
         s = a.wait(lambda s: s["format"]["kind"] == "exFAT" and s["format"]["error"], "too long for exFAT, round past ext4")
-        assert s["format"]["line"] == "exFAT allows 11 characters. This has 14.", s["format"]
+        assert s["format"]["line"] == "11 characters at most. This has 14.", s["format"]
         a.key("ISO_Left_Tab", mods=["shift"])
         format_focus(a, "Name")
         a.type(" 2026")
-        s = a.wait(lambda s: s["format"]["error"], "too long for exFAT")
-        assert s["format"]["line"] == "exFAT allows 11 characters. This has 19.", s["format"]
+        s = a.wait(lambda s: s["format"]["name"] == "Holiday photos 2026" and s["format"]["error"], "too long for exFAT")
+        assert s["format"]["line"] == "11 characters at most. This has 19.", s["format"]
         a.key("a", mods=["ctrl"])
         a.type("Holiday")
 
@@ -2047,7 +2047,7 @@ def a_removable_drive_is_formatted_from_the_sidebar(h):
 
         # FAT32, its name kept in capitals.
         s = open_format_dialog(a, "Holiday")
-        assert re.fullmatch(r"Everything on “SanDisk Ultra, 16.0 GB” will be erased: the “Holiday” partition, with .+ of files\. This can't be undone\.", s["format"]["warning"]), s["format"]
+        assert re.fullmatch(r"Everything on this drive will be erased: “Holiday” \(.+ of files\)\. This can't be undone\.", s["format"]["warning"]), s["format"]
         a.key("Tab")
         a.type("camera")
         a.key("Tab", "Down")
@@ -2121,6 +2121,137 @@ def a_removable_drive_is_formatted_from_the_sidebar(h):
 
 
 @check
+def the_format_dialog_fits_and_its_formats_scroll(h):
+    """The Format dialog's formats sit the usual 8 px under the room kept for the name's note,
+    whatever it says, and typing a name or picking another format moves nothing (ALI-3115). In the smallest window, 480 x 320 at 1x and 2x, the formats scroll inside the
+    dialog, clear of its buttons, and each can be reached by the keyboard, the wheel and a
+    screen reader (ALI-3116). Light and dark."""
+    assert REGISTRYD.exists(), "needs at-spi2-core"
+    fs = fresh_fs()
+    media = SCRATCH / "media"
+    shutil.rmtree(media, ignore_errors=True)
+    disks = StandIn(media)
+    gtk = SCRATCH / "client/config/gtk-4.0"
+    shutil.rmtree(gtk, ignore_errors=True)
+    # An aliasOS theme left by another check would be neither light nor dark.
+    shutil.rmtree(SCRATCH / "client/home/.local/state/aliasos", ignore_errors=True)
+    sr = ScreenReader()
+
+    def geom(s):
+        return s["targets"]["format"]
+
+    def clear_of_buttons(g, tag):
+        vx, vy, vw, vh = g["view"]
+        assert all(vy + vh <= b[1] for b in g["buttons"]), f"{tag}: formats {g['view']} over the buttons {g['buttons']}"
+        nx, ny, nw, nh = g["note"]
+        assert ny + nh <= vy, f"{tag}: the note {g['note']} over the formats {g['view']}"
+
+    def shows_whole(g, i):
+        vx, vy, vw, vh = g["view"]
+        k = g["kinds"][i]
+        return k[1] >= vy and k[1] + k[3] <= vy + vh
+
+    try:
+        disks.say("drive Stick SanDisk-1234", "model Stick SanDisk Ultra", "fs sdb1 Stick PHOTOS", "fs sdb2 Stick ARCHISO_EF1")
+        for theme in ("light", "dark"):
+            if theme == "dark":
+                gtk.mkdir(parents=True, exist_ok=True)
+                (gtk / "settings.ini").write_text("[Settings]\ngtk-application-prefer-dark-theme=1\n")
+            a = App(h, fs, extra_env={**disks.env, "DBUS_SESSION_BUS_ADDRESS": sr.session.address})
+            try:
+                s = a.wait(lambda s: place_flags(s, "PHOTOS") is not None, "the stick")
+                assert (s["base"] == 0xfafafa) == (theme == "light"), f"{theme}: {s['base']:06x}"
+                for scale in (1, 2):
+                    tag = f"{theme}-{scale}x"
+                    if scale == 2:
+                        # 1280 x 800 in logical pixels, at twice the scale.
+                        a.sway("output * mode 2560x1600")
+                        a.sway("output * scale 2")
+                        a.wait(lambda s: s["targets"]["row_h"] == 2 * ROW, "twice the scale")
+                    s = open_format_dialog(a, "PHOTOS")
+                    g = geom(s)
+                    # ALI-3115: the usual gap under the note, and nothing scrolls at 1280 x 800.
+                    assert g["view"][1] - (g["note"][1] + g["note"][3]) == 8 * scale, f"{tag}: {g}"
+                    assert g["most"] == 0 and all(g["shows"]), f"{tag}: all the formats show: {g}"
+                    clear_of_buttons(g, tag)
+                    a.shot(f"format-fit-{tag}")
+                    # A name the note says can't be used moves nothing.
+                    a.key("Tab")
+                    format_focus(a, "Name")
+                    a.type("Holiday photos 2026")
+                    s = a.wait(lambda s: s["format"]["error"], "too long for exFAT")
+                    g2 = geom(s)
+                    assert (g2["rect"], g2["note"], g2["view"], g2["kinds"]) == (g["rect"], g["note"], g["view"], g["kinds"]), f"{tag}: moved: {g} then {g2}"
+                    a.shot(f"format-fit-error-{tag}")
+                    a.key("a", mods=["ctrl"])
+                    a.key("BackSpace")
+                    a.wait(lambda s: not s["format"]["error"] and s["format"]["name"] == "", "the name cleared")
+                    # Picking another format moves nothing: the dialog, its buttons, the note's
+                    # room and the formats stay put, the usual gap under the note's room.
+                    a.key("Tab")
+                    format_focus(a, "Kind")
+                    for key, kind in (("Down", "FAT32"), ("Down", "ext4"), ("Up", "FAT32"), ("Up", "exFAT")):
+                        a.key(key)
+                        g2 = geom(a.wait(lambda s: s["format"]["kind"] == kind, f"{tag}: {kind} picked"))
+                        assert (g2["rect"], g2["buttons"]) == (g["rect"], g["buttons"]), f"{tag}: {kind} moved the dialog: {g} then {g2}"
+                        assert (g2["note"], g2["view"], g2["kinds"]) == (g["note"], g["view"], g["kinds"]), f"{tag}: {kind} moved the formats: {g} then {g2}"
+                        assert g2["view"][1] - (g2["note"][1] + g2["note"][3]) == 8 * scale, f"{tag}: {kind}: {g2}"
+                        if kind == "FAT32":
+                            a.shot(f"format-fit-fat32-{tag}")
+                    a.key("ISO_Left_Tab", mods=["shift"])
+                    format_focus(a, "Name")
+                    # ALI-3116: the smallest window.
+                    a.sway(f"output * mode {480 * scale}x{320 * scale}")
+                    s = a.wait(lambda s: s["targets"]["format"]["rect"][3] <= (320 - 24) * scale, f"{tag}: the smallest window")
+                    g = geom(s)
+                    clear_of_buttons(g, f"{tag} small")
+                    assert g["most"] > 0 and g["scroll"] == 0 and shows_whole(g, 0), f"{tag}: the formats scroll: {g}"
+                    a.shot(f"format-fit-min-window-{tag}")
+                    # From the keyboard, down to ext4 and back up: the one picked always shows whole.
+                    a.key("Tab")
+                    format_focus(a, "Kind")
+                    for key, kind, i in (("Down", "FAT32", 1), ("Down", "ext4", 2), ("Up", "FAT32", 1), ("Up", "exFAT", 0)):
+                        a.key(key)
+                        s = a.wait(lambda s: s["format"]["kind"] == kind and shows_whole(s["targets"]["format"], i), f"{tag}: {kind} picked and in view")
+                        clear_of_buttons(geom(s), f"{tag} {kind}")
+                        if kind == "ext4":
+                            a.shot(f"format-fit-min-window-ext4-{tag}")
+                    # The wheel scrolls them to the end and back, and nothing under the dialog.
+                    a.scroll(5)
+                    s = a.wait(lambda s: s["targets"]["format"]["scroll"] == s["targets"]["format"]["most"], f"{tag}: wheeled down")
+                    assert s["format"]["kind"] == "exFAT", "the wheel picks nothing"
+                    a.scroll(-5)
+                    a.wait(lambda s: s["targets"]["format"]["scroll"] == 0, f"{tag}: wheeled up")
+                    # A screen reader hears every format; ext4, out of view, isn't showing, and
+                    # choosing it brings it into view.
+                    if scale == 1 and theme == "light":
+                        sr.screen_reader(True)
+                        sr.until("apps", lambda x: x == ["Gannet"], "registered once a screen reader is on")
+                        title = s["format"]["title"]
+                        win = json.dumps([fs.name])
+                        w = sr.until(f"dump {win}", lambda w: a11y_find(w, "ext4", "radio button"), "the formats")
+                        radios = [a11y_find(w, k, "radio button") for k in ("exFAT", "FAT32", "ext4")]
+                        assert all(radios) and "showing" in radios[0]["states"] and "showing" not in radios[2]["states"], radios
+                        assert sr.ask(f'do {json.dumps([fs.name, title, "Format", "ext4"])}') is True
+                        s = a.wait(lambda s: s["format"]["kind"] == "ext4" and shows_whole(s["targets"]["format"], 2), "ext4 chosen, and in view")
+                        sr.until(f"dump {win}", lambda w: "showing" in (a11y_find(w, "ext4", "radio button") or {"states": []})["states"], "ext4 showing")
+                        sr.screen_reader(False)
+                    a.key("Escape")
+                    a.wait(lambda s: s["dialog"] == "", "cancelled")
+                    a.sway("output * mode 1280x800")
+                    a.sway("output * scale 1")
+                    a.wait(lambda s: s["targets"]["row_h"] == ROW, "back to 1x")
+                assert disks.asked() == [], "nothing was asked of udisks2"
+                assert a.alive()
+            finally:
+                a.close()
+    finally:
+        shutil.rmtree(gtk, ignore_errors=True)
+        sr.stop()
+        disks.stop()
+
+
+@check
 def a_screen_reader_hears_the_format_warning(h):
     assert REGISTRYD.exists(), "needs at-spi2-core"
     fs = fresh_fs()
@@ -2140,10 +2271,10 @@ def a_screen_reader_hears_the_format_warning(h):
         # An alert, described by its warning, which a screen reader reads as it opens.
         w = sr.until(f"dump {win}", lambda w: a11y_find(w, title, "alert"), "the dialog, as an alert")
         alert = a11y_find(w, title, "alert")
-        assert alert["description"] == warning and warning.startswith("Everything on “SanDisk Ultra, 16.0 GB” will be erased"), alert
+        assert alert["description"] == warning and warning.startswith("Everything on this drive will be erased"), alert
         assert "modal" in alert["states"], alert
         name = a11y_find(alert, "Name", "entry")
-        assert name and name["description"] == "Up to 11 characters (emoji count as 2), with no space at either end." and "invalid" not in name["states"], name
+        assert name and name["description"] == "Up to 11 characters. Emoji count as 2." and "invalid" not in name["states"], name
         radios = [a11y_find(alert, k, "radio button") for k in ("exFAT", "FAT32", "ext4")]
         assert all(radios), alert
         assert "checked" in radios[0]["states"] and "enabled" in radios[0]["states"], radios[0]
@@ -2156,7 +2287,7 @@ def a_screen_reader_hears_the_format_warning(h):
         a.type("Sixteen letters!")
         w = sr.until(f"dump {win}", lambda w: "invalid" in (a11y_find(w, "Name", "entry") or {"states": []})["states"], "the name marked as invalid")
         name = a11y_find(w, "Name", "entry")
-        assert name["description"] == "exFAT allows 11 characters. This has 16.", name
+        assert name["description"] == "11 characters at most. This has 16.", name
         assert "enabled" not in a11y_find(w, "Erase and Format", "button")["states"], "can't go ahead"
         assert "default" not in a11y_find(w, "Cancel", "button")["states"], "Enter presses nothing from the name"
         # A format picked with the screen reader, and Cancel pressed with it.

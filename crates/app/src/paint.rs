@@ -930,7 +930,14 @@ impl App {
         let ring = self.px(size::RADIO);
         let dot = self.px(size::RADIO_DOT);
         let edge = self.px(size::BORDER_WIDTH).max(1);
+        // Only the formats in view are drawn; one cut by the view's edge is clipped there.
+        let sc = l.kinds_view;
+        let old = c.clip();
+        c.set_clip(old.intersect(sc.view));
         for (kind, kr) in gannet_core::disks::FsKind::ALL.into_iter().zip(&l.kinds) {
+            if !kr.intersects(sc.view) {
+                continue;
+            }
             let can = a.missing(kind).is_none();
             let picked = a.kind == kind;
             let h = half(*kr);
@@ -949,6 +956,17 @@ impl App {
             if picked && a.focus == FormatStop::Kind {
                 c.frame(*kr, self.px(size::FOCUS_OUTLINE).max(1), co.accent_mark);
             }
+        }
+        c.set_clip(old);
+        // Where the formats don't all show, a thin scroll bar in the padding beside them says
+        // where those showing are among them all, as the rename dialog's list has.
+        if sc.most() > 0 {
+            let bar = self.px(size::THIN_SCROLLBAR);
+            let v = sc.view;
+            let track = Rect::new(v.right() + (r.right() - v.right() - bar) / 2, v.y, bar, v.h);
+            let thumb_h = ((track.h as i64 * track.h as i64 / sc.total().max(1) as i64) as i32).max(self.px(size::THIN_SCROLL_THUMB_MIN)).min(track.h);
+            let thumb_y = track.y + ((track.h - thumb_h) as i64 * sc.scroll as i64 / sc.most() as i64) as i32;
+            c.rrect(Rect::new(track.x, thumb_y, track.w, thumb_h), self.px(radius::SCROLL_THUMB), co.muted);
         }
     }
 

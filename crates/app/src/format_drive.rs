@@ -39,13 +39,16 @@ pub struct FormatAsk {
     pub name: Field,
     pub kind: FsKind,
     pub focus: Stop,
+    /// How far the formats are scrolled, in device pixels, where the dialog is too short to
+    /// show them all. Held to how far they can be where it's used (`App::format_layout`).
+    pub scroll: i32,
 }
 
 impl FormatAsk {
     /// Starts on Cancel, with exFAT picked, or the first format that can be made here.
     pub fn new(target: FormatTarget) -> Self {
         let kind = FsKind::ALL.into_iter().find(|k| !target.missing.iter().any(|(m, _)| m == k)).unwrap_or(FsKind::Exfat);
-        let mut a = Self { target, name: Field::new(""), kind, focus: Stop::Button(CANCEL) };
+        let mut a = Self { target, name: Field::new(""), kind, focus: Stop::Button(CANCEL), scroll: 0 };
         a.check();
         a
     }
@@ -86,20 +89,27 @@ impl FormatAsk {
             .map(|p| {
                 let size = crate::format::size(p.size);
                 match (&p.label, p.stored, p.locked) {
-                    (_, _, true) => format!("an encrypted {size} partition"),
-                    (Some(l), Some(stored), _) => format!("the “{l}” partition, with {} of files", crate::format::size(stored)),
-                    (Some(l), None, _) => format!("the {size} “{l}” partition"),
-                    (None, Some(stored), _) => format!("an unnamed {size} partition, with {} of files", crate::format::size(stored)),
-                    (None, None, _) => format!("an unnamed {size} partition"),
+                    (_, _, true) => format!("an encrypted partition ({size})"),
+                    (Some(l), Some(stored), _) => format!("“{l}” ({} of files)", crate::format::size(stored)),
+                    (Some(l), None, _) => format!("“{l}” ({size})"),
+                    (None, Some(stored), _) => format!("an unnamed partition ({} of files)", crate::format::size(stored)),
+                    (None, None, _) => format!("an unnamed partition ({size})"),
                 }
             })
             .collect();
+        // The title already names the drive, so the warning says what's on it.
         let what = match parts.as_slice() {
             [] => String::new(),
             [one] => format!(": {one}"),
-            [rest @ .., last] => format!(": {}, and {last}", rest.join(", ")),
+            [rest @ .., last] => format!(": {} and {last}", rest.join(", ")),
         };
-        format!("Everything on “{}” will be erased{what}. This can't be undone.", self.drive_name())
+        format!("Everything on this drive will be erased{what}. This can't be undone.")
+    }
+
+    /// The warning without its partitions, drawn where the whole of it doesn't fit: what must
+    /// always be seen, that the drive will be erased and that it can't be undone.
+    pub fn warning_brief(&self) -> String {
+        "Everything on this drive will be erased. This can't be undone.".to_string()
     }
 
     /// The line under the name: why it can't be used, or the format's rule for names.
@@ -166,12 +176,14 @@ mod tests {
         let iso = Part { label: Some("ARCH_202601".into()), size: 1_300_000_000, stored: Some(1_200_000_000), locked: false };
         let efi = Part { label: Some("ARCHISO_EFI".into()), size: 263_000_000, stored: None, locked: false };
         let a = FormatAsk::new(target(vec![iso.clone()], vec![]));
-        assert_eq!(a.warning(), "Everything on “SanDisk Ultra, 116 GB” will be erased: the “ARCH_202601” partition, with 1.2 GB of files. This can't be undone.");
-        let a = FormatAsk::new(target(vec![iso, efi, Part { label: None, size: 8_000_000_000, stored: None, locked: true }], vec![]));
-        assert_eq!(a.warning(), "Everything on “SanDisk Ultra, 116 GB” will be erased: the “ARCH_202601” partition, with 1.2 GB of files, the 263 MB “ARCHISO_EFI” partition, and an encrypted 8.0 GB partition. This can't be undone.");
+        assert_eq!(a.warning(), "Everything on this drive will be erased: “ARCH_202601” (1.2 GB of files). This can't be undone.");
+        let a = FormatAsk::new(target(vec![iso, efi.clone(), Part { label: None, size: 8_000_000_000, stored: None, locked: true }], vec![]));
+        assert_eq!(a.warning(), "Everything on this drive will be erased: “ARCH_202601” (1.2 GB of files), “ARCHISO_EFI” (263 MB) and an encrypted partition (8.0 GB). This can't be undone.");
+        let a = FormatAsk::new(target(vec![efi, Part { label: None, size: 8_000_000_000, stored: Some(4_000_000), locked: false }], vec![]));
+        assert_eq!(a.warning(), "Everything on this drive will be erased: “ARCHISO_EFI” (263 MB) and an unnamed partition (4.0 MB of files). This can't be undone.");
         let mut t = target(vec![], vec![]);
         t.model.clear();
-        assert_eq!(FormatAsk::new(t).warning(), "Everything on “116 GB drive” will be erased. This can't be undone.");
+        assert_eq!(FormatAsk::new(t).warning(), "Everything on this drive will be erased. This can't be undone.");
     }
 
     #[test]
@@ -193,11 +205,11 @@ mod tests {
         let mut a = FormatAsk::new(target(vec![], vec![]));
         a.name = Field::new("Holiday photos");
         a.check();
-        assert_eq!(a.name.error.as_deref(), Some("exFAT allows 11 characters. This has 14."));
+        assert_eq!(a.name.error.as_deref(), Some("11 characters at most. This has 14."));
         a.pick(FsKind::Ext4);
         assert_eq!(a.ready(), Some((FsKind::Ext4, "Holiday photos".into())), "fits ext4's 16 bytes");
         a.pick(FsKind::Fat32);
-        assert_eq!(a.name.error.as_deref(), Some("FAT32 allows 11 characters. This has 14."));
+        assert_eq!(a.name.error.as_deref(), Some("11 characters at most. This has 14."));
         assert_eq!(a.ready(), None);
         a.name = Field::new("photos");
         a.check();
