@@ -16374,7 +16374,7 @@ mod tests {
     }
 
     #[test]
-    fn the_format_dialogs_name_note_has_the_usual_gap_and_doesnt_move_as_a_name_is_typed() {
+    fn the_format_dialogs_note_keeps_at_least_the_usual_gap_and_nothing_moves_as_a_name_is_typed() {
         for (tag, w, h, scale, big) in format_sizes() {
             let mut r = format_rig(&format!("format-gap-{w}-{h}-{scale}-{big}"), w, h, scale, big);
             let row = r.app.px(size::DIALOG_LINE);
@@ -16471,7 +16471,7 @@ mod tests {
     #[test]
     fn a_names_errors_never_wrap_longer_than_its_formats_rule() {
         // The note's room is the picked format's rule, so a name's error must never need more.
-        let names = ["a/b", "a\u{7}", " a", "a ", &"a".repeat(1000), "café", "NO NAME", "Holiday photos 2026"];
+        let names = ["a/b", "a\u{7}", " a", "a ", &"a".repeat(1000), "café", "NO NAME", "Holiday photos 2026", &"😀".repeat(500)];
         for (tag, w, h, scale, big) in format_sizes() {
             let mut r = format_rig(&format!("format-errors-{w}-{h}-{scale}-{big}"), w, h, scale, big);
             let (l, _) = format_open(&mut r);

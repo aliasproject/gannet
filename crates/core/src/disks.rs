@@ -560,6 +560,10 @@ impl FsKind {
                 // mkfs.exfat takes 11 UTF-16 code units, as the volume label's entry holds.
                 let n = typed.encode_utf16().count();
                 if n > 11 {
+                    // The count then isn't what's seen, so it says why, as the rule it replaces did.
+                    if n > typed.chars().count() {
+                        return Err(format!("11 at most, emoji count 2. This has {n}."));
+                    }
                     return Err(format!("11 characters at most. This has {n}."));
                 }
                 Ok(typed.to_string())
@@ -1394,7 +1398,7 @@ mod tests {
     fn names_fit_the_format() {
         assert_eq!(FsKind::Exfat.label("Holiday 26"), Ok("Holiday 26".into()));
         assert_eq!(FsKind::Exfat.label("Holiday photos"), Err("11 characters at most. This has 14.".into()));
-        assert_eq!(FsKind::Exfat.label("😀😀😀😀😀😀"), Err("11 characters at most. This has 12.".into()), "emoji count as 2");
+        assert_eq!(FsKind::Exfat.label("😀😀😀😀😀😀"), Err("11 at most, emoji count 2. This has 12.".into()), "emoji count as 2, and it says so");
         assert_eq!(FsKind::Exfat.label("Fotos férias"), Err("11 characters at most. This has 12.".into()));
         assert_eq!(FsKind::Exfat.label("Fotos féria"), Ok("Fotos féria".into()), "characters, not bytes");
         assert_eq!(FsKind::Fat32.label("photos 2026"), Ok("PHOTOS 2026".into()), "in capitals");
