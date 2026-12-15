@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Measure Gannet against its performance budgets, in a headless compositor.
 
-  python3 -B bench/run.py [--runs N] [--no-nautilus] [--only compress|dialog|listing]
+  python3 -B bench/run.py [--runs N] [--no-nautilus] [--only compress|dialog|listing|typing]
 
 Prints every budget and exits non-zero if any is missed. The fixture is 100,000 empty
 files on the project's own disk (btrfs on Mike's desktop). Times are warm page cache,
@@ -26,6 +26,7 @@ SMALL = DATA / "fixture-small"
 # (metric, limit, unit)
 BUDGETS = [
     ("first window, small folder", 25, "ms"),
+    ("CPU per key typed in the path", 4, "ms"),
     ("launch to sorted rows, 100k", 150, "ms"),
     ("open 100k from inside the app", 100, "ms"),
     ("PSS holding 100k, 1280x800", 30, "MiB"),
@@ -231,6 +232,24 @@ def scroll_paints(h, name):
     assert len(paints) > 30, f"only {len(paints)} paints"
     stop(p)
     return paints
+
+
+def measure_typing(h, results, runs):
+    """What one key typed in a field costs, from the key to the frame that shows it."""
+    ran = lambda pid: sum(int((t / "schedstat").read_text().split()[0]) for t in Path(f"/proc/{pid}/task").iterdir()) / 1e6
+    costs, env = [], env_for(h, "typing")
+    for i in range(runs):
+        p = subprocess.Popen([str(PLAIN), str(SMALL)], env=env, stderr=subprocess.DEVNULL)
+        h.wait_window(30)
+        key(env, "l", mods=["ctrl"])
+        time.sleep(0.5)
+        before = ran(p.pid)
+        # 25 ms apart, so each key has a frame of its own.
+        subprocess.run(["wtype", "-d", "25", "--", "abcdefghij" * 10], env=env, check=True, capture_output=True)
+        time.sleep(0.3)
+        costs.append((ran(p.pid) - before) / 100)
+        stop(p)
+    results["CPU per key typed in the path"] = median(costs)
 
 
 def measure_stall(h, results):
@@ -792,11 +811,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--runs", type=int, default=7)
     ap.add_argument("--no-nautilus", action="store_true")
-    ap.add_argument("--only", choices=["compress", "dialog", "listing"], help="run just this measure and print it")
+    ap.add_argument("--only", choices=["compress", "dialog", "listing", "typing"], help="run just this measure and print it")
     a = ap.parse_args()
     if a.only:
         results = {}
-        if a.only in ("dialog", "listing"):
+        if a.only in ("dialog", "listing", "typing"):
             fixture()
         h = Headless("/tmp/gnbench-h")
         try:
@@ -804,6 +823,8 @@ def main():
                 measure_dialog(h, results, a.runs)
             elif a.only == "listing":
                 measure(a.runs, results, h)
+            elif a.only == "typing":
+                measure_typing(h, results, a.runs)
             else:
                 measure_compress(h, results)
         finally:
@@ -822,6 +843,7 @@ def main():
         results["paint scrolling 100k p99, 1280x800"] = p99(scroll_paints(h, "scroll"))
         measure_stall(h, results)
         measure_theme(h, results, a.runs)
+        measure_typing(h, results, a.runs)
         measure_dialog(h, results, a.runs)
         measure_preview(h, results, a.runs)
         measure_preview_documents(h, results, a.runs)

@@ -964,7 +964,7 @@ mod bench {
             ticked,
             format,
             dialog,
-            a.typing().and(a.caret_drawn).map_or_else(|| "null".to_string(), rect),
+            a.typing().and(a.caret_drawn).map_or_else(|| "null".to_string(), |(_, r)| rect(r)),
         )
     }
 

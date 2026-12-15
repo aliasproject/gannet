@@ -69,11 +69,13 @@ impl Step {
     }
 }
 
+/// Which field has the keyboard. Another value is another field, or the same one started afresh.
+pub type FieldId = (u8, u8, u64);
+
 /// The field with the keyboard, as an input method is told about it.
 #[derive(Clone, Copy, Debug)]
 pub struct Typing<'a> {
-    /// Another value is another field, or the same one started afresh.
-    pub id: (u8, u8, u64),
+    pub id: FieldId,
     pub field: &'a Field,
     /// A password: what it says is never sent.
     pub secret: bool,
@@ -147,10 +149,11 @@ impl Compose {
                 s.reset();
                 made
             }
-            // A key that's in no sequence ends this one and is dropped with it, as elsewhere.
+            // A key that's in no sequence ends this one, and is itself, so nothing typed is lost.
+            // Escape only ends it: whoever meant to drop an accent didn't mean to close the field.
             compose::Status::Cancelled => {
                 s.reset();
-                Fed::Held
+                if sym == xkb::keysyms::KEY_Escape { Fed::Held } else { Fed::Key }
             }
         }
     }
@@ -166,7 +169,7 @@ impl Compose {
 /// Whether a key can start a sequence: Compose itself, or a dead key.
 fn starts(sym: u32) -> bool {
     use xkb::keysyms as k;
-    sym == k::KEY_Multi_key || (k::KEY_dead_grave..=k::KEY_dead_greek).contains(&sym)
+    sym == k::KEY_Multi_key || (k::KEY_dead_grave..=k::KEY_dead_longsolidusoverlay).contains(&sym)
 }
 
 /// The locales to try for a table: the person's, then one that has them all, as the plain C
@@ -262,8 +265,10 @@ mod tests {
     }
 
     #[test]
-    fn a_sequence_that_makes_nothing_ends_and_the_next_key_is_itself() {
+    fn a_sequence_that_makes_nothing_loses_no_key_but_escape() {
         let (ctx, mut c) = with_table();
+        assert_eq!((c.feed(&ctx, k::KEY_dead_acute), c.feed(&ctx, k::KEY_t)), (Fed::Held, Fed::Key));
+        assert_eq!((c.feed(&ctx, k::KEY_dead_acute), c.feed(&ctx, k::KEY_Return)), (Fed::Held, Fed::Key));
         assert_eq!((c.feed(&ctx, k::KEY_dead_acute), c.feed(&ctx, k::KEY_Escape)), (Fed::Held, Fed::Held));
         assert_eq!(c.feed(&ctx, k::KEY_e), Fed::Key);
         assert_eq!(c.feed(&ctx, k::KEY_dead_acute), Fed::Held);
@@ -281,5 +286,6 @@ mod tests {
         assert!(!c.looked);
         c.feed(&ctx, k::KEY_dead_acute);
         assert!(c.looked);
+        assert!([k::KEY_Multi_key, k::KEY_dead_grave, k::KEY_dead_greek, k::KEY_dead_lowline, k::KEY_dead_longsolidusoverlay].into_iter().all(starts));
     }
 }

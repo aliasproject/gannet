@@ -20,7 +20,8 @@ use crate::format_drive::{FormatAsk, Stop as FormatStop};
 
 impl App {
     pub fn paint(&mut self, c: &mut Canvas) {
-        self.typing_drawn = self.typing_in();
+        self.typing_drawn = self.typing_place();
+        self.typing_drawn_id = self.typing_drawn.map(|place| self.field_id(place));
         if self.viewer {
             return self.paint_preview(c);
         }
@@ -300,7 +301,8 @@ impl App {
         let Rect { y: line_y, h: line, .. } = self.field_line(r);
         if focused && self.typing_drawn.is_some_and(|(at, ..)| at == place) {
             // Kept inside the box, as the caret is drawn.
-            self.caret_drawn = Some(Rect::new(((x0 + caret_x) as i32).clamp(inner.x, inner.right().max(inner.x)), line_y, 1, line));
+            let caret = Rect::new(((x0 + caret_x) as i32).clamp(inner.x, inner.right().max(inner.x)), line_y, 1, line);
+            self.caret_drawn = self.typing_drawn_id.map(|id| (id, caret));
         }
         // The text being composed is underlined, whatever part of it is being chosen.
         let underline = under.map(|(a, b)| (self.text.measure(&f.text[..a]), self.text.measure(&f.text[..b])));
@@ -875,8 +877,9 @@ impl App {
             let fr = self.dialog_check_rect_in(r);
             c.rrect(fr, self.px(radius::CONTROL), co.base);
             c.frame(fr, HAIRLINE, co.accent_mark);
-            let shown = self.composing_in(FieldIn::Unlock).map(|p| p.shown_in(field).0);
-            let field = shown.as_ref().unwrap_or(field);
+            let composing = self.composing_in(FieldIn::Unlock);
+            let shown = composing.as_ref().map(|p| p.shown_in(field));
+            let field = shown.as_ref().map_or(field, |(f, _)| f);
             let n = field.text.chars().count();
             let before = field.text[..field.caret].chars().count();
             let dot = self.text.measure("•");
@@ -887,8 +890,15 @@ impl App {
             // A line of text tall, in the middle, however tall larger targets make the field.
             let caret_h = (fr.h - self.px(spacing::SPACE_10)).min(self.text.line_height() as i32);
             let caret = Rect::new(caret_x, fr.y + (fr.h - caret_h) / 2, self.px(size::CARET).max(1), caret_h);
-            self.caret_drawn = Some(caret);
-            c.fill(caret, co.foreground);
+            self.caret_drawn = self.typing_drawn_id.map(|id| (id, caret));
+            if let Some((_, (a, b))) = shown {
+                let at = |i: usize| ((fx + dot * field.text[..i].chars().count() as f32) as i32).min(fr.right() - self.px(spacing::SPACE_8));
+                let thick = self.px(HAIRLINE).max(1);
+                c.fill(Rect::new(at(a), caret.bottom() - thick, at(b) - at(a), thick), co.foreground);
+            }
+            if composing.is_none_or(|p| p.cursor.is_some()) {
+                c.fill(caret, co.foreground);
+            }
         }
         if let Dialog::Conflict { apply_to_all, .. } = &d {
             let cr = self.dialog_check_rect_in(r);

@@ -6,7 +6,7 @@ a bug here can't reach real files, and the sidebar shows only the checks' stand-
 
   python3 -B tests/e2e.py [filter]
 """
-import hashlib, json, os, re, shutil, signal, stat, struct, subprocess, sys, threading, time, zlib
+import select, hashlib, json, os, re, shutil, signal, stat, struct, subprocess, sys, threading, time, zlib
 from pathlib import Path
 from urllib.parse import quote
 
@@ -7628,11 +7628,17 @@ class InputMethod:
         tool = Path(__file__).resolve().parent.parent / "target/ime/release/ime"
         assert tool.exists(), "run: (cd bench/harness/ime && CARGO_TARGET_DIR=../../../target/ime cargo build --release)"
         self.proc = subprocess.Popen([str(tool)], env=a.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
-        assert self.proc.stdout.readline() == "ok\n"
+        assert self.answer() == "ok\n"
+
+    def answer(self):
+        # One line for each line sent, so nothing's left in Python's buffer for select to miss.
+        ready, _, _ = select.select([self.proc.stdout], [], [], 5)
+        assert ready, "the stand-in input method didn't answer"
+        return self.proc.stdout.readline()
 
     def call(self, *parts):
         self.proc.stdin.write("\t".join(map(str, parts)) + "\n")
-        return json.loads(self.proc.stdout.readline())
+        return json.loads(self.answer())
 
     def step(self, composing="", cursor=None, commit="", delete=(0, 0)):
         begin, end = cursor or (len(composing.encode()),) * 2
@@ -7805,6 +7811,88 @@ def an_input_method_types_in_open_withs_search(h):
 
 
 @check
+def an_input_method_types_in_the_path_a_new_folder_and_a_save_dialog(h):
+    fs = fresh_fs()
+    tree(fs, {"日本/a.txt": "x"})
+    a = App(h, fs)
+    ime = InputMethod(a)
+    try:
+        a.wait(lambda s: s["count"] == 1, "listed")
+        a.key("l", mods=("ctrl",))
+        ime.wait(lambda t: t["active"] and t["text"].rstrip("/") == str(fs), "of the path")
+        a.key("End")
+        a.type("/")
+        ime.step("にほん")
+        a.wait(lambda s: s["composing"] == "にほん", "composing in the path")
+        ime.step(commit="日本")
+        a.wait(lambda s: s["edit"].endswith("/日本"), "in the path")
+        a.key("Return")
+        a.wait(lambda s: s["dir"] == str(fs / "日本") and s["names"] == ["a.txt"], "went there")
+        ime.wait(lambda t: not t["active"], "that the path closed")
+        a.key("n", mods=("ctrl", "shift"))
+        ime.wait(lambda t: t["active"] and t["text"] == "New Folder", "of the new folder's name")
+        ime.step("しゃしん")
+        a.wait(lambda s: s["composing"] == "しゃしん", "composing a folder's name")
+        ime.step(commit="写真")
+        a.wait(lambda s: s["edit"] == "newfolder:写真", "named")
+        a.key("Return")
+        a.wait(lambda s: "写真" in s["names"], "made")
+        assert (fs / "日本/写真").is_dir()
+        a.close()
+        a = App(h, None, args=["--choose", "save", "--folder", str(fs), "--name", "report.txt"])
+        a.wait(lambda s: s["chooser"] and s["chooser"]["name_focused"], "the Save dialog")
+        ime.wait(lambda t: t["active"] and t["text"] == "report.txt", "of the name to save as")
+        a.key("a", mods=("ctrl",))
+        ime.step("ほん")
+        a.wait(lambda s: s["composing"] == "ほん", "composing the name")
+        a.shot("ime-save-composing")
+        ime.step(commit="本.txt")
+        a.wait(lambda s: s["chooser"]["name"] == "本.txt", "the name to save as")
+    finally:
+        ime.close()
+        a.close()
+
+
+@check
+def an_input_method_is_never_told_a_passphrase(h):
+    """A locked drive's passphrase: the input method hears it's a password, never what's in it,
+    and can still type there. It shows as dots, composed or not."""
+    fs = fresh_fs()
+    media = SCRATCH / "media"
+    shutil.rmtree(media, ignore_errors=True)
+    tree(media, {"SECRETS/diary.txt": "dear diary"})
+    disks = StandIn(media)
+    a = ime = None
+    try:
+        disks.say("drive Stick Kingston-1234", "luks sdb2 Stick hunter2 SECRETS")
+        a = App(h, fs, extra_env={**disks.env})
+        s = a.wait(lambda s: place_flags(s, "8.0 GB Volume") == {"locked", "eject"}, "the locked volume")
+        ime = InputMethod(a)
+        click_place(a, s, "8.0 GB Volume")
+        a.wait(lambda s: s["dialog"] == "unlock", "asked for the passphrase")
+        told = ime.wait(lambda t: t["active"], "of the passphrase field")
+        # Hidden text and sensitive data, as the protocol numbers them.
+        assert told["purpose"] == "Password" and told["hint"] == "ContentHint(HiddenText | SensitiveData)", told
+        a.type("hunt")
+        ime.step("er")
+        a.wait(lambda s: s["composing"] == "er", "composing a passphrase")
+        a.shot("ime-passphrase-composing")
+        ime.step(commit="er")
+        a.type("2")
+        time.sleep(0.2)
+        told = ime.call("state")
+        assert (told["text"], told["cursor"], told["anchor"]) == ("", 0, 0), told
+        a.key("Return")
+        a.wait(lambda s: s["dialog"] == "" and s["dir"] == str(media / "SECRETS"), "unlocked with what was typed", timeout=10)
+    finally:
+        if ime:
+            ime.close()
+        if a:
+            a.close()
+        disks.stop()
+
+
+@check
 def dead_keys_and_compose_type_accents(h):
     fs = fresh_fs()
     tree(fs, {"a.txt": "x"})
@@ -7817,9 +7905,15 @@ def dead_keys_and_compose_type_accents(h):
         a.wait(lambda s: s["edit"] == "filter:é", "an accent from a dead key")
         a.key("Multi_key", "n", "asciitilde", "x")
         a.wait(lambda s: s["edit"] == "filter:éñx", "and from Compose")
-        # Keys in no sequence are dropped with it, and the next is itself.
-        a.key("dead_acute", "Escape", "z")
-        a.wait(lambda s: s["edit"] == "filter:éñxz", "typing after one left unfinished")
+        # A key in no sequence is itself, and Escape ends one without closing the field.
+        a.key("dead_acute", "Escape", "z", "dead_acute", "t")
+        a.wait(lambda s: s["edit"] == "filter:éñxzt", "typing after one left unfinished")
+        # Holding the last key of a sequence doesn't repeat it; holding any other key does.
+        hold = lambda *keys: subprocess.run(["wtype", *keys, "-s", "900"], env=a.env, capture_output=True, timeout=10)
+        hold("-k", "dead_acute", "-P", "o", "-s", "900", "-p", "o")
+        a.wait(lambda s: s["edit"] == "filter:éñxztó", "one accented letter from a held key")
+        hold("-P", "w", "-s", "900", "-p", "w")
+        a.wait(lambda s: s["edit"].startswith("filter:éñxztóww"), "a plain held key repeats")
     finally:
         a.close()
 

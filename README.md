@@ -780,8 +780,8 @@ does.
 ## Typing in other languages
 
 Input methods, such as Fcitx or IBus for Japanese, Chinese and Korean, work in every text field
-where the compositor has `text-input-v3`: Rename, New folder, the path, the filter, dialogs and
-Open With's search. What's being composed is underlined in the field, and the input method's own
+where the compositor has `text-input-v3`: Rename, New folder, the path, the filter, a Save
+dialog's name, the other dialogs and Open With's search. What's being composed is underlined in the field, and the input method's own
 window opens by the caret. The filter narrows and a name is checked once the text is committed.
 A click while composing keeps what's on screen. Input methods are told that a password field is
 one, and never what's in it.

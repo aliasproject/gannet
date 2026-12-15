@@ -32,7 +32,7 @@ use xkbcommon::xkb::keysyms as k;
 use crate::canvas::Rect;
 use crate::connect::{ServerAsk, Stop as ServerStop, Suggest};
 use crate::field::Field;
-use crate::ime::{Composing, Step, Typing};
+use crate::ime::{Composing, FieldId, Step, Typing};
 use crate::format_drive::{FormatAsk, Stop as FormatStop};
 use crate::icons::Icons;
 use crate::preview::{self, Preview};
@@ -1006,15 +1006,16 @@ pub struct App {
     /// one, so a late paste or screen reader request about an earlier one is dropped.
     edit_gen: u64,
     /// What an input method is composing in the field with the keyboard, and which field that is.
-    pub(crate) composing: Option<(Composing, (u8, u8, u64))>,
+    pub(crate) composing: Option<(Composing, FieldId)>,
     /// How many times a click has settled what was being composed, which starts the input
     /// method afresh in the same field.
     settled: u64,
     /// Which field has the keyboard, for the frame being painted, as painting a dialog takes it
     /// out of the window.
     pub(crate) typing_drawn: Option<(FieldIn, u8, bool)>,
-    /// Where the caret of the field with the keyboard was last drawn.
-    pub(crate) caret_drawn: Option<Rect>,
+    pub(crate) typing_drawn_id: Option<FieldId>,
+    /// Where the caret of the field with the keyboard was last drawn, and which field that was.
+    pub(crate) caret_drawn: Option<(FieldId, Rect)>,
     paste_in_flight: bool,
     /// When an unasked-for dialog appeared. Input right after that was meant for
     /// whatever was there before, so it doesn't answer the dialog.
@@ -1263,6 +1264,7 @@ impl App {
             composing: None,
             settled: 0,
             typing_drawn: None,
+            typing_drawn_id: None,
             caret_drawn: None,
             paste_in_flight: false,
             dialog_guard: None,
@@ -2137,6 +2139,15 @@ impl App {
     /// Where the field that keys are typed into is, if they're going to one, and whether it's for
     /// a password. Follows `key`, which sends them there.
     pub(crate) fn typing_in(&self) -> Option<(FieldIn, u8, bool)> {
+        if self.dialog.is_some() && self.dialog_guarded() {
+            return None;
+        }
+        self.typing_place()
+    }
+
+    /// The same, without waiting for a dialog that's just come up to take keys. It isn't drawn
+    /// again when it starts to, so its caret has to be noted from the first frame.
+    pub(crate) fn typing_place(&self) -> Option<(FieldIn, u8, bool)> {
         if let Some(d) = &self.dialog {
             return match d {
                 Dialog::RenameMany(d) => match d.focus {
@@ -2159,9 +2170,13 @@ impl App {
         }
     }
 
-    fn typing_id(&self) -> Option<(u8, u8, u64)> {
+    pub(crate) fn typing_id(&self) -> Option<FieldId> {
+        self.typing_in().map(|place| self.field_id(place))
+    }
+
+    pub(crate) fn field_id(&self, (place, stop, _): (FieldIn, u8, bool)) -> FieldId {
         // Both counts only go up, so their sum is new whenever either changes.
-        self.typing_in().map(|(place, stop, _)| (place as u8, stop, self.edit_gen + self.settled))
+        (place as u8, stop, self.edit_gen + self.settled)
     }
 
     fn typing_field(&self) -> Option<&Field> {
@@ -2204,17 +2219,17 @@ impl App {
             let at = |v: i32| (v as f64 / self.scale).round() as i32;
             Rect::new(at(r.x), at(r.y), at(r.w).max(1), at(r.h).max(1))
         };
-        Some(Typing { id, field: self.typing_field()?, secret, caret: self.caret_drawn.map(logical) })
+        Some(Typing { id, field: self.typing_field()?, secret, caret: self.caret_drawn.filter(|(of, _)| *of == id).map(|(_, r)| logical(r)) })
     }
 
-    /// A step from the input method: what it takes out and puts in, and what it's composing now.
-    fn input_method(&mut self, s: Step) {
-        let had = self.composing.take().is_some();
-        // A dialog that's just come up takes no text yet, as it takes no keys.
-        if self.dialog.is_some() && self.dialog_guarded() {
+    /// A step from the input method for the field `id`: what it takes out and puts in, and what
+    /// it's composing now. Dropped if the keyboard has gone to another field since, such as a
+    /// password prompt that came up by itself.
+    fn input_method(&mut self, id: FieldId, s: Step) {
+        if self.typing_id() != Some(id) {
             return;
         }
-        let Some(id) = self.typing_id() else { return };
+        let had = self.composing.take().is_some();
         let Some(f) = self.typing_field_mut() else { return };
         let changed = s.apply(f);
         // Committing can't move to another field, so it's still this one's.
@@ -6357,7 +6372,7 @@ impl App {
                 self.key_is_repeat = repeat;
                 self.key(keysym, &utf8, mods);
             }
-            Input::Ime(step) => self.input_method(step),
+            Input::Ime(id, step) => self.input_method(id, step),
             Input::Move { x, y } => self.pointer_moved(x, y),
             Input::Leave => {
                 // The release may never come, or come somewhere else.
@@ -9703,12 +9718,77 @@ mod tests {
         assert_eq!(rename_dialog(&r).new, [b"Trip 1".to_vec(), b"Trip 2".to_vec()]);
     }
 
-    fn composing(text: &str) -> Input {
-        Input::Ime(Step { composing: Composing::new(text.into(), text.len() as i32, text.len() as i32), ..Step::default() })
+    fn composing(r: &Rig, text: &str) -> Input {
+        Input::Ime(r.app.typing_id().unwrap_or_default(), Step { composing: Composing::new(text.into(), text.len() as i32, text.len() as i32), ..Step::default() })
     }
 
-    fn committing(text: &str) -> Input {
-        Input::Ime(Step { commit: text.into(), ..Step::default() })
+    fn committing(r: &Rig, text: &str) -> Input {
+        Input::Ime(r.app.typing_id().unwrap_or_default(), Step { commit: text.into(), ..Step::default() })
+    }
+
+    fn ime(r: &mut Rig, how: fn(&Rig, &str) -> Input, text: &str) {
+        let i = how(r, text);
+        r.app.input(i);
+    }
+
+    #[test]
+    fn a_step_for_a_field_that_lost_the_keyboard_never_reaches_a_password() {
+        let mut r = Rig::new("ime-late");
+        fs::write(r.work().join("a.txt"), "x").unwrap();
+        r.open(r.work());
+        r.app.start_filter_here();
+        ime(&mut r, composing, "に");
+        // Sent while the filter had the keyboard, and read once the prompt has come up.
+        let (late, gone) = (committing(&r, "日"), composing(&r, "日"));
+        let volume = stick(&r, Some("Stick"), None, true);
+        r.app.dialog = Some(Dialog::Unlock { volume, field: Field::new(""), at: 0, error: None, waiting: false });
+        r.app.input(late);
+        r.app.input(gone);
+        assert!(matches!(&r.app.dialog, Some(Dialog::Unlock { field, .. }) if field.text.is_empty()));
+        assert!(r.app.composing.is_none(), "what the filter was composing goes too");
+        // Nor does a prompt still too new to take keys. Once it takes them, where its caret is
+        // was noted when it was drawn.
+        r.app.dialog_guard = Some(Instant::now());
+        assert!(r.app.typing().is_none());
+        r.app.caret_drawn = None;
+        paint_all(&mut r);
+        r.app.dialog_guard = None;
+        assert!(r.app.typing().unwrap().caret.is_some());
+    }
+
+    #[test]
+    fn every_field_takes_an_input_methods_text() {
+        let mut r = Rig::new("ime-fields");
+        fs::write(r.work().join("a.txt"), "x").unwrap();
+        fs::write(r.work().join("b.txt"), "x").unwrap();
+        r.open(r.work());
+        let mut ids = Vec::new();
+        let mut take = |r: &mut Rig, place: FieldIn| {
+            assert_eq!(r.app.typing_in().map(|(p, ..)| p), Some(place));
+            ids.push(r.app.typing_id().unwrap());
+            ime(r, composing, "に");
+            ime(r, committing, "日");
+            assert!(r.app.typing_field().unwrap().text.contains('日'), "{place:?}: {:?}", r.app.typing_field());
+        };
+        r.ctrl(k::KEY_l);
+        assert!(matches!(r.app.edit, Edit::Path(_)));
+        take(&mut r, FieldIn::Window);
+        r.app.field_cancel();
+        r.app.action(Action::NewFolder);
+        assert!(matches!(r.app.edit, Edit::NewFolder(_)));
+        take(&mut r, FieldIn::Window);
+        r.app.field_cancel();
+        r.ctrl(k::KEY_a);
+        r.app.action(Action::Rename);
+        take(&mut r, FieldIn::RenameMany);
+        r.key(k::KEY_Tab, "");
+        take(&mut r, FieldIn::RenameMany);
+        let Some(Dialog::RenameMany(d)) = &r.app.dialog else { panic!("still open") };
+        assert_eq!((d.find.text.as_str(), d.replace.text.as_str()), ("日", "日"));
+        let n = ids.len();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), n, "each is a field of its own");
     }
 
     #[test]
@@ -9717,19 +9797,19 @@ mod tests {
         fs::write(r.work().join("a.txt"), "x").unwrap();
         r.open(r.work());
         assert!(r.app.typing().is_none(), "keys go to the list");
-        r.app.input(composing("に"));
+        ime(&mut r, composing, "に");
         assert!(r.app.composing.is_none(), "nowhere to compose");
         r.app.move_cursor(0, Mods::default());
         r.app.action(Action::Rename);
         let id = r.app.typing().expect("the name has the keyboard").id;
-        r.app.input(composing("に"));
+        ime(&mut r, composing, "に");
         assert_eq!((r.app.name_field().unwrap().text.as_str(), r.app.composing.as_ref().unwrap().0.text.as_str()), ("a.txt", "に"));
-        r.app.input(committing("日"));
+        ime(&mut r, committing, "日");
         assert_eq!(r.app.name_field().unwrap().text, "日.txt", "typed over the stem, which was selected");
         assert!(r.app.composing.is_none());
         assert_eq!(r.app.typing().unwrap().id, id, "the same field, so the input method goes on");
         // Escape closes the field, and what was being composed goes with it.
-        r.app.input(composing("に"));
+        ime(&mut r, composing, "に");
         r.app.input(Input::Key { keysym: k::KEY_Escape, utf8: String::new(), mods: Mods::default(), repeat: false });
         assert!(r.app.composing.is_none() && r.app.typing().is_none());
     }
@@ -9740,9 +9820,9 @@ mod tests {
         fs::write(r.work().join("a.txt"), "x").unwrap();
         r.open(r.work());
         r.app.start_filter_here();
-        r.app.input(committing("a"));
+        ime(&mut r, committing, "a");
         let id = r.app.typing().unwrap().id;
-        r.app.input(composing("にほん"));
+        ime(&mut r, composing, "にほん");
         let b = r.app.filter_rect().unwrap();
         r.app.input(Input::Move { x: (b.right() - 12) as f64, y: (b.y + b.h / 2) as f64 });
         r.app.input(Input::Button { button: BTN_LEFT, pressed: true });
@@ -9761,13 +9841,13 @@ mod tests {
         assert!(r.app.typing().is_some());
         r.app.dialog = Some(Dialog::ConfirmQuit { at: 0 });
         assert!(r.app.typing().is_none());
-        r.app.input(committing("x"));
+        ime(&mut r, committing, "x");
         assert_eq!(r.app.filter, "", "the dialog has the keyboard");
         let volume = stick(&r, Some("Stick"), None, true);
         r.app.dialog = Some(Dialog::Unlock { volume, field: Field::new(""), at: 0, error: None, waiting: false });
         past_guard(&mut r);
         assert!(r.app.typing().unwrap().secret);
-        r.app.input(committing("pass"));
+        ime(&mut r, committing, "pass");
         assert!(matches!(&r.app.dialog, Some(Dialog::Unlock { field, .. }) if field.text == "pass"));
         assert_eq!(r.app.filter, "", "and not to the field under it");
     }

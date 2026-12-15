@@ -25,7 +25,7 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 use xkbcommon::xkb;
 
 use crate::canvas::{Canvas, Rect};
-use crate::ime::{self, Composing, Fed, Step, Typing};
+use crate::ime::{self, Composing, Fed, FieldId, Step, Typing};
 
 /// The smallest the window can be dragged, in logical pixels: the sidebar, a usable list
 /// and a few rows. A tiling layout can still make it smaller, so the app has to cope.
@@ -56,8 +56,9 @@ pub enum Input {
     /// `repeat` if this comes from the key being held rather than pressed.
     Key { keysym: u32, utf8: String, mods: Mods, repeat: bool },
     /// An input method changed what it's composing, or put text in the field. An empty step
-    /// means it has gone, and what it was composing with it.
-    Ime(Step),
+    /// means it has gone, and what it was composing with it. With the field it's for, as another
+    /// may have the keyboard by the time this is read.
+    Ime(FieldId, Step),
     Move { x: f64, y: f64 },
     Leave,
     /// Linux button code, like BTN_LEFT.
@@ -149,7 +150,7 @@ struct TextInput {
 }
 
 struct Told {
-    id: (u8, u8, u64),
+    id: FieldId,
     text: String,
     caret: i32,
     anchor: i32,
@@ -197,6 +198,17 @@ impl TextInput {
         self.its_own = false;
         self.told = Some(Told { id: t.id, text: text.to_string(), caret, anchor, at: t.caret });
         self.commit(&proxy);
+    }
+
+    /// The end of a step, answering our commit number `serial`. Returns it with the field it's
+    /// for, unless it was sent before the input method knew of that field, so meant for another.
+    fn done(&mut self, serial: u32) -> Option<(FieldId, Step)> {
+        let step = std::mem::take(&mut self.step);
+        // The counts wrap, so which is older is told by the way round that's nearer.
+        let id = self.told.as_ref().filter(|_| serial.wrapping_sub(self.since) as i32 >= 0)?.id;
+        self.behind = serial != self.commits;
+        self.its_own = true;
+        Some((id, step))
     }
 
     fn commit(&mut self, proxy: &text_input::ZwpTextInputV3) {
@@ -1072,23 +1084,17 @@ impl Dispatch<text_input::ZwpTextInputV3, ()> for State {
             text_input::Event::Leave { .. } => {
                 t.here = false;
                 t.step = Step::default();
-                if t.told.take().is_some() {
-                    s.inputs.push_back(Input::Ime(Step::default()));
+                if let Some(told) = t.told.take() {
+                    s.inputs.push_back(Input::Ime(told.id, Step::default()));
                 }
             }
             text_input::Event::PreeditString { text, cursor_begin, cursor_end } => t.step.composing = Composing::new(text.unwrap_or_default(), cursor_begin, cursor_end),
             text_input::Event::CommitString { text } => t.step.commit = text.unwrap_or_default(),
             text_input::Event::DeleteSurroundingText { before_length, after_length } => t.step.delete = (before_length as usize, after_length as usize),
             text_input::Event::Done { serial } => {
-                let step = std::mem::take(&mut t.step);
-                // Sent before it knew about this field, so meant for the last one. The counts
-                // wrap, so which is older is told by the way round that's nearer.
-                if t.told.is_none() || (serial.wrapping_sub(t.since) as i32) < 0 {
-                    return;
+                if let Some((id, step)) = t.done(serial) {
+                    s.inputs.push_back(Input::Ime(id, step));
                 }
-                t.behind = serial != t.commits;
-                t.its_own = true;
-                s.inputs.push_back(Input::Ime(step));
             }
             _ => {}
         }
@@ -1349,6 +1355,27 @@ mod tests {
         // The drop is finished before the files arrive, so an agreed move could lose them.
         assert_eq!(allowed_actions(true), DndAction::Copy);
         assert!(allowed_actions(false).contains(DndAction::Move), "or a move-only source has nothing to agree on");
+    }
+
+    #[test]
+    fn a_step_for_the_last_field_is_dropped_and_a_late_one_holds_back_what_we_say() {
+        let told = || Some(Told { id: (0, 0, 7), text: String::new(), caret: 0, anchor: 0, at: None });
+        let step = || Step { commit: "x".into(), ..Step::default() };
+        let mut t = TextInput { step: step(), commits: 5, since: 5, ..TextInput::default() };
+        assert_eq!(t.done(5), None, "no field open");
+        assert_eq!(t.step, Step::default(), "and it isn't kept for the next");
+        (t.told, t.step) = (told(), step());
+        assert_eq!(t.done(4), None, "sent before it knew of this field");
+        (t.step, t.commits) = (step(), 6);
+        assert_eq!(t.done(5), Some(((0, 0, 7), step())));
+        assert!(t.behind && t.its_own, "it hasn't had our last commit");
+        assert_eq!(t.done(6), Some(((0, 0, 7), Step::default())));
+        assert!(!t.behind);
+        // Across the wrap, 1 is newer than the last number there is.
+        let mut t = TextInput { told: told(), step: step(), commits: 1, since: u32::MAX, ..TextInput::default() };
+        assert!(t.done(1).is_some());
+        let mut t = TextInput { told: told(), step: step(), commits: 1, since: 1, ..TextInput::default() };
+        assert!(t.done(u32::MAX).is_none());
     }
 
     #[test]
