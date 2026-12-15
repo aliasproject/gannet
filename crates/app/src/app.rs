@@ -32,6 +32,7 @@ use xkbcommon::xkb::keysyms as k;
 use crate::canvas::Rect;
 use crate::connect::{ServerAsk, Stop as ServerStop, Suggest};
 use crate::field::Field;
+use crate::ime::{Composing, Step, Typing};
 use crate::format_drive::{FormatAsk, Stop as FormatStop};
 use crate::icons::Icons;
 use crate::preview::{self, Preview};
@@ -786,6 +787,18 @@ pub enum Edit {
     NewFolder(Field),
 }
 
+/// Where the field with the keyboard is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldIn {
+    /// The path, filter, rename or new folder field.
+    Window,
+    Chooser,
+    RenameMany,
+    Server,
+    Format,
+    Unlock,
+}
+
 pub struct Layout {
     pub toolbar: Rect,
     /// The Trash's own strip under the toolbar, with its count and Empty Trash. Empty elsewhere.
@@ -992,6 +1005,16 @@ pub struct App {
     /// Which field is open: each one opened or closed, and each rename or new folder, is a new
     /// one, so a late paste or screen reader request about an earlier one is dropped.
     edit_gen: u64,
+    /// What an input method is composing in the field with the keyboard, and which field that is.
+    pub(crate) composing: Option<(Composing, (u8, u8, u64))>,
+    /// How many times a click has settled what was being composed, which starts the input
+    /// method afresh in the same field.
+    settled: u64,
+    /// Which field has the keyboard, for the frame being painted, as painting a dialog takes it
+    /// out of the window.
+    pub(crate) typing_drawn: Option<(FieldIn, u8, bool)>,
+    /// Where the caret of the field with the keyboard was last drawn.
+    pub(crate) caret_drawn: Option<Rect>,
     paste_in_flight: bool,
     /// When an unasked-for dialog appeared. Input right after that was meant for
     /// whatever was there before, so it doesn't answer the dialog.
@@ -1237,6 +1260,10 @@ impl App {
             selection_epoch: 0,
             change_epoch: 0,
             edit_gen: 0,
+            composing: None,
+            settled: 0,
+            typing_drawn: None,
+            caret_drawn: None,
             paste_in_flight: false,
             dialog_guard: None,
             cut_paths: Arc::default(),
@@ -2104,6 +2131,112 @@ impl App {
             },
             // A chooser's name field, when it has the keyboard.
             Edit::None => self.chooser.as_mut().filter(|c| c.name_focused).map(|c| &mut c.name),
+        }
+    }
+
+    /// Where the field that keys are typed into is, if they're going to one, and whether it's for
+    /// a password. Follows `key`, which sends them there.
+    pub(crate) fn typing_in(&self) -> Option<(FieldIn, u8, bool)> {
+        if let Some(d) = &self.dialog {
+            return match d {
+                Dialog::RenameMany(d) => match d.focus {
+                    Focus::Find => Some((FieldIn::RenameMany, 0, false)),
+                    Focus::Replace => Some((FieldIn::RenameMany, 1, false)),
+                    Focus::Button(_) => None,
+                },
+                Dialog::Server(a) => a.field(a.focus).map(|_| (FieldIn::Server, match a.focus { ServerStop::User => 0, ServerStop::Domain => 1, _ => 2 }, a.focus == ServerStop::Password)),
+                Dialog::Format(a) => (a.focus == FormatStop::Name).then_some((FieldIn::Format, 0, false)),
+                Dialog::Unlock { waiting, .. } => (!waiting).then_some((FieldIn::Unlock, 0, true)),
+                _ => None,
+            };
+        }
+        if self.menu.is_some() || self.preview.is_some() {
+            return None;
+        }
+        match self.edit {
+            Edit::None => (self.side_focus().is_none() && self.chooser.as_ref().is_some_and(|c| c.name_focused)).then_some((FieldIn::Chooser, 0, false)),
+            _ => Some((FieldIn::Window, 0, false)),
+        }
+    }
+
+    fn typing_id(&self) -> Option<(u8, u8, u64)> {
+        // Both counts only go up, so their sum is new whenever either changes.
+        self.typing_in().map(|(place, stop, _)| (place as u8, stop, self.edit_gen + self.settled))
+    }
+
+    fn typing_field(&self) -> Option<&Field> {
+        match (self.typing_in()?.0, &self.dialog) {
+            (FieldIn::Window, _) => match &self.edit {
+                Edit::Path(f) | Edit::Filter(f) | Edit::NewFolder(f) | Edit::Rename { field: f, .. } => Some(f),
+                Edit::None => None,
+            },
+            (FieldIn::Chooser, _) => self.chooser.as_ref().map(|c| &c.name),
+            (FieldIn::RenameMany, Some(Dialog::RenameMany(d))) => match d.focus {
+                Focus::Find => Some(&d.find),
+                _ => Some(&d.replace),
+            },
+            (FieldIn::Server, Some(Dialog::Server(a))) => a.field(a.focus),
+            (FieldIn::Format, Some(Dialog::Format(a))) => Some(&a.name),
+            (FieldIn::Unlock, Some(Dialog::Unlock { field, .. })) => Some(field),
+            _ => None,
+        }
+    }
+
+    fn typing_field_mut(&mut self) -> Option<&mut Field> {
+        match (self.typing_in()?.0, &mut self.dialog) {
+            (FieldIn::Window, _) => match &mut self.edit {
+                Edit::Path(f) | Edit::Filter(f) | Edit::NewFolder(f) | Edit::Rename { field: f, .. } => Some(f),
+                Edit::None => None,
+            },
+            (FieldIn::Chooser, _) => self.chooser.as_mut().map(|c| &mut c.name),
+            (FieldIn::RenameMany, Some(Dialog::RenameMany(d))) => d.field_mut(),
+            (FieldIn::Server, Some(Dialog::Server(a))) => a.focused_field(),
+            (FieldIn::Format, Some(Dialog::Format(a))) => Some(&mut a.name),
+            (FieldIn::Unlock, Some(Dialog::Unlock { field, .. })) => Some(field),
+            _ => None,
+        }
+    }
+
+    /// The field with the keyboard, for the input method.
+    pub fn typing(&self) -> Option<Typing<'_>> {
+        let (id, (_, _, secret)) = (self.typing_id()?, self.typing_in()?);
+        let logical = |r: Rect| {
+            let at = |v: i32| (v as f64 / self.scale).round() as i32;
+            Rect::new(at(r.x), at(r.y), at(r.w).max(1), at(r.h).max(1))
+        };
+        Some(Typing { id, field: self.typing_field()?, secret, caret: self.caret_drawn.map(logical) })
+    }
+
+    /// A step from the input method: what it takes out and puts in, and what it's composing now.
+    fn input_method(&mut self, s: Step) {
+        let had = self.composing.take().is_some();
+        // A dialog that's just come up takes no text yet, as it takes no keys.
+        if self.dialog.is_some() && self.dialog_guarded() {
+            return;
+        }
+        let Some(id) = self.typing_id() else { return };
+        let Some(f) = self.typing_field_mut() else { return };
+        let changed = s.apply(f);
+        // Committing can't move to another field, so it's still this one's.
+        self.composing = s.composing.map(|c| (c, id));
+        if changed {
+            self.field_edited();
+        } else if had || self.composing.is_some() {
+            self.invalidate_all();
+        }
+    }
+
+    /// Makes what's being composed part of the field, as it shows, before a click moves the
+    /// caret or leaves the field. Renaming then uses the name that was on screen.
+    fn settle_composing(&mut self) {
+        let Some((c, id)) = self.composing.take() else { return };
+        if self.typing_id() != Some(id) {
+            return;
+        }
+        if let Some(f) = self.typing_field_mut() {
+            f.insert(&c.text);
+            self.settled += 1;
+            self.field_edited();
         }
     }
 
@@ -6192,6 +6325,11 @@ impl App {
         // dimmed when it can't, so it's repainted whenever that changes.
         let trash_off = self.trash_unavailable();
         self.handle_input(i);
+        // What was being composed goes with its field.
+        if self.composing.as_ref().is_some_and(|(_, id)| self.typing_id() != Some(*id)) {
+            self.composing = None;
+            self.invalidate_all();
+        }
         if self.trash_unavailable() != trash_off {
             self.invalidate(self.layout().sidebar);
         }
@@ -6219,6 +6357,7 @@ impl App {
                 self.key_is_repeat = repeat;
                 self.key(keysym, &utf8, mods);
             }
+            Input::Ime(step) => self.input_method(step),
             Input::Move { x, y } => self.pointer_moved(x, y),
             Input::Leave => {
                 // The release may never come, or come somewhere else.
@@ -6232,7 +6371,12 @@ impl App {
                 }
                 self.set_hover(Hit::None);
             }
-            Input::Button { button, pressed } => self.button(button, pressed),
+            Input::Button { button, pressed } => {
+                if pressed {
+                    self.settle_composing();
+                }
+                self.button(button, pressed);
+            }
             Input::Scroll { lines, pixels } => {
                 if let Some(Dialog::RenameMany(_)) = &self.dialog {
                     let shown = self.rename_rows_shown();
@@ -9557,6 +9701,75 @@ mod tests {
         r.app.on_msg(Msg::Clipboard(Some(b"Trip {n}\nsecond line".to_vec()), clipboard::TEXT.to_string(), asked));
         assert_eq!(rename_dialog(&r).replace.text, "Trip {n}");
         assert_eq!(rename_dialog(&r).new, [b"Trip 1".to_vec(), b"Trip 2".to_vec()]);
+    }
+
+    fn composing(text: &str) -> Input {
+        Input::Ime(Step { composing: Composing::new(text.into(), text.len() as i32, text.len() as i32), ..Step::default() })
+    }
+
+    fn committing(text: &str) -> Input {
+        Input::Ime(Step { commit: text.into(), ..Step::default() })
+    }
+
+    #[test]
+    fn an_input_method_composes_beside_the_name_and_commits_into_it() {
+        let mut r = Rig::new("ime-rename");
+        fs::write(r.work().join("a.txt"), "x").unwrap();
+        r.open(r.work());
+        assert!(r.app.typing().is_none(), "keys go to the list");
+        r.app.input(composing("に"));
+        assert!(r.app.composing.is_none(), "nowhere to compose");
+        r.app.move_cursor(0, Mods::default());
+        r.app.action(Action::Rename);
+        let id = r.app.typing().expect("the name has the keyboard").id;
+        r.app.input(composing("に"));
+        assert_eq!((r.app.name_field().unwrap().text.as_str(), r.app.composing.as_ref().unwrap().0.text.as_str()), ("a.txt", "に"));
+        r.app.input(committing("日"));
+        assert_eq!(r.app.name_field().unwrap().text, "日.txt", "typed over the stem, which was selected");
+        assert!(r.app.composing.is_none());
+        assert_eq!(r.app.typing().unwrap().id, id, "the same field, so the input method goes on");
+        // Escape closes the field, and what was being composed goes with it.
+        r.app.input(composing("に"));
+        r.app.input(Input::Key { keysym: k::KEY_Escape, utf8: String::new(), mods: Mods::default(), repeat: false });
+        assert!(r.app.composing.is_none() && r.app.typing().is_none());
+    }
+
+    #[test]
+    fn a_click_keeps_what_was_being_composed_and_starts_the_input_method_afresh() {
+        let mut r = Rig::new("ime-click");
+        fs::write(r.work().join("a.txt"), "x").unwrap();
+        r.open(r.work());
+        r.app.start_filter_here();
+        r.app.input(committing("a"));
+        let id = r.app.typing().unwrap().id;
+        r.app.input(composing("にほん"));
+        let b = r.app.filter_rect().unwrap();
+        r.app.input(Input::Move { x: (b.right() - 12) as f64, y: (b.y + b.h / 2) as f64 });
+        r.app.input(Input::Button { button: BTN_LEFT, pressed: true });
+        r.app.input(Input::Button { button: BTN_LEFT, pressed: false });
+        assert_eq!(r.app.filter, "aにほん");
+        assert!(r.app.composing.is_none());
+        assert_ne!(r.app.typing().unwrap().id, id);
+    }
+
+    #[test]
+    fn an_input_method_hears_of_no_field_under_a_menu_or_a_dialog_without_one() {
+        let mut r = Rig::new("ime-dialog");
+        fs::write(r.work().join("a.txt"), "x").unwrap();
+        r.open(r.work());
+        r.app.start_filter_here();
+        assert!(r.app.typing().is_some());
+        r.app.dialog = Some(Dialog::ConfirmQuit { at: 0 });
+        assert!(r.app.typing().is_none());
+        r.app.input(committing("x"));
+        assert_eq!(r.app.filter, "", "the dialog has the keyboard");
+        let volume = stick(&r, Some("Stick"), None, true);
+        r.app.dialog = Some(Dialog::Unlock { volume, field: Field::new(""), at: 0, error: None, waiting: false });
+        past_guard(&mut r);
+        assert!(r.app.typing().unwrap().secret);
+        r.app.input(committing("pass"));
+        assert!(matches!(&r.app.dialog, Some(Dialog::Unlock { field, .. }) if field.text == "pass"));
+        assert_eq!(r.app.filter, "", "and not to the field under it");
     }
 
     /// Starts a copy that will clash, and waits for its dialog.

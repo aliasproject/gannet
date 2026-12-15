@@ -29,6 +29,7 @@ use crate::a11y::{self, Act, Node, Role, TextEdit};
 use crate::app::{HAIRLINE, Hub, Msg};
 use crate::canvas::{Canvas, Rect};
 use crate::field::Field;
+use crate::ime::{Composing, Typing};
 use crate::text::Text;
 use crate::wl::{Input, Mods, Wl};
 
@@ -391,6 +392,10 @@ struct Window {
     title_text: Option<Text>,
     /// The bold fontconfig gave last time, if it's been asked.
     bold: Option<(PathBuf, u32)>,
+    /// What an input method is composing in the search field.
+    composing: Option<Composing>,
+    /// Where the search's caret was last drawn.
+    caret_drawn: Option<Rect>,
 }
 
 impl Window {
@@ -504,6 +509,14 @@ impl Window {
                     self.finish = Some(f);
                 }
                 self.reveal();
+                self.dirty = true;
+            }
+            Input::Ime(step) => {
+                if step.apply(&mut self.picker.search) {
+                    self.picker.rebuild();
+                    self.reveal();
+                }
+                self.composing = step.composing;
                 self.dirty = true;
             }
             Input::Move { x, y } => {
@@ -688,13 +701,24 @@ impl Window {
         c.frame(Rect::new(0, 0, self.w, self.h), HAIRLINE, co.border);
     }
 
+    /// The search field, for the input method. It always has the keyboard.
+    fn typing(&self) -> Option<Typing<'_>> {
+        let at = |v: i32| (v as f64 / self.scale).round() as i32;
+        let caret = self.caret_drawn.map(|r| Rect::new(at(r.x), at(r.y), at(r.w).max(1), at(r.h).max(1)));
+        Some(Typing { id: (0, 0, 0), field: &self.picker.search, secret: false, caret })
+    }
+
     fn paint_search(&mut self, c: &mut Canvas, r: Rect) {
         let co = self.colors;
         c.rrect(r, self.px(radius::CONTROL), co.surface);
         c.frame(r, HAIRLINE, co.accent_mark);
         let inner = Rect::new(r.x + self.px(spacing::SPACE_8), r.y, r.w - self.px(spacing::SPACE_16), r.h);
         let y = self.baseline(r.y, r.h);
-        let f = self.picker.search.clone();
+        let composing = self.composing.clone();
+        let (f, under) = composing.as_ref().map_or_else(|| (self.picker.search.clone(), None), |p| {
+            let (f, at) = p.shown_in(&self.picker.search);
+            (f, Some(at))
+        });
         let line = self.text.line_height() as i32;
         let line_y = r.y + (r.h - line) / 2;
         let caret_x = self.text.measure(&f.text[..f.caret]);
@@ -702,6 +726,8 @@ impl Window {
         let x0 = inner.x as f32 - shift;
         let (a, b) = f.selection();
         let (sa, sb) = (self.text.measure(&f.text[..a]), self.text.measure(&f.text[..b]));
+        self.caret_drawn = Some(Rect::new(((x0 + caret_x) as i32).clamp(inner.x, inner.right().max(inner.x)), line_y, 1, line));
+        let underline = under.map(|(a, b)| (self.text.measure(&f.text[..a]), self.text.measure(&f.text[..b])));
         let old = c.clip();
         c.set_clip(old.intersect(inner));
         if a != b {
@@ -712,7 +738,13 @@ impl Window {
         } else {
             self.text.draw_str(c, &f.text, x0, y, co.foreground);
         }
-        c.fill(Rect::new((x0 + caret_x) as i32, line_y, 1, line), co.foreground);
+        if let Some((ua, ub)) = underline {
+            let thick = self.px(HAIRLINE).max(1);
+            c.fill(Rect::new((x0 + ua) as i32, line_y + line - thick, (ub - ua) as i32, thick), co.foreground);
+        }
+        if composing.is_none_or(|p| p.cursor.is_some()) {
+            c.fill(Rect::new((x0 + caret_x) as i32, line_y, 1, line), co.foreground);
+        }
         c.set_clip(old);
     }
 
@@ -856,7 +888,7 @@ pub fn main() -> ! {
     let (w, h) = wl.physical_size();
     // Read once: the window is only open for a moment.
     let large_targets = gannet_core::settings::read(&d.config.join(gannet_core::settings::FILE)).large_targets;
-    let mut win = Window { picker, apps, text, colors, scale: 1.0, large_targets, w, h, scroll: 0, pointer: (0, 0), hover: Hit::None, last_click: None, dirty: true, finish: None, has_keyboard: false, a11y_ids: HashMap::new(), title_text: None, bold };
+    let mut win = Window { picker, apps, text, colors, scale: 1.0, large_targets, w, h, scroll: 0, pointer: (0, 0), hover: Hit::None, last_click: None, dirty: true, finish: None, has_keyboard: false, a11y_ids: HashMap::new(), title_text: None, bold, composing: None, caret_drawn: None };
     win.resized(w, h, wl.scale());
     win.reveal();
 
@@ -922,6 +954,7 @@ pub fn main() -> ! {
                 }
             }
         }
+        wl.tell_typing(win.typing());
         #[cfg(feature = "bench")]
         bench.idle(&mut win);
         if let Err(e) = wl.conn.flush()
@@ -1092,7 +1125,8 @@ mod bench {
             let rect = |r: crate::canvas::Rect| format!("[{},{},{},{}]", r.x, r.y, r.w, r.h);
             let l = w.layout();
             let targets = format!(
-                "{{\"search\":{},\"always\":{},\"cancel\":{},\"open\":{},\"app_h\":{},\"list\":{}}}",
+                "{{\"caret\":{},\"search\":{},\"always\":{},\"cancel\":{},\"open\":{},\"app_h\":{},\"list\":{}}}",
+                w.caret_drawn.map_or_else(|| "null".to_string(), rect),
                 rect(l.search),
                 l.always.map_or_else(|| "null".to_string(), rect),
                 rect(l.cancel),
@@ -1101,13 +1135,14 @@ mod bench {
                 rect(l.list),
             );
             let state = format!(
-                "{{\"title\":{},\"search\":{},\"rows\":[{}],\"picked\":{},\"always\":{},\"can_always\":{},\"targets\":{}}}\n",
+                "{{\"title\":{},\"search\":{},\"rows\":[{}],\"picked\":{},\"always\":{},\"can_always\":{},\"composing\":{},\"targets\":{}}}\n",
                 esc(&w.picker.spec.title()),
                 esc(&w.picker.search.text),
                 rows.join(","),
                 w.picker.picked().map_or_else(|| "null".to_string(), |c| esc(&c.id)),
                 w.picker.always,
                 w.picker.can_always(),
+                w.composing.as_ref().map_or_else(|| "null".to_string(), |c| esc(&c.text)),
                 targets,
             );
             if state != self.last {
@@ -1315,7 +1350,7 @@ mod tests {
             let spec = Spec { types: vec!["text/markdown".into()], offer_always: true, ..Spec::default() };
             let picker = Picker::new(spec, &apps, Some(&db), None);
             let (ww, wh) = ((520.0 * scale) as i32, (560.0 * scale) as i32);
-            let mut w = Window { picker, apps, text: Text::new(crate::text::UI_PX * scale as f32, false), colors: theme::builtin(true), scale, large_targets: large, w: ww, h: wh, scroll: 0, pointer: (0, 0), hover: Hit::None, last_click: None, dirty: false, finish: None, has_keyboard: true, a11y_ids: HashMap::new(), title_text: None, bold: None };
+            let mut w = Window { picker, apps, text: Text::new(crate::text::UI_PX * scale as f32, false), colors: theme::builtin(true), scale, large_targets: large, w: ww, h: wh, scroll: 0, pointer: (0, 0), hover: Hit::None, last_click: None, dirty: false, finish: None, has_keyboard: true, a11y_ids: HashMap::new(), title_text: None, bold: None, composing: None, caret_drawn: None };
             let l = w.layout();
             let tick = l.always.unwrap();
             let at = format!("scale {scale}, large: {large}");
@@ -1354,7 +1389,7 @@ mod tests {
         let db = mime_db(&dir);
         let spec = Spec { types: vec!["text/markdown".into()], offer_always: true, ..Spec::default() };
         let picker = Picker::new(spec, &apps, Some(&db), None);
-        let mut w = Window { picker, apps, text: Text::new(crate::text::UI_PX, false), colors: theme::builtin(true), scale: 1.0, large_targets: false, w: 520, h: 300, scroll: 0, pointer: (0, 0), hover: Hit::None, last_click: None, dirty: false, finish: None, has_keyboard: true, a11y_ids: HashMap::new(), title_text: None, bold: None };
+        let mut w = Window { picker, apps, text: Text::new(crate::text::UI_PX, false), colors: theme::builtin(true), scale: 1.0, large_targets: false, w: 520, h: 300, scroll: 0, pointer: (0, 0), hover: Hit::None, last_click: None, dirty: false, finish: None, has_keyboard: true, a11y_ids: HashMap::new(), title_text: None, bold: None, composing: None, caret_drawn: None };
         let l = w.layout();
         let (_, total) = w.row_tops();
         assert!(total > l.list.h && l.list.h > 0, "more apps than room: {total} in {}", l.list.h);
@@ -1374,7 +1409,7 @@ mod tests {
         let db = mime_db(&dir);
         let spec = Spec { types: vec!["text/markdown".into()], offer_always: true, ..Spec::default() };
         let picker = Picker::new(spec, &apps, Some(&db), None);
-        let mut w = Window { picker, apps, text: Text::new(crate::text::UI_PX, false), colors: theme::builtin(true), scale: 1.0, large_targets: false, w: 520, h: 560, scroll: 0, pointer: (0, 0), hover: Hit::None, last_click: None, dirty: false, finish: None, has_keyboard: true, a11y_ids: HashMap::new(), title_text: None, bold: None };
+        let mut w = Window { picker, apps, text: Text::new(crate::text::UI_PX, false), colors: theme::builtin(true), scale: 1.0, large_targets: false, w: 520, h: 560, scroll: 0, pointer: (0, 0), hover: Hit::None, last_click: None, dirty: false, finish: None, has_keyboard: true, a11y_ids: HashMap::new(), title_text: None, bold: None, composing: None, caret_drawn: None };
         let snap = w.a11y_snapshot(a11y::Rows::default(), None);
         let list = snap.get(a11y::OPEN_WITH_APPS).unwrap();
         let items: Vec<(Role, &str, &str)> = list.children.iter().map(|&id| snap.get(id).unwrap()).map(|n| (n.role, n.name.as_str(), n.description.as_str())).collect();

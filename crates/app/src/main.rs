@@ -14,6 +14,7 @@ mod field;
 mod format;
 mod format_drive;
 mod icons;
+mod ime;
 mod media;
 mod network;
 mod connect;
@@ -437,6 +438,8 @@ fn main() {
         }
         // After painting, so what a screen reader is told is placed as it's drawn.
         a11y.update(&mut app);
+        // Likewise for an input method, whose own window opens by the caret.
+        wl.tell_typing(app.typing());
         #[cfg(feature = "bench")]
         bench.idle(&mut app);
         #[cfg(feature = "bench")]
@@ -942,7 +945,7 @@ mod bench {
             }
         };
         format!(
-            "{{\"name_field\":{},\"large\":{},\"nav\":{},\"crumbs\":{},\"row_h\":{},\"header\":{},\"places\":{},\"ejects\":{},\"closes\":{},\"menu\":{},\"submenu\":{},\"gone\":{},\"dialog_line\":{},\"empty_trash\":{},\"info_open\":{},\"dialog_ticked\":{},\"format\":{},\"dialog\":{}}}",
+            "{{\"name_field\":{},\"large\":{},\"nav\":{},\"crumbs\":{},\"row_h\":{},\"header\":{},\"places\":{},\"ejects\":{},\"closes\":{},\"menu\":{},\"submenu\":{},\"gone\":{},\"dialog_line\":{},\"empty_trash\":{},\"info_open\":{},\"dialog_ticked\":{},\"format\":{},\"dialog\":{},\"caret\":{}}}",
             a.name_field_rect().map_or_else(|| "null".to_string(), rect),
             a.large_targets,
             rects((0..3).map(|i| a.nav_rect(i)).collect()),
@@ -961,6 +964,7 @@ mod bench {
             ticked,
             format,
             dialog,
+            a.typing().and(a.caret_drawn).map_or_else(|| "null".to_string(), rect),
         )
     }
 
@@ -974,7 +978,7 @@ mod bench {
             Edit::NewFolder(f) => format!("newfolder:{}", f.text),
         };
         format!(
-            "{{\"dir\":{},\"loading\":{},\"count\":{},\"names\":{},\"sizes\":{},\"cursor\":{},\"cursor_shown\":{},\"selected\":{},\"filter\":{},\"edit\":{},\"name_error\":{},\"hidden\":{},\"sort\":{},\"desc\":{},\"scroll\":{},\"notices\":{},\"menu\":{},\"menu_items\":{},\"menu_off\":{},\"menu_at\":{},\"submenu\":{},\"submenu_at\":{},\"error\":{},\"base\":{},\"can_back\":{},\"can_forward\":{},\"jobs\":{},\"visible_jobs\":{},\"dialog\":{},\"undo\":{},\"redo\":{},\"panel\":{},\"preview\":{},\"previewing\":{},\"drag\":{},\"places\":{},\"headings\":{},\"side_scroll\":{},\"side_max\":{},\"chooser\":{},\"searching\":{},\"found\":{},\"locations\":{},\"status\":{},\"thumbs\":{},\"side_focus\":{},\"server\":{},\"format\":{},\"suggest\":{},\"message\":{},\"targets\":{}}}\n",
+            "{{\"dir\":{},\"loading\":{},\"count\":{},\"names\":{},\"sizes\":{},\"cursor\":{},\"cursor_shown\":{},\"selected\":{},\"filter\":{},\"edit\":{},\"name_error\":{},\"hidden\":{},\"sort\":{},\"desc\":{},\"scroll\":{},\"notices\":{},\"menu\":{},\"menu_items\":{},\"menu_off\":{},\"menu_at\":{},\"submenu\":{},\"submenu_at\":{},\"error\":{},\"base\":{},\"can_back\":{},\"can_forward\":{},\"jobs\":{},\"visible_jobs\":{},\"dialog\":{},\"undo\":{},\"redo\":{},\"panel\":{},\"preview\":{},\"previewing\":{},\"drag\":{},\"places\":{},\"headings\":{},\"side_scroll\":{},\"side_max\":{},\"chooser\":{},\"searching\":{},\"found\":{},\"locations\":{},\"status\":{},\"thumbs\":{},\"side_focus\":{},\"server\":{},\"format\":{},\"suggest\":{},\"message\":{},\"composing\":{},\"targets\":{}}}\n",
             esc(&a.dir.to_string_lossy()),
             a.loading,
             a.rows.len(),
@@ -1043,6 +1047,7 @@ mod bench {
             format_dialog(a),
             suggest(a),
             a.list_message().map_or_else(|| "null".to_string(), |m| esc(&m.0)),
+            a.composing.as_ref().map_or_else(|| "null".to_string(), |(c, _)| esc(&c.text)),
             targets,
         )
     }

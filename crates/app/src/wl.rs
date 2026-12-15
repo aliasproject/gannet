@@ -16,6 +16,7 @@ use wayland_client::protocol::{wl_buffer, wl_callback, wl_compositor, wl_data_de
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, event_created_child};
 use wayland_protocols::wp::cursor_shape::v1::client::{wp_cursor_shape_device_v1 as cursor_dev, wp_cursor_shape_manager_v1 as cursor_mgr};
 use wayland_protocols::wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1 as frac_mgr, wp_fractional_scale_v1 as frac};
+use wayland_protocols::wp::text_input::zv3::client::{zwp_text_input_manager_v3 as input_mgr, zwp_text_input_v3 as text_input};
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols::xdg::decoration::zv1::client::{zxdg_decoration_manager_v1 as deco_mgr, zxdg_toplevel_decoration_v1 as deco};
 use wayland_protocols::xdg::dialog::v1::client::{xdg_dialog_v1, xdg_wm_dialog_v1};
@@ -24,6 +25,7 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 use xkbcommon::xkb;
 
 use crate::canvas::{Canvas, Rect};
+use crate::ime::{self, Composing, Fed, Step, Typing};
 
 /// The smallest the window can be dragged, in logical pixels: the sidebar, a usable list
 /// and a few rows. A tiling layout can still make it smaller, so the app has to cope.
@@ -53,6 +55,9 @@ pub enum Input {
     Mods(Mods),
     /// `repeat` if this comes from the key being held rather than pressed.
     Key { keysym: u32, utf8: String, mods: Mods, repeat: bool },
+    /// An input method changed what it's composing, or put text in the field. An empty step
+    /// means it has gone, and what it was composing with it.
+    Ime(Step),
     Move { x: f64, y: f64 },
     Leave,
     /// Linux button code, like BTN_LEFT.
@@ -122,6 +127,84 @@ impl Buffer {
     }
 }
 
+/// The seat's `zwp_text_input_v3`, which brings an input method's text to the field with the
+/// keyboard, and tells it what's around the caret and where that is.
+#[derive(Default)]
+struct TextInput {
+    proxy: Option<text_input::ZwpTextInputV3>,
+    /// Whether this window has the input method's attention, which follows the keyboard.
+    here: bool,
+    /// What it was last told. `None` while no field has the keyboard.
+    told: Option<Told>,
+    /// How many commits we've sent, which the compositor counts too, and the count at which the
+    /// field now told about was: anything older was for another field.
+    commits: u32,
+    since: u32,
+    /// It answered before it had our last commit, so it's told nothing more until it catches up.
+    behind: bool,
+    /// The step being sent, put together until `done`.
+    step: Step,
+    /// Whether the next change to tell it of is its own doing.
+    its_own: bool,
+}
+
+struct Told {
+    id: (u8, u8, u64),
+    text: String,
+    caret: i32,
+    anchor: i32,
+    at: Option<Rect>,
+}
+
+impl TextInput {
+    /// Tells the input method about the field with the keyboard, if that's changed.
+    fn tell(&mut self, now: Option<Typing>) {
+        let Some(proxy) = self.proxy.clone().filter(|_| self.here) else { return };
+        let Some(t) = now else {
+            if self.told.take().is_some() {
+                proxy.disable();
+                self.commit(&proxy);
+            }
+            return;
+        };
+        let (text, caret, anchor) = if t.secret { ("", 0, 0) } else { ime::around(t.field) };
+        let new = self.told.as_ref().is_none_or(|o| o.id != t.id);
+        if new {
+            // Off and on again, which drops what it was composing for the last field.
+            proxy.disable();
+            self.commit(&proxy);
+            proxy.enable();
+            self.since = self.commits.wrapping_add(1);
+            self.behind = false;
+            self.step = Step::default();
+            let (hint, purpose) = if t.secret {
+                (text_input::ContentHint::SensitiveData | text_input::ContentHint::HiddenText, text_input::ContentPurpose::Password)
+            } else {
+                (text_input::ContentHint::None, text_input::ContentPurpose::Normal)
+            };
+            proxy.set_content_type(hint, purpose);
+        } else if self.behind || self.told.as_ref().is_some_and(|o| o.text == text && (o.caret, o.anchor, o.at) == (caret, anchor, t.caret)) {
+            self.its_own = false;
+            return;
+        }
+        if !t.secret {
+            proxy.set_surrounding_text(text.to_string(), caret, anchor);
+            proxy.set_text_change_cause(if self.its_own && !new { text_input::ChangeCause::InputMethod } else { text_input::ChangeCause::Other });
+        }
+        if let Some(r) = t.caret {
+            proxy.set_cursor_rectangle(r.x, r.y, r.w, r.h);
+        }
+        self.its_own = false;
+        self.told = Some(Told { id: t.id, text: text.to_string(), caret, anchor, at: t.caret });
+        self.commit(&proxy);
+    }
+
+    fn commit(&mut self, proxy: &text_input::ZwpTextInputV3) {
+        proxy.commit();
+        self.commits = self.commits.wrapping_add(1);
+    }
+}
+
 pub struct State {
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
@@ -147,6 +230,8 @@ pub struct State {
     xdg_surface: Option<xdg_surface::XdgSurface>,
     toplevel: Option<xdg_toplevel::XdgToplevel>,
     viewport: Option<wp_viewport::WpViewport>,
+    input_manager: Option<input_mgr::ZwpTextInputManagerV3>,
+    text_input: TextInput,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
     cursor_device: Option<cursor_dev::WpCursorShapeDeviceV1>,
@@ -172,6 +257,7 @@ pub struct State {
 
     xkb_ctx: xkb::Context,
     xkb_state: Option<xkb::State>,
+    compose: ime::Compose,
     repeat_delay: i32,
     repeat_rate: i32,
     repeat_key: Option<u32>,
@@ -250,6 +336,8 @@ impl Wl {
             xdg_surface: None,
             toplevel: None,
             viewport: None,
+            input_manager: None,
+            text_input: TextInput::default(),
             keyboard: None,
             pointer: None,
             cursor_device: None,
@@ -269,6 +357,7 @@ impl Wl {
             inputs: VecDeque::new(),
             xkb_ctx: xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
             xkb_state: None,
+            compose: ime::Compose::default(),
             repeat_delay: 400,
             repeat_rate: 30,
             repeat_key: None,
@@ -445,6 +534,12 @@ impl Wl {
         surface.commit();
         self.state.trim_spare_buffers();
         self.state.last_frame = Some(Instant::now());
+    }
+
+    /// Tells an input method, if there is one, about the field with the keyboard: `None` while
+    /// keys aren't going to one. Cheap when nothing's changed, so it can be called every turn.
+    pub fn tell_typing(&mut self, now: Option<Typing>) {
+        self.state.text_input.tell(now);
     }
 
     pub fn set_cursor(&mut self, c: Cursor) {
@@ -740,14 +835,24 @@ impl State {
         Mods { ctrl: on(xkb::MOD_NAME_CTRL), shift: on(xkb::MOD_NAME_SHIFT), alt: on(xkb::MOD_NAME_ALT), logo: on(xkb::MOD_NAME_LOGO) }
     }
 
-    /// Emits a key press for a Wayland key code.
-    fn key_event(&mut self, code: u32, repeat: bool) {
-        let Some(s) = &self.xkb_state else { return };
+    /// Emits a key press for a Wayland key code. Returns whether the key was itself, rather
+    /// than part of a dead key or Compose sequence, which holding it down doesn't repeat.
+    fn key_event(&mut self, code: u32, repeat: bool) -> bool {
+        let Some(s) = &self.xkb_state else { return false };
         let kc = xkb::Keycode::new(code + 8);
-        let keysym = s.key_get_one_sym(kc).raw();
-        let utf8 = s.key_get_utf8(kc);
+        let mut keysym = s.key_get_one_sym(kc).raw();
+        let mut utf8 = s.key_get_utf8(kc);
         let mods = self.mods();
+        let mut itself = true;
+        if !repeat {
+            match self.compose.feed(&self.xkb_ctx, keysym) {
+                Fed::Key => {}
+                Fed::Held => return false,
+                Fed::Made(sym, text) => (keysym, utf8, itself) = (sym, text, false),
+            }
+        }
         self.inputs.push_back(Input::Key { keysym, utf8, mods, repeat });
+        itself
     }
 
     fn arm_repeat(&self, on: bool) {
@@ -788,11 +893,16 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
             "zxdg_decoration_manager_v1" => s.deco_manager = Some(r.bind(name, 1, qh, ())),
             "zxdg_importer_v2" => s.importer = Some(r.bind(name, 1, qh, ())),
             "zxdg_exporter_v2" => s.exporter = Some(r.bind(name, 1, qh, ())),
+            "zwp_text_input_manager_v3" => s.input_manager = Some(r.bind(name, 1, qh, ())),
             "xdg_wm_dialog_v1" => s.dialog_manager = Some(r.bind(name, 1, qh, ())),
             _ => {}
         }
         if let (Some(seat), Some(m), None) = (&s.seat, &s.data_manager, &s.data_device) {
             s.data_device = Some(m.get_data_device(seat, qh, ()));
+        }
+        // Before any field opens, or there'd be no word of the window having the keyboard.
+        if let (Some(seat), Some(m), None) = (&s.seat, &s.input_manager, &s.text_input.proxy) {
+            s.text_input.proxy = Some(m.get_text_input(seat, qh, ()));
         }
     }
 }
@@ -807,6 +917,7 @@ macro_rules! ignore_events {
 
 ignore_events!(
     wl_compositor::WlCompositor,
+    input_mgr::ZwpTextInputManagerV3,
     wl_shm::WlShm,
     wl_shm_pool::WlShmPool,
     wp_viewporter::WpViewporter,
@@ -953,6 +1064,37 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
     }
 }
 
+impl Dispatch<text_input::ZwpTextInputV3, ()> for State {
+    fn event(s: &mut State, _: &text_input::ZwpTextInputV3, e: text_input::Event, _: &(), _: &Connection, _: &QueueHandle<State>) {
+        let t = &mut s.text_input;
+        match e {
+            text_input::Event::Enter { .. } => t.here = true,
+            text_input::Event::Leave { .. } => {
+                t.here = false;
+                t.step = Step::default();
+                if t.told.take().is_some() {
+                    s.inputs.push_back(Input::Ime(Step::default()));
+                }
+            }
+            text_input::Event::PreeditString { text, cursor_begin, cursor_end } => t.step.composing = Composing::new(text.unwrap_or_default(), cursor_begin, cursor_end),
+            text_input::Event::CommitString { text } => t.step.commit = text.unwrap_or_default(),
+            text_input::Event::DeleteSurroundingText { before_length, after_length } => t.step.delete = (before_length as usize, after_length as usize),
+            text_input::Event::Done { serial } => {
+                let step = std::mem::take(&mut t.step);
+                // Sent before it knew about this field, so meant for the last one. The counts
+                // wrap, so which is older is told by the way round that's nearer.
+                if t.told.is_none() || (serial.wrapping_sub(t.since) as i32) < 0 {
+                    return;
+                }
+                t.behind = serial != t.commits;
+                t.its_own = true;
+                s.inputs.push_back(Input::Ime(step));
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
     fn event(s: &mut State, _: &wl_keyboard::WlKeyboard, e: wl_keyboard::Event, _: &(), _: &Connection, _: &QueueHandle<State>) {
         match e {
@@ -977,6 +1119,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
             wl_keyboard::Event::Leave { .. } => {
                 s.repeat_key = None;
                 s.arm_repeat(false);
+                s.compose.reset();
                 s.inputs.push_back(Input::Focus(false));
             }
             wl_keyboard::Event::Modifiers { serial, mods_depressed, mods_latched, mods_locked, group } => {
@@ -995,11 +1138,15 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 s.input_serial = serial;
                 match st {
                     wl_keyboard::KeyState::Pressed => {
-                        s.key_event(key, false);
-                        let repeats = s.xkb_state.as_ref().is_some_and(|x| x.get_keymap().key_repeats(xkb::Keycode::new(key + 8)));
+                        let itself = s.key_event(key, false);
+                        let repeats = itself && s.xkb_state.as_ref().is_some_and(|x| x.get_keymap().key_repeats(xkb::Keycode::new(key + 8)));
                         if repeats {
                             s.repeat_key = Some(key);
                             s.arm_repeat(true);
+                        } else if !itself {
+                            // The key held before this one stops, as it does for any other key.
+                            s.repeat_key = None;
+                            s.arm_repeat(false);
                         }
                     }
                     wl_keyboard::KeyState::Released if s.repeat_key == Some(key) => {

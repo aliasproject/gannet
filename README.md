@@ -777,10 +777,25 @@ keyboard to the sidebar and back, and the sidebar's place with the keyboard is r
 moves. A pin or a drive has a second action, Show menu, which opens its menu as the Menu key
 does.
 
+## Typing in other languages
+
+Input methods, such as Fcitx or IBus for Japanese, Chinese and Korean, work in every text field
+where the compositor has `text-input-v3`: Rename, New folder, the path, the filter, dialogs and
+Open With's search. What's being composed is underlined in the field, and the input method's own
+window opens by the caret. The filter narrows and a name is checked once the text is committed.
+A click while composing keeps what's on screen. Input methods are told that a password field is
+one, and never what's in it.
+
+Dead keys and the Compose key type accents and symbols, from the system's table for your
+language or your own `~/.XCompose`.
+
+Typing in the list to jump to a file goes straight to the keyboard, not through an input method.
+To find a name that needs one, use the filter.
+
 ## Known gaps
 
 - No tabs yet.
-- No input methods, compose or right-to-left text yet.
+- No right-to-left text yet.
 - Copies keep mode, times and extended attributes, but not ownership or hard links.
 - Wayland only, so there's no X11 support.
 
@@ -806,6 +821,7 @@ For the end-to-end checks:
     CARGO_TARGET_DIR=target/bench cargo build --release -p gannet --features bench
     CARGO_TARGET_DIR=target/bench cargo build --release -p gannet-core --example udisks-standin
     (cd bench/harness/vptr && CARGO_TARGET_DIR=../../../target/vptr cargo build --release)
+    (cd bench/harness/ime && CARGO_TARGET_DIR=../../../target/ime cargo build --release)
 
 The drive checks run a stand-in for udisks2 (`crates/core/examples/udisks-standin.rs`) on a
 private bus, so no check ever reaches the real one or a real drive.
