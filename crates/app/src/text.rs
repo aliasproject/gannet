@@ -770,13 +770,15 @@ mod tests {
         assert_eq!(lines(&family), ["a".repeat(19), "👨\u{200d}👩\u{200d}👧 x".to_string()]);
         // Wherever the edge falls, with joiners, accents and skin tones taking no room, as drawn.
         let drawn = |t: &str| t.chars().filter(|c| !matches!(c, '\u{200d}' | '\u{fe0f}' | '\u{300}'..='\u{36f}' | '\u{1f3fb}'..='\u{1f3ff}')).count() as f32 * 10.0;
-        for one in ["👨\u{200d}👩\u{200d}👧", "👍\u{1f3fd}", "🇨🇦", "❤\u{fe0f}", "e\u{301}", "한"] {
+        for one in ["👨\u{200d}👩\u{200d}👧", "👍\u{1f3fd}", "🇨🇦", "❤\u{fe0f}", "e\u{301}", "한", "\u{1112}\u{1161}\u{11ab}"] {
             let s = one.repeat(8);
             for max in 1..=30 {
                 let lines = title_lines(&s, max as f32 * 10.0, drawn);
                 assert!(lines.concat() == s && lines.iter().all(|l| l.len() % one.len() == 0), "{one} in {max}: {lines:?}");
             }
         }
+        // An odd flag letter out is a character of its own, after the whole flags.
+        assert_eq!(character_starts("🇨🇦🇨"), ["🇨🇦".len()]);
         // Too narrow for even a character: one still goes first, rather than an empty line.
         assert_eq!(title_lines("ab", 5.0, |t| t.chars().count() as f32 * 10.0), ["a", "b"]);
     }
