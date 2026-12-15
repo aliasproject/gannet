@@ -8,17 +8,20 @@ use gannet_core::tokens::{radius, scale, size, spacing};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
-use crate::app::{Action, ActiveDrag, App, Dialog, DragGhost, Edit, FileDrag, GoneButton, HAIRLINE, Hit, Pane, icon_for};
+use crate::app::{Action, ActiveDrag, App, Dialog, DragGhost, Edit, FieldIn, FileDrag, GoneButton, HAIRLINE, Hit, Pane, icon_for};
 use crate::canvas::{Canvas, Rect};
 use crate::field::Field;
 use crate::format;
 use crate::icons::Icon;
+use crate::ime::Composing;
 use crate::rename_many::{Focus, RenameMany};
 use crate::connect::{AskKind, ServerAsk, Stop as ServerStop, more_label};
 use crate::format_drive::{FormatAsk, Stop as FormatStop};
 
 impl App {
     pub fn paint(&mut self, c: &mut Canvas) {
+        self.typing_drawn = self.typing_place();
+        self.typing_drawn_id = self.typing_drawn.map(|place| self.field_id(place));
         if self.viewer {
             return self.paint_preview(c);
         }
@@ -236,7 +239,7 @@ impl App {
         if let Edit::Path(f) = &self.edit {
             let f = f.clone();
             let r = self.path_box();
-            self.paint_field(c, r, &f, true);
+            self.paint_field(c, r, &f, true, FieldIn::Window);
         } else {
             let crumbs = self.crumbs();
             let last = crumbs.len().saturating_sub(1);
@@ -262,9 +265,9 @@ impl App {
                 Edit::Filter(f) => f.clone(),
                 _ => Field::new(&self.filter),
             };
-            self.paint_field(c, r, &f, focused);
+            self.paint_field(c, r, &f, focused, FieldIn::Window);
             // An empty box says how far it reaches.
-            if f.text.is_empty() {
+            if f.text.is_empty() && !(focused && self.composing_in(FieldIn::Window).is_some()) {
                 let hint = if self.search_below { "Search here and below" } else { "Filter this folder" };
                 let by = self.baseline(r.y, r.h);
                 self.text.draw_fitted(c, hint, (r.x + self.px(spacing::SPACE_10)) as f32, by, (r.w - self.px(spacing::SPACE_18)) as f32, co.muted);
@@ -272,8 +275,20 @@ impl App {
         }
     }
 
-    pub(crate) fn paint_field(&mut self, c: &mut Canvas, r: Rect, f: &Field, focused: bool) {
+    /// What an input method is composing in the field at `place`, as it's drawn there.
+    fn composing_in(&self, place: FieldIn) -> Option<Composing> {
+        let (at, _, secret) = self.typing_drawn?;
+        let (c, _) = self.composing.as_ref().filter(|_| at == place)?;
+        Some(if secret { c.dotted() } else { c.clone() })
+    }
+
+    /// `place` is which of the window's fields this is, for what an input method is composing in
+    /// the one with the keyboard.
+    pub(crate) fn paint_field(&mut self, c: &mut Canvas, r: Rect, f: &Field, focused: bool, place: FieldIn) {
         let co = self.colors;
+        let composing = if focused { self.composing_in(place) } else { None };
+        let shown = composing.as_ref().map(|p| p.shown_in(f));
+        let (f, under) = shown.as_ref().map_or((f, None), |(f, at)| (f, Some(*at)));
         c.rrect(r, self.px(radius::CONTROL), co.base);
         // Red while what's typed can't be used, as the error under it is.
         c.frame(r, HAIRLINE, if f.error.is_some() { co.danger } else if focused { co.accent_mark } else { co.control_border });
@@ -284,13 +299,24 @@ impl App {
         let (a, b) = f.selection();
         let (sa, sb) = (self.text.measure(&f.text[..a]), self.text.measure(&f.text[..b]));
         let Rect { y: line_y, h: line, .. } = self.field_line(r);
+        if focused && self.typing_drawn.is_some_and(|(at, ..)| at == place) {
+            // Kept inside the box, as the caret is drawn.
+            let caret = Rect::new(((x0 + caret_x) as i32).clamp(inner.x, inner.right().max(inner.x)), line_y, 1, line);
+            self.caret_drawn = self.typing_drawn_id.map(|id| (id, caret));
+        }
+        // The text being composed is underlined, whatever part of it is being chosen.
+        let underline = under.map(|(a, b)| (self.text.measure(&f.text[..a]), self.text.measure(&f.text[..b])));
+        let thick = self.px(HAIRLINE).max(1);
         let text = &mut self.text;
         Self::with_clip(c, inner, |c| {
             if focused && a != b {
                 c.fill(Rect::new((x0 + sa) as i32, line_y, (sb - sa) as i32, line), co.selection);
             }
             text.draw_str(c, &f.text, x0, y, co.foreground);
-            if focused {
+            if let Some((ua, ub)) = underline {
+                c.fill(Rect::new((x0 + ua) as i32, line_y + line - thick, (ub - ua) as i32, thick), co.foreground);
+            }
+            if focused && composing.as_ref().is_none_or(|p| p.cursor.is_some()) {
                 c.fill(Rect::new((x0 + caret_x) as i32, line_y, 1, line), co.foreground);
             }
         });
@@ -577,7 +603,7 @@ impl App {
             let f = f.clone();
             let name_x = area.x + self.px(size::NAME_INSET);
             let r = Rect::new(name_x - self.px(spacing::SPACE_4), area.y + 1, self.px(size::NEW_FOLDER_FIELD), l.row_h - self.px(spacing::SPACE_2));
-            self.paint_field(c, r, &f, true);
+            self.paint_field(c, r, &f, true, FieldIn::Window);
             Self::with_clip(c, area, |c| self.paint_name_error(c));
             return;
         }
@@ -688,7 +714,7 @@ impl App {
                     let room = (row_name_max.max(least) as i32).min(name_max as i32).max(least as i32);
                     self.rename_room = Some(room);
                     covered = (name_x + room + self.px(spacing::SPACE_4)) as f32 > size_left;
-                    self.paint_field(c, Rect::new(name_x - self.px(spacing::SPACE_4), y + 1, room + self.px(spacing::SPACE_8), box_h), &f, true);
+                    self.paint_field(c, Rect::new(name_x - self.px(spacing::SPACE_4), y + 1, room + self.px(spacing::SPACE_8), box_h), &f, true, FieldIn::Window);
                 } else {
                     self.text.draw_fitted(c, &shown, name_x as f32, by, row_name_max, if is_cut { dim } else { fg });
                 }
@@ -716,7 +742,7 @@ impl App {
                 let r = Rect::new(area.x, y, area.w, row_h);
                 c.fill(r, co.hover);
                 self.icons.draw(c, crate::icons::Icon::Folder, area.x + self.px(spacing::SPACE_14), y + (row_h - icon) / 2, icon, co.accent_mark);
-                self.paint_field(c, Rect::new(name_x - self.px(spacing::SPACE_4), y + 1, name_max as i32 + self.px(spacing::SPACE_8), row_h - self.px(spacing::SPACE_2)), &f, true);
+                self.paint_field(c, Rect::new(name_x - self.px(spacing::SPACE_4), y + 1, name_max as i32 + self.px(spacing::SPACE_8), row_h - self.px(spacing::SPACE_2)), &f, true, FieldIn::Window);
             }
             // Made, and on its way into the list: its name stays where it was typed.
             if let (Some((name, _)), false) = (self.landing.clone(), matches!(self.edit, Edit::NewFolder(_))) {
@@ -851,6 +877,9 @@ impl App {
             let fr = self.dialog_check_rect_in(r);
             c.rrect(fr, self.px(radius::CONTROL), co.base);
             c.frame(fr, HAIRLINE, co.accent_mark);
+            let composing = self.composing_in(FieldIn::Unlock);
+            let shown = composing.as_ref().map(|p| p.shown_in(field));
+            let field = shown.as_ref().map_or(field, |(f, _)| f);
             let n = field.text.chars().count();
             let before = field.text[..field.caret].chars().count();
             let dot = self.text.measure("•");
@@ -860,7 +889,16 @@ impl App {
             let caret_x = (fx + dot * before as f32).min((fr.right() - self.px(spacing::SPACE_8)) as f32) as i32;
             // A line of text tall, in the middle, however tall larger targets make the field.
             let caret_h = (fr.h - self.px(spacing::SPACE_10)).min(self.text.line_height() as i32);
-            c.fill(Rect::new(caret_x, fr.y + (fr.h - caret_h) / 2, self.px(size::CARET).max(1), caret_h), co.foreground);
+            let caret = Rect::new(caret_x, fr.y + (fr.h - caret_h) / 2, self.px(size::CARET).max(1), caret_h);
+            self.caret_drawn = self.typing_drawn_id.map(|id| (id, caret));
+            if let Some((_, (a, b))) = shown {
+                let at = |i: usize| ((fx + dot * field.text[..i].chars().count() as f32) as i32).min(fr.right() - self.px(spacing::SPACE_8));
+                let thick = self.px(HAIRLINE).max(1);
+                c.fill(Rect::new(at(a), caret.bottom() - thick, at(b) - at(a), thick), co.foreground);
+            }
+            if composing.is_none_or(|p| p.cursor.is_some()) {
+                c.fill(caret, co.foreground);
+            }
         }
         if let Dialog::Conflict { apply_to_all, .. } = &d {
             let cr = self.dialog_check_rect_in(r);
@@ -898,7 +936,7 @@ impl App {
             self.text.draw_fitted(c, label, x, self.baseline(fr.y, fr.h), (fr.x - r.x) as f32 - self.px(spacing::SPACE_24) as f32, co.muted);
             let Some(f) = a.field(*stop) else { continue };
             let shown = if *stop == ServerStop::Password { dotted(f) } else { f.clone() };
-            self.paint_field(c, *fr, &shown, a.focus == *stop);
+            self.paint_field(c, *fr, &shown, a.focus == *stop, FieldIn::Server);
         }
         if let Some(cr) = l.check {
             let s = self.px(size::CHECKBOX);
@@ -937,7 +975,7 @@ impl App {
         }
         let label_max = (l.name.x - r.x) as f32 - self.px(spacing::SPACE_24) as f32;
         self.text.draw_fitted(c, "Name", x, self.baseline(l.name.y, l.name.h), label_max, co.muted);
-        self.paint_field(c, l.name, &a.name, a.focus == FormatStop::Name);
+        self.paint_field(c, l.name, &a.name, a.focus == FormatStop::Name, FieldIn::Format);
         let line_color = if a.name.error.is_some() { co.danger } else { co.muted };
         for (i, line) in l.name_lines.iter().enumerate() {
             self.text.draw_fitted(c, line, l.name_line.x as f32, self.baseline(l.name_line.y + row * i as i32, row), l.name_line.w as f32, line_color);
@@ -1084,7 +1122,7 @@ impl App {
         for (label, field, focus) in [("Find", &l.find, Focus::Find), ("Replace with", &l.replace, Focus::Replace)] {
             self.text.draw_fitted(c, label, x, self.baseline(field.y, field.h), (field.x - r.x) as f32 - self.px(spacing::SPACE_24) as f32, co.muted);
             let f = if focus == Focus::Find { &d.find } else { &d.replace };
-            self.paint_field(c, *field, f, d.focus == focus);
+            self.paint_field(c, *field, f, d.focus == focus, FieldIn::RenameMany);
         }
         // The names in two columns, old on the left, new on the right after an arrow.
         let half = l.headings.w / 2;

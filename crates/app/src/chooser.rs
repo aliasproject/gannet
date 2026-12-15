@@ -817,7 +817,7 @@ impl App {
         if let Some((r, label_x)) = b.name {
             let by = self.baseline(r.y, r.h);
             self.text.draw_str(c, "Name", label_x as f32, by, co.muted);
-            self.paint_field(c, r, &name, focused);
+            self.paint_field(c, r, &name, focused, crate::app::FieldIn::Chooser);
         } else {
             // What the program asked, like "Upload files", then what's picked so far. There's
             // no title bar on many Wayland desktops, so this is where the request shows.

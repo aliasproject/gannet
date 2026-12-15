@@ -6,7 +6,7 @@ a bug here can't reach real files, and the sidebar shows only the checks' stand-
 
   python3 -B tests/e2e.py [filter]
 """
-import hashlib, json, os, re, shutil, signal, stat, struct, subprocess, sys, threading, time, zlib
+import select, hashlib, json, os, re, shutil, signal, stat, struct, subprocess, sys, threading, time, zlib
 from pathlib import Path
 from urllib.parse import quote
 
@@ -7619,6 +7619,303 @@ def a_long_sidebar_scrolls_and_drags_near_its_edges_scroll_it(h):
     assert place_index(s, "Extra") == place_index(s, "Pin25") + 1, s["places"]
     a.close()
     b.close()
+
+
+class InputMethod:
+    """The stand-in input method (bench/harness/ime). Each call returns what it's been told."""
+
+    def __init__(self, a):
+        tool = Path(__file__).resolve().parent.parent / "target/ime/release/ime"
+        assert tool.exists(), "run: (cd bench/harness/ime && CARGO_TARGET_DIR=../../../target/ime cargo build --release)"
+        self.proc = subprocess.Popen([str(tool)], env=a.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+        assert self.answer() == "ok\n"
+
+    def answer(self):
+        # One line for each line sent, so nothing's left in Python's buffer for select to miss.
+        ready, _, _ = select.select([self.proc.stdout], [], [], 5)
+        assert ready, "the stand-in input method didn't answer"
+        return self.proc.stdout.readline()
+
+    def call(self, *parts):
+        self.proc.stdin.write("\t".join(map(str, parts)) + "\n")
+        return json.loads(self.answer())
+
+    def step(self, composing="", cursor=None, commit="", delete=(0, 0)):
+        begin, end = cursor or (len(composing.encode()),) * 2
+        return self.call("step", composing, begin, end, commit, *delete)
+
+    def wait(self, pred, what, timeout=6):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            s = self.call("state")
+            if pred(s):
+                return s
+            time.sleep(0.01)
+        raise AssertionError(f"timed out waiting for the input method to hear {what}: {s}")
+
+    def close(self):
+        self.proc.kill()
+        self.proc.wait()
+
+
+def magenta(a):
+    """Where the input method's window is on screen, as x, y, w, h, or None."""
+    ppm = SCRATCH / "ime.ppm"
+    subprocess.run(["grim", "-t", "ppm", str(ppm)], env=a.env, capture_output=True, timeout=10)
+    head, size, depth, px = ppm.read_bytes().split(b"\n", 3)
+    w, _ = map(int, size.split())
+    at = [i // 3 for i in range(0, len(px) - 2, 3) if px[i:i + 3] == b"\xff\x00\xff"]
+    if not at:
+        return None
+    xs, ys = [i % w for i in at], [i // w for i in at]
+    return min(xs), min(ys), max(xs) - min(xs) + 1, max(ys) - min(ys) + 1
+
+
+@check
+def an_input_method_types_a_name_and_a_filter(h):
+    """Japanese typed into Rename and the filter through an input method: what's being composed
+    shows in the field without changing it, its window opens by the caret, and what's committed
+    is typed. It's told of the field, and that there's none once it closes. At 1x and 2x."""
+    for scale in (1, 2):
+        fs = fresh_fs()
+        tree(fs, {"report.txt": "x", "other.txt": "y"})
+        a = App(h, fs)
+        ime = None
+        try:
+            if scale == 2:
+                a.sway("output * scale 2")
+            a.wait(lambda s: s["count"] == 2 and s["targets"]["row_h"] == scale * ROW, "listed")
+            ime = InputMethod(a)
+            assert not ime.call("state")["active"], "nothing to type in yet"
+            a.key("End")
+            a.wait(lambda s: s["selected"] == ["report.txt"], "picked")
+            a.key("F2")
+            told = ime.wait(lambda t: t["active"], "of the rename field")
+            assert (told["text"], {told["cursor"], told["anchor"]}, told["purpose"]) == ("report.txt", {0, 6}, "Normal"), told
+
+            ime.step("にほん", cursor=(0, 9))
+            s = a.wait(lambda s: s["composing"] == "にほん", "composing")
+            assert s["edit"] == "rename:report.txt", s["edit"]
+            time.sleep(0.2)
+            a.shot(f"ime-rename-composing-{scale}x")
+            # The compositor puts the window under the caret, both in logical pixels.
+            cx, cy, _, ch = (v / scale for v in a.state()["targets"]["caret"])
+            x, y, w, _ = (v / scale for v in magenta(a))
+            assert w == 120 and abs(x - cx) <= 2 and abs(y - (cy + ch)) <= 2, f"{scale}x: window at {x},{y}, caret at {cx},{cy} {ch} tall"
+
+            ime.step(commit="日本")
+            s = a.wait(lambda s: s["edit"] == "rename:日本.txt" and s["composing"] is None, "committed over the stem")
+            told = ime.wait(lambda t: t["text"] == "日本.txt", "the new text")
+            assert (told["cursor"], told["anchor"], told["cause"]) == (6, 6, "InputMethod"), told
+            # Taken back and typed again, as some input methods correct a word.
+            ime.step(commit="本日", delete=(6, 0))
+            a.wait(lambda s: s["edit"] == "rename:本日.txt", "corrected")
+            a.key("Return")
+            a.wait(lambda s: "本日.txt" in s["names"] and s["edit"] == "none", "renamed")
+            assert (fs / "本日.txt").read_text() == "x"
+            ime.wait(lambda t: not t["active"], "that the field closed")
+
+            # With no field open, what it sends goes nowhere.
+            ime.step("にほん", commit="日本")
+            time.sleep(0.2)
+            s = a.state()
+            assert s["composing"] is None and s["edit"] == "none" and s["filter"] == "", s
+
+            # The filter narrows once it's committed, not while it's composed.
+            a.key("f", mods=("ctrl",))
+            ime.wait(lambda t: t["active"] and t["text"] == "", "of the filter")
+            ime.step("ほん")
+            s = a.wait(lambda s: s["composing"] == "ほん", "composing in the filter")
+            assert s["count"] == 2, s["count"]
+            a.shot(f"ime-filter-composing-{scale}x")
+            ime.step(commit="本")
+            a.wait(lambda s: s["filter"] == "本" and s["names"] == ["本日.txt"], "filtered")
+        finally:
+            if ime:
+                ime.close()
+            if scale == 2:
+                a.sway("output * scale 1")
+            a.close()
+
+
+@check
+def composing_survives_a_click_and_ends_with_the_window(h):
+    """A click while composing keeps what's on screen: a rename uses it. Another window taking the
+    keyboard ends the composing, and coming back, the input method works again."""
+    fs = fresh_fs()
+    tree(fs, {"report.txt": "x", "sub": None})
+    a = App(h, fs)
+    ime = InputMethod(a)
+    b = None
+    try:
+        a.wait(lambda s: s["count"] == 2, "listed")
+        a.key("End")
+        a.wait(lambda s: s["selected"] == ["report.txt"], "picked")
+        a.key("F2")
+        ime.wait(lambda t: t["active"], "of the field")
+        ime.step("にほん")
+        a.wait(lambda s: s["composing"] == "にほん", "composing")
+        a.click(BESIDE_X, 600)
+        a.wait(lambda s: "にほん.txt" in s["names"], "renamed to what showed")
+        ime.wait(lambda t: not t["active"], "that the field closed")
+
+        a.key("f", mods=("ctrl",))
+        ime.wait(lambda t: t["active"], "of the filter")
+        ime.step("に")
+        a.wait(lambda s: s["composing"] == "に", "composing in the filter")
+        b = App(h, fs / "sub", state_name="state2.json")
+        a.wait(lambda s: s["composing"] is None, "over once the other window has the keyboard")
+        ime.wait(lambda t: not t["active"], "that no field has the keyboard")
+        b.close()
+        b = None
+        ime.wait(lambda t: t["active"], "of the filter again")
+        ime.step(commit="日")
+        a.wait(lambda s: s["filter"] == "日", "typed after coming back")
+    finally:
+        ime.close()
+        if b:
+            b.close()
+        a.close()
+
+
+@check
+def an_input_method_types_in_open_withs_search(h):
+    fs = fresh_fs()
+    tree(fs, {"notes.md": "# hi"})
+    share, _ = stand_in_apps()
+    a = App(h, fs, extra_env={"XDG_DATA_DIRS": str(share)})
+    ime = InputMethod(a)
+    try:
+        a.wait(lambda s: s["count"] == 1, "listed")
+        a.key("Home")
+        a.key("Menu")
+        a.wait(lambda s: s["menu_at"] == "Open", "the menu")
+        (SCRATCH / "state.json.openwith").unlink(missing_ok=True)
+        a.key("Down")
+        a.wait(lambda s: s["menu_at"] == "Open with…", "Open with… picked")
+        a.key("Return")
+        h.wait_window(10)
+        wait_open_with(lambda s: s["rows"], "the apps")
+        ime.wait(lambda t: t["active"], "of the search field")
+        ime.step("wri")
+        s = wait_open_with(lambda s: s["composing"] == "wri", "composing")
+        assert s["search"] == "", s
+        a.shot("ime-open-with-composing")
+        ime.step(commit="wri")
+        wait_open_with(lambda s: s["search"] == "wri" and s["composing"] is None and s["picked"] == "writer.desktop", "searched")
+        a.key("Escape")
+        a.key("Escape")
+    finally:
+        ime.close()
+        a.close()
+
+
+@check
+def an_input_method_types_in_the_path_a_new_folder_and_a_save_dialog(h):
+    fs = fresh_fs()
+    tree(fs, {"日本/a.txt": "x"})
+    a = App(h, fs)
+    ime = InputMethod(a)
+    try:
+        a.wait(lambda s: s["count"] == 1, "listed")
+        a.key("l", mods=("ctrl",))
+        ime.wait(lambda t: t["active"] and t["text"].rstrip("/") == str(fs), "of the path")
+        a.key("End")
+        a.type("/")
+        ime.step("にほん")
+        a.wait(lambda s: s["composing"] == "にほん", "composing in the path")
+        ime.step(commit="日本")
+        a.wait(lambda s: s["edit"].endswith("/日本"), "in the path")
+        a.key("Return")
+        a.wait(lambda s: s["dir"] == str(fs / "日本") and s["names"] == ["a.txt"], "went there")
+        ime.wait(lambda t: not t["active"], "that the path closed")
+        a.key("n", mods=("ctrl", "shift"))
+        ime.wait(lambda t: t["active"] and t["text"] == "New Folder", "of the new folder's name")
+        ime.step("しゃしん")
+        a.wait(lambda s: s["composing"] == "しゃしん", "composing a folder's name")
+        ime.step(commit="写真")
+        a.wait(lambda s: s["edit"] == "newfolder:写真", "named")
+        a.key("Return")
+        a.wait(lambda s: "写真" in s["names"], "made")
+        assert (fs / "日本/写真").is_dir()
+        a.close()
+        a = App(h, None, args=["--choose", "save", "--folder", str(fs), "--name", "report.txt"])
+        a.wait(lambda s: s["chooser"] and s["chooser"]["name_focused"], "the Save dialog")
+        ime.wait(lambda t: t["active"] and t["text"] == "report.txt", "of the name to save as")
+        a.key("a", mods=("ctrl",))
+        ime.step("ほん")
+        a.wait(lambda s: s["composing"] == "ほん", "composing the name")
+        a.shot("ime-save-composing")
+        ime.step(commit="本.txt")
+        a.wait(lambda s: s["chooser"]["name"] == "本.txt", "the name to save as")
+    finally:
+        ime.close()
+        a.close()
+
+
+@check
+def an_input_method_is_never_told_a_passphrase(h):
+    """A locked drive's passphrase: the input method hears it's a password, never what's in it,
+    and can still type there. It shows as dots, composed or not."""
+    fs = fresh_fs()
+    media = SCRATCH / "media"
+    shutil.rmtree(media, ignore_errors=True)
+    tree(media, {"SECRETS/diary.txt": "dear diary"})
+    disks = StandIn(media)
+    a = ime = None
+    try:
+        disks.say("drive Stick Kingston-1234", "luks sdb2 Stick hunter2 SECRETS")
+        a = App(h, fs, extra_env={**disks.env})
+        s = a.wait(lambda s: place_flags(s, "8.0 GB Volume") == {"locked", "eject"}, "the locked volume")
+        ime = InputMethod(a)
+        click_place(a, s, "8.0 GB Volume")
+        a.wait(lambda s: s["dialog"] == "unlock", "asked for the passphrase")
+        told = ime.wait(lambda t: t["active"], "of the passphrase field")
+        # Hidden text and sensitive data, as the protocol numbers them.
+        assert told["purpose"] == "Password" and told["hint"] == "ContentHint(HiddenText | SensitiveData)", told
+        a.type("hunt")
+        ime.step("er")
+        a.wait(lambda s: s["composing"] == "er", "composing a passphrase")
+        a.shot("ime-passphrase-composing")
+        ime.step(commit="er")
+        a.type("2")
+        time.sleep(0.2)
+        told = ime.call("state")
+        assert (told["text"], told["cursor"], told["anchor"]) == ("", 0, 0), told
+        a.key("Return")
+        a.wait(lambda s: s["dialog"] == "" and s["dir"] == str(media / "SECRETS"), "unlocked with what was typed", timeout=10)
+    finally:
+        if ime:
+            ime.close()
+        if a:
+            a.close()
+        disks.stop()
+
+
+@check
+def dead_keys_and_compose_type_accents(h):
+    fs = fresh_fs()
+    tree(fs, {"a.txt": "x"})
+    a = App(h, fs)
+    try:
+        a.wait(lambda s: s["count"] == 1, "listed")
+        a.key("f", mods=("ctrl",))
+        a.wait(lambda s: s["edit"] == "filter:", "the filter")
+        a.key("dead_acute", "e")
+        a.wait(lambda s: s["edit"] == "filter:é", "an accent from a dead key")
+        a.key("Multi_key", "n", "asciitilde", "x")
+        a.wait(lambda s: s["edit"] == "filter:éñx", "and from Compose")
+        # A key in no sequence is itself, and Escape ends one without closing the field.
+        a.key("dead_acute", "Escape", "z", "dead_acute", "t")
+        a.wait(lambda s: s["edit"] == "filter:éñxzt", "typing after one left unfinished")
+        # Holding the last key of a sequence doesn't repeat it; holding any other key does.
+        hold = lambda *keys: subprocess.run(["wtype", *keys, "-s", "900"], env=a.env, capture_output=True, timeout=10)
+        hold("-k", "dead_acute", "-P", "o", "-s", "900", "-p", "o")
+        a.wait(lambda s: s["edit"] == "filter:éñxztó", "one accented letter from a held key")
+        hold("-P", "w", "-s", "900", "-p", "w")
+        a.wait(lambda s: s["edit"].startswith("filter:éñxztóww"), "a plain held key repeats")
+    finally:
+        a.close()
 
 
 def main():

@@ -54,6 +54,25 @@ impl Field {
         self.anchor = a;
     }
 
+    /// Takes out `before` bytes before the selection and `after` bytes after it, or either side
+    /// of the caret with nothing selected. Whole characters only, so a count that ends inside
+    /// one leaves it.
+    pub fn delete_around(&mut self, before: usize, after: usize) {
+        let (a, b) = self.selection();
+        let mut from = a.saturating_sub(before);
+        while !self.text.is_char_boundary(from) {
+            from += 1;
+        }
+        let mut to = b.saturating_add(after).min(self.text.len());
+        while !self.text.is_char_boundary(to) {
+            to -= 1;
+        }
+        self.text.replace_range(b..to, "");
+        self.text.replace_range(from..a, "");
+        self.caret -= a - from;
+        self.anchor -= a - from;
+    }
+
     fn prev(&self, i: usize) -> usize {
         self.text[..i].char_indices().next_back().map_or(0, |(p, _)| p)
     }
