@@ -439,6 +439,7 @@ fn main() {
         // After painting, so what a screen reader is told is placed as it's drawn.
         a11y.update(&mut app);
         // Likewise for an input method, whose own window opens by the caret.
+        app.drop_left_composing();
         wl.tell_typing(app.typing());
         #[cfg(feature = "bench")]
         bench.idle(&mut app);

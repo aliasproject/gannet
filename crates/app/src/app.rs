@@ -2241,6 +2241,15 @@ impl App {
         }
     }
 
+    /// What was being composed goes once its field loses the keyboard, as the input method
+    /// drops it then too. If the field gets the keyboard back, it starts with nothing.
+    pub fn drop_left_composing(&mut self) {
+        if self.composing.as_ref().is_some_and(|(_, id)| self.typing_id() != Some(*id)) {
+            self.composing = None;
+            self.invalidate_all();
+        }
+    }
+
     /// Makes what's being composed part of the field, as it shows, before a click moves the
     /// caret or leaves the field. Renaming then uses the name that was on screen.
     fn settle_composing(&mut self) {
@@ -6339,12 +6348,11 @@ impl App {
         // Keys held, focus and drags all change whether a drag can go to the Trash, which shows
         // dimmed when it can't, so it's repainted whenever that changes.
         let trash_off = self.trash_unavailable();
+        // Before as well as after, as a question that came up by itself may be answered by this,
+        // which gives the keyboard back to the same field.
+        self.drop_left_composing();
         self.handle_input(i);
-        // What was being composed goes with its field.
-        if self.composing.as_ref().is_some_and(|(_, id)| self.typing_id() != Some(*id)) {
-            self.composing = None;
-            self.invalidate_all();
-        }
+        self.drop_left_composing();
         if self.trash_unavailable() != trash_off {
             self.invalidate(self.layout().sidebar);
         }
@@ -9754,6 +9762,26 @@ mod tests {
         paint_all(&mut r);
         r.app.dialog_guard = None;
         assert!(r.app.typing().unwrap().caret.is_some());
+    }
+
+    #[test]
+    fn a_question_that_comes_up_while_composing_ends_it_for_good() {
+        let mut r = Rig::new("ime-question");
+        fs::write(r.work().join("a.txt"), "x").unwrap();
+        r.open(r.work());
+        r.app.start_filter_here();
+        ime(&mut r, composing, "に");
+        let id = r.app.typing_id();
+        let (reply, _answer) = std::sync::mpsc::sync_channel(1);
+        r.app.show_conflict(gannet_core::ops::Conflict { job: 2, source: "/a/b.txt".into(), target: "/w/b.txt".into(), both_folders: false, can_replace: true, reply });
+        r.app.dialog_guard = None;
+        // One key answers it, and the same field has the keyboard again.
+        r.app.input(Input::Key { keysym: k::KEY_Return, utf8: String::new(), mods: Mods::default(), repeat: false });
+        assert!(r.app.dialog.is_none());
+        assert_eq!(r.app.typing_id(), id);
+        assert!(r.app.composing.is_none());
+        r.app.settle_composing();
+        assert!(matches!(&r.app.edit, Edit::Filter(f) if f.text.is_empty()));
     }
 
     #[test]

@@ -242,7 +242,7 @@ def measure_typing(h, results, runs):
         p = subprocess.Popen([str(PLAIN), str(SMALL)], env=env, stderr=subprocess.DEVNULL)
         h.wait_window(30)
         key(env, "l", mods=["ctrl"])
-        time.sleep(0.5)
+        settle(p.pid)
         before = ran(p.pid)
         # 25 ms apart, so each key has a frame of its own.
         subprocess.run(["wtype", "-d", "25", "--", "abcdefghij" * 10], env=env, check=True, capture_output=True)
