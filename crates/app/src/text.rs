@@ -12,7 +12,7 @@ use std::sync::Arc;
 use swash::scale::image::Content;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::shape::{Direction, ShapeContext};
-use swash::text::{Codepoint, Script};
+use swash::text::{ClusterBreak, Codepoint, Script};
 use swash::zeno::{Format, Vector};
 use swash::{CacheKey, FontRef};
 
@@ -460,7 +460,7 @@ pub fn title_lines(s: &str, max: f32, mut measure: impl FnMut(&str) -> f32) -> V
     let next = rest.split(' ').next().unwrap_or(rest);
     if end == 0 || (measure(rest) > max && measure(next) > max) {
         // The longest start that fits, found by halving: a name can be 255 bytes long.
-        let ends: Vec<usize> = s.char_indices().skip(1).filter(|&(_, c)| !joins_previous(c)).map(|(i, _)| i).collect();
+        let ends = character_starts(s);
         let (mut lo, mut hi) = (0, ends.len());
         while lo < hi {
             let mid = (lo + hi).div_ceil(2);
@@ -475,6 +475,35 @@ pub fn title_lines(s: &str, max: f32, mut measure: impl FnMut(&str) -> f32) -> V
     }
     let (first, second) = (s[..end].trim_end(), s[end..].trim_start());
     if second.is_empty() { vec![first.to_string()] } else { vec![first.to_string(), second.to_string()] }
+}
+
+/// Where each character after the first starts, as a person counts them: a letter with its
+/// accents, a flag, or an emoji with its skin tone or the rest of its family is one.
+fn character_starts(s: &str) -> Vec<usize> {
+    use ClusterBreak as B;
+    let mut out = Vec::new();
+    let mut prev: Option<char> = None;
+    // How many flag letters in a row come before this one: each two make a flag.
+    let mut flags = 0;
+    for (i, c) in s.char_indices() {
+        let b = c.cluster_break();
+        if let Some(p) = prev {
+            let joined = match (p.cluster_break(), b) {
+                (_, B::EX | B::ZWJ | B::SM) | (B::PP, _) => true,
+                (B::ZWJ, _) => c.is_extended_pictographic(),
+                (B::RI, B::RI) => flags % 2 == 1,
+                // Korean letters that make one syllable.
+                (B::L, B::L | B::V | B::LV | B::LVT) | (B::LV | B::V, B::V | B::T) | (B::LVT | B::T, B::T) => true,
+                _ => false,
+            };
+            if !joined {
+                out.push(i);
+            }
+        }
+        flags = if b == B::RI { flags + 1 } else { 0 };
+        prev = Some(c);
+    }
+    out
 }
 
 /// Characters that stay attached to the one before them.
@@ -739,6 +768,15 @@ mod tests {
         assert_eq!(lines(&accent), ["a".repeat(19), "e\u{301}xyz".to_string()]);
         let family = format!("{}👨\u{200d}👩\u{200d}👧 x", "a".repeat(19));
         assert_eq!(lines(&family), ["a".repeat(19), "👨\u{200d}👩\u{200d}👧 x".to_string()]);
+        // Wherever the edge falls, with joiners, accents and skin tones taking no room, as drawn.
+        let drawn = |t: &str| t.chars().filter(|c| !matches!(c, '\u{200d}' | '\u{fe0f}' | '\u{300}'..='\u{36f}' | '\u{1f3fb}'..='\u{1f3ff}')).count() as f32 * 10.0;
+        for one in ["👨\u{200d}👩\u{200d}👧", "👍\u{1f3fd}", "🇨🇦", "❤\u{fe0f}", "e\u{301}", "한"] {
+            let s = one.repeat(8);
+            for max in 1..=30 {
+                let lines = title_lines(&s, max as f32 * 10.0, drawn);
+                assert!(lines.concat() == s && lines.iter().all(|l| l.len() % one.len() == 0), "{one} in {max}: {lines:?}");
+            }
+        }
         // Too narrow for even a character: one still goes first, rather than an empty line.
         assert_eq!(title_lines("ab", 5.0, |t| t.chars().count() as f32 * 10.0), ["a", "b"]);
     }

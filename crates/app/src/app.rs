@@ -16410,10 +16410,12 @@ mod tests {
                 };
                 let (x0, x1) = (rect.x + 2, rect.right() - 2);
                 let drawn = ink(&shot, x0, x1, top, top + row);
-                assert!(ink(&shot, x0, x1, top + row, top + 2 * row).0 > 0, "{scale}x, text {big}x, “{title}”: a message under it, or the title's second line");
                 // With text twice the size, a title can take two lines: its first line is compared.
                 let max = (rect.w - r.app.px(spacing::SPACE_16 * 2.0)) as f32;
-                let title = r.app.title_lines(&title, max).swap_remove(0);
+                let mut lines = r.app.title_lines(&title, max);
+                let under = top + row * lines.len() as i32;
+                assert!(ink(&shot, x0, x1, under, under + row).0 > 0, "{scale}x, text {big}x, “{title}”: a message under it");
+                let title = lines.swap_remove(0);
                 // The same words in the body text, alone on the dialog's surface.
                 let mut alone = vec![surface; (w * h) as usize];
                 let mut canvas = crate::canvas::Canvas::new(&mut alone, w, h);
