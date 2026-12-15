@@ -395,6 +395,8 @@ fn main() {
                 }
             }
         }
+        // Before painting, so what's left of it isn't drawn.
+        app.drop_left_composing();
         if wl.must_paint() || (!app.dirty.is_empty() && wl.can_paint() && app.hold_paint.is_none()) {
             let damage = if wl.must_paint() { canvas::Rect::new(0, 0, i32::MAX / 2, i32::MAX / 2) } else { std::mem::take(&mut app.dirty) };
             app.dirty = canvas::Rect::default();
@@ -439,7 +441,6 @@ fn main() {
         // After painting, so what a screen reader is told is placed as it's drawn.
         a11y.update(&mut app);
         // Likewise for an input method, whose own window opens by the caret.
-        app.drop_left_composing();
         wl.tell_typing(app.typing());
         #[cfg(feature = "bench")]
         bench.idle(&mut app);
