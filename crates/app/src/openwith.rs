@@ -347,7 +347,10 @@ impl Picker {
 
 /// The parts of the window, in physical pixels.
 struct Layout {
+    /// Around all of the title's lines.
     title: Rect,
+    /// The title as drawn: one line, or two for a long name.
+    title_lines: Vec<String>,
     search: Rect,
     list: Rect,
     bar: Rect,
@@ -422,8 +425,6 @@ impl Window {
 
     fn layout(&mut self) -> Layout {
         let pad = self.px(spacing::SPACE_16);
-        let title = Rect::new(pad, self.px(spacing::SPACE_12), self.w - 2 * pad, self.px(size::DIALOG_LINE));
-        let search = Rect::new(pad, title.bottom() + self.px(spacing::SPACE_8), self.w - 2 * pad, self.target(size::FIELD_HEIGHT));
         // "Always use it" has a line of its own above the buttons, as the type's name can be long.
         let offer = self.picker.can_always();
         // Open and Cancel, and the "Always use it" row, are 44 px targets.
@@ -431,6 +432,19 @@ impl Window {
         let grow = h - self.px(size::BAR_CONTROL) + if offer { always_h - self.px(size::ALWAYS_ROW) } else { 0 };
         let bar_h = self.px(if offer { size::OPEN_WITH_BAR_ALWAYS } else { size::OPEN_WITH_BAR }) + grow;
         let bar = Rect::new(0, self.h - bar_h, self.w, bar_h);
+        let (title_w, line) = (self.w - 2 * pad, self.px(size::DIALOG_LINE));
+        let full = self.picker.spec.title();
+        let t = self.title_text();
+        let mut title_lines = crate::text::title_lines(&full, title_w as f32, |s| t.measure(s));
+        // The list gives up the room for a second line, but always keeps room for one app: in a
+        // window too short for both, the title is cut to its one line instead.
+        let search_h = self.target(size::FIELD_HEIGHT);
+        let others = self.px(spacing::SPACE_12) + self.px(spacing::SPACE_8) + search_h + self.px(spacing::SPACE_10);
+        if bar.y - others - line * (title_lines.len() as i32) < self.target(size::APP_ROW) {
+            title_lines = vec![full];
+        }
+        let title = Rect::new(pad, self.px(spacing::SPACE_12), title_w, line * title_lines.len() as i32);
+        let search = Rect::new(pad, title.bottom() + self.px(spacing::SPACE_8), title_w, search_h);
         let list_top = search.bottom() + self.px(spacing::SPACE_10);
         let list = Rect::new(0, list_top, self.w, (bar.y - list_top).max(0));
         let y = bar.bottom() - self.px(spacing::SPACE_14) - h;
@@ -441,7 +455,7 @@ impl Window {
         let cancel = Rect::new(open.x - self.px(spacing::SPACE_8) - w, y, w, h);
         // The whole row takes a click, as a dialog's checkbox row does.
         let always = offer.then(|| Rect::new(pad, bar.y + self.px(spacing::SPACE_10), self.w - 2 * pad, always_h));
-        Layout { title, search, list, bar, always, cancel, open }
+        Layout { title, title_lines, search, list, bar, always, cancel, open }
     }
 
     /// Each row's top, from the list's top, and the height of them all.
@@ -511,7 +525,8 @@ impl Window {
                 self.reveal();
                 self.dirty = true;
             }
-            Input::Ime(step) => {
+            // The search is the only field here, so any step is for it.
+            Input::Ime(_, step) => {
                 if step.apply(&mut self.picker.search) {
                     self.picker.rebuild();
                     self.reveal();
@@ -690,10 +705,12 @@ impl Window {
         let co = self.colors;
         let l = self.layout();
         c.fill(Rect::new(0, 0, self.w, self.h), co.base);
-        let title = self.picker.spec.title();
+        let row = self.px(size::DIALOG_LINE);
         let t = self.title_text();
-        let by = l.title.y + ((l.title.h as f32 + t.ascent - t.descent) / 2.0).round() as i32;
-        t.draw_fitted(c, &title, l.title.x as f32, by, l.title.w as f32, co.foreground);
+        let by = l.title.y + ((row as f32 + t.ascent - t.descent) / 2.0).round() as i32;
+        for (i, line) in l.title_lines.iter().enumerate() {
+            t.draw_fitted(c, line, l.title.x as f32, by + row * i as i32, l.title.w as f32, co.foreground);
+        }
         self.paint_search(c, l.search);
         self.paint_list(c, l.list);
         self.paint_bar(c, &l);
@@ -1120,12 +1137,13 @@ mod bench {
                 Row::Heading(h) => esc(&format!("# {h}")),
                 Row::App(c) => esc(&format!("{}|{}{}", c.id, c.name, if c.default { "|default" } else { "" })),
             }).collect();
-            // The targets, each as [x, y, w, h]: the search field, "Always use it", Cancel, Open,
+            // The title's lines, and the targets, each as [x, y, w, h]: the search field, "Always use it", Cancel, Open,
             // and how tall an app's row is.
             let rect = |r: crate::canvas::Rect| format!("[{},{},{},{}]", r.x, r.y, r.w, r.h);
             let l = w.layout();
             let targets = format!(
-                "{{\"caret\":{},\"search\":{},\"always\":{},\"cancel\":{},\"open\":{},\"app_h\":{},\"list\":{}}}",
+                "{{\"title_lines\":[{}],\"caret\":{},\"search\":{},\"always\":{},\"cancel\":{},\"open\":{},\"app_h\":{},\"list\":{}}}",
+                l.title_lines.iter().map(|t| esc(t)).collect::<Vec<_>>().join(","),
                 w.caret_drawn.map_or_else(|| "null".to_string(), rect),
                 rect(l.search),
                 l.always.map_or_else(|| "null".to_string(), rect),
@@ -1380,6 +1398,52 @@ mod tests {
                 assert!(w.scroll > 0 && tops[last] + t <= w.scroll + l.list.h, "{at}");
             }
             let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A long name's title takes two lines, drawn one under the other, and only the list gives up
+    /// the room. A short title moves nothing, and a window too short for a second line and an app
+    /// keeps the title to one.
+    #[test]
+    fn a_long_name_takes_two_lines_of_the_title() {
+        let Some((path, index)) = crate::text::fc_match("sans") else { return };
+        let long = format!("“{}the-end.txt”", "holiday-photos-from-the-coast-".repeat(3));
+        for (scale, h) in [(1, 560), (2, 560), (1, 300), (1, 290)] {
+            let (dir, apps) = installed();
+            let db = mime_db(&dir);
+            let (ww, wh) = (520 * scale, h * scale);
+            let window = |what: &str, apps: Apps| {
+                let spec = Spec { what: Some(what.into()), types: vec!["text/markdown".into()], offer_always: true, ..Spec::default() };
+                let picker = Picker::new(spec, &apps, Some(&db), None);
+                let mut text = Text::new(crate::text::UI_PX * scale as f32, false);
+                assert!(text.add_font(&path, index));
+                Window { picker, apps, text, colors: theme::builtin(true), scale: scale as f64, large_targets: false, w: ww, h: wh, scroll: 0, pointer: (0, 0), hover: Hit::None, last_click: None, dirty: false, finish: None, has_keyboard: true, a11y_ids: HashMap::new(), title_text: None, bold: None, composing: None, caret_drawn: None }
+            };
+            let (other, more) = installed();
+            let (mut short, mut w) = (window("“notes.md”", apps), window(&long, more));
+            let (s, l) = (short.layout(), w.layout());
+            let (at, row) = (format!("{scale}x, {h} tall"), 26 * scale);
+            assert_eq!((s.title_lines.len(), s.title, s.search.y), (1, Rect::new(16 * scale, 12 * scale, 488 * scale, row), 46 * scale), "{at}: a short title is where it was");
+            assert_eq!((l.bar, l.open, l.cancel, l.always), (s.bar, s.open, s.cancel, s.always), "{at}: the bar stays");
+            assert!(l.list.h >= 44 * scale, "{at}: room for an app, {:?}", l.list);
+            if h == 290 {
+                assert_eq!((l.title_lines.len(), l.search), (1, s.search), "{at}: no room for two");
+            } else {
+                let full = w.picker.spec.title();
+                assert_eq!(l.title_lines.len(), 2, "{at}");
+                assert!(full.starts_with(&l.title_lines[0]) && full.ends_with(&l.title_lines[1]), "{at}: {:?}", l.title_lines);
+                assert_eq!((l.search.y - s.search.y, l.list.y - s.list.y, s.list.h - l.list.h), (row, row, row), "{at}: the list gives up one line");
+            }
+            let mut shot = vec![0u32; (ww * wh) as usize];
+            let mut c = Canvas::new(&mut shot, ww, wh);
+            c.set_clip(Rect::new(0, 0, ww, wh));
+            w.paint(&mut c);
+            for i in 0..l.title_lines.len() as i32 {
+                let y = l.title.y + row * i;
+                assert!((y + 2..y + row - 2).any(|y| (l.title.x..l.title.right()).any(|x| shot[(y * ww + x) as usize] != w.colors.base)), "{at}: line {i} drawn");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&other);
         }
     }
 

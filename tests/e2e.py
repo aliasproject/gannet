@@ -4170,6 +4170,57 @@ def open_with_picks_another_app_and_can_make_it_the_default(h):
 
 
 @check
+def a_long_name_in_open_withs_title_takes_two_lines(h):
+    """Open with… on a file whose name is too long for the title's line: it takes two, the search
+    field and the list move down by that line, the buttons stay, and typing still finds an app. At
+    1x and 2x; the screenshots show it."""
+    fs = fresh_fs()
+    long = "holiday-photos-from-the-coast-" * 3 + "the-end.md"
+    tree(fs, {long: "# hi", "notes.md": "# hi"})
+    share, _ = stand_in_apps()
+    for scale in (1, 2):
+        a = App(h, fs, extra_env={"XDG_DATA_DIRS": str(share)})
+        try:
+            if scale == 2:
+                a.sway("output * scale 2")
+            a.wait(lambda s: s["count"] == 2 and s["targets"]["row_h"] == scale * ROW, "listed")
+            got = {}
+            # The long name sorts first.
+            for name, key in (("notes.md", "End"), (long, "Home")):
+                a.key(key)
+                a.wait(lambda s: s["selected"] == [name], f"{name} selected")
+                (SCRATCH / "state.json.openwith").unlink(missing_ok=True)
+                a.key("Menu")
+                a.wait(lambda s: s["menu_at"] == "Open", "the menu, on its first item")
+                a.key("Down")
+                a.wait(lambda s: s["menu_at"] == "Open with…", "Open with… picked")
+                a.key("Return")
+                h.wait_window(10)
+                s = wait_open_with(lambda s: s["rows"] and s["targets"]["app_h"] == scale * 44, "the apps")
+                assert s["title"] == f"Open “{name}” with", s
+                got[name] = s["targets"]
+                a.shot(f"open-with-title-{'long' if name == long else 'short'}-{scale}x")
+                a.type("wri")
+                wait_open_with(lambda s: s["picked"] == "writer.desktop", "the search")
+                a.key("Escape")
+                wait_open_with(lambda s: s["search"] == "", "the search cleared")
+                a.key("Escape")
+                a.wait(lambda s: not s["menu"], "back in the list")
+                time.sleep(0.5)
+            short, longer = got["notes.md"], got[long]
+            assert short["title_lines"] == ["Open “notes.md” with"], short
+            first, second = longer["title_lines"]
+            assert f"Open “{long}” with" in (first + second, f"{first} {second}"), longer
+            line = scale * 26
+            assert longer["search"][1] - short["search"][1] == line and longer["list"][1] - short["list"][1] == line, f"{scale}x: {short} then {longer}"
+            assert (longer["open"], longer["cancel"]) == (short["open"], short["cancel"]), f"{scale}x: {short} then {longer}"
+        finally:
+            if scale == 2:
+                a.sway("output * scale 1")
+            a.close()
+
+
+@check
 def other_programs_open_with_goes_through_the_app_chooser_portal(h):
     share, _ = stand_in_apps()
     p = Portal(h, extra_env={"XDG_DATA_DIRS": str(share)})
