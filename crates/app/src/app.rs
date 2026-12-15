@@ -312,8 +312,10 @@ pub struct RenameLayout {
 /// Where the format dialog's parts are. See [`App::format_layout`].
 pub struct FormatLayout {
     pub rect: Rect,
-    /// Where the title's line starts: less far down in a window too short for all the space.
+    /// Where the title's lines start: less far down in a window too short for all the space.
     pub top: i32,
+    /// The title's lines: one, or two for a long one.
+    pub title: Vec<String>,
     /// The warning's lines, under the title.
     pub lines: Vec<String>,
     pub name: Rect,
@@ -335,8 +337,10 @@ pub struct FormatLayout {
 /// Where a server dialog's parts are. See [`App::server_layout`].
 pub struct ServerLayout {
     pub rect: Rect,
-    /// Where the title's line starts: less far down in a window too short for all the space.
+    /// Where the title's lines start: less far down in a window too short for all the space.
     pub top: i32,
+    /// The title's lines: one, or two for a long one.
+    pub title: Vec<String>,
     /// The lines under the title.
     pub lines: Vec<String>,
     /// Each field, with its label, top to bottom.
@@ -3782,7 +3786,7 @@ impl App {
     /// The text a dialog's title is drawn in: the bold of the interface's font, as many times the
     /// body text's size as dialog-title is to body, so it follows the window's scale and larger
     /// text, with the body's fonts behind it for what the bold hasn't. Made the first time a
-    /// dialog is drawn, so a window that never shows one never loads the bold, and again when the
+    /// dialog is laid out, so a window that never shows one never loads the bold, and again when the
     /// bold or the body's font changes. Until fontconfig has said which file the bold is, the one
     /// it said last time is used, or with none, the body's fonts alone.
     pub(crate) fn title_text(&mut self) -> &mut Text {
@@ -3802,6 +3806,32 @@ impl App {
         });
         t.set_size(px, hinted);
         t
+    }
+
+    /// A dialog's title in the lines it's drawn in, `max` wide: one, or two for a long one.
+    pub(crate) fn title_lines(&mut self, title: &str, max: f32) -> Vec<String> {
+        let t = self.title_text();
+        crate::text::title_lines(title, max, |s| t.measure(s))
+    }
+
+    /// A dialog's title in the lines it's drawn in: one, or two for a long one. "Rename 12
+    /// items" is never long, so it keeps one line.
+    pub(crate) fn dialog_title(&mut self, d: &Dialog) -> Vec<String> {
+        match d {
+            Dialog::Server(a) => self.server_layout(a).title,
+            Dialog::Format(a) => self.format_layout(a).title,
+            Dialog::RenameMany(rm) => vec![rm.title()],
+            _ => {
+                let (title, _) = self.dialog_text(d);
+                let max = (self.px(size::DIALOG_WIDTH).min(self.w) - self.px(spacing::SPACE_16 * 2.0)) as f32;
+                self.title_lines(&title, max)
+            }
+        }
+    }
+
+    /// How many lines a plain dialog's title takes.
+    fn dialog_title_rows(&mut self, d: &Dialog) -> i32 {
+        self.dialog_title(d).len() as i32
     }
 
     /// What a dialog asks, and the line under it, as it's drawn and as a screen reader says it.
@@ -4176,16 +4206,24 @@ impl App {
         self.invalidate_all();
     }
 
-    /// A dialog with a line above its buttons: a conflict's "Do the same for the rest", or the
-    /// passphrase field.
-    pub fn dialog_rect(&self) -> Rect {
-        self.dialog_rect_sized(true)
+    /// The open dialog's box, or with none, a dialog's with a line above its buttons.
+    #[cfg(any(test, feature = "bench"))]
+    pub fn dialog_rect(&mut self) -> Rect {
+        match self.dialog.take() {
+            Some(d) => {
+                let r = self.dialog_rect_for(&d);
+                self.dialog = Some(d);
+                r
+            }
+            None => self.dialog_rect_sized(true, 1),
+        }
     }
 
     /// The size the tokens give, made taller by what the 44 px buttons have over control-height,
-    /// and what the line above them, when it has one, has over check-row.
-    fn dialog_rect_sized(&self, line: bool) -> Rect {
-        let grow = self.dialog_button_h() - self.px(size::CONTROL_HEIGHT) + if line { self.dialog_line_h() - self.px(size::CHECK_ROW) } else { 0 };
+    /// what the line above them, when it has one, has over check-row, and a line for a title
+    /// that takes two.
+    fn dialog_rect_sized(&self, line: bool, title_rows: i32) -> Rect {
+        let grow = self.dialog_button_h() - self.px(size::CONTROL_HEIGHT) + if line { self.dialog_line_h() - self.px(size::CHECK_ROW) } else { 0 } + (title_rows - 1).max(0) * self.px(size::DIALOG_LINE);
         let (w, h) = (self.px(size::DIALOG_WIDTH).min(self.w), (self.px(size::DIALOG_HEIGHT) + grow).min(self.h));
         Rect::new((self.w - w) / 2, (self.h - h) / 2, w, h)
     }
@@ -4196,8 +4234,14 @@ impl App {
             Dialog::RenameMany(rm) => self.rename_rect(rm.names.len()),
             Dialog::Server(a) => self.server_layout(a).rect,
             Dialog::Format(a) => self.format_layout(a).rect,
-            Dialog::Conflict { .. } | Dialog::Unlock { .. } => self.dialog_rect(),
-            _ => self.dialog_rect_sized(false),
+            Dialog::Conflict { .. } | Dialog::Unlock { .. } => {
+                let rows = self.dialog_title_rows(d);
+                self.dialog_rect_sized(true, rows)
+            }
+            _ => {
+                let rows = self.dialog_title_rows(d);
+                self.dialog_rect_sized(false, rows)
+            }
         }
     }
 
@@ -4278,10 +4322,16 @@ impl App {
         self.target(size::CHECK_TARGET).max(self.dialog_field_h())
     }
 
-    /// The line above a dialog's buttons: "Do the same for the rest", or the passphrase field.
-    /// The whole row takes a click on the checkbox.
-    pub fn dialog_check_rect(&self) -> Rect {
+    /// The line above the open dialog's buttons: "Do the same for the rest", or the passphrase
+    /// field. The whole row takes a click on the checkbox.
+    #[cfg(any(test, feature = "bench"))]
+    pub fn dialog_check_rect(&mut self) -> Rect {
         let r = self.dialog_rect();
+        self.dialog_check_rect_in(r)
+    }
+
+    /// The line above the buttons of the dialog whose box is `r`.
+    pub fn dialog_check_rect_in(&self, r: Rect) -> Rect {
         let h = self.dialog_line_h();
         let y = r.bottom() - self.px(spacing::SPACE_12) - self.dialog_button_h() - self.px(spacing::SPACE_10) - h;
         Rect::new(r.x + self.px(spacing::SPACE_16), y, r.w - self.px(spacing::SPACE_16 * 2.0), h)
@@ -4721,6 +4771,8 @@ impl App {
         let pad = self.px(spacing::SPACE_16);
         let row = self.px(size::DIALOG_LINE);
         let max = (w - 2 * pad) as f32;
+        let title = self.title_lines(&a.title(), max);
+        let title_h = row * title.len() as i32;
         let text = &mut self.text;
         let full = crate::connect::wrap(&a.warning(), max, |s| text.measure(s));
         let field_h = self.dialog_field_h();
@@ -4739,7 +4791,7 @@ impl App {
         let tallest = FsKind::ALL.into_iter().map(|k| rule_rows(k, text)).max().unwrap_or(1).max(note_rows);
         let gaps = self.px(spacing::SPACE_12) + gap + gap + self.px(spacing::SPACE_10);
         // The title, the name field, the buttons and the padding under them.
-        let fixed = row + field_h + self.dialog_button_h() + self.px(spacing::SPACE_12);
+        let fixed = title_h + field_h + self.dialog_button_h() + self.px(spacing::SPACE_12);
         let all_kinds = n * kind_h;
         let least = kind_h.min(all_kinds);
         let avail = self.h - self.px(spacing::DIALOG_MARGIN * 2.0);
@@ -4778,7 +4830,7 @@ impl App {
         let h = (other + view_h).min(avail).max(1);
         let rect = Rect::new((self.w - w) / 2, (self.h - h) / 2, w, h);
         let top = rect.y + g(self.px(spacing::SPACE_12));
-        let y = top + row * (1 + lines.len() as i32) + g(gap);
+        let y = top + title_h + row * lines.len() as i32 + g(gap);
         let name = Rect::new(rect.x + pad + label, y, w - 2 * pad - label, field_h);
         let name_line = Rect::new(name.x, name.bottom(), name.w, row * shown);
         // The formats sit under the room for the longest note, not under the note as it is, so
@@ -4787,7 +4839,7 @@ impl App {
         let kinds_view = Scroller::new(Rect::new(name.x, kinds_top, name.w, view_h), kind_h, n as usize, a.scroll, 0);
         let kinds: Vec<Rect> = (0..n as usize).map(|i| kinds_view.item(i)).collect();
         let kinds_label = Rect::new(rect.x + pad, kinds_top, label, kind_h);
-        FormatLayout { rect, top, lines, name, name_line, name_lines, kinds_label, kinds_view, kinds }
+        FormatLayout { rect, top, title, lines, name, name_line, name_lines, kinds_label, kinds_view, kinds }
     }
 
     /// Scrolls the formats so the one picked shows whole, and holds their scroll to what it
@@ -5257,6 +5309,8 @@ impl App {
         let pad = self.px(spacing::SPACE_16);
         let row = self.px(size::DIALOG_LINE);
         let max = (w - 2 * pad) as f32;
+        let title = self.title_lines(&a.title(), max);
+        let title_h = row * title.len() as i32;
         let text = &mut self.text;
         let mut lines = crate::connect::wrap(&a.body(), max, |s| text.measure(s));
         let field_h = self.dialog_field_h();
@@ -5268,7 +5322,7 @@ impl App {
         // short window takes from first, below.
         let (above, after, check_gap) = (if fields.is_empty() { 0 } else { self.px(spacing::SPACE_8) }, self.px(spacing::SPACE_8), if a.can_save() { self.px(spacing::SPACE_10) } else { 0 });
         let gaps = self.px(spacing::SPACE_12) + above + n * after + check_gap + self.px(spacing::SPACE_10);
-        let rest = gaps + row + n * field_h + check + self.dialog_button_h() + self.px(spacing::SPACE_12);
+        let rest = gaps + title_h + n * field_h + check + self.dialog_button_h() + self.px(spacing::SPACE_12);
         // In a short window, the lines that don't fit above the fields and buttons go, the last
         // one kept ending in "…". A screen reader still has them all.
         let avail = self.h - self.px(spacing::DIALOG_MARGIN * 2.0);
@@ -5283,7 +5337,7 @@ impl App {
         let h = h.min(avail).max(1);
         let rect = Rect::new((self.w - w) / 2, (self.h - h) / 2, w, h);
         let top = rect.y + g(self.px(spacing::SPACE_12));
-        let mut y = top + row * (1 + lines.len() as i32) + g(above);
+        let mut y = top + title_h + row * lines.len() as i32 + g(above);
         let fields = fields
             .into_iter()
             .map(|(stop, name)| {
@@ -5293,7 +5347,7 @@ impl App {
             })
             .collect();
         let check = a.can_save().then(|| Rect::new(rect.x + pad, y + g(self.px(spacing::SPACE_2)), w - 2 * pad, check));
-        ServerLayout { rect, top, lines, fields, check }
+        ServerLayout { rect, top, title, lines, fields, check }
     }
 
     /// Where the recent servers or folders are offered, under the path bar, and how tall each
@@ -6824,7 +6878,10 @@ impl App {
     pub fn hit(&mut self, x: i32, y: i32) -> Hit {
         if let Some(d) = self.dialog.take() {
             let rects = self.dialog_button_rects(&d);
-            let check = matches!(d, Dialog::Conflict { .. }) && self.dialog_check_rect().contains(x, y);
+            let check = matches!(d, Dialog::Conflict { .. }) && {
+                let r = self.dialog_rect_for(&d);
+                self.dialog_check_rect_in(r).contains(x, y)
+            };
             let renaming = matches!(d, Dialog::RenameMany(_));
             let server = match &d {
                 Dialog::Server(a) => {
@@ -16293,7 +16350,7 @@ mod tests {
             let mut r = target_rig(if large { "targets-baselines-large" } else { "targets-baselines" }, 1, large);
             r.app.resized(1280, 800, 1.0);
             // A question, a conflict, and Rename many apart from its list of names (four rows).
-            assert_eq!((r.app.dialog_rect_sized(false).h, r.app.dialog_rect().h), (184, 204), "large: {large}");
+            assert_eq!((r.app.dialog_rect_sized(false, 1).h, r.app.dialog_rect_sized(true, 1).h), (184, 204), "large: {large}");
             assert_eq!(r.app.rename_rect(4).h, 270 + r.app.px(size::RENAME_ROW) * 4, "large: {large}");
         }
     }
@@ -16353,7 +16410,10 @@ mod tests {
                 };
                 let (x0, x1) = (rect.x + 2, rect.right() - 2);
                 let drawn = ink(&shot, x0, x1, top, top + row);
-                assert!(ink(&shot, x0, x1, top + row, top + 2 * row).0 > 0, "{scale}x, text {big}x, “{title}”: a message under it");
+                assert!(ink(&shot, x0, x1, top + row, top + 2 * row).0 > 0, "{scale}x, text {big}x, “{title}”: a message under it, or the title's second line");
+                // With text twice the size, a title can take two lines: its first line is compared.
+                let max = (rect.w - r.app.px(spacing::SPACE_16 * 2.0)) as f32;
+                let title = r.app.title_lines(&title, max).swap_remove(0);
                 // The same words in the body text, alone on the dialog's surface.
                 let mut alone = vec![surface; (w * h) as usize];
                 let mut canvas = crate::canvas::Canvas::new(&mut alone, w, h);
@@ -16392,6 +16452,115 @@ mod tests {
                     assert_eq!(r.app.title_text().fonts()[..2], [sans_bold, sans], "{scale}x, text {big}x: the new font's bold, then the new font");
                 }
             }
+        }
+    }
+
+    /// A title too long for a line takes two, and the dialog grows by that line, so the message,
+    /// the fields, the checkbox row and the buttons all sit under it, whichever dialog has the
+    /// long name, at 1x and 2x, with text twice the size and with larger targets. The second line
+    /// keeps the end of the name and the question. Where the title fits, nothing moves.
+    #[test]
+    fn a_long_title_takes_two_lines_and_its_dialog_grows_to_fit_them() {
+        use crate::network::{NEED_PASSWORD, NEED_USERNAME};
+        let Some((path, index)) = crate::text::fc_match("sans") else { return };
+        let long_name = format!("{}the-end.txt", "holiday-photos-from-the-coast-".repeat(3));
+        let long_host = "the-family-photo-archive-in-the-basement.home.example.org";
+        // The last is the smallest window.
+        for (scale, big, large, small) in [(1, 1, false, false), (2, 1, false, false), (1, 2, false, false), (1, 1, true, false), (1, 1, false, true), (2, 1, true, true)] {
+            let tag = format!("{scale}x, text {big}x, large targets {large}, smallest window {small}");
+            let mut r = connect_rig(&format!("long-titles-{scale}-{big}-{large}-{small}"));
+            r.app.set_large_targets(large);
+            assert!(r.app.text.add_font(&path, index));
+            let (w, h) = if small { ((size::MIN_WINDOW_WIDTH as i32) * scale, (size::MIN_WINDOW_HEIGHT as i32) * scale) } else { (900 * scale, 700 * scale) };
+            r.app.resized(w, h, scale as f64);
+            r.app.text.set_size(crate::text::UI_PX * (scale * big) as f32, false);
+            let row = r.app.px(size::DIALOG_LINE);
+            let (reply, _answers) = std::sync::mpsc::sync_channel(1);
+            // Each dialog that can have a name in its title, with a short one and a long one.
+            let pair = |r: &mut Rig, name: &str, host: &str| -> Vec<Dialog> {
+                let file = r.work().join(name);
+                fs::write(&file, "x").unwrap();
+                let volume = Volume { block: "/b/s".into(), drive: "/d/s".into(), label: Some(name.into()), size: 8_000_000_000, mount: None, locked: true, unlocked: false, removable: true, formattable: true, identity: gannet_core::disks::Identity { id: "s".into(), size: 1, media_detected: 1 } };
+                let target = gannet_core::disks::FormatTarget { drive: "/d".into(), identity: gannet_core::disks::Identity { id: "x".into(), size: 1, media_detected: 1 }, whole: "/b".into(), model: name.into(), size: 116_000_000_000, parts: vec![], missing: vec![], mkfs_args: true };
+                let clash = gannet_core::ops::Conflict { job: 1, source: "/a/x".into(), target: file.clone(), both_folders: false, can_replace: true, reply: reply.clone() };
+                r.app.connecting = Some((7, address(&format!("sftp://{host}"))));
+                let _slot = ask(r, 7, login(NEED_USERNAME | NEED_PASSWORD));
+                let server = r.app.dialog.take().unwrap();
+                vec![
+                    Dialog::ConfirmDelete { paths: vec![file.clone()], at: 1, empty: false },
+                    Dialog::ConfirmReplace { paths: vec![file.clone()], existing: vec![file.clone()], at: 1 },
+                    Dialog::Conflict { conflict: clash, apply_to_all: false, at: 0 },
+                    Dialog::Unlock { volume, field: crate::field::Field::new(""), at: 0, error: None, waiting: false },
+                    server,
+                    Dialog::Format(Box::new(FormatAsk::new(target))),
+                ]
+            };
+            let short = pair(&mut r, "notes.txt", "nas");
+            let long = pair(&mut r, &long_name, long_host);
+            // Where the title starts, how many lines it takes, where what's under it ends, and
+            // where the next part starts: a field, the checkbox row, or the buttons.
+            let place = |r: &mut Rig, d: &Dialog| -> (Rect, i32, Vec<String>, i32, i32) {
+                let rect = r.app.dialog_rect_for(d);
+                let buttons = r.app.dialog_button_rects(d)[0].y;
+                match d {
+                    Dialog::Server(a) => {
+                        let l = r.app.server_layout(a);
+                        let next = l.fields.first().map_or(buttons, |f| f.2.y);
+                        (rect, l.top, l.title.clone(), l.top + row * (l.title.len() + l.lines.len()) as i32, next)
+                    }
+                    Dialog::Format(a) => {
+                        let l = r.app.format_layout(a);
+                        (rect, l.top, l.title.clone(), l.top + row * (l.title.len() + l.lines.len()) as i32, l.name.y)
+                    }
+                    _ => {
+                        let (title, body) = r.app.dialog_text(d);
+                        let lines = r.app.title_lines(&title, (rect.w - r.app.px(spacing::SPACE_16 * 2.0)) as f32);
+                        let top = rect.y + r.app.px(spacing::SPACE_12);
+                        let next = if matches!(d, Dialog::Conflict { .. } | Dialog::Unlock { .. }) { r.app.dialog_check_rect_in(rect).y } else { buttons };
+                        (rect, top, lines.clone(), top + row * (lines.len() + body.split('\n').count()) as i32, next)
+                    }
+                }
+            };
+            for (s, l) in short.iter().zip(long) {
+                let full = match &l {
+                    Dialog::Server(a) => a.title(),
+                    Dialog::Format(a) => a.title(),
+                    _ => r.app.dialog_text(&l).0,
+                };
+                let (sr, _, st, s_end, s_next) = place(&mut r, s);
+                let (lr, top, lt, l_end, l_next) = place(&mut r, &l);
+                assert_eq!(lt.len(), 2, "{tag}: “{full}” in two lines");
+                assert!(full.starts_with(&lt[0]) && full.ends_with(&lt[1]), "{tag}: “{full}” as {lt:?}");
+                if big == 1 {
+                    assert_eq!(st.len(), 1, "{tag}: {st:?} in one line");
+                }
+                // A line taller, centred where it was, unless the window is too short for that, and
+                // nothing under the title moved into it.
+                if !small {
+                    assert_eq!(lr.h - sr.h, row * (lt.len() - st.len()) as i32, "{tag}: “{full}”");
+                }
+                assert!(lr.bottom() <= h && lr.y >= 0, "{tag}: “{full}”: {lr:?} in the window");
+                assert!(s_end <= s_next && l_end <= l_next, "{tag}: “{full}”: what's under the title ends at {l_end}, the next part starts at {l_next}");
+                // Drawn: ink on both of the title's lines, and on the message's line under them.
+                r.app.dialog = Some(l);
+                r.app.invalidate_all();
+                let mut shot = vec![0u32; (w * h) as usize];
+                let mut canvas = crate::canvas::Canvas::new(&mut shot, w, h);
+                canvas.set_clip(Rect::new(0, 0, w, h));
+                r.app.paint(&mut canvas);
+                let surface = r.app.colors.surface;
+                let inked = |y0: i32| (y0 + 2..y0 + row - 2).any(|y| (lr.x + 2..lr.right() - 2).any(|x| shot[(y * w + x) as usize] != surface));
+                assert!(inked(top) && inked(top + row) && inked(top + 2 * row), "{tag}: “{full}”: the title's two lines, then the message");
+                r.app.dialog = None;
+            }
+        }
+        // Where every title fits, every dialog is the size it always was.
+        let mut r = connect_rig("long-titles-short");
+        r.app.resized(900, 700, 1.0);
+        let file = r.work().join("notes.txt");
+        fs::write(&file, "x").unwrap();
+        for d in [Dialog::ConfirmDelete { paths: vec![file.clone()], at: 1, empty: false }, Dialog::ConfirmQuit { at: 1 }] {
+            assert_eq!(r.app.dialog_rect_for(&d), r.app.dialog_rect_sized(false, 1));
         }
     }
 

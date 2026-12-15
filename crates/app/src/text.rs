@@ -439,6 +439,44 @@ impl Text {
     }
 }
 
+/// A dialog's title as lines no wider than `max`: one where it fits, otherwise two. It breaks
+/// between words, unless the word that doesn't fit, such as a long file name, is too long for a
+/// line of its own: then it breaks inside that word, where the first line is full, but never
+/// between a character and its accent or inside an emoji sequence. The second line can still be
+/// too wide; it's drawn cut in the middle, so the end of the name and the question still show.
+pub fn title_lines(s: &str, max: f32, mut measure: impl FnMut(&str) -> f32) -> Vec<String> {
+    if measure(s) <= max {
+        return vec![s.to_string()];
+    }
+    // The end of the longest run of whole words that fits.
+    let mut end = 0;
+    for (i, _) in s.match_indices(' ') {
+        if measure(&s[..i]) > max {
+            break;
+        }
+        end = i;
+    }
+    let rest = s[end..].trim_start();
+    let next = rest.split(' ').next().unwrap_or(rest);
+    if end == 0 || (measure(rest) > max && measure(next) > max) {
+        // The longest start that fits, found by halving: a name can be 255 bytes long.
+        let ends: Vec<usize> = s.char_indices().skip(1).filter(|&(_, c)| !joins_previous(c)).map(|(i, _)| i).collect();
+        let (mut lo, mut hi) = (0, ends.len());
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if measure(&s[..ends[mid - 1]]) <= max {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        // Not even one character fits: it goes on the first line anyway, as one would alone.
+        end = if lo == 0 { ends.first().copied().unwrap_or(s.len()) } else { ends[lo - 1] };
+    }
+    let (first, second) = (s[..end].trim_end(), s[end..].trim_start());
+    if second.is_empty() { vec![first.to_string()] } else { vec![first.to_string(), second.to_string()] }
+}
+
 /// Characters that stay attached to the one before them.
 fn joins_previous(c: char) -> bool {
     matches!(c, '\u{200d}' | '\u{fe0f}') || ('\u{300}'..='\u{36f}').contains(&c)
@@ -682,5 +720,26 @@ mod tests {
         assert_eq!(parse_fc_match("/a b.ttf\t2"), Some(("/a b.ttf".into(), 2)));
         assert_eq!(parse_fc_match("\t0"), None);
         assert_eq!(parse_fc_match("nonsense"), None);
+    }
+
+    #[test]
+    fn a_long_title_takes_two_lines_breaking_between_words_or_in_a_name_too_long_for_a_line() {
+        // Each character 10 wide, so a line holds 20.
+        let lines = |s: &str| title_lines(s, 200.0, |t| t.chars().count() as f32 * 10.0);
+        assert_eq!(lines("Delete “a.txt”?"), ["Delete “a.txt”?"], "it fits");
+        assert_eq!(lines("Operations are still running"), ["Operations are still", "running"], "between words");
+        // A name that fits on a line of its own goes there whole.
+        assert_eq!(lines("Delete “holiday-pics.zip”?"), ["Delete", "“holiday-pics.zip”?"]);
+        // One that doesn't starts on the first line, which ends where it's full; the rest
+        // goes on the second, which is cut in the middle where drawn if still too long.
+        assert_eq!(lines("Delete “a-very-long-name-indeed.txt” for good?"), ["Delete “a-very-long-", "name-indeed.txt” for good?"]);
+        assert_eq!(lines("“abcdefghijklmnopqrstuvwxyz” is already here"), ["“abcdefghijklmnopqrs", "tuvwxyz” is already here"]);
+        // Never between a letter and its accent, or inside an emoji sequence.
+        let accent = format!("{}e\u{301}xyz", "a".repeat(19));
+        assert_eq!(lines(&accent), ["a".repeat(19), "e\u{301}xyz".to_string()]);
+        let family = format!("{}👨\u{200d}👩\u{200d}👧 x", "a".repeat(19));
+        assert_eq!(lines(&family), ["a".repeat(19), "👨\u{200d}👩\u{200d}👧 x".to_string()]);
+        // Too narrow for even a character: one still goes first, rather than an empty line.
+        assert_eq!(title_lines("ab", 5.0, |t| t.chars().count() as f32 * 10.0), ["a", "b"]);
     }
 }

@@ -129,11 +129,15 @@ impl App {
 
     /// A dialog's title, in the title text (bold, and bigger than the message under it), centred
     /// in its row as any line is.
-    fn draw_dialog_title(&mut self, c: &mut Canvas, title: &str, x: f32, top: i32, row: i32, max: f32) {
+    fn draw_dialog_title(&mut self, c: &mut Canvas, lines: &[String], x: f32, top: i32, row: i32, max: f32) {
         let color = self.colors.foreground;
         let t = self.title_text();
         let by = top + ((row as f32 + t.ascent - t.descent) / 2.0).round() as i32;
-        t.draw_fitted(c, title, x, by, max, color);
+        // The second of two lines can still be too long: it's cut in the middle, so the end of
+        // a name and of the question show.
+        for (i, line) in lines.iter().enumerate() {
+            t.draw_fitted(c, line, x, by + row * i as i32, max, color);
+        }
     }
 
     /// The baseline that centers a line of text in a row.
@@ -835,14 +839,16 @@ impl App {
         let max = (r.w - self.px(spacing::SPACE_16 * 2.0)) as f32;
         let row = self.px(size::DIALOG_LINE);
         let top = r.y + self.px(spacing::SPACE_12);
+        let title = self.title_lines(&title, max);
         self.draw_dialog_title(c, &title, x, top, row, max);
+        let under = top + row * title.len() as i32;
         let line2_color = if matches!(&d, Dialog::Unlock { error: Some(_), waiting: false, .. }) { co.danger } else { co.muted };
         for (i, line) in line2.split('\n').enumerate() {
-            self.text.draw_fitted(c, line, x, self.baseline(top + row * (i as i32 + 1), row), max, line2_color);
+            self.text.draw_fitted(c, line, x, self.baseline(under + row * i as i32, row), max, line2_color);
         }
         if let Dialog::Unlock { field, .. } = &d {
             // The passphrase shows as a dot for each character, never as itself.
-            let fr = self.dialog_check_rect();
+            let fr = self.dialog_check_rect_in(r);
             c.rrect(fr, self.px(radius::CONTROL), co.base);
             c.frame(fr, HAIRLINE, co.accent_mark);
             let n = field.text.chars().count();
@@ -857,7 +863,7 @@ impl App {
             c.fill(Rect::new(caret_x, fr.y + (fr.h - caret_h) / 2, self.px(size::CARET).max(1), caret_h), co.foreground);
         }
         if let Dialog::Conflict { apply_to_all, .. } = &d {
-            let cr = self.dialog_check_rect();
+            let cr = self.dialog_check_rect_in(r);
             let s = self.px(size::CHECKBOX);
             let bx = Rect::new(cr.x, cr.y + (cr.h - s) / 2, s, s);
             if *apply_to_all {
@@ -882,10 +888,11 @@ impl App {
         let max = (r.w - self.px(spacing::SPACE_16 * 2.0)) as f32;
         let row = self.px(size::DIALOG_LINE);
         let top = l.top;
-        self.draw_dialog_title(c, &a.title(), x, top, row, max);
+        self.draw_dialog_title(c, &l.title, x, top, row, max);
+        let under = top + row * l.title.len() as i32;
         let color = if matches!(a.kind, AskKind::Login { again: true, .. }) { co.danger } else { co.muted };
         for (i, line) in l.lines.iter().enumerate() {
-            self.text.draw_fitted(c, line, x, self.baseline(top + row * (i as i32 + 1), row), max, color);
+            self.text.draw_fitted(c, line, x, self.baseline(under + row * i as i32, row), max, color);
         }
         for (stop, label, fr) in &l.fields {
             self.text.draw_fitted(c, label, x, self.baseline(fr.y, fr.h), (fr.x - r.x) as f32 - self.px(spacing::SPACE_24) as f32, co.muted);
@@ -923,9 +930,10 @@ impl App {
         let max = (r.w - self.px(spacing::SPACE_16 * 2.0)) as f32;
         let row = self.px(size::DIALOG_LINE);
         let top = l.top;
-        self.draw_dialog_title(c, &a.title(), x, top, row, max);
+        self.draw_dialog_title(c, &l.title, x, top, row, max);
+        let under = top + row * l.title.len() as i32;
         for (i, line) in l.lines.iter().enumerate() {
-            self.text.draw_fitted(c, line, x, self.baseline(top + row * (i as i32 + 1), row), max, co.muted);
+            self.text.draw_fitted(c, line, x, self.baseline(under + row * i as i32, row), max, co.muted);
         }
         let label_max = (l.name.x - r.x) as f32 - self.px(spacing::SPACE_24) as f32;
         self.text.draw_fitted(c, "Name", x, self.baseline(l.name.y, l.name.h), label_max, co.muted);
@@ -1071,7 +1079,8 @@ impl App {
         let l = self.rename_layout(d.names.len());
         let x = (r.x + self.px(spacing::SPACE_16)) as f32;
         let max = (r.w - self.px(spacing::SPACE_16 * 2.0)) as f32;
-        self.draw_dialog_title(c, &d.title(), x, r.y + self.px(spacing::SPACE_12), self.px(size::DIALOG_LINE), max);
+        // "Rename 12 items" is never long, so it keeps one line.
+        self.draw_dialog_title(c, &[d.title()], x, r.y + self.px(spacing::SPACE_12), self.px(size::DIALOG_LINE), max);
         for (label, field, focus) in [("Find", &l.find, Focus::Find), ("Replace with", &l.replace, Focus::Replace)] {
             self.text.draw_fitted(c, label, x, self.baseline(field.y, field.h), (field.x - r.x) as f32 - self.px(spacing::SPACE_24) as f32, co.muted);
             let f = if focus == Focus::Find { &d.find } else { &d.replace };
