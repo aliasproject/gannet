@@ -47,6 +47,7 @@ BUDGETS = [
     ("paint of that frame, nothing remembered", 4, "ms"),
     ("first dialog's bold, nothing remembered", 100, "ms"),
     ("Open With's first window", 25, "ms"),
+    ("long name: Open With's first window", 25, "ms"),
     ("copy 1 GiB across disks, vs cp", 1.10, "x cp"),
     ("move 5,000 files to Trash", 1000, "ms"),
     ("Space to the preview window", 25, "ms"),
@@ -287,7 +288,8 @@ def measure_dialog(h, results, runs):
     the bold remembered last time (ALI-3175); a later one draws with what's made. With nothing
     remembered, as on the first run ever, the first title is drawn in the regular and again in
     the bold once fontconfig answers: that's timed too, to the bold's frame. Escape closes each.
-    Then Open With, which draws its title in the bold too: launch to its window."""
+    Then Open With, which draws its title in the bold too: launch to its window, for a short name
+    and for one that takes two lines (ALI-3203)."""
     timed = {k: [] for k in ("first", "later", "first paint", "later paint", "cold", "cold paint", "cold bold")}
     for _ in range(runs):
         # Nothing remembered first: its run remembers the bold, so the next is warm.
@@ -335,7 +337,8 @@ def measure_dialog(h, results, runs):
     # One file whose name is too long for the title's line, which then takes two (ALI-3195).
     folder = DATA / "fixture-long-name"
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / ("holiday-photos-from-the-coast-" * 3 + "the-end.txt")).write_text("x")
+    long_name = "holiday-photos-from-the-coast-" * 3 + "the-end.txt"
+    (folder / long_name).write_text("x")
     long = {"first": [], "later": [], "first paint": [], "later paint": []}
     for _ in range(runs):
         log, env = log_env(h, "dialog")
@@ -361,13 +364,15 @@ def measure_dialog(h, results, runs):
     results["long name: Shift+Delete to a later dialog's frame"] = median(long["later"])
     results["long name: paint of the first dialog's frame"] = median(long["first paint"])
     results["long name: paint of a later dialog's frame"] = median(long["later paint"])
-    v = []
+    opened = {"notes.md": [], long_name: []}
     for _ in range(runs):
-        p, t = first_window(h, [str(PLAIN), "--open-with", "--what", "“notes.md”", "--type", "text/markdown"], env_for(h, "openwith"))
-        v.append(t)
-        stop(p)
-        time.sleep(0.2)
-    results["Open With's first window"] = median(v)
+        for name, v in opened.items():
+            p, t = first_window(h, [str(PLAIN), "--open-with", "--what", f"“{name}”", "--type", "text/markdown"], env_for(h, "openwith"))
+            v.append(t)
+            stop(p)
+            time.sleep(0.2)
+    results["Open With's first window"] = median(opened["notes.md"])
+    results["long name: Open With's first window"] = median(opened[long_name])
 
 
 def measure_preview(h, results, runs):
