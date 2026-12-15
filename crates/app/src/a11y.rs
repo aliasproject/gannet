@@ -1158,7 +1158,7 @@ fn dialog(app: &mut App) -> Option<(Vec<Node>, Modal, u64)> {
     let mut has = default.unwrap_or(DIALOG);
     match &d {
         Dialog::Conflict { apply_to_all, .. } => {
-            let mut check = Node::new(DIALOG_CHECK, Role::CheckBox, "Do the same for the rest", app.dialog_check_rect(), DIALOG).doing(Action::new("toggle", "Answer the rest the same way", "a"));
+            let mut check = Node::new(DIALOG_CHECK, Role::CheckBox, "Do the same for the rest", app.dialog_check_rect_in(r), DIALOG).doing(Action::new("toggle", "Answer the rest the same way", "a"));
             check.checked = Some(*apply_to_all);
             parts.push(check);
         }
@@ -1167,7 +1167,7 @@ fn dialog(app: &mut App) -> Option<(Vec<Node>, Modal, u64)> {
             let dot = |b: usize| field.text[..b].chars().count() * '•'.len_utf8();
             let mut f = crate::field::Field::new(&"•".repeat(field.text.chars().count()));
             (f.caret, f.anchor) = (dot(field.caret), dot(field.anchor));
-            let mut n = Node::new(PASSPHRASE, Role::PasswordText, "Passphrase", app.dialog_check_rect(), DIALOG).enabled(!*waiting);
+            let mut n = Node::new(PASSPHRASE, Role::PasswordText, "Passphrase", app.dialog_check_rect_in(r), DIALOG).enabled(!*waiting);
             n.field = Some(f);
             parts.push(n);
             // Typing goes to it, whichever button Enter presses.

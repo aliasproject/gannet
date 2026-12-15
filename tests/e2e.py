@@ -1579,6 +1579,52 @@ def trash_undo_and_delete_for_good(h):
 
 
 @check
+def a_long_name_in_a_dialogs_title_takes_two_lines(h):
+    """Delete for good with a file name too long for one line of its title: the title takes two,
+    starting with the start of the question and ending with the end of the name and the question,
+    and the dialog is one line taller, centred where it was, with its buttons still inside it. A
+    short name keeps one line. At 1x and 2x; the screenshots show it."""
+    fs = fresh_fs()
+    long = "holiday-photos-from-the-coast-" * 3 + "the-end.txt"
+    tree(fs, {"notes.txt": "n", long: "x"})
+    for scale in (1, 2):
+        a = App(h, fs)
+        try:
+            if scale == 2:
+                a.sway("output * scale 2")
+            a.wait(lambda s: s["count"] == 2 and s["targets"]["row_h"] == scale * ROW, "listed")
+            boxes = {}
+            # The long name sorts first.
+            for name, key in (("notes.txt", "End"), (long, "Home")):
+                a.key(key)
+                a.wait(lambda s: s["selected"] == [name])
+                a.key("Delete", mods=["shift"])
+                s = a.wait(lambda s: s["dialog"] == "delete" and s["targets"]["dialog"], "asks")
+                d = s["targets"]["dialog"]
+                boxes[name] = d
+                a.shot(f"long-title-{'long' if name == long else 'short'}-{scale}x")
+                x, y, w, hh = d["rect"]
+                assert all(by + bh <= y + hh for _, by, _, bh in d["buttons"]), f"{scale}x: buttons {d['buttons']} outside {d['rect']}"
+                a.key("Escape")
+                a.wait(lambda s: s["dialog"] == "")
+            short, longer = boxes["notes.txt"], boxes[long]
+            assert short["title"] == ["Delete “notes.txt” for good?"], short
+            question = f"Delete “{long}” for good?"
+            first, second = longer["title"]
+            assert question in (first + second, f"{first} {second}"), longer
+            # One line taller, centred where it was.
+            sx, sy, sw, sh = short["rect"]
+            lx, ly, lw, lh = longer["rect"]
+            assert (lw, lh - sh) == (sw, scale * 26), f"{scale}x: {short['rect']} then {longer['rect']}"
+            assert abs((ly + lh / 2) - (sy + sh / 2)) <= 1, f"{scale}x: {short['rect']} then {longer['rect']}"
+            assert (fs / long).exists() and (fs / "notes.txt").exists()
+        finally:
+            if scale == 2:
+                a.sway("output * scale 1")
+            a.close()
+
+
+@check
 def delete_twice_trashes_two_files(h):
     # After a delete the file that takes its place is selected, so Delete works again.
     fs = fresh_fs()

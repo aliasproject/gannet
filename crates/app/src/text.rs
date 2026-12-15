@@ -12,7 +12,7 @@ use std::sync::Arc;
 use swash::scale::image::Content;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::shape::{Direction, ShapeContext};
-use swash::text::{Codepoint, Script};
+use swash::text::{ClusterBreak, Codepoint, Script};
 use swash::zeno::{Format, Vector};
 use swash::{CacheKey, FontRef};
 
@@ -439,6 +439,73 @@ impl Text {
     }
 }
 
+/// A dialog's title as lines no wider than `max`: one where it fits, otherwise two. It breaks
+/// between words, unless the word that doesn't fit, such as a long file name, is too long for a
+/// line of its own: then it breaks inside that word, where the first line is full, but never
+/// between a character and its accent or inside an emoji sequence. The second line can still be
+/// too wide; it's drawn cut in the middle, so the end of the name and the question still show.
+pub fn title_lines(s: &str, max: f32, mut measure: impl FnMut(&str) -> f32) -> Vec<String> {
+    if measure(s) <= max {
+        return vec![s.to_string()];
+    }
+    // The end of the longest run of whole words that fits.
+    let mut end = 0;
+    for (i, _) in s.match_indices(' ') {
+        if measure(&s[..i]) > max {
+            break;
+        }
+        end = i;
+    }
+    let rest = s[end..].trim_start();
+    let next = rest.split(' ').next().unwrap_or(rest);
+    if end == 0 || (measure(rest) > max && measure(next) > max) {
+        // The longest start that fits, found by halving: a name can be 255 bytes long.
+        let ends = character_starts(s);
+        let (mut lo, mut hi) = (0, ends.len());
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if measure(&s[..ends[mid - 1]]) <= max {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        // Not even one character fits: it goes on the first line anyway, as one would alone.
+        end = if lo == 0 { ends.first().copied().unwrap_or(s.len()) } else { ends[lo - 1] };
+    }
+    let (first, second) = (s[..end].trim_end(), s[end..].trim_start());
+    if second.is_empty() { vec![first.to_string()] } else { vec![first.to_string(), second.to_string()] }
+}
+
+/// Where each character after the first starts, as a person counts them: a letter with its
+/// accents, a flag, or an emoji with its skin tone or the rest of its family is one.
+fn character_starts(s: &str) -> Vec<usize> {
+    use ClusterBreak as B;
+    let mut out = Vec::new();
+    let mut prev: Option<char> = None;
+    // How many flag letters in a row come before this one: each two make a flag.
+    let mut flags = 0;
+    for (i, c) in s.char_indices() {
+        let b = c.cluster_break();
+        if let Some(p) = prev {
+            let joined = match (p.cluster_break(), b) {
+                (_, B::EX | B::ZWJ | B::SM) | (B::PP, _) => true,
+                (B::ZWJ, _) => c.is_extended_pictographic(),
+                (B::RI, B::RI) => flags % 2 == 1,
+                // Korean letters that make one syllable.
+                (B::L, B::L | B::V | B::LV | B::LVT) | (B::LV | B::V, B::V | B::T) | (B::LVT | B::T, B::T) => true,
+                _ => false,
+            };
+            if !joined {
+                out.push(i);
+            }
+        }
+        flags = if b == B::RI { flags + 1 } else { 0 };
+        prev = Some(c);
+    }
+    out
+}
+
 /// Characters that stay attached to the one before them.
 fn joins_previous(c: char) -> bool {
     matches!(c, '\u{200d}' | '\u{fe0f}') || ('\u{300}'..='\u{36f}').contains(&c)
@@ -682,5 +749,37 @@ mod tests {
         assert_eq!(parse_fc_match("/a b.ttf\t2"), Some(("/a b.ttf".into(), 2)));
         assert_eq!(parse_fc_match("\t0"), None);
         assert_eq!(parse_fc_match("nonsense"), None);
+    }
+
+    #[test]
+    fn a_long_title_takes_two_lines_breaking_between_words_or_in_a_name_too_long_for_a_line() {
+        // Each character 10 wide, so a line holds 20.
+        let lines = |s: &str| title_lines(s, 200.0, |t| t.chars().count() as f32 * 10.0);
+        assert_eq!(lines("Delete “a.txt”?"), ["Delete “a.txt”?"], "it fits");
+        assert_eq!(lines("Operations are still running"), ["Operations are still", "running"], "between words");
+        // A name that fits on a line of its own goes there whole.
+        assert_eq!(lines("Delete “holiday-pics.zip”?"), ["Delete", "“holiday-pics.zip”?"]);
+        // One that doesn't starts on the first line, which ends where it's full; the rest
+        // goes on the second, which is cut in the middle where drawn if still too long.
+        assert_eq!(lines("Delete “a-very-long-name-indeed.txt” for good?"), ["Delete “a-very-long-", "name-indeed.txt” for good?"]);
+        assert_eq!(lines("“abcdefghijklmnopqrstuvwxyz” is already here"), ["“abcdefghijklmnopqrs", "tuvwxyz” is already here"]);
+        // Never between a letter and its accent, or inside an emoji sequence.
+        let accent = format!("{}e\u{301}xyz", "a".repeat(19));
+        assert_eq!(lines(&accent), ["a".repeat(19), "e\u{301}xyz".to_string()]);
+        let family = format!("{}👨\u{200d}👩\u{200d}👧 x", "a".repeat(19));
+        assert_eq!(lines(&family), ["a".repeat(19), "👨\u{200d}👩\u{200d}👧 x".to_string()]);
+        // Wherever the edge falls, with joiners, accents and skin tones taking no room, as drawn.
+        let drawn = |t: &str| t.chars().filter(|c| !matches!(c, '\u{200d}' | '\u{fe0f}' | '\u{300}'..='\u{36f}' | '\u{1f3fb}'..='\u{1f3ff}')).count() as f32 * 10.0;
+        for one in ["👨\u{200d}👩\u{200d}👧", "👍\u{1f3fd}", "🇨🇦", "❤\u{fe0f}", "e\u{301}", "한", "\u{1112}\u{1161}\u{11ab}"] {
+            let s = one.repeat(8);
+            for max in 1..=30 {
+                let lines = title_lines(&s, max as f32 * 10.0, drawn);
+                assert!(lines.concat() == s && lines.iter().all(|l| l.len() % one.len() == 0), "{one} in {max}: {lines:?}");
+            }
+        }
+        // An odd flag letter out is a character of its own, after the whole flags.
+        assert_eq!(character_starts("🇨🇦🇨"), ["🇨🇦".len()]);
+        // Too narrow for even a character: one still goes first, rather than an empty line.
+        assert_eq!(title_lines("ab", 5.0, |t| t.chars().count() as f32 * 10.0), ["a", "b"]);
     }
 }

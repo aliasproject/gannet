@@ -39,6 +39,10 @@ BUDGETS = [
     ("Shift+Delete to a later dialog's frame", 25, "ms"),
     ("paint of the first dialog's frame", 4, "ms"),
     ("paint of a later dialog's frame", 4, "ms"),
+    ("long name: Shift+Delete to the first dialog's frame", 25, "ms"),
+    ("long name: Shift+Delete to a later dialog's frame", 25, "ms"),
+    ("long name: paint of the first dialog's frame", 4, "ms"),
+    ("long name: paint of a later dialog's frame", 4, "ms"),
     ("first dialog's frame, nothing remembered", 25, "ms"),
     ("paint of that frame, nothing remembered", 4, "ms"),
     ("first dialog's bold, nothing remembered", 100, "ms"),
@@ -328,6 +332,35 @@ def measure_dialog(h, results, runs):
         results["first dialog's bold, nothing remembered"] = median(timed["cold bold"])
     else:
         print("note: the title was never drawn again in the bold; fine before ALI-3175, a bug after")
+    # One file whose name is too long for the title's line, which then takes two (ALI-3195).
+    folder = DATA / "fixture-long-name"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / ("holiday-photos-from-the-coast-" * 3 + "the-end.txt")).write_text("x")
+    long = {"first": [], "later": [], "first paint": [], "later paint": []}
+    for _ in range(runs):
+        log, env = log_env(h, "dialog")
+        p = subprocess.Popen([str(BENCH), str(folder)], env=env, stderr=subprocess.DEVNULL)
+        h.wait_window(30)
+        wait_log(log, "rows")
+        time.sleep(0.2)
+        key(env, "a", mods=("ctrl",))
+        for i in range(4):
+            time.sleep(0.2)
+            before = len([l for l in read_log(log) if l.startswith("paint")])
+            t0 = time.monotonic() * 1000
+            key(env, "Delete", mods=("shift",))
+            f = wait_log(log, "paint", after=before)
+            name = "first" if i == 0 else "later"
+            long[name].append(float(f[2]) - t0)
+            long[name + " paint"].append(int(f[1]) / 1000)
+            time.sleep(0.2)
+            key(env, "Escape")
+        stop(p)
+        time.sleep(0.3)
+    results["long name: Shift+Delete to the first dialog's frame"] = median(long["first"])
+    results["long name: Shift+Delete to a later dialog's frame"] = median(long["later"])
+    results["long name: paint of the first dialog's frame"] = median(long["first paint"])
+    results["long name: paint of a later dialog's frame"] = median(long["later paint"])
     v = []
     for _ in range(runs):
         p, t = first_window(h, [str(PLAIN), "--open-with", "--what", "“notes.md”", "--type", "text/markdown"], env_for(h, "openwith"))

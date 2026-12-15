@@ -905,6 +905,15 @@ mod bench {
         let optional = |r: Option<crate::canvas::Rect>| r.map_or_else(|| "null".to_string(), rect);
         let (empty_trash, info_open) = (optional(a.empty_trash_rect()), optional(a.info_open_rect()));
         let ticked = matches!(a.dialog, Some(crate::app::Dialog::Conflict { apply_to_all: true, .. }));
+        // The open dialog's box, its title's lines and its buttons.
+        let dialog = match a.dialog.take() {
+            Some(d) => {
+                let (r, title, buttons) = (a.dialog_rect_for(&d), a.dialog_title(&d), a.dialog_button_rects(&d));
+                a.dialog = Some(d);
+                format!("{{\"rect\":{},\"title\":{},\"buttons\":{}}}", rect(r), list(title.into_iter()), rects(buttons))
+            }
+            None => "null".to_string(),
+        };
         // The format dialog's parts: its box, the note under the name, where the formats show,
         // each format's row as scrolled, which of them show, and the buttons.
         let format = match a.dialog.take() {
@@ -933,7 +942,7 @@ mod bench {
             }
         };
         format!(
-            "{{\"name_field\":{},\"large\":{},\"nav\":{},\"crumbs\":{},\"row_h\":{},\"header\":{},\"places\":{},\"ejects\":{},\"closes\":{},\"menu\":{},\"submenu\":{},\"gone\":{},\"dialog_line\":{},\"empty_trash\":{},\"info_open\":{},\"dialog_ticked\":{},\"format\":{}}}",
+            "{{\"name_field\":{},\"large\":{},\"nav\":{},\"crumbs\":{},\"row_h\":{},\"header\":{},\"places\":{},\"ejects\":{},\"closes\":{},\"menu\":{},\"submenu\":{},\"gone\":{},\"dialog_line\":{},\"empty_trash\":{},\"info_open\":{},\"dialog_ticked\":{},\"format\":{},\"dialog\":{}}}",
             a.name_field_rect().map_or_else(|| "null".to_string(), rect),
             a.large_targets,
             rects((0..3).map(|i| a.nav_rect(i)).collect()),
@@ -951,6 +960,7 @@ mod bench {
             info_open,
             ticked,
             format,
+            dialog,
         )
     }
 
