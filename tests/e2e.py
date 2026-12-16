@@ -5700,10 +5700,19 @@ def sound_plays_with_its_controls(h):
         if name == "a-tone.mp3":
             a.shot("preview-sound")
             a.key("p")
-            s = a.wait(lambda s: video_of(s).get("paused"), "paused")
-            at = video_of(s)["position"]
+            a.wait(lambda s: video_of(s).get("paused"), "paused")
+            # The window says so at once, and the player's last report of where it stopped comes
+            # up to a quarter of a second later. Then it doesn't move at all.
+            held = [None, 0]
+            def still(s):
+                v, now = video_of(s), time.monotonic()
+                if not v["paused"] or v["position"] != held[0]:
+                    held[:] = [v["position"], now]
+                return now - held[1] > 0.5
+            a.wait(still, "it stops", timeout=3)
             time.sleep(0.5)
-            assert abs(video_of(a.state())["position"] - at) < 0.05, "it stays paused"
+            v = video_of(a.wait(lambda s: "position" in video_of(s), "its state"))
+            assert v["paused"] and v["position"] == held[0], f"it stays paused at {held[0]}: {v}"
             a.key("m")
             a.wait(lambda s: video_of(s).get("muted"), "muted")
             a.shot("preview-sound-paused-muted")
