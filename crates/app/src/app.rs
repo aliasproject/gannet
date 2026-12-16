@@ -855,7 +855,7 @@ pub struct App {
     /// A look at whether the folder showing is still the one at its path is under way.
     checking: Arc<AtomicBool>,
     load: Option<LoadHandle>,
-    pub(crate) load_gen: u64,
+    load_gen: u64,
     derive_gen: u64,
     derive_cancel: Arc<AtomicBool>,
     req_hidden: bool,
@@ -18802,6 +18802,21 @@ mod tests {
         assert_eq!(tip(&r.app), Some(a.as_str()));
         r.press(k::KEY_ISO_Level3_Shift, false);
         assert!(tip(&r.app).is_some(), "AltGr is a modifier too");
+        // Nor does a nudge while it's due, onto nothing or onto a name that fits.
+        for at in [r.app.layout().status, short] {
+            r.press(k::KEY_Home, false);
+            r.point(at);
+            r.wait_for_tip();
+            assert_eq!(tip(&r.app), Some(a.as_str()));
+        }
+        // With none to show for the keyboard, what the pointer moved onto meanwhile has its turn.
+        r.press(k::KEY_End, false);
+        r.point(r.app.nav_rect(0));
+        r.wait_for_tip();
+        assert_eq!(tip(&r.app), None);
+        r.app.on_timer(Instant::now() + Duration::from_secs(1));
+        assert_eq!(tip(&r.app), Some("Back (Alt+Left)"));
+        r.point(r.app.layout().status);
         // One that has takes its place.
         r.point(r.app.nav_rect(2));
         r.wait_for_tip();
@@ -18825,6 +18840,14 @@ mod tests {
         r.app.input(Input::Move { x: (first.x + 60) as f64, y: (first.y + 5) as f64 });
         r.wait_for_tip();
         assert_eq!(tip(&r.app), Some(a.as_str()));
+        // Reading the same folder again doesn't bring back one that was hidden.
+        r.press(k::KEY_Escape, false);
+        fs::write(r.work().join("sub/z"), "x").unwrap();
+        r.app.folder_changed();
+        r.pump_until("read again", |app| !app.loading && app.rows.len() == 2);
+        r.app.input(Input::Move { x: (first.x + 70) as f64, y: (first.y + 5) as f64 });
+        r.wait_for_tip();
+        assert_eq!(tip(&r.app), None);
     }
 
     #[test]

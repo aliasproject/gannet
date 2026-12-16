@@ -7,6 +7,7 @@
 //! Moving the pointer only notes what it's on. Whether a name is cut, which means measuring it, is
 //! worked out when the wait is over.
 
+use std::path::PathBuf;
 use std::time::Instant;
 
 use gannet_core::tokens::{motion, radius, size, spacing};
@@ -64,10 +65,9 @@ pub struct Tips {
     pub shown: Option<Tip>,
     /// When one is due, what about, and whether the keyboard asked.
     due: Option<(Instant, Spot, bool)>,
-    /// What the pointer was on when a key or a click hid its tooltip, and which reading of the
-    /// folder it was in. It has no other until the pointer has been somewhere else, or the row is
-    /// another file's.
-    quiet: Option<(Spot, u64)>,
+    /// What the pointer was on when a key or a click hid its tooltip, and the file, for a row. It
+    /// has no other until the pointer has been somewhere else, or the row is another file's.
+    quiet: Option<(Spot, Option<PathBuf>)>,
     /// Escape hid one and is still held, so its repeats do nothing either.
     escape_held: bool,
 }
@@ -80,7 +80,17 @@ impl App {
     pub(crate) fn tip_on_timer(&mut self, now: Instant) {
         if let Some((_, spot, keyboard)) = self.tips.due.take_if(|(t, ..)| *t <= now) {
             self.show_tip(spot, keyboard);
+            if keyboard {
+                // The pointer may have moved onto something while this one waited.
+                self.tip_pointer_moved();
+            }
         }
+    }
+
+    /// The file a row shows.
+    fn spot_file(&self, spot: Spot) -> Option<PathBuf> {
+        let Spot::At(Hit::Row(row)) = spot else { return None };
+        Some(self.listing.as_ref()?.path(*self.rows.get(row)?))
     }
 
     /// What the pointer is on that can have a tooltip.
@@ -107,13 +117,17 @@ impl App {
     /// The pointer moved, and `hover` says what it's on.
     pub(crate) fn tip_pointer_moved(&mut self) {
         let spot = self.pointer_spot();
-        if let Some((q, load)) = self.tips.quiet
-            && Some(q) == spot
-            && (load == self.load_gen || !matches!(q, Spot::At(Hit::Row(_))))
+        if let Some((q, file)) = &self.tips.quiet
+            && Some(*q) == spot
+            && *file == self.spot_file(*q)
         {
             return;
         }
         self.tips.quiet = None;
+        if self.tips.due.is_some_and(|(.., keyboard)| keyboard) {
+            // The keyboard's goes first, and then it's the pointer's turn.
+            return;
+        }
         if self.tips.shown.as_ref().is_some_and(|t| t.keyboard) {
             // The keyboard's stays up until there's another to show, or the keyboard moves on.
             let on = self.tips.shown.as_ref().map(|t| t.spot) == spot;
@@ -150,7 +164,7 @@ impl App {
         let hit = self.hit(x, y);
         let on = self.on_tip(x, y, hit);
         self.hide_tip();
-        self.tips.quiet = self.pointer_spot().map(|s| (s, self.load_gen));
+        self.tips.quiet = self.pointer_spot().map(|s| (s, self.spot_file(s)));
         if on {
             self.set_hover(hit);
         }
@@ -170,7 +184,7 @@ impl App {
         }
         let up = self.tips.shown.is_some();
         self.hide_tip();
-        self.tips.quiet = self.pointer_spot().map(|s| (s, self.load_gen));
+        self.tips.quiet = self.pointer_spot().map(|s| (s, self.spot_file(s)));
         self.tips.escape_held = escape && up;
         self.tips.escape_held
     }
