@@ -18639,10 +18639,11 @@ mod tests {
         }
     }
 
-    /// Two names too long for the list, with a short one after them.
-    fn long_names(tag: &str) -> (Rig, String, String) {
+    /// Two names too long for the list, with a short one after them. None with no font to measure
+    /// them in, as in CI.
+    fn long_names(tag: &str) -> Option<(Rig, String, String)> {
         let mut r = Rig::new(tag);
-        let (path, index) = crate::text::fc_match("sans").expect("a font to measure with");
+        let (path, index) = crate::text::fc_match("sans")?;
         assert!(r.app.text.add_font(&path, index));
         let (a, b) = (format!("a{}.txt", "long name ".repeat(20)), format!("b{}.txt", "x".repeat(240)));
         for n in [a.as_str(), b.as_str(), "short.txt"] {
@@ -18650,7 +18651,7 @@ mod tests {
         }
         let w = r.work();
         r.open(w);
-        (r, a, b)
+        Some((r, a, b))
     }
 
     #[test]
@@ -18709,7 +18710,7 @@ mod tests {
 
     #[test]
     fn only_a_cut_name_has_a_tooltip_and_it_lies_over_its_own_row() {
-        let (mut r, a, b) = long_names("tip-names");
+        let Some((mut r, a, b)) = long_names("tip-names") else { return };
         for scale in [1.0, 2.0] {
             r.app.resized((1280.0 * scale) as i32, (800.0 * scale) as i32, scale);
             r.app.text.set_size(crate::text::UI_PX * scale as f32, false);
@@ -18737,7 +18738,7 @@ mod tests {
 
     #[test]
     fn a_click_on_a_tooltip_is_for_nothing_under_it() {
-        let (mut r, ..) = long_names("tip-click");
+        let Some((mut r, ..)) = long_names("tip-click") else { return };
         r.app.resized(700, 500, 1.0);
         r.point(r.row_rect(0));
         r.wait_for_tip();
@@ -18753,7 +18754,7 @@ mod tests {
 
     #[test]
     fn the_keyboard_shows_a_cut_names_tooltip_where_it_stops() {
-        let (mut r, _, b) = long_names("tip-keys");
+        let Some((mut r, _, b)) = long_names("tip-keys") else { return };
         r.press(k::KEY_Home, false);
         r.press(k::KEY_Down, false);
         assert_eq!(tip(&r.app), None, "not while moving");
@@ -18768,7 +18769,7 @@ mod tests {
 
     #[test]
     fn a_name_scrolled_out_of_view_has_no_tooltip() {
-        let (mut r, ..) = long_names("tip-away");
+        let Some((mut r, ..)) = long_names("tip-away") else { return };
         for i in 0..100 {
             fs::write(r.work().join(format!("z{i}")), "x").unwrap();
         }
@@ -18788,7 +18789,7 @@ mod tests {
     #[test]
     fn a_key_that_scrolls_the_list_gives_a_still_pointer_no_tooltip() {
         let mut r = Rig::new("tip-still");
-        let (path, index) = crate::text::fc_match("sans").expect("a font to measure with");
+        let Some((path, index)) = crate::text::fc_match("sans") else { return };
         assert!(r.app.text.add_font(&path, index));
         for i in 0..100 {
             fs::write(r.work().join(format!("{i:03}{}", "long name ".repeat(20))), "x").unwrap();
@@ -18806,7 +18807,7 @@ mod tests {
 
     #[test]
     fn the_keyboards_tooltip_doesnt_mind_the_pointer() {
-        let (mut r, a, _) = long_names("tip-nudge");
+        let Some((mut r, a, _)) = long_names("tip-nudge") else { return };
         let short = r.row_rect(2);
         r.point(short);
         r.press(k::KEY_Home, false);
@@ -18851,7 +18852,7 @@ mod tests {
 
     #[test]
     fn a_click_that_opens_a_folder_leaves_the_row_then_under_the_pointer_its_tooltip() {
-        let (mut r, a, _) = long_names("tip-open");
+        let Some((mut r, a, _)) = long_names("tip-open") else { return };
         fs::create_dir_all(r.work().join("sub")).unwrap();
         fs::write(r.work().join("sub").join(&a), "x").unwrap();
         r.app.folder_changed();
@@ -18900,7 +18901,7 @@ mod tests {
 
     #[test]
     fn scrolling_hides_a_tooltip_and_so_does_its_name_changing() {
-        let (mut r, a, _) = long_names("tip-scroll");
+        let Some((mut r, a, _)) = long_names("tip-scroll") else { return };
         r.point(r.row_rect(0));
         r.wait_for_tip();
         r.app.input(Input::Scroll { lines: 1.0, pixels: 0.0 });
