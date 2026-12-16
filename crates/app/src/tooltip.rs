@@ -65,6 +65,9 @@ pub struct Tips {
     pub shown: Option<Tip>,
     /// When one is due, what about, and whether the keyboard asked.
     due: Option<(Instant, Spot, bool)>,
+    /// The pointer itself moved while the keyboard's was due, so it has its turn after that. What's
+    /// under a still pointer changes too, when a key scrolls the list, and that doesn't count.
+    pointer_waits: bool,
     /// What the pointer was on when a key or a click hid its tooltip, and the file, for a row. It
     /// has no other until the pointer has been somewhere else, or the row is another file's.
     quiet: Option<(Spot, Option<PathBuf>)>,
@@ -79,9 +82,9 @@ impl App {
 
     pub(crate) fn tip_on_timer(&mut self, now: Instant) {
         if let Some((_, spot, keyboard)) = self.tips.due.take_if(|(t, ..)| *t <= now) {
+            let pointer_waits = std::mem::take(&mut self.tips.pointer_waits);
             self.show_tip(spot, keyboard);
-            if keyboard {
-                // The pointer may have moved onto something while this one waited.
+            if pointer_waits {
                 self.tip_pointer_moved();
             }
         }
@@ -125,7 +128,7 @@ impl App {
         }
         self.tips.quiet = None;
         if self.tips.due.is_some_and(|(.., keyboard)| keyboard) {
-            // The keyboard's goes first, and then it's the pointer's turn.
+            self.tips.pointer_waits = true;
             return;
         }
         if self.tips.shown.as_ref().is_some_and(|t| t.keyboard) {
@@ -209,6 +212,7 @@ impl App {
 
     pub(crate) fn hide_tip(&mut self) {
         self.tips.due = None;
+        self.tips.pointer_waits = false;
         if let Some(t) = self.tips.shown.take() {
             self.invalidate(t.rect);
         }

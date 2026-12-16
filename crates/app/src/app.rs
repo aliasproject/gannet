@@ -18786,6 +18786,25 @@ mod tests {
     }
 
     #[test]
+    fn a_key_that_scrolls_the_list_gives_a_still_pointer_no_tooltip() {
+        let mut r = Rig::new("tip-still");
+        let (path, index) = crate::text::fc_match("sans").expect("a font to measure with");
+        assert!(r.app.text.add_font(&path, index));
+        for i in 0..100 {
+            fs::write(r.work().join(format!("{i:03}{}", "long name ".repeat(20))), "x").unwrap();
+        }
+        let w = r.work();
+        r.open(w);
+        r.press(k::KEY_Home, false);
+        r.point(r.row_rect(3));
+        r.press(k::KEY_End, false);
+        assert!(r.app.scroll > 0.0 && r.app.hover != Hit::Row(3), "another row is under the pointer");
+        r.wait_for_tip();
+        assert!(tip(&r.app).is_some_and(|t| t.starts_with("099")));
+        assert_eq!(r.app.tip_due(), None, "the pointer's isn't waiting to replace it");
+    }
+
+    #[test]
     fn the_keyboards_tooltip_doesnt_mind_the_pointer() {
         let (mut r, a, _) = long_names("tip-nudge");
         let short = r.row_rect(2);
@@ -18809,7 +18828,14 @@ mod tests {
             r.wait_for_tip();
             assert_eq!(tip(&r.app), Some(a.as_str()));
         }
-        // With none to show for the keyboard, what the pointer moved onto meanwhile has its turn.
+        // What the pointer moved onto meanwhile has its turn after the keyboard's.
+        r.press(k::KEY_Home, false);
+        r.point(r.app.nav_rect(2));
+        r.wait_for_tip();
+        assert_eq!(tip(&r.app), Some(a.as_str()));
+        r.app.on_timer(Instant::now() + Duration::from_secs(1));
+        assert_eq!(tip(&r.app), Some("Up (Alt+Up)"));
+        // And when the keyboard had none to show.
         r.press(k::KEY_End, false);
         r.point(r.app.nav_rect(0));
         r.wait_for_tip();
