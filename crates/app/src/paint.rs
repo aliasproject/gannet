@@ -18,12 +18,24 @@ use crate::rename_many::{Focus, RenameMany};
 use crate::connect::{AskKind, ServerAsk, Stop as ServerStop, more_label};
 use crate::format_drive::{FormatAsk, Stop as FormatStop};
 
+/// Where the list's columns are.
+#[derive(Clone, Copy)]
+pub(crate) struct NameColumns {
+    pub date_x: i32,
+    pub name_x: i32,
+    /// The location column's place and width, where it shows.
+    pub origin: Option<(i32, i32)>,
+    /// How wide a name can be beside a short size.
+    pub name_max: f32,
+}
+
 impl App {
     pub fn paint(&mut self, c: &mut Canvas) {
         self.typing_drawn = self.typing_place();
         self.typing_drawn_id = self.typing_drawn.map(|place| self.field_id(place));
         if self.viewer {
-            return self.paint_preview(c);
+            self.paint_preview(c);
+            return self.paint_tip(c);
         }
         let l = self.layout();
         let clip = c.clip();
@@ -65,6 +77,7 @@ impl App {
             self.paint_dialog(c);
         }
         self.paint_drag_label(c);
+        self.paint_tip(c);
     }
 
     /// The target a drag is over, if it's this row or place.
@@ -455,6 +468,7 @@ impl App {
         let icon = self.px(size::ICON);
         // Worked out while the places are still here: they're moved out while they're drawn.
         let ejects: Vec<Option<Rect>> = (0..self.places.len()).map(|i| self.eject_rect(i)).collect();
+        let names: Vec<(i32, f32)> = (0..self.places.len()).map(|i| self.place_name_room(i)).collect();
         let tops: Vec<i32> = (0..self.places.len()).map(|i| self.place_top(i)).collect();
         let heading = self.px(crate::app::SIDEBAR_HEADING);
         for (h, label) in self.sidebar_headings() {
@@ -512,16 +526,14 @@ impl App {
             // A pin being carried elsewhere is dimmed where it was, like the Trash a drag can't use.
             let off = (trash_off && p.kind == PlaceKind::Trash) || (p.kind == PlaceKind::Pinned && carried.as_ref() == Some(&p.path));
             self.icons.draw(c, ic, r.x + self.px(spacing::SPACE_8), y + (row - icon) / 2, icon, if here { co.on_selection } else if off { co.border } else { co.muted });
-            let tx = (r.x + self.px(size::PLACE_NAME_INSET)) as f32;
+            let (tx, max) = names[i];
             // A drive that's busy, or not mounted yet, is quieter than the rest, as is a share
             // being disconnected.
             let waiting = p.volume.as_ref().is_some_and(|v| v.mount.is_none() || self.drive_busy(v)) || (p.kind == PlaceKind::Network && self.shares_busy.contains(&p.path));
             let color = if here { co.on_selection } else if off { co.border } else if waiting { co.muted } else { co.foreground };
             let eject = ejects[i];
-            let right = eject.map_or(r.right() - self.px(spacing::SPACE_6), |e| e.x);
-            let max = right as f32 - tx;
             let by = self.baseline(y, row);
-            self.text.draw_fitted(c, &p.label, tx, by, max, color);
+            self.text.draw_fitted(c, &p.label, tx as f32, by, max, color);
             if let Some(area) = eject {
                 // The highlight covers all of the space that takes the button's clicks, so what
                 // lights up is what a click there does. The icon stays where it was.
@@ -618,11 +630,8 @@ impl App {
         let first = (self.scroll / row_h as f64) as usize;
         let offset = (self.scroll - first as f64 * row_h as f64) as i32;
         let clip = c.clip().intersect(area);
-        let date_x = area.right() - self.px(spacing::SPACE_14) - l.col_date;
-        let size_x = date_x - l.col_size;
-        let name_x = area.x + self.px(size::NAME_INSET);
-        let origin = self.origin_column(area, size_x).filter(|_| listing.is_trash() || listing.is_recent() || listing.search().is_some());
-        let name_max = (origin.map_or(size_x, |(ox, _)| ox) - self.px(spacing::SPACE_10) - name_x) as f32;
+        let cols = self.name_columns(&listing);
+        let NameColumns { date_x, name_x, origin, name_max } = cols;
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let icon = self.px(size::ICON);
         let now = time::now();
@@ -683,7 +692,7 @@ impl App {
                 let size_text = format::size_cell(&listing, id, self.show_hidden);
                 let size_w = if size_text.is_empty() { 0.0 } else { self.text.measure(&size_text) };
                 let size_left = (date_x - self.px(spacing::SPACE_16)) as f32 - size_w;
-                let row_name_max = if origin.is_none() { name_max.min(size_left - (self.px(spacing::SPACE_10) + name_x) as f32) } else { name_max };
+                let row_name_max = self.name_room(&cols, size_w);
                 // Recent's and the Trash's rows are each somewhere of their own.
                 let is_cut = !self.cut_paths.is_empty() && {
                     let here = listing.path(id);
@@ -759,6 +768,36 @@ impl App {
     }
 
     /// Where the Trash view's "Original location" column goes, between the names and sizes.
+    /// Where the list's columns are, for the folder it shows.
+    pub(crate) fn name_columns(&self, listing: &gannet_core::listing::Listing) -> NameColumns {
+        let l = self.layout();
+        let date_x = l.list.right() - self.px(spacing::SPACE_14) - l.col_date;
+        let size_x = date_x - l.col_size;
+        let name_x = l.list.x + self.px(size::NAME_INSET);
+        let origin = self.origin_column(l.list, size_x).filter(|_| listing.is_trash() || listing.is_recent() || listing.search().is_some());
+        let name_max = (origin.map_or(size_x, |(ox, _)| ox) - self.px(spacing::SPACE_10) - name_x) as f32;
+        NameColumns { date_x, name_x, origin, name_max }
+    }
+
+    /// How wide a row's name can be, beside a size or count `size_w` wide.
+    pub(crate) fn name_room(&self, c: &NameColumns, size_w: f32) -> f32 {
+        if c.origin.is_some() {
+            return c.name_max;
+        }
+        let size_left = (c.date_x - self.px(spacing::SPACE_16)) as f32 - size_w;
+        c.name_max.min(size_left - (self.px(spacing::SPACE_10) + c.name_x) as f32)
+    }
+
+    /// Where a place's name starts in the sidebar, and how wide it can be.
+    pub(crate) fn place_name_room(&self, i: usize) -> (i32, f32) {
+        let l = self.layout();
+        let x = l.sidebar.x + self.px(spacing::SPACE_6);
+        let w = l.sidebar.w - self.px(spacing::SPACE_6 + spacing::SPACE_7) - self.side_bar_room();
+        let tx = x + self.px(size::PLACE_NAME_INSET);
+        let right = self.eject_rect(i).map_or(x + w - self.px(spacing::SPACE_6), |e| e.x);
+        (tx, (right - tx) as f32)
+    }
+
     pub(crate) fn origin_column(&self, area: Rect, size_x: i32) -> Option<(i32, i32)> {
         let name_x = area.x + self.px(size::NAME_INSET);
         let room = size_x - self.px(spacing::SPACE_10) - name_x;

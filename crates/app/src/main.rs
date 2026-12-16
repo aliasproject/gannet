@@ -29,6 +29,7 @@ mod service;
 mod text;
 mod thumbs;
 mod tools;
+mod tooltip;
 mod wallpaper;
 mod wl;
 
@@ -971,6 +972,7 @@ mod bench {
     }
 
     pub fn dump(a: &App, targets: &str) -> String {
+        let tooltip = a.tips.shown.as_ref().map_or_else(|| "null".to_string(), |t| format!("{{\"text\":{},\"rect\":[{},{},{},{}]}}", esc(t.text()), t.rect.x, t.rect.y, t.rect.w, t.rect.h));
         let name = |i: u32| a.listing.as_ref().map_or_else(String::new, |l| String::from_utf8_lossy(l.name(i)).into_owned());
         let edit = match &a.edit {
             Edit::None => "none".to_string(),
@@ -980,7 +982,7 @@ mod bench {
             Edit::NewFolder(f) => format!("newfolder:{}", f.text),
         };
         format!(
-            "{{\"dir\":{},\"loading\":{},\"count\":{},\"names\":{},\"sizes\":{},\"cursor\":{},\"cursor_shown\":{},\"selected\":{},\"filter\":{},\"edit\":{},\"name_error\":{},\"hidden\":{},\"sort\":{},\"desc\":{},\"scroll\":{},\"notices\":{},\"menu\":{},\"menu_items\":{},\"menu_off\":{},\"menu_at\":{},\"submenu\":{},\"submenu_at\":{},\"error\":{},\"base\":{},\"can_back\":{},\"can_forward\":{},\"jobs\":{},\"visible_jobs\":{},\"dialog\":{},\"undo\":{},\"redo\":{},\"panel\":{},\"preview\":{},\"previewing\":{},\"drag\":{},\"places\":{},\"headings\":{},\"side_scroll\":{},\"side_max\":{},\"chooser\":{},\"searching\":{},\"found\":{},\"locations\":{},\"status\":{},\"thumbs\":{},\"side_focus\":{},\"server\":{},\"format\":{},\"suggest\":{},\"message\":{},\"composing\":{},\"targets\":{}}}\n",
+            "{{\"dir\":{},\"loading\":{},\"count\":{},\"names\":{},\"sizes\":{},\"cursor\":{},\"cursor_shown\":{},\"selected\":{},\"filter\":{},\"edit\":{},\"name_error\":{},\"hidden\":{},\"sort\":{},\"desc\":{},\"scroll\":{},\"notices\":{},\"menu\":{},\"menu_items\":{},\"menu_off\":{},\"menu_at\":{},\"submenu\":{},\"submenu_at\":{},\"error\":{},\"base\":{},\"can_back\":{},\"can_forward\":{},\"jobs\":{},\"visible_jobs\":{},\"dialog\":{},\"undo\":{},\"redo\":{},\"panel\":{},\"preview\":{},\"previewing\":{},\"drag\":{},\"places\":{},\"headings\":{},\"side_scroll\":{},\"side_max\":{},\"chooser\":{},\"searching\":{},\"found\":{},\"locations\":{},\"status\":{},\"thumbs\":{},\"side_focus\":{},\"server\":{},\"format\":{},\"suggest\":{},\"message\":{},\"composing\":{},\"tooltip\":{},\"targets\":{}}}\n",
             esc(&a.dir.to_string_lossy()),
             a.loading,
             a.rows.len(),
@@ -1050,6 +1052,7 @@ mod bench {
             suggest(a),
             a.list_message().map_or_else(|| "null".to_string(), |m| esc(&m.0)),
             a.composing.as_ref().map_or_else(|| "null".to_string(), |(c, _)| esc(&c.text)),
+            tooltip,
             targets,
         )
     }

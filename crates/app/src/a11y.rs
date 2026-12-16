@@ -21,6 +21,7 @@ use gannet_core::tokens::{size, spacing};
 use crate::app::{App, Edit, GoneButton, Layout};
 use crate::canvas::Rect;
 use crate::field::Field;
+use crate::tooltip::Spot;
 
 /// Ids of the window's fixed parts. Places are by their place in the sidebar.
 pub const FRAME: u64 = 1;
@@ -39,6 +40,8 @@ pub const EMPTY_TRASH: u64 = 8;
 /// nearest folder above it.
 pub const GONE_RESTORE: u64 = 9;
 pub const GONE_GO_TO: u64 = 10;
+pub const FORWARD: u64 = 11;
+pub const UP: u64 = 12;
 
 fn gone_id(b: GoneButton) -> u64 {
     if b == GoneButton::Restore { GONE_RESTORE } else { GONE_GO_TO }
@@ -61,6 +64,9 @@ pub const PREVIEW_NEXT: u64 = 55;
 pub const PREVIEW_CLOSE: u64 = 56;
 /// The line of a document the caret is on, in caret mode.
 pub const PREVIEW_CARET_LINE: u64 = 57;
+/// A video's or a sound's buttons.
+pub const PREVIEW_PLAY: u64 = 58;
+pub const PREVIEW_MUTE: u64 = 59;
 // The Open With window. Its apps and headings are numbered from `OPEN_WITH_ROW0`, each keeping
 // its number while the window is open.
 pub const OPEN_WITH_SEARCH: u64 = 60;
@@ -900,7 +906,7 @@ impl Link {
         // In the order they're drawn: the toolbar, with the typed path in the path bar's place,
         // the sidebar, the list's headings, the list, the panel below it, and last, as it's on
         // top of the list, the field a row is renamed in.
-        let mut frame_kids = vec![BACK];
+        let mut frame_kids = vec![BACK, FORWARD, UP];
         frame_kids.extend(field(PATH_FIELD));
         let suggestions = suggestions(app);
         frame_kids.extend(suggestions.first().map(|n| n.id));
@@ -926,6 +932,8 @@ impl Link {
         let mut fixed = vec![
             Node::new(FRAME, Role::Frame, format!("{title} - Gannet"), Rect::new(0, 0, app.w, app.h), 0).with_children(frame_kids),
             Node::new(BACK, Role::PushButton, "Back", app.nav_rect(0), FRAME).enabled(app.history.can_go_back()).doing(click("Go back", "<Alt>Left")),
+            Node::new(FORWARD, Role::PushButton, "Forward", app.nav_rect(1), FRAME).enabled(app.history.can_go_forward()).doing(click("Go forward", "<Alt>Right")),
+            Node::new(UP, Role::PushButton, "Up", app.nav_rect(2), FRAME).enabled(app.up_target().is_some()).doing(click("Go to the folder above", "<Alt>Up")),
             Node::new(SIDEBAR, Role::List, "Places", l.sidebar, FRAME).with_children(side),
             // What the list says when it has no rows: that the folder's empty, or why it can't be shown.
             // Not while a new folder is being named in it, which takes that message's place.
@@ -1046,6 +1054,13 @@ impl Link {
             Node::new(PREVIEW_NEXT, Role::PushButton, "Next file", Rect::default(), FRAME).enabled(s.can_step.1).doing(click("Show the next file in the folder", keys("Right"))),
             Node::new(PREVIEW_CLOSE, Role::PushButton, "Close", Rect::default(), FRAME).doing(click("Close the preview", keys("Escape"))),
         ];
+        // A video's or a sound's own, named for what they do now.
+        for (id, spot, what) in [(PREVIEW_PLAY, Spot::Play, "Play or pause"), (PREVIEW_MUTE, Spot::Mute, "Turn the sound off or on")] {
+            if let Some(b) = app.tip_button(spot) {
+                fixed[0].children.push(id);
+                fixed.push(Node::new(id, Role::PushButton, b.name, b.rect, FRAME).doing(click(what, b.key)));
+            }
+        }
         // In caret mode the keyboard is on the caret's line, which a screen reader reads as the
         // caret moves. Each line is a new one, not an edit of the last (`edit_gen`): its caret is
         // said to move, and the line is read from there.
@@ -1343,9 +1358,9 @@ fn sidebar(app: &App, l: &Layout, mut places: Vec<Node>) -> (Vec<u64>, Vec<Node>
         let Some(r) = app.eject_rect(i) else { continue };
         let id = EJECT0 + i as u64;
         let button = if let Some(v) = app.places.get(i).and_then(|p| p.volume.as_ref()) {
-            Node::new(id, Role::PushButton, format!("Eject {}", n.name), r, n.id).enabled(!app.drive_busy(v)).doing(click("Eject the drive", ""))
+            Node::new(id, Role::PushButton, app.eject_label(i).unwrap_or_default(), r, n.id).enabled(!app.drive_busy(v)).doing(click("Eject the drive", ""))
         } else if let Some(share) = app.share_at(i) {
-            Node::new(id, Role::PushButton, format!("Disconnect {}", n.name), r, n.id).enabled(!app.shares_busy.contains(&share.path)).doing(click("Disconnect the share", ""))
+            Node::new(id, Role::PushButton, app.eject_label(i).unwrap_or_default(), r, n.id).enabled(!app.shares_busy.contains(&share.path)).doing(click("Disconnect the share", ""))
         } else {
             continue;
         };
