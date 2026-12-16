@@ -5711,7 +5711,7 @@ def sound_plays_with_its_controls(h):
                 return now - held[1] > 0.5
             a.wait(still, "it stops", timeout=3)
             time.sleep(0.5)
-            v = video_of(a.state())
+            v = video_of(a.wait(lambda s: "position" in video_of(s), "its state"))
             assert v["paused"] and v["position"] == held[0], f"it stays paused at {held[0]}: {v}"
             a.key("m")
             a.wait(lambda s: video_of(s).get("muted"), "muted")
