@@ -64,9 +64,10 @@ pub struct Tips {
     pub shown: Option<Tip>,
     /// When one is due, what about, and whether the keyboard asked.
     due: Option<(Instant, Spot, bool)>,
-    /// What the pointer was on when a key or a click hid its tooltip. It has no other until the
-    /// pointer has been somewhere else.
-    quiet: Option<Spot>,
+    /// What the pointer was on when a key or a click hid its tooltip, and which reading of the
+    /// folder it was in. It has no other until the pointer has been somewhere else, or the row is
+    /// another file's.
+    quiet: Option<(Spot, u64)>,
     /// Escape hid one and is still held, so its repeats do nothing either.
     escape_held: bool,
 }
@@ -87,7 +88,7 @@ impl App {
         match self.hover {
             Hit::PreviewBody => {
                 let (x, y) = self.pointer;
-                [Spot::Play, Spot::Mute].into_iter().find(|&s| self.tip_button(s).is_some_and(|(r, _)| r.contains(x, y)))
+                [Spot::Play, Spot::Mute].into_iter().find(|&s| self.tip_button(s).is_some_and(|b| b.rect.contains(x, y)))
             }
             h => Self::tip_spot(h),
         }
@@ -106,13 +107,22 @@ impl App {
     /// The pointer moved, and `hover` says what it's on.
     pub(crate) fn tip_pointer_moved(&mut self) {
         let spot = self.pointer_spot();
-        if self.tips.quiet.is_some() && self.tips.quiet == spot {
+        if let Some((q, load)) = self.tips.quiet
+            && Some(q) == spot
+            && (load == self.load_gen || !matches!(q, Spot::At(Hit::Row(_))))
+        {
             return;
         }
         self.tips.quiet = None;
+        if self.tips.shown.as_ref().is_some_and(|t| t.keyboard) {
+            // The keyboard's stays up until there's another to show, or the keyboard moves on.
+            let on = self.tips.shown.as_ref().map(|t| t.spot) == spot;
+            self.tips.due = spot.filter(|_| !on).map(|s| (Instant::now() + motion::TOOLTIP_AFTER, s, false));
+            return;
+        }
         if let Some(t) = &self.tips.shown {
             let (x, y) = self.pointer;
-            if Some(t.spot) == spot || t.rect.contains(x, y) || (t.keyboard && spot.is_none()) {
+            if Some(t.spot) == spot || t.rect.contains(x, y) {
                 return;
             }
             self.hide_tip();
@@ -125,7 +135,10 @@ impl App {
     }
 
     pub(crate) fn tip_pointer_left(&mut self) {
-        if !self.tips.shown.as_ref().is_some_and(|t| t.keyboard) {
+        // One the keyboard put up, or is waiting for, has nothing to do with the pointer.
+        if self.tips.shown.as_ref().is_some_and(|t| t.keyboard) {
+            self.tips.due = None;
+        } else if !self.tips.due.is_some_and(|(.., keyboard)| keyboard) {
             self.hide_tip();
         }
         self.tips.quiet = None;
@@ -137,7 +150,7 @@ impl App {
         let hit = self.hit(x, y);
         let on = self.on_tip(x, y, hit);
         self.hide_tip();
-        self.tips.quiet = self.pointer_spot();
+        self.tips.quiet = self.pointer_spot().map(|s| (s, self.load_gen));
         if on {
             self.set_hover(hit);
         }
@@ -157,7 +170,7 @@ impl App {
         }
         let up = self.tips.shown.is_some();
         self.hide_tip();
-        self.tips.quiet = self.pointer_spot();
+        self.tips.quiet = self.pointer_spot().map(|s| (s, self.load_gen));
         self.tips.escape_held = escape && up;
         self.tips.escape_held
     }
@@ -189,6 +202,8 @@ impl App {
 
     fn show_tip(&mut self, spot: Spot, keyboard: bool) {
         let Some(about) = self.tip_about(spot) else { return };
+        // The keyboard's can still be up when the pointer's is due.
+        self.hide_tip();
         let (pad_x, pad_y, margin) = (self.px(spacing::SPACE_8), self.px(spacing::SPACE_5), self.px(spacing::SPACE_4));
         let line = self.px(size::TOOLTIP_LINE);
         let a = about.anchor;
@@ -238,8 +253,8 @@ impl App {
         let l = self.layout();
         let hit = match spot {
             Spot::Play | Spot::Mute => {
-                let (anchor, text) = self.tip_button(spot)?;
-                return Some(About { text: text.into(), anchor, side: Side::Above });
+                let b = self.tip_button(spot)?;
+                return Some(About { text: format!("{} ({})", b.name, b.key.to_uppercase()), anchor: b.rect, side: Side::Above });
             }
             Spot::At(hit) => hit,
         };
@@ -265,6 +280,10 @@ impl App {
                     return None;
                 }
                 let row = Rect::new(x, self.place_top(i), max as i32, self.place_h());
+                // The keyboard can be on one that's scrolled away.
+                if !row.intersects(l.sidebar) {
+                    return None;
+                }
                 // Over the name, it would cover an eject button beside it.
                 about(label, row, if self.eject_rect(i).is_some() { Side::Below } else { Side::Over })
             }
@@ -279,7 +298,12 @@ impl App {
                     return None;
                 }
                 let y = l.list.y + (row as f64 * l.row_h as f64 - self.scroll) as i32;
-                about(name, Rect::new(cols.name_x, y, cols.name_max as i32, l.row_h), Side::Over)
+                let row = Rect::new(cols.name_x, y, cols.name_max as i32, l.row_h);
+                // The cursor can be on one that's scrolled away.
+                if !row.intersects(l.list) {
+                    return None;
+                }
+                about(name, row, Side::Over)
             }
             _ => None,
         }

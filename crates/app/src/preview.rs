@@ -1112,6 +1112,13 @@ fn place(area: Rect, iw: u32, ih: u32, scale: f64, fit: f64, pan: (f64, f64)) ->
     View { area, dest: Rect::new(x.round() as i32, y.round() as i32, dw as i32, dh as i32), scale, fit, pan }
 }
 
+/// One of a video's or a sound's buttons, as its tooltip and a screen reader name it.
+pub(crate) struct PreviewButton {
+    pub rect: Rect,
+    pub name: &'static str,
+    pub key: &'static str,
+}
+
 /// The popup's outline and the space inside it for content.
 #[derive(Clone, Copy)]
 struct Frame {
@@ -1535,19 +1542,20 @@ impl App {
         Controls { play, time_x, seek, mute, volume }
     }
 
-    /// Play's or Mute's place and what it does now, while the preview's controls show.
-    pub(crate) fn tip_button(&self, b: Spot) -> Option<(Rect, &'static str)> {
+    /// Play or Mute, named for what it does now, while the preview's controls show.
+    pub(crate) fn tip_button(&self, b: Spot) -> Option<PreviewButton> {
         let Content::Video(video) = &self.preview.as_ref()?.content else { return None };
         let frame = self.preview_geometry();
         if frame.area.is_empty() || !self.notices.is_empty() {
             return None;
         }
         let c = self.video_controls(frame);
-        Some(match b {
-            Spot::Play => (c.play, if video.state.paused { "Play (P)" } else { "Pause (P)" }),
-            Spot::Mute => (c.mute, if video.state.muted { "Unmute (M)" } else { "Mute (M)" }),
+        let (rect, name, key) = match b {
+            Spot::Play => (c.play, if video.state.paused { "Play" } else { "Pause" }, "p"),
+            Spot::Mute => (c.mute, if video.state.muted { "Unmute" } else { "Mute" }, "m"),
             Spot::At(_) => return None,
-        })
+        };
+        Some(PreviewButton { rect, name, key })
     }
 
     pub fn preview_rect(&self) -> Rect {
@@ -1680,7 +1688,7 @@ impl App {
 
     /// These change what's shown straight away, so a second press before the player has answered
     /// builds on the first rather than repeating it.
-    fn toggle_pause(&mut self) {
+    pub(crate) fn toggle_pause(&mut self) {
         if let Some(video) = self.video_mut() {
             video.state.paused = !video.state.paused;
             video.settled_at = Instant::now() + REPORTS_CATCH_UP;
@@ -1691,7 +1699,7 @@ impl App {
         }
     }
 
-    fn toggle_mute(&mut self) {
+    pub(crate) fn toggle_mute(&mut self) {
         if let Some(video) = self.video_mut() {
             video.state.muted = !video.state.muted;
             video.settled_at = Instant::now() + REPORTS_CATCH_UP;

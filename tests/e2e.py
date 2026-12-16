@@ -2836,6 +2836,16 @@ def a_screen_reader_can_read_and_drive_the_window(h):
         a.key("Return")
         sr.until("tree", lambda t: t["frame"] == "sub - Gannet", "the folder again")
 
+        # Up and Forward, through theirs.
+        assert sr.ask('do ["sub", "Up"]') is True
+        sr.until("tree", lambda t: t["frame"] == "docs - Gannet", "up")
+        assert sr.ask('do ["docs", "Back"]') is True
+        sr.until("tree", lambda t: t["frame"] == "sub - Gannet", "back where it was")
+        assert sr.ask('do ["sub", "Forward"]') is True
+        sr.until("tree", lambda t: t["frame"] == "docs - Gannet", "forward again")
+        assert sr.ask('do ["docs", "Back"]') is True
+        sr.until("tree", lambda t: t["frame"] == "sub - Gannet", "and back")
+
         # Back, through its action.
         sr.ask("events")
         assert sr.ask("press_back") is True
@@ -8015,6 +8025,28 @@ def tooltips_name_the_icons_and_give_cut_names_whole(h):
     finally:
         disks.stop()
         gvfs.stop()
+
+
+@check
+def a_screen_reader_plays_and_mutes_the_preview(h):
+    assert REGISTRYD.exists(), "needs at-spi2-core"
+    fs = fresh_fs()
+    make_video(fs / "clip.mp4", seconds=20)
+    sr = ScreenReader()
+    try:
+        a = a11y_window(h, sr, ["--preview", str(fs / "clip.mp4")])
+
+        def button(name):
+            w = sr.until('dump ["Preview"]', lambda w: a11y_find(w, name) is not None, name, timeout=10)
+            assert a11y_find(w, name)["action"] == "click", w
+
+        # Each is named for what it does now, as its tooltip is, and does it.
+        for before, after in [("Pause", "Play"), ("Mute", "Unmute"), ("Unmute", "Mute"), ("Play", "Pause")]:
+            button(before)
+            assert sr.ask(f'do ["Preview", "{before}"]') is True
+            button(after)
+    finally:
+        sr.stop()
 
 
 @check

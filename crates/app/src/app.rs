@@ -855,7 +855,7 @@ pub struct App {
     /// A look at whether the folder showing is still the one at its path is under way.
     checking: Arc<AtomicBool>,
     load: Option<LoadHandle>,
-    load_gen: u64,
+    pub(crate) load_gen: u64,
     derive_gen: u64,
     derive_cancel: Arc<AtomicBool>,
     req_hidden: bool,
@@ -2479,6 +2479,10 @@ impl App {
                 self.a11y_edit(op);
             }
             Act::Press(BACK) if !self.viewer => self.go_back(),
+            Act::Press(crate::a11y::FORWARD) if !self.viewer => self.go_forward(),
+            Act::Press(crate::a11y::UP) if !self.viewer => self.go_up(),
+            Act::Press(crate::a11y::PREVIEW_PLAY) if self.viewer => self.toggle_pause(),
+            Act::Press(crate::a11y::PREVIEW_MUTE) if self.viewer => self.toggle_mute(),
             Act::Press(crate::a11y::EMPTY_TRASH) if !self.viewer => self.action(Action::EmptyTrash),
             Act::Press(crate::a11y::GONE_RESTORE) if !self.viewer => self.press_gone(GoneButton::Restore),
             Act::Press(crate::a11y::GONE_GO_TO) if !self.viewer => self.press_gone(GoneButton::GoTo),
@@ -6392,7 +6396,7 @@ impl App {
             Input::Key { keysym, utf8, mods, repeat } => {
                 self.key_is_repeat = repeat;
                 // A modifier on its own, perhaps for a screenshot, leaves a tooltip be.
-                if (k::KEY_Shift_L..=k::KEY_Hyper_R).contains(&keysym) {
+                if matches!(keysym, k::KEY_Shift_L..=k::KEY_Hyper_R | k::KEY_ISO_Lock..=k::KEY_ISO_Level5_Lock | k::KEY_Mode_switch) {
                     return self.key(keysym, &utf8, mods);
                 }
                 if self.tip_key(keysym == k::KEY_Escape, repeat) {
@@ -9658,7 +9662,7 @@ mod tests {
         let n = s.get(PATH_FIELD).expect("the typed path");
         assert_eq!(n.field.as_ref().unwrap().text, r.work().to_string_lossy());
         assert_eq!(s.focus, Focus::Node(PATH_FIELD));
-        assert_eq!(&s.get(FRAME).unwrap().children[..2], &[crate::a11y::BACK, PATH_FIELD]);
+        assert_eq!(&s.get(FRAME).unwrap().children[..4], &[crate::a11y::BACK, crate::a11y::FORWARD, crate::a11y::UP, PATH_FIELD]);
     }
 
     fn type_in(r: &mut Rig, text: &str) {
@@ -18760,6 +18764,89 @@ mod tests {
         r.press(k::KEY_Down, false);
         r.wait_for_tip();
         assert_eq!(tip(&r.app), None, "short.txt fits");
+    }
+
+    #[test]
+    fn a_name_scrolled_out_of_view_has_no_tooltip() {
+        let (mut r, ..) = long_names("tip-away");
+        for i in 0..100 {
+            fs::write(r.work().join(format!("z{i}")), "x").unwrap();
+        }
+        r.app.folder_changed();
+        r.pump_until("read again", |app| !app.loading && app.rows.len() == 103);
+        r.press(k::KEY_Home, false);
+        r.wait_for_tip();
+        assert!(tip(&r.app).is_some(), "in view");
+        r.app.input(Input::Scroll { lines: 20.0, pixels: 0.0 });
+        assert!(r.app.scroll > 100.0 && r.app.cursor == 0);
+        r.app.input(Input::Key { keysym: k::KEY_c, utf8: "c".into(), mods: Mods { ctrl: true, ..Mods::default() }, repeat: false });
+        assert!(r.app.scroll > 100.0, "copying leaves it scrolled");
+        r.wait_for_tip();
+        assert_eq!(tip(&r.app), None);
+    }
+
+    #[test]
+    fn the_keyboards_tooltip_doesnt_mind_the_pointer() {
+        let (mut r, a, _) = long_names("tip-nudge");
+        let short = r.row_rect(2);
+        r.point(short);
+        r.press(k::KEY_Home, false);
+        // Leaving while it's due doesn't cancel it.
+        r.app.input(Input::Leave);
+        r.wait_for_tip();
+        assert_eq!(tip(&r.app), Some(a.as_str()));
+        // Nor does a nudge over a name that has none of its own hide it.
+        r.app.input(Input::Move { x: 500.0, y: (short.y + 9) as f64 });
+        r.app.input(Input::Move { x: 501.0, y: (short.y + 9) as f64 });
+        r.wait_for_tip();
+        assert_eq!(tip(&r.app), Some(a.as_str()));
+        r.press(k::KEY_ISO_Level3_Shift, false);
+        assert!(tip(&r.app).is_some(), "AltGr is a modifier too");
+        // One that has takes its place.
+        r.point(r.app.nav_rect(2));
+        r.wait_for_tip();
+        assert_eq!(tip(&r.app), Some("Up (Alt+Up)"));
+    }
+
+    #[test]
+    fn a_click_that_opens_a_folder_leaves_the_row_then_under_the_pointer_its_tooltip() {
+        let (mut r, a, _) = long_names("tip-open");
+        fs::create_dir_all(r.work().join("sub")).unwrap();
+        fs::write(r.work().join("sub").join(&a), "x").unwrap();
+        r.app.folder_changed();
+        r.pump_until("read again", |app| !app.loading && app.rows.len() == 4);
+        let first = r.row_rect(0);
+        r.point(first);
+        for _ in 0..2 {
+            r.app.input(Input::Button { button: BTN_LEFT, pressed: true });
+            r.app.input(Input::Button { button: BTN_LEFT, pressed: false });
+        }
+        r.pump_until("opened", |app| !app.loading && app.dir.ends_with("sub"));
+        r.app.input(Input::Move { x: (first.x + 60) as f64, y: (first.y + 5) as f64 });
+        r.wait_for_tip();
+        assert_eq!(tip(&r.app), Some(a.as_str()));
+    }
+
+    #[test]
+    fn a_screen_reader_goes_forward_and_up() {
+        use crate::a11y::{Act, FORWARD, UP};
+        let mut r = Rig::new("a11y-nav");
+        let (w, sub) = (r.work(), r.work().join("sub"));
+        fs::create_dir_all(&sub).unwrap();
+        r.open(w.clone());
+        r.app.navigate(sub.clone(), None);
+        r.pump_until("in", |a| !a.loading);
+        let s = a11y_snapshot(&mut r.app);
+        assert!(!s.get(FORWARD).unwrap().enabled && s.get(UP).unwrap().enabled);
+        r.app.go_back();
+        r.pump_until("back", |a| !a.loading);
+        assert!(a11y_snapshot(&mut r.app).get(FORWARD).unwrap().enabled);
+        r.app.on_msg(Msg::A11y(Act::Press(FORWARD)));
+        r.pump_until("forward", |a| !a.loading);
+        assert_eq!(r.app.dir, sub);
+        r.app.on_msg(Msg::A11y(Act::Press(UP)));
+        r.pump_until("up", |a| !a.loading);
+        assert_eq!(r.app.dir, w);
     }
 
     #[test]
