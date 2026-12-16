@@ -147,6 +147,13 @@ exFAT drive) or on an autofs mount is read, and links are followed only as far a
 so typing a path never wakes a NAS. For an address, the recent servers are offered instead (see
 [Network shares](#network-shares)).
 
+Rest the pointer on a button that's only an icon and a tooltip says what it does: "Eject PHOTOS"
+for a drive or "Disconnect nas" for a share, Back, Forward and Up with their keys, "Stop" or
+"Dismiss" on a notice, and a preview's play and sound buttons. A file, place or folder in the
+path whose name is cut off shows it whole, also when the keyboard stops on it in the list or the
+sidebar. While one is up, the next shows at once. A click, scrolling or typing hides it, Escape
+hides it and does nothing else, and it stays while the pointer is on it.
+
 ## Searching
 
 Ctrl+F searches the folder showing and every folder inside it for names that contain what's

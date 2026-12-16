@@ -37,6 +37,7 @@ use crate::decode;
 use crate::doc::{self, Doc};
 use crate::docview;
 use crate::tools;
+use crate::tooltip::Spot;
 use crate::format;
 use crate::icons::{self, Icon};
 use crate::media::{self, Ending, Frames, PlayState, Remote, Said, StartError};
@@ -1532,6 +1533,21 @@ impl App {
         let seek_x = time_x + self.px(size::TIME_WIDTH);
         let seek = Rect::new(seek_x, y, (mute.x - self.px(spacing::SPACE_10) - seek_x).max(0), h);
         Controls { play, time_x, seek, mute, volume }
+    }
+
+    /// Play's or Mute's place and what it does now, while the preview's controls show.
+    pub(crate) fn tip_button(&self, b: Spot) -> Option<(Rect, &'static str)> {
+        let Content::Video(video) = &self.preview.as_ref()?.content else { return None };
+        let frame = self.preview_geometry();
+        if frame.area.is_empty() || !self.notices.is_empty() {
+            return None;
+        }
+        let c = self.video_controls(frame);
+        Some(match b {
+            Spot::Play => (c.play, if video.state.paused { "Play (P)" } else { "Pause (P)" }),
+            Spot::Mute => (c.mute, if video.state.muted { "Unmute (M)" } else { "Mute (M)" }),
+            Spot::At(_) => return None,
+        })
     }
 
     pub fn preview_rect(&self) -> Rect {

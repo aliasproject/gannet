@@ -1192,6 +1192,12 @@ pub mod size {
     /// The widest a drag's label gets.
     pub const DRAG_LABEL_MAX: f32 = 420.0;
 
+    /// The widest a line of a tooltip gets, beside a button. Over a cut name it can reach the window's edge.
+    pub const TOOLTIP_MAX: f32 = 420.0;
+
+    /// A line of a tooltip (crates/app/src/tooltip.rs).
+    pub const TOOLTIP_LINE: f32 = 20.0;
+
     /// How far Gannet's drag picture reaches below the pointer, so a label goes under it (crates/app/src/app.rs GANNET_PICTURE).
     pub const DRAG_PICTURE: f32 = 44.0;
 
@@ -1412,6 +1418,9 @@ pub mod motion {
 
     /// A pause this long between letters starts a new type-ahead search in the list.
     pub const TYPE_AHEAD_RESET: Duration = Duration::from_millis(900);
+
+    /// How long the pointer rests on an icon or a cut name before its tooltip shows, the same as the aliasOS bar's. While one is up, the next shows at once.
+    pub const TOOLTIP_AFTER: Duration = Duration::from_millis(400);
 
     /// A copy, move or delete shows in the panel only once it has run this long, so quick ones never flicker.
     pub const JOB_SHOW_AFTER: Duration = Duration::from_millis(200);

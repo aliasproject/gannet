@@ -1029,6 +1029,7 @@ pub struct App {
     type_ahead_at: Instant,
     pub pointer: (i32, i32),
     pub hover: Hit,
+    pub tips: crate::tooltip::Tips,
     last_click: Option<(Instant, Vec<u8>)>,
     /// A scroll bar's thumb being dragged, and where in it the pointer holds it.
     drag_scroll: Option<(Pane, i32)>,
@@ -1274,6 +1275,7 @@ impl App {
             type_ahead_at: Instant::now(),
             pointer: (-1, -1),
             hover: Hit::None,
+            tips: Default::default(),
             last_click: None,
             drag_scroll: None,
             file_drag: None,
@@ -1362,6 +1364,7 @@ impl App {
 
     pub fn resized(&mut self, w: i32, h: i32, scale: f64) {
         let rescale = (scale - self.scale).abs() > f64::EPSILON;
+        self.hide_tip();
         self.w = w;
         self.h = h;
         if rescale && self.scale > 0.0 {
@@ -1641,6 +1644,8 @@ impl App {
         self.band_on_timer(now);
         self.side_scroll_on_timer(now);
         self.preview_on_timer(now);
+        self.tip_on_timer(now);
+        self.tip_follow();
         if self.jobs.iter().any(|j| {
             let due = j.started + JOB_SHOW_AFTER;
             due <= now && due + Duration::from_millis(50) > now
@@ -1657,7 +1662,7 @@ impl App {
         // A clash takes answers once it has been up a moment. Its buttons look and read the
         // same meanwhile, so the wake-up only ends the guard on time.
         let guard = self.dialog_guard.map(|t| t + DIALOG_GUARD).filter(|&t| t > Instant::now() && self.dialog.is_some());
-        [self.reload_at, self.hold_paint, self.recount_at, job, self.preview_deadline(), band, self.side_scroll_at, guard].into_iter().flatten().min()
+        [self.reload_at, self.hold_paint, self.recount_at, job, self.preview_deadline(), band, self.side_scroll_at, guard, self.tip_due()].into_iter().flatten().min()
     }
 
     fn on_loaded(&mut self, l: Loaded) {
@@ -1904,6 +1909,7 @@ impl App {
         self.refresh_file_drag();
         self.refresh_incoming();
         self.arm_side_scroll();
+        self.tip_follow();
     }
 
     fn handle_msg(&mut self, m: Msg) {
@@ -5931,6 +5937,12 @@ impl App {
         Some(Rect::new(l.sidebar.right() - self.px(spacing::SPACE_7) - self.side_bar_room() - w, self.place_top(i), w, self.place_h()))
     }
 
+    /// What a place's eject or disconnect button does, as its tooltip and a screen reader say it.
+    pub fn eject_label(&self, i: usize) -> Option<String> {
+        let p = self.places.get(i)?;
+        Some(format!("{} {}", if p.kind == PlaceKind::Network { "Disconnect" } else { "Eject" }, p.label))
+    }
+
     /// Where an eject button's icon is drawn: in the middle of the space that takes its clicks,
     /// so the hover highlight over that space sits evenly around it.
     pub fn eject_face(&self, e: Rect) -> Rect {
@@ -6360,6 +6372,7 @@ impl App {
         self.refresh_file_drag();
         self.preview_follow();
         self.arm_side_scroll();
+        self.tip_follow();
     }
 
     fn handle_input(&mut self, i: Input) {
@@ -6378,10 +6391,21 @@ impl App {
             }
             Input::Key { keysym, utf8, mods, repeat } => {
                 self.key_is_repeat = repeat;
+                // A modifier on its own, perhaps for a screenshot, leaves a tooltip be.
+                if (k::KEY_Shift_L..=k::KEY_Hyper_R).contains(&keysym) {
+                    return self.key(keysym, &utf8, mods);
+                }
+                if self.tip_key(keysym == k::KEY_Escape, repeat) {
+                    return;
+                }
                 self.key(keysym, &utf8, mods);
+                self.tip_after_key();
             }
             Input::Ime(id, step) => self.input_method(id, step),
-            Input::Move { x, y } => self.pointer_moved(x, y),
+            Input::Move { x, y } => {
+                self.pointer_moved(x, y);
+                self.tip_pointer_moved();
+            }
             Input::Leave => {
                 // The release may never come, or come somewhere else.
                 self.eject_pressed = None;
@@ -6393,9 +6417,13 @@ impl App {
                     _ => self.cancel_file_drag(),
                 }
                 self.set_hover(Hit::None);
+                self.tip_pointer_left();
             }
             Input::Button { button, pressed } => {
                 if pressed {
+                    if self.tip_pressed() {
+                        return;
+                    }
                     self.settle_composing();
                 }
                 self.button(button, pressed);
@@ -6432,6 +6460,7 @@ impl App {
                     self.scroll_to(self.scroll + lines * 3.0 * row + pixels * self.scale);
                     self.refresh_file_drag();
                 }
+                self.tip_scrolled();
             }
             Input::Close => self.request_close(),
             Input::Focus(true) => {
@@ -6443,6 +6472,7 @@ impl App {
             // compositor's, and many compositors take the keyboard away during one.
             Input::Focus(false) => {
                 self.has_keyboard = false;
+                self.hide_tip();
                 // The release of a key held now won't reach this window.
                 self.mods_now = Mods::default();
                 self.refresh_incoming();
@@ -7357,7 +7387,7 @@ impl App {
         self.crumbs().iter().position(|(cx, w, _)| x >= *cx && x < cx + w)
     }
 
-    fn set_hover(&mut self, h: Hit) {
+    pub(crate) fn set_hover(&mut self, h: Hit) {
         // A drag has its own cursor and highlight, and scrolling mustn't replace them.
         if h == self.hover || matches!(self.file_drag, Some(FileDrag::Active(_))) || matches!(&self.file_drag, Some(FileDrag::Band(b)) if b.active) {
             return;
@@ -7464,6 +7494,7 @@ impl App {
             return;
         }
         let h = self.hit(px, py);
+        let h = if self.on_tip(px, py, h) { Hit::None } else { h };
         match h {
             Hit::MenuItem(i) => self.menu_hover(i, from),
             Hit::SubmenuItem(i) => {
@@ -18577,5 +18608,200 @@ mod tests {
         r.app.a11y_menu_act(Act::Choose(SUBMENU_ITEM0 + 2, "Modified".into()));
         assert!(r.app.menu.is_none());
         assert_eq!(r.app.sort.key, SortKey::Modified);
+    }
+
+    // ---- Tooltips ----
+
+    fn tip(app: &App) -> Option<&str> {
+        app.tips.shown.as_ref().map(|t| t.text())
+    }
+
+    impl Rig {
+        fn point(&mut self, r: Rect) {
+            self.app.input(Input::Move { x: (r.x + r.w / 2) as f64 / self.app.scale, y: (r.y + r.h / 2) as f64 / self.app.scale });
+        }
+
+        fn wait_for_tip(&mut self) {
+            self.app.on_timer(Instant::now() + gannet_core::tokens::motion::TOOLTIP_AFTER);
+        }
+
+        fn press(&mut self, keysym: u32, repeat: bool) {
+            self.app.input(Input::Key { keysym, utf8: String::new(), mods: Mods::default(), repeat });
+        }
+
+        fn row_rect(&self, row: usize) -> Rect {
+            let l = self.app.layout();
+            Rect::new(l.list.x, l.list.y + row as i32 * l.row_h, l.list.w, l.row_h)
+        }
+    }
+
+    /// Two names too long for the list, with a short one after them.
+    fn long_names(tag: &str) -> (Rig, String, String) {
+        let mut r = Rig::new(tag);
+        let (path, index) = crate::text::fc_match("sans").expect("a font to measure with");
+        assert!(r.app.text.add_font(&path, index));
+        let (a, b) = (format!("a{}.txt", "long name ".repeat(20)), format!("b{}.txt", "x".repeat(240)));
+        for n in [a.as_str(), b.as_str(), "short.txt"] {
+            fs::write(r.work().join(n), "x").unwrap();
+        }
+        let w = r.work();
+        r.open(w);
+        (r, a, b)
+    }
+
+    #[test]
+    fn a_tooltip_waits_for_the_pointer_to_rest_and_the_next_shows_at_once() {
+        let mut r = Rig::new("tip-nav");
+        let w = r.work();
+        r.open(w);
+        let (back, up) = (r.app.nav_rect(0), r.app.nav_rect(2));
+        r.point(back);
+        assert_eq!(tip(&r.app), None);
+        let due = r.app.next_deadline().expect("a wake for it");
+        assert!(due > Instant::now() + Duration::from_millis(300));
+        r.app.on_timer(due);
+        assert_eq!(tip(&r.app), Some("Back (Alt+Left)"));
+        assert_eq!(r.app.tip_due(), None, "nothing wakes the window while it's up");
+        r.point(up);
+        assert_eq!(tip(&r.app), Some("Up (Alt+Up)"), "at once");
+        // It stays while the pointer is on it, and what's under it takes no hover.
+        let t = r.app.tips.shown.as_ref().unwrap().rect;
+        assert_eq!(t.y, up.bottom(), "no gap to cross");
+        r.point(t);
+        assert_eq!((tip(&r.app), r.app.hover), (Some("Up (Alt+Up)"), Hit::None));
+        // Off it, it's gone, and the window repaints where it was.
+        r.app.dirty = Rect::default();
+        r.point(r.app.layout().status);
+        assert!(tip(&r.app).is_none() && r.app.dirty.intersects(t));
+        r.point(back);
+        r.app.input(Input::Leave);
+        r.wait_for_tip();
+        assert_eq!(tip(&r.app), None, "none once the pointer has left");
+    }
+
+    #[test]
+    fn escape_only_hides_the_tooltip_and_a_click_hides_it_too() {
+        let mut r = Rig::new("tip-escape");
+        fs::write(r.work().join("f.txt"), "x").unwrap();
+        let w = r.work();
+        r.open(w);
+        r.select("f.txt");
+        let up = r.app.nav_rect(2);
+        r.point(up);
+        r.wait_for_tip();
+        r.press(k::KEY_Escape, false);
+        r.press(k::KEY_Escape, true);
+        assert_eq!((tip(&r.app), r.selected_names()), (None, vec!["f.txt".to_string()]), "nothing else, held or not");
+        // It doesn't come back until the pointer has been elsewhere.
+        r.app.input(Input::Move { x: (up.x + 5) as f64, y: 20.0 });
+        assert_eq!(r.app.tip_due(), None);
+        r.point(r.app.layout().status);
+        r.point(up);
+        r.wait_for_tip();
+        assert!(tip(&r.app).is_some());
+        r.app.input(Input::Button { button: BTN_LEFT, pressed: true });
+        assert_eq!(tip(&r.app), None);
+    }
+
+    #[test]
+    fn only_a_cut_name_has_a_tooltip_and_it_lies_over_its_own_row() {
+        let (mut r, a, b) = long_names("tip-names");
+        for scale in [1.0, 2.0] {
+            r.app.resized((1280.0 * scale) as i32, (800.0 * scale) as i32, scale);
+            r.app.text.set_size(crate::text::UI_PX * scale as f32, false);
+            r.point(r.row_rect(0));
+            r.wait_for_tip();
+            assert_eq!(tip(&r.app), Some(a.as_str()), "the whole name at {scale}");
+            let (w, h, t) = (r.app.w, r.app.h, r.app.tips.shown.as_ref().unwrap().rect);
+            assert_eq!(t.y, r.row_rect(0).y);
+            assert!(t.x >= 0 && t.right() <= w && t.bottom() <= h, "{t:?}");
+            r.point(r.row_rect(2));
+            assert_eq!(tip(&r.app), None, "a name that fits has none");
+            r.point(r.app.layout().status);
+        }
+        // In the smallest window, one with no spaces still fits, on more lines.
+        let (w, h) = (size::MIN_WINDOW_WIDTH as i32, size::MIN_WINDOW_HEIGHT as i32);
+        r.app.resized(w, h, 1.0);
+        r.app.text.set_size(crate::text::UI_PX, false);
+        r.point(r.row_rect(1));
+        r.wait_for_tip();
+        assert_eq!(tip(&r.app), Some(b.as_str()));
+        let t = r.app.tips.shown.as_ref().unwrap().rect;
+        assert!(t.x >= 0 && t.y >= 0 && t.right() <= w && t.bottom() <= h, "{t:?}");
+        assert!(t.h > r.row_rect(1).h, "several lines: {t:?}");
+    }
+
+    #[test]
+    fn a_click_on_a_tooltip_is_for_nothing_under_it() {
+        let (mut r, ..) = long_names("tip-click");
+        r.app.resized(700, 500, 1.0);
+        r.point(r.row_rect(0));
+        r.wait_for_tip();
+        let t = r.app.tips.shown.as_ref().unwrap().rect;
+        assert!(t.bottom() > r.row_rect(1).y + 10, "it reaches the next row: {t:?}");
+        let before = r.selected_names();
+        r.app.input(Input::Move { x: (t.x + 30) as f64, y: (r.row_rect(1).y + 8) as f64 });
+        assert!(tip(&r.app).is_some());
+        r.app.input(Input::Button { button: BTN_LEFT, pressed: true });
+        r.app.input(Input::Button { button: BTN_LEFT, pressed: false });
+        assert_eq!((tip(&r.app), r.selected_names()), (None, before));
+    }
+
+    #[test]
+    fn the_keyboard_shows_a_cut_names_tooltip_where_it_stops() {
+        let (mut r, _, b) = long_names("tip-keys");
+        r.press(k::KEY_Home, false);
+        r.press(k::KEY_Down, false);
+        assert_eq!(tip(&r.app), None, "not while moving");
+        r.wait_for_tip();
+        assert_eq!(tip(&r.app), Some(b.as_str()));
+        r.press(k::KEY_Shift_L, false);
+        assert!(tip(&r.app).is_some(), "a modifier leaves it be");
+        r.press(k::KEY_Down, false);
+        r.wait_for_tip();
+        assert_eq!(tip(&r.app), None, "short.txt fits");
+    }
+
+    #[test]
+    fn scrolling_hides_a_tooltip_and_so_does_its_name_changing() {
+        let (mut r, a, _) = long_names("tip-scroll");
+        r.point(r.row_rect(0));
+        r.wait_for_tip();
+        r.app.input(Input::Scroll { lines: 1.0, pixels: 0.0 });
+        assert_eq!(tip(&r.app), None);
+        r.wait_for_tip();
+        assert!(tip(&r.app).is_some(), "and it's back once the list is still");
+        fs::remove_file(r.work().join(&a)).unwrap();
+        r.app.folder_changed();
+        r.pump_until("read again", |app| !app.loading && app.rows.len() == 2);
+        assert_ne!(tip(&r.app), Some(a.as_str()));
+    }
+
+    #[test]
+    fn eject_disconnect_stop_and_dismiss_say_which_they_are() {
+        let mut r = drive_rig("tip-eject");
+        let (mount, files) = (r.root.join("media/PHOTOS"), r.root.join("gvfs/files"));
+        fs::create_dir_all(&mount).unwrap();
+        fs::create_dir_all(&files).unwrap();
+        r.app.on_msg(Msg::Volumes(vec![stick(&r, Some("PHOTOS"), Some(&mount), false)]));
+        r.app.on_msg(Msg::Shares(vec![share("music", &files)]));
+        let spots: Vec<usize> = (0..r.app.places.len()).filter(|&i| r.app.eject_rect(i).is_some()).collect();
+        let said: Vec<String> = spots
+            .into_iter()
+            .map(|i| {
+                let e = r.app.eject_rect(i).unwrap();
+                r.point(e);
+                r.wait_for_tip();
+                assert_eq!(r.app.tips.shown.as_ref().unwrap().rect.x, e.right(), "beside it, so it covers no other button");
+                tip(&r.app).unwrap().to_string()
+            })
+            .collect();
+        assert_eq!(said, ["Eject PHOTOS", "Disconnect music"]);
+        r.app.notice("Something went wrong".into());
+        let close = r.app.panel_close_rect(0);
+        r.point(close);
+        r.wait_for_tip();
+        assert_eq!(tip(&r.app), Some("Dismiss"));
+        painted(&mut r.app);
     }
 }

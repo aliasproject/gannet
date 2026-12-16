@@ -7927,6 +7927,132 @@ def dead_keys_and_compose_type_accents(h):
         a.close()
 
 
+def tip_of(s):
+    return (s.get("tooltip") or {}).get("text")
+
+
+def middle(r):
+    return r[0] + r[2] // 2, r[1] + r[3] // 2
+
+
+@check
+def tooltips_name_the_icons_and_give_cut_names_whole(h):
+    fs = fresh_fs()
+    media, shares = SCRATCH / "media", SCRATCH / "shares"
+    for d in (media, shares):
+        shutil.rmtree(d, ignore_errors=True)
+    long_name = "a" + "-holiday-photos-from-the-coast" * 5 + ".txt"
+    long_drive = "The family photo archive drive"
+    tree(fs, {long_name: "x", "short.txt": "x"})
+    tree(media, {"PHOTOS/a.txt": "x", "ARCHIVE/b.txt": "x"})
+    tree(shares, {"nas/holiday.txt": "sun"})
+    disks, gvfs = StandIn(media), Tracker()
+    try:
+        disks.say("drive Stick Kingston-1234", "fs sdb1 Stick PHOTOS", "mount sdb1")
+        a = App(h, fs, extra_env={**disks.env, "DBUS_SESSION_BUS_ADDRESS": gvfs.bus.address})
+        gvfs.say(f"connect nas smb-share {shares / 'nas'}")
+        s = a.wait(lambda s: s["count"] == 2 and place_flags(s, "PHOTOS") == {"mounted", "eject"} and place_flags(s, "nas") == {"network"}, "listed")
+        nav, ejects = s["targets"]["nav"], s["targets"]["ejects"]
+        # It waits for the pointer to rest.
+        a.move(*middle(nav[2]))
+        assert tip_of(a.state()) is None, "not at once"
+        a.wait(lambda s: tip_of(s) == "Up (Alt+Up)", "Up's")
+        a.shot("tooltip-up")
+        a.move(*middle(nav[0]))
+        a.wait(lambda s: tip_of(s) == "Back (Alt+Left)", "Back's, straight after", timeout=0.3)
+        # Escape hides it and nothing else.
+        a.key("Escape")
+        s = a.wait(lambda s: tip_of(s) is None, "hidden by Escape")
+        assert s["dir"] == str(fs), s["dir"]
+        a.move(*middle(ejects[0]))
+        a.wait(lambda s: tip_of(s) == "Eject PHOTOS", "the drive's")
+        a.shot("tooltip-eject")
+        a.move(*middle(ejects[1]))
+        a.wait(lambda s: tip_of(s) == "Disconnect nas", "the share's")
+        a.shot("tooltip-disconnect")
+        # A name that's cut shows whole over its row, and one that fits has none.
+        a.move(ROW_X + 100, row_y(0))
+        s = a.wait(lambda s: tip_of(s) == long_name, "the long name")
+        x, y, w, t_h = s["tooltip"]["rect"]
+        assert y == row_y(0) - ROW // 2 and x + w <= 1280, s["tooltip"]
+        a.shot("tooltip-name")
+        # It takes two lines, so it's over the next row too, and stays while the pointer's on it.
+        a.move(ROW_X, row_y(1))
+        time.sleep(0.5)
+        assert tip_of(a.state()) == long_name, "still up with the pointer on it"
+        a.move(ROW_X, row_y(8))
+        a.wait(lambda s: tip_of(s) is None, "gone once the pointer's off it")
+        a.move(ROW_X, row_y(1))
+        time.sleep(0.6)
+        assert tip_of(a.state()) is None, "none for a short name"
+        # The keyboard shows it too.
+        a.key("Home")
+        a.wait(lambda s: tip_of(s) == long_name, "from the keyboard")
+        a.key("Down")
+        a.wait(lambda s: tip_of(s) is None, "gone with the cursor")
+        # A long name in the sidebar.
+        (fs / long_drive).mkdir()
+        pins = SCRATCH / "client/config/gtk-3.0"
+        pins.mkdir(parents=True, exist_ok=True)
+        (pins / "bookmarks").write_text(f"file://{str(fs / long_drive).replace(' ', '%20')}\n")
+        s = a.wait(lambda s: any(p.split("|")[0] == long_drive for p in s["places"]), "pinned")
+        a.move(70, place_y(s, long_drive))
+        a.wait(lambda s: tip_of(s) == long_drive, "the pin's")
+        a.shot("tooltip-place")
+        # A notice's close button.
+        disks.say("busy sdb1")
+        s = a.state()
+        a.click(*middle(s["targets"]["ejects"][0]))
+        s = a.wait(lambda s: s["notices"], "it's busy", timeout=10)
+        a.move(*middle(s["targets"]["closes"][0]))
+        a.wait(lambda s: tip_of(s) == "Dismiss", "the notice's")
+        a.shot("tooltip-dismiss")
+        a.click(*middle(s["targets"]["closes"][0]))
+        s = a.wait(lambda s: not s["notices"], "dismissed")
+        assert tip_of(s) is None, s["tooltip"]
+        assert a.alive()
+        a.close()
+    finally:
+        disks.stop()
+        gvfs.stop()
+
+
+@check
+def tooltips_in_the_preview_say_what_its_buttons_do_now(h):
+    fs = fresh_fs()
+    make_video(fs / "clip.mp4", seconds=20)
+    a = App(h, fs)
+    preview_tip = lambda: tip_of(json.loads(a.preview_file.read_text()))
+
+    def until(text):
+        a.wait(lambda s: preview_tip() == text, text)
+
+    try:
+        a.wait(lambda s: s["count"] == 1, "listing")
+        go_to(a, "clip.mp4")
+        a.key("space")
+        s = a.wait(lambda s: video_of(s).get("shown", 0) >= 1, "playing", timeout=10)
+        wx, wy, _, _ = a.preview_window()
+        x, y, w, h_ = preview_of(s)["rect"]
+        x, foot = x + wx, y + wy + h_ - 16
+        a.move(x + 23, foot)
+        until("Pause (P)")
+        a.shot("tooltip-pause")
+        a.click(x + 23, foot)
+        a.wait(lambda s: video_of(s)["paused"] and preview_tip() is None, "paused, and the click hid it")
+        a.move(x + w - 29 - 70 - 2 - 22, foot)
+        until("Mute (M)")
+        a.move(x + 23, foot)
+        until("Play (P)")
+        a.key("Escape")
+        a.wait(lambda s: preview_tip() is None, "hidden by Escape")
+        assert a.state()["previewing"] is not None, "which left the preview open"
+        a.key("Escape")
+        a.wait(lambda s: s["previewing"] is None, "closed by the next")
+    finally:
+        a.close()
+
+
 def main():
     # Off the desktop's session and accessibility buses, or not at all.
     isolate()
