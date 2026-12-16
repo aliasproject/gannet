@@ -73,6 +73,7 @@ At run time, Gannet uses these:
 |---|---|---|
 | `fc-match` (fontconfig) | Finding fonts | Gannet can't find a font, so install this |
 | `xdg-open` | Opening files in other apps | Opening files fails |
+| Compose sequences (`libx11` on Arch) | Dead keys and the Compose key | Those keys type nothing |
 | `xdg-terminal-exec` | Open With for apps that run in a terminal, like Neovim | Open With says it's missing for those apps |
 | `bsdtar` (libarchive) and `bubblewrap` | Extracting archives and Compress to ZIP | Each says what's missing |
 | `xdg-terminal-exec` | Open in terminal, in whichever terminal is set up | Open in terminal isn't offered |
