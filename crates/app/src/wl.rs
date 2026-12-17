@@ -48,6 +48,8 @@ pub enum Cursor {
     Copy,
     Alias,
     NoDrop,
+    /// A line that can be dragged left and right.
+    Sideways,
 }
 
 #[derive(Debug)]
@@ -772,6 +774,7 @@ fn shape_of(c: Cursor) -> cursor_dev::Shape {
         Cursor::Copy => cursor_dev::Shape::Copy,
         Cursor::Alias => cursor_dev::Shape::Alias,
         Cursor::NoDrop => cursor_dev::Shape::NoDrop,
+        Cursor::Sideways => cursor_dev::Shape::ColResize,
     }
 }
 

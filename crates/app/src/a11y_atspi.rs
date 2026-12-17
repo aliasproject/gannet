@@ -64,6 +64,9 @@ const STATE_ENABLED: u32 = 8;
 const STATE_FOCUSABLE: u32 = 11;
 const STATE_FOCUSED: u32 = 12;
 const STATE_MODAL: u32 = 16;
+/// AT-SPI has both, and screen readers look at either for a button that stays on.
+const STATE_PRESSED: u32 = 20;
+const STATE_VERTICAL: u32 = 29;
 const STATE_INDETERMINATE: u32 = 32;
 const STATE_INVALID_ENTRY: u32 = 36;
 const STATE_MULTISELECTABLE: u32 = 18;
@@ -258,6 +261,7 @@ fn role_of(r: Role) -> (u32, &'static str) {
         Role::MenuItem => (35, "menu item"),
         Role::RadioMenuItem => (45, "radio menu item"),
         Role::Separator => (50, "separator"),
+        Role::ToggleButton => (62, "toggle button"),
         Role::RadioButton => (44, "radio button"),
         Role::Tab => (37, "page tab"),
         Role::TabList => (38, "page tab list"),
@@ -512,6 +516,14 @@ impl Ctx {
                     && name == "Id"
                 {
                     *self.id.lock().unwrap() = i32::try_from(&*v).unwrap_or(0);
+                } else if let Ok((i, name, v)) = body.deserialize::<(String, String, zbus::OwnedVariant)>()
+                    && (i.as_str(), name.as_str()) == (VALUE, "CurrentValue")
+                    && let Target::Fixed(n) = &target
+                    && n.value.is_some()
+                    && !behind
+                    && let Ok(to) = f64::try_from(&*v)
+                {
+                    self.hub.send(Msg::A11y(Act::Value(n.id, to)));
                 }
                 self.reply(&h, &());
             }
@@ -615,7 +627,8 @@ impl Ctx {
                     Role::ListItem if n.parent == a11y::RENAME_NAMES => {}
                     Role::ListItem | Role::Tab => on.extend([STATE_SELECTABLE, STATE_FOCUSABLE]),
                     Role::Menu => on.push(STATE_FOCUSABLE),
-                    Role::PushButton => on.push(STATE_FOCUSABLE),
+                    Role::PushButton | Role::ToggleButton => on.push(STATE_FOCUSABLE),
+                    Role::Separator if n.value.is_some() => on.extend([STATE_FOCUSABLE, STATE_VERTICAL]),
                     Role::CheckBox | Role::RadioButton => on.extend([STATE_FOCUSABLE, STATE_CHECKABLE]),
                     Role::Entry => on.extend([STATE_FOCUSABLE, STATE_EDITABLE, STATE_SINGLE_LINE, STATE_SELECTABLE_TEXT]),
                     Role::PasswordText => on.extend([STATE_FOCUSABLE, STATE_EDITABLE, STATE_SINGLE_LINE]),
@@ -642,6 +655,9 @@ impl Ctx {
                 }
                 if n.checked == Some(true) {
                     on.push(STATE_CHECKED);
+                    if n.role == Role::ToggleButton {
+                        on.push(STATE_PRESSED);
+                    }
                 }
                 // A menu's item that opens a submenu, and whether it's open.
                 if let Some(open) = n.expanded {
@@ -760,6 +776,13 @@ impl Ctx {
                     ("Text", Variant::from(job.map(|j| j.progress.clone()).unwrap_or_default())),
                 ]
             }
+            (VALUE, Target::Fixed(Node { value: Some((now, min, max)), .. })) => vec![
+                ("MinimumValue", Variant::from(*min)),
+                ("MaximumValue", Variant::from(*max)),
+                ("MinimumIncrement", Variant::from(1.0f64)),
+                ("CurrentValue", Variant::from(*now)),
+                ("Text", Variant::from(format!("{now} pixels wide"))),
+            ],
             (TEXT, Target::Fixed(Node { field: Some(f), .. })) => vec![("CharacterCount", Variant::from(f.text.chars().count() as i32)), ("CaretOffset", Variant::from(f.chars_before(f.caret) as i32))],
             _ => Vec::new(),
         }
@@ -798,7 +821,7 @@ impl Ctx {
                 }
                 match target {
                     Target::Fixed(n) if n.id == a11y::LIST => v.push(TABLE),
-                    Target::Fixed(n) if n.role == Role::ProgressBar => v.push(VALUE),
+                    Target::Fixed(n) if n.role == Role::ProgressBar || n.value.is_some() => v.push(VALUE),
                     _ => {}
                 }
                 match target {
@@ -860,6 +883,11 @@ impl Ctx {
                     // Nor does it go to the tabs, but one moved to comes to the front.
                     Target::Fixed(n) if n.role == Role::Tab && n.enabled && snap.modal.is_none() => {
                         self.hub.send(Msg::A11y(Act::Press(n.id)));
+                        true
+                    }
+                    // What the preview pane shows, and the line that sizes it.
+                    Target::Fixed(n) if (n.value.is_some() || (n.id == a11y::PREVIEW && n.parent == a11y::PANE)) && snap.modal.is_none() => {
+                        self.hub.send(Msg::A11y(Act::Focus(n.id)));
                         true
                     }
                     // An entry, or an item of another list, which moving to picks.
@@ -1360,14 +1388,23 @@ impl Ctx {
             if invalid(o) != invalid(n) {
                 state(&path, "invalid-entry", invalid(n));
             }
+            if let Some((now, ..)) = n.value.filter(|_| o.value != n.value) {
+                self.event(&path, OBJECT_EVENT, "PropertyChange", ("accessible-value", 0), Variant::from(now));
+            }
             if o.expanded != n.expanded {
                 state(&path, "expanded", n.expanded == Some(true));
             }
             if o.checked != n.checked {
                 state(&path, "checked", n.checked == Some(true));
-                // A screen reader reads that only of the part with the keyboard, and a box is
-                // often ticked from elsewhere: Space in Open With's list, A in a clash.
-                if !focused(new, n.id) && o.checked.is_some() && n.checked.is_some() {
+                if n.role == Role::ToggleButton {
+                    state(&path, "pressed", n.checked == Some(true));
+                    // Not when it went because the window got too narrow: its being dimmed says that.
+                    if o.enabled && n.enabled {
+                        self.event(&frame, OBJECT_EVENT, "Announcement", ("", POLITE), Variant::from(format!("{} {}", n.name, if n.checked == Some(true) { "on" } else { "off" })));
+                    }
+                } else if !focused(new, n.id) && o.checked.is_some() && n.checked.is_some() {
+                    // A screen reader reads that only of the part with the keyboard, and a box is
+                    // often ticked from elsewhere: Space in Open With's list, A in a clash.
                     let said = format!("{}, {}", n.name, if n.checked == Some(true) { "checked" } else { "not checked" });
                     self.event(&frame, OBJECT_EVENT, "Announcement", ("", POLITE), Variant::from(said));
                 }

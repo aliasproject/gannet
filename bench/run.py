@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Measure Gannet against its performance budgets, in a headless compositor.
 
-  python3 -B bench/run.py [--runs N] [--no-nautilus] [--only compress|dialog|hover|listing|preview|scroll|tabs|typing]
+  python3 -B bench/run.py [--runs N] [--no-nautilus] [--only compress|dialog|hover|listing|pane|preview|scroll|tabs|typing]
 
 Prints every budget and exits non-zero if any is missed. The fixture is 100,000 empty
 files on the project's own disk (btrfs on Mike's desktop). Times are warm page cache,
@@ -58,6 +58,9 @@ BUDGETS = [
     ("Space to the preview window", 25, "ms"),
     ("Space to a 1600x1200 photo in the preview", 100, "ms"),
     ("step to the next 12 MP photo in the preview", 25, "ms"),
+    ("step to the next 12 MP photo in the pane, sharp", 25, "ms"),
+    ("jump to a 1080p video in the pane, first picture", 100, "ms"),
+    ("jump to a 1080p video in the pane, sharp still", 400, "ms"),
     ("Space to 128 kB of text in the preview", 100, "ms"),
     ("Space to 128 kB of Markdown in the preview", 150, "ms"),
     ("Space to the first page of a PDF in the preview", 200, "ms"),
@@ -480,6 +483,71 @@ def measure_preview_steps(h, results, runs):
         stop(p)
         time.sleep(0.3)
     results["step to the next 12 MP photo in the preview"] = median(steps)
+
+
+def measure_pane(h, results, runs):
+    """The preview pane, on 4000x3000 photos with 1080p videos at both ends: Down from one photo
+    to the next, looked at for a moment each, until it's sharp; and End and Home, jumping to a
+    video nothing has got ready, until something of it shows and until its still is sharp."""
+    folder = DATA / "fixture-pane"
+    marker = folder / ".gannet-bench-fixture"
+    if not marker.exists():
+        folder.mkdir(parents=True, exist_ok=True)
+        one = png(4000, 3000)
+        for i in range(8):
+            (folder / f"b-photo-{i}.png").write_bytes(one)
+        for name in ["a-clip.mp4", "c-clip.mp4"]:
+            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30", "-t", "20", "-c:v", "libx264", "-preset", "veryfast", str(folder / name)], check=True)
+        marker.touch()
+    state = Path("/tmp/gnbench-client/pane-state.json")
+    log, env = log_env(h, "pane", {"GANNET_STATE": str(state)})
+
+    def until(name, sharp, timeout=10):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            try:
+                s = json.loads(state.read_text())
+                p, pane = s.get("preview") or {}, s["pane"]
+                if p.get("name") == name and not pane["standing_in"]:
+                    if not sharp and p.get("state") in ("image", "thumbnail", "still"):
+                        return
+                    if p.get("state") == "image" or (p.get("state") == "still" and p.get("w", 0) >= 500):
+                        return
+            except (OSError, ValueError, KeyError):
+                pass
+            time.sleep(0.0005)
+        raise AssertionError(f"{name} never showed{' sharp' if sharp else ''}")
+
+    steps, first, sharp = [], [], []
+    for _ in range(runs):
+        state.unlink(missing_ok=True)
+        shutil.rmtree(Path(env["XDG_STATE_HOME"]) / "gannet", ignore_errors=True)
+        p = subprocess.Popen([str(BENCH), str(folder)], env=env, stderr=subprocess.DEVNULL)
+        h.wait_window(30)
+        wait_log(log, "rows")
+        wait_thumbs(log)
+        key(env, "p", mods=("alt",))
+        key(env, "Down", "Down")
+        until("b-photo-0.png", True)
+        for i in range(1, 8):
+            time.sleep(0.5)
+            t0 = time.monotonic()
+            key(env, "Down")
+            until(f"b-photo-{i}.png", True)
+            steps.append((time.monotonic() - t0) * 1000)
+        for jump, name in [("End", "c-clip.mp4"), ("Home", "a-clip.mp4")]:
+            time.sleep(0.5)
+            t0 = time.monotonic()
+            key(env, jump)
+            until(name, False)
+            first.append((time.monotonic() - t0) * 1000)
+            until(name, True)
+            sharp.append((time.monotonic() - t0) * 1000)
+        stop(p)
+        time.sleep(0.3)
+    results["step to the next 12 MP photo in the pane, sharp"] = median(steps)
+    results["jump to a 1080p video in the pane, first picture"] = median(first)
+    results["jump to a 1080p video in the pane, sharp still"] = median(sharp)
 
 
 def measure_preview_documents(h, results, runs):
@@ -932,7 +1000,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--runs", type=int, default=7)
     ap.add_argument("--no-nautilus", action="store_true")
-    ap.add_argument("--only", choices=["compress", "dialog", "hover", "listing", "preview", "scroll", "tabs", "typing"], help="run just this measure and print it")
+    ap.add_argument("--only", choices=["compress", "dialog", "hover", "listing", "pane", "preview", "scroll", "tabs", "typing"], help="run just this measure and print it")
     a = ap.parse_args()
     if a.only:
         results = {}
@@ -949,6 +1017,8 @@ def main():
             elif a.only == "preview":
                 measure_preview(h, results, a.runs)
                 measure_preview_steps(h, results, a.runs)
+            elif a.only == "pane":
+                measure_pane(h, results, a.runs)
             elif a.only == "scroll":
                 results["paint scrolling 100k p99, 1280x800"] = p99(scroll_paints(h, "scroll"))
             elif a.only == "tabs":
@@ -979,6 +1049,7 @@ def main():
         measure_dialog(h, results, a.runs)
         measure_preview(h, results, a.runs)
         measure_preview_steps(h, results, a.runs)
+        measure_pane(h, results, a.runs)
         measure_preview_documents(h, results, a.runs)
         measure_preview_pdf(h, results, a.runs)
         measure_photos(h, results, a.runs)

@@ -247,6 +247,8 @@ fn main() {
     let engine = Engine::new(trash, Arc::new(move |e| op_hub.send(Msg::Op(e))));
     let mut app = App::new(hub.clone(), engine, d.data.join("Trash/files"), colors, source, text, places, start_dir.clone(), w, h, wl.scale());
     app.folder_sorts = gannet_core::folder_sorts::FolderSorts::new(d.state.join("gannet/sorts"), gannet_core::places::newest_first_dirs(&d.home, &d.config));
+    app.pane.file = Some(preview::pane::state_file(&d.state));
+    app.pane.state = app.pane.file.as_deref().map(gannet_core::pane_state::read).unwrap_or_default();
     app.servers_file = Some(d.state.join("gannet/servers"));
     let dir_watch = Watch::threaded().ok().map(Arc::new);
     app.watch = dir_watch.clone();
@@ -990,7 +992,7 @@ mod bench {
             Edit::NewFolder(f) => format!("newfolder:{}", f.text),
         };
         format!(
-            "{{\"dir\":{},\"loading\":{},\"count\":{},\"names\":{},\"sizes\":{},\"cursor\":{},\"cursor_shown\":{},\"selected\":{},\"filter\":{},\"edit\":{},\"name_error\":{},\"hidden\":{},\"sort\":{},\"desc\":{},\"scroll\":{},\"notices\":{},\"menu\":{},\"menu_items\":{},\"menu_off\":{},\"menu_at\":{},\"submenu\":{},\"submenu_at\":{},\"error\":{},\"base\":{},\"can_back\":{},\"can_forward\":{},\"jobs\":{},\"visible_jobs\":{},\"dialog\":{},\"undo\":{},\"redo\":{},\"panel\":{},\"preview\":{},\"previewing\":{},\"drag\":{},\"places\":{},\"headings\":{},\"side_scroll\":{},\"side_max\":{},\"chooser\":{},\"searching\":{},\"found\":{},\"locations\":{},\"status\":{},\"thumbs\":{},\"side_focus\":{},\"server\":{},\"format\":{},\"suggest\":{},\"message\":{},\"composing\":{},\"tooltip\":{},\"targets\":{}}}\n",
+            "{{\"dir\":{},\"loading\":{},\"count\":{},\"names\":{},\"sizes\":{},\"cursor\":{},\"cursor_shown\":{},\"selected\":{},\"filter\":{},\"edit\":{},\"name_error\":{},\"hidden\":{},\"sort\":{},\"desc\":{},\"scroll\":{},\"notices\":{},\"menu\":{},\"menu_items\":{},\"menu_off\":{},\"menu_at\":{},\"submenu\":{},\"submenu_at\":{},\"error\":{},\"base\":{},\"can_back\":{},\"can_forward\":{},\"jobs\":{},\"visible_jobs\":{},\"dialog\":{},\"undo\":{},\"redo\":{},\"panel\":{},\"preview\":{},\"previewing\":{},\"drag\":{},\"places\":{},\"headings\":{},\"side_scroll\":{},\"side_max\":{},\"chooser\":{},\"searching\":{},\"found\":{},\"locations\":{},\"status\":{},\"thumbs\":{},\"side_focus\":{},\"server\":{},\"format\":{},\"suggest\":{},\"message\":{},\"composing\":{},\"tooltip\":{},\"pane\":{},\"targets\":{}}}\n",
             esc(&a.dir.to_string_lossy()),
             a.loading,
             a.rows.len(),
@@ -1061,7 +1063,35 @@ mod bench {
             a.list_message().map_or_else(|| "null".to_string(), |m| esc(&m.0)),
             a.composing.as_ref().map_or_else(|| "null".to_string(), |(c, _)| esc(&c.text)),
             tooltip,
+            pane(a),
             targets,
+        )
+    }
+
+    /// The preview pane: whether it's on, where it and its parts are, what it's about, what it
+    /// says, and what has the keyboard.
+    fn pane(a: &App) -> String {
+        let rect = |r: crate::canvas::Rect| format!("[{},{},{},{}]", r.x, r.y, r.w, r.h);
+        let some = |r: Option<crate::canvas::Rect>| r.map_or_else(|| "null".to_string(), rect);
+        let l = a.layout();
+        let (name, details) = a.pane_text();
+        format!(
+            "{{\"on\":{},\"shows\":{},\"width\":{},\"rect\":{},\"grip\":{},\"button\":{},\"about\":{},\"standing_in\":{},\"name\":{},\"details\":{},\"focus\":{},\"play\":{},\"mute\":{},\"columns\":[{},{}]}}",
+            a.pane.state.shown,
+            a.pane_shows(),
+            a.pane.state.width.map_or_else(|| "null".to_string(), |w| w.to_string()),
+            rect(l.pane),
+            some(a.pane_grip()),
+            some(a.pane_button()),
+            esc(a.pane_about()),
+            a.pane_standing_in(),
+            esc(&name),
+            list(details.into_iter().map(|(k, v)| format!("{k}: {v}"))),
+            a.pane.focus.map_or_else(|| "null".to_string(), |f| esc(&format!("{f:?}"))),
+            some(a.tip_button(crate::tooltip::Spot::Play).map(|b| b.rect)),
+            some(a.tip_button(crate::tooltip::Spot::Mute).map(|b| b.rect)),
+            l.col_size,
+            l.col_date,
         )
     }
 
@@ -1207,6 +1237,9 @@ mod bench {
             Content::Video(Video { sound: Some(info), .. }) => ("sound", 0, 0, info.description.as_str()),
             Content::Video(video) => ("video", video.frame.map_or(0, |f| f.1), video.frame.map_or(0, |f| f.2), ""),
             Content::Message(m) => ("message", 0, 0, m.as_str()),
+            Content::Still { image, info } => ("still", image.as_ref().map_or(0, |i| i.w), image.as_ref().map_or(0, |i| i.h), info.description.as_str()),
+            Content::Several(stack) => ("several", stack.len() as u32, 0, ""),
+            Content::Here => ("here", 0, 0, ""),
             Content::Pdf(pdf) => ("pdf", 0, 0, pdf.info.description.as_str()),
             Content::Doc { doc, info } if doc.lines() > 0 => ("text", 0, 0, info.description.as_str()),
             Content::Doc { info, .. } => ("markdown", 0, 0, info.description.as_str()),
@@ -1215,6 +1248,7 @@ mod bench {
         let kind = match &p.content {
             Content::Info(i) | Content::Video(Video { sound: Some(i), .. }) | Content::Doc { info: i, .. } => esc(&i.mime),
             Content::Pdf(pdf) => esc(&pdf.info.mime),
+            Content::Still { info: i, .. } => esc(&i.mime),
             _ => "null".to_string(),
         };
         let rect = a.preview_rect();

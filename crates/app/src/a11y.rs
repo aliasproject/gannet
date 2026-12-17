@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use gannet_core::listing::{Kind, Listing, SortKey, Stat};
 use gannet_core::tokens::{size, spacing};
 
+use crate::preview::pane::Stop as PaneStop;
 use crate::app::{App, Edit, GoneButton, Layout};
 use crate::canvas::Rect;
 use crate::field::Field;
@@ -46,6 +47,13 @@ pub const UP: u64 = 12;
 /// button are by the tab's own number, which it keeps as others come, go and move.
 pub const TABS: u64 = 13;
 pub const NEW_TAB: u64 = 14;
+/// The preview pane, its button in the toolbar, the line that sizes it, and its details from 65. What it
+/// shows, Play and Mute have the preview window's ids.
+pub const PANE: u64 = 15;
+pub const PANE_BUTTON: u64 = 16;
+pub const PANE_LINE: u64 = 17;
+pub const PANE_NAME: u64 = 65;
+pub const PANE_DETAIL0: u64 = 66;
 pub const TAB0: u64 = 1 << 23;
 pub const CLOSE_TAB0: u64 = 1 << 24;
 
@@ -164,7 +172,10 @@ pub enum Role {
     MenuItem,
     /// One of a submenu's choices, of which one is in use: its `checked`.
     RadioMenuItem,
-    /// The line between two groups of a menu's items.
+    /// A button that stays on or off: its `checked`.
+    ToggleButton,
+    /// The line between two groups of a menu's items, or, with a `value`, between the list and
+    /// the preview pane.
     Separator,
     /// One of a group of choices, of which one is picked: its `checked`.
     RadioButton,
@@ -214,12 +225,14 @@ pub struct Node {
     pub expanded: Option<bool>,
     /// An entry's text, caret and selection.
     pub field: Option<crate::field::Field>,
+    /// A line that can be moved: where it is, and the least and most it can be.
+    pub value: Option<(f64, f64, f64)>,
 }
 
 impl Node {
     /// A part with nothing selected, checked or typed in, enabled and showing.
     pub fn new(id: u64, role: Role, name: impl Into<String>, rect: Rect, parent: u64) -> Self {
-        Node { id, role, name: name.into(), description: String::new(), rect, children: Vec::new(), parent, selected: false, enabled: true, showing: true, action: None, more: None, checked: None, expanded: None, field: None }
+        Node { id, role, name: name.into(), description: String::new(), rect, children: Vec::new(), parent, selected: false, enabled: true, showing: true, action: None, more: None, checked: None, expanded: None, field: None, value: None }
     }
 
     pub fn described(mut self, d: impl Into<String>) -> Self {
@@ -691,6 +704,8 @@ pub enum Act {
     /// Give a part the keyboard: an entry, or an item of a list other than the file list, which
     /// picks it, as moving to it does with the keyboard.
     Focus(u64),
+    /// Move a part with a `value` there.
+    Value(u64, f64),
     /// Press a menu's item or a dialog's button, by its id, if it's still called that: the menu
     /// or dialog can have closed, and another opened in its place. One with the same buttons,
     /// like the next clash, takes no answer for a moment after it's asked, as with a key.
@@ -930,7 +945,8 @@ impl Link {
         let (side, sidebar) = sidebar(app, &l, places);
         let headings: Vec<Node> = rows.columns.iter().map(|c| heading(app, &l, c)).collect();
         let (path, crumbs) = path_bar(app, &l);
-        let (panel, panel_parts, news) = panel(app, &l);
+        let (panel, panel_parts, mut news) = panel(app, &l);
+        let (pane, pane_line) = pane(app, &l);
         let fields = Self::fields(app);
         let field = |id: u64| fields.iter().any(|n| n.id == id).then_some(id);
         // In the order they're drawn: the toolbar, with the typed path in the path bar's place,
@@ -942,6 +958,7 @@ impl Link {
         frame_kids.extend(suggestions.first().map(|n| n.id));
         frame_kids.push(PATH);
         frame_kids.extend(field(FILTER));
+        frame_kids.extend(pane.iter().filter(|n| n.id == PANE_BUTTON).map(|n| n.id));
         let empty_trash = app.empty_trash_rect().map(|r| Node::new(EMPTY_TRASH, Role::PushButton, "Empty Trash", r, FRAME).enabled(app.can_empty_trash()).doing(click("Ask to empty the Trash", "")));
         frame_kids.extend(empty_trash.as_ref().map(|n| n.id));
         frame_kids.push(SIDEBAR);
@@ -959,6 +976,7 @@ impl Link {
             })
             .collect();
         frame_kids.extend(gone.iter().map(|n| n.id));
+        frame_kids.extend(pane.iter().filter(|n| n.parent == FRAME && n.id != PANE_BUTTON).map(|n| n.id));
         frame_kids.push(NOTICES);
         frame_kids.extend(field(NAME_FIELD));
         let mut fixed = vec![
@@ -981,6 +999,7 @@ impl Link {
         fixed.extend(headings);
         fixed.extend(crumbs);
         fixed.extend(panel_parts);
+        fixed.extend(pane);
         // The filter box can show what it filters by without being typed in.
         let typing = fields.iter().map(|n| n.id).find(|&id| id != FILTER || matches!(app.edit, Edit::Filter(_)));
         fixed.extend(fields);
@@ -988,6 +1007,8 @@ impl Link {
             // A field being typed in has the keyboard.
             (Some(id), ..) => Focus::Node(id),
             (None, Some(i), _) => Focus::Node(PLACE0 + i as u64),
+            (None, None, _) if app.pane.focus == Some(PaneStop::Line) => Focus::Node(PANE_LINE),
+            (None, None, _) if app.pane.focus.is_some() => Focus::Node(if pane_line.is_some() { PREVIEW_CARET_LINE } else { PREVIEW }),
             // Only a button that's there: a search's results, for one, take their place.
             (None, None, _) if let Some(b) = app.gone.as_ref().and_then(|g| g.focus).filter(|b| fixed.iter().any(|n| n.id == gone_id(*b))) => Focus::Node(gone_id(b)),
             (None, None, Some(e)) if app.cursor_shown => Focus::Row(e),
@@ -1023,7 +1044,10 @@ impl Link {
             let line = app.field_line(n.rect);
             text_geometry.push((n.id, Arc::new(TextGeometry::measure(&mut app.text, f, x0, line, prev))));
         }
-        Snapshot { fixed, rows, focus, window_focused: app.has_keyboard, dir: self.dir.clone(), text_geometry, edit_gen: app.edit_gen(), news, modal }
+        // As in the preview window, each line the caret goes to is a new one.
+        news.caret_mode = focus == Focus::Node(PREVIEW_CARET_LINE);
+        let edit_gen = pane_line.filter(|_| news.caret_mode).map_or(app.edit_gen(), |line| line.wrapping_add(1));
+        Snapshot { fixed, rows, focus, window_focused: app.has_keyboard, dir: self.dir.clone(), text_geometry, edit_gen, news, modal }
     }
 
     /// The text fields of the file manager's own window showing.
@@ -1109,6 +1133,53 @@ impl Link {
         let news = News { caret_mode: focus != Focus::Node(PREVIEW), ..News::default() };
         Snapshot { fixed, rows: self.no_rows(), focus, window_focused: app.has_keyboard, dir: self.dir.clone(), text_geometry: Vec::new(), edit_gen, news, modal: None }
     }
+}
+
+/// The preview pane's button, and while it shows, the line that sizes it and what's in it. Then
+/// the line of a document its caret is on, in caret mode.
+fn pane(app: &App, l: &Layout) -> (Vec<Node>, Option<u64>) {
+    let Some(b) = app.pane_button() else { return (Vec::new(), None) };
+    let room = app.pane_has_room();
+    let mut button = Node::new(PANE_BUTTON, Role::ToggleButton, "Preview pane", b, FRAME).enabled(room).doing(click("Show or hide the preview pane", "<Alt>p"));
+    button.checked = Some(app.pane_shows());
+    if !room {
+        button.description = "Make the window wider to see the preview pane".into();
+    }
+    if !app.pane_shows() {
+        return (vec![button], None);
+    }
+    let mut line = Node::new(PANE_LINE, Role::Separator, "Preview pane size", app.pane_grip().unwrap_or_default(), FRAME);
+    line.value = Some(app.pane_range());
+    let mut s = app.a11y_preview();
+    let (name, details) = app.pane_text();
+    let mut kids = vec![PREVIEW, PANE_NAME];
+    let mut body = Node::new(PREVIEW, Role::Document, name.clone(), s.area, PANE);
+    // Why a file can't be shown, or that it's still being read. The rest is in the details.
+    if s.kind.is_empty() {
+        body.description = s.shows;
+    }
+    let mut out = vec![Node::new(PANE_NAME, Role::Label, name, l.pane, PANE)];
+    for (i, (what, value)) in details.into_iter().enumerate() {
+        let id = PANE_DETAIL0 + i as u64;
+        kids.push(id);
+        out.push(Node::new(id, Role::Label, if what.is_empty() { value } else { format!("{what}: {value}") }, l.pane, PANE));
+    }
+    for (id, spot, what) in [(PREVIEW_PLAY, Spot::Play, "Play or pause"), (PREVIEW_MUTE, Spot::Mute, "Turn the sound off or on")] {
+        if let Some(b) = app.tip_button(spot) {
+            kids.push(id);
+            out.push(Node::new(id, Role::PushButton, b.name, b.rect, PANE).doing(click(what, b.key)));
+        }
+    }
+    let caret = s.caret.take().map(|c| {
+        body.children.push(PREVIEW_CARET_LINE);
+        let mut n = Node::new(PREVIEW_CARET_LINE, Role::Paragraph, "", c.rect.intersect(s.area), PREVIEW);
+        n.field = Some(c.field);
+        out.push(n);
+        c.line
+    });
+    let panel = Node::new(PANE, Role::Panel, "Preview", l.pane, FRAME).with_children(kids);
+    out.extend([button, line, panel, body]);
+    (out, caret)
 }
 
 /// What the preview window says about the file it shows.

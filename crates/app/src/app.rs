@@ -35,6 +35,7 @@ use crate::field::Field;
 use crate::ime::{Composing, FieldId, Step, Typing};
 use crate::format_drive::{FormatAsk, Stop as FormatStop};
 use crate::icons::Icons;
+use crate::preview::pane::Stop as PaneStop;
 use crate::preview::{self, Preview};
 use crate::rename_many::{Focus, RenameMany};
 use crate::text::Text;
@@ -137,6 +138,8 @@ pub enum Msg {
     /// `data` is `None` if it was too big to trust.
     Clipboard(Option<Vec<u8>>, String, Paste),
     Preview(preview::Event),
+    /// The types of files are known, for the pane's details.
+    KindsRead,
     /// The preview window stepped to another file.
     PreviewStepped {
         generation: u64,
@@ -417,7 +420,11 @@ pub enum Hit {
     /// Inside a menu or the suggestions, off any item: the padding, a cue saying there's more,
     /// or the line saying how many more folders. A click there does nothing, and closes nothing.
     Popup,
+    /// In the preview, or the preview pane.
     PreviewBody,
+    /// The preview pane's button in the toolbar, and the line between it and the list.
+    PaneButton,
+    PaneLine,
     /// A chooser's bar: its name field, file-type list and buttons.
     ChooserName,
     ChooserFilter,
@@ -828,6 +835,8 @@ pub struct Layout {
     pub list: Rect,
     pub notices: Rect,
     pub status: Rect,
+    /// The preview pane, down the right of the list. Empty while it isn't showing.
+    pub pane: Rect,
     pub row_h: i32,
     pub col_size: i32,
     pub col_date: i32,
@@ -1129,6 +1138,8 @@ pub struct App {
     pub slow_preview: Option<Duration>,
     /// The preview window's pictures either side of the one showing.
     pub ahead: crate::preview::ReadAhead,
+    /// The preview pane beside the list.
+    pub pane: crate::preview::pane::PaneView,
     pub(crate) key_is_repeat: bool,
     /// Set when this window is an Open or Save dialog for another program.
     pub chooser: Option<crate::chooser::Chooser>,
@@ -1332,6 +1343,7 @@ impl App {
             slow_read: None,
             trash_mounts: None,
             preview: None,
+            pane: Default::default(),
             preview_gen: 0,
             viewer: false,
             fixed_sort: false,
@@ -1388,6 +1400,17 @@ impl App {
         self.invalidate_all();
     }
 
+    /// This is the preview window, showing something.
+    pub(crate) fn viewing(&self) -> bool {
+        self.viewer && self.preview.is_some()
+    }
+
+    /// What a row's Size column says: nothing while the pane has taken that column's place
+    /// (`cols.sizes`).
+    pub(crate) fn size_text(&self, cols: &crate::paint::NameColumns, l: &Listing, id: u32) -> String {
+        if cols.sizes { crate::format::size_cell(l, id, self.show_hidden) } else { String::new() }
+    }
+
     pub fn invalidate(&mut self, r: Rect) {
         self.dirty = self.dirty.union(r);
     }
@@ -1439,10 +1462,11 @@ impl App {
         let side = self.px(size::SIDEBAR).min(w / 3);
         let header = self.target(size::HEADER);
         let notice_h = self.panel_row_h() * self.panel_rows() as i32;
-        let list_w = w - side;
-        let tab_bar = Rect::new(side, bar, list_w, self.tab_bar_h());
+        let pane = self.pane_width(w - side);
+        let list_w = w - side - pane;
+        let tab_bar = Rect::new(side, bar, w - side, self.tab_bar_h());
         let strip = if self.trash_bar_shows() { self.px(size::TRASH_BAR) } else { 0 };
-        let trash_bar = Rect::new(side, tab_bar.bottom(), list_w, strip);
+        let trash_bar = Rect::new(side, tab_bar.bottom(), w - side, strip);
         let bar = trash_bar.bottom();
         let top = bar + header;
         let bottom = h - status - notice_h;
@@ -1455,9 +1479,11 @@ impl App {
             list: Rect::new(side, top, list_w, (bottom - top).max(0)),
             notices: Rect::new(side, bottom, list_w, notice_h),
             status: Rect::new(0, h - status, w, status),
+            pane: if pane > 0 { Rect::new(w - pane, bar, pane, (h - status - bar).max(0)) } else { Rect::default() },
             row_h: self.target(size::ROW),
-            col_size: self.px(size::SIZE_COLUMN),
-            col_date: self.px(size::DATE_COLUMN),
+            // The pane says both of these, so the list gives them up to it before its names.
+            col_size: if pane > 0 && list_w < self.px(size::PANE_SIZE_FROM) { 0 } else { self.px(size::SIZE_COLUMN) },
+            col_date: if pane > 0 && list_w < self.px(size::PANE_DATE_FROM) { 0 } else { self.px(size::DATE_COLUMN) },
         }
     }
 
@@ -1953,6 +1979,7 @@ impl App {
         self.handle_msg(m);
         self.preview_sync();
         self.preview_follow();
+        self.pane_follow();
         // A reload can move the rows under a drag, and a disk can have just answered.
         self.refresh_file_drag();
         self.refresh_incoming();
@@ -1963,6 +1990,7 @@ impl App {
     fn handle_msg(&mut self, m: Msg) {
         match m {
             Msg::Preview(e) => self.on_preview(e),
+            Msg::KindsRead => self.pane_kinds_read(),
             Msg::PreviewStepped { generation, path } => self.on_preview_stepped(generation, path),
             Msg::PreviewEnded { generation, crashed } => self.on_preview_ended(generation, crashed),
             Msg::PreviewShow(path, sort) => self.on_preview_show(path, sort),
@@ -2217,7 +2245,7 @@ impl App {
                 _ => None,
             };
         }
-        if self.menu.is_some() || self.preview.is_some() {
+        if self.menu.is_some() || self.viewing() {
             return None;
         }
         match self.edit {
@@ -2503,6 +2531,10 @@ impl App {
                     self.focus_gone(Some(b));
                 }
             }
+            Act::Focus(id @ (crate::a11y::PANE_LINE | crate::a11y::PREVIEW)) if !self.viewer => {
+                self.leave_field();
+                self.focus_pane(if id == crate::a11y::PREVIEW { PaneStop::Body } else { PaneStop::Line });
+            }
             // The other fields show only while they have the keyboard.
             Act::Focus(_) => {}
             Act::EditText(id, edit_gen, op) => {
@@ -2539,8 +2571,11 @@ impl App {
                     if close { self.close_tab(i) } else { self.switch_tab(i) }
                 }
             }
-            Act::Press(crate::a11y::PREVIEW_PLAY) if self.viewer => self.toggle_pause(),
-            Act::Press(crate::a11y::PREVIEW_MUTE) if self.viewer => self.toggle_mute(),
+            Act::Press(crate::a11y::PREVIEW_PLAY) => self.toggle_pause(),
+            Act::Press(crate::a11y::PREVIEW_MUTE) => self.toggle_mute(),
+            Act::Press(crate::a11y::PANE_BUTTON) => self.toggle_pane(),
+            Act::Value(crate::a11y::PANE_LINE, w) => self.pane_set_by_reader(w),
+            Act::Value(..) => {}
             Act::Press(crate::a11y::EMPTY_TRASH) if !self.viewer => self.action(Action::EmptyTrash),
             Act::Press(crate::a11y::GONE_RESTORE) if !self.viewer => self.press_gone(GoneButton::Restore),
             Act::Press(crate::a11y::GONE_GO_TO) if !self.viewer => self.press_gone(GoneButton::GoTo),
@@ -2861,10 +2896,12 @@ impl App {
 
     /// The selected entries, in view order.
     pub fn selected_ids(&self) -> Vec<u32> {
-        if self.sel_count == 0 {
-            return Vec::new();
-        }
-        self.rows.iter().copied().filter(|&i| self.is_selected(i)).collect()
+        self.selected_in_order().collect()
+    }
+
+    /// The selected rows in the list's order, stopping at the last, for taking only the first few.
+    pub fn selected_in_order(&self) -> impl Iterator<Item = u32> + '_ {
+        self.rows.iter().copied().filter(|&i| self.is_selected(i)).take(self.sel_count)
     }
 
     fn content_height(&self) -> f64 {
@@ -4703,6 +4740,7 @@ impl App {
         if self.previewer.is_some() {
             self.close_preview();
         }
+        self.pane_let_go();
         if here && let Some(home) = self.standard_places.first().map(|p| p.path.clone()) {
             self.navigate(home, None);
         }
@@ -5777,7 +5815,7 @@ impl App {
     fn pin_gap_at(&self, x: i32, y: i32) -> Option<usize> {
         let l = self.layout();
         // A dialog, menu or preview has the pointer, and nothing underneath takes a drop.
-        if self.bookmarks.is_none() || self.places.is_empty() || self.dialog.is_some() || self.menu.is_some() || self.preview.is_some() || !l.sidebar.contains(x, y) || self.on_side_scrollbar(x) {
+        if self.bookmarks.is_none() || self.places.is_empty() || self.dialog.is_some() || self.menu.is_some() || self.viewing() || !l.sidebar.contains(x, y) || self.on_side_scrollbar(x) {
             return None;
         }
         let (first, n) = self.pins_at();
@@ -5998,7 +6036,7 @@ impl App {
         // it's moved: Hyprland says the middle of the window when one arrives.
         let carrying_pin = self.pin_drag.as_ref().is_some_and(|d| d.active);
         let dragging = carrying_pin || matches!(&self.file_drag, Some(FileDrag::Active(d)) if !d.wayland || (d.inside && d.moved_inside)) || self.incoming.as_ref().is_some_and(|i| i.moved);
-        if !dragging || self.dialog.is_some() || self.menu.is_some() || self.preview.is_some() {
+        if !dragging || self.dialog.is_some() || self.menu.is_some() || self.viewing() {
             return 0.0;
         }
         let side = self.layout().sidebar;
@@ -6496,6 +6534,7 @@ impl App {
         // Whatever just happened may have opened a menu or dialog, like a close request.
         self.refresh_file_drag();
         self.preview_follow();
+        self.pane_follow();
         self.arm_side_scroll();
         self.tip_follow();
     }
@@ -6569,10 +6608,12 @@ impl App {
                     a.scroll = self.format_layout(&a).kinds_view.wheel(lines, pixels, self.scale);
                     self.dialog = Some(Dialog::Format(a));
                     self.invalidate_all();
-                } else if self.preview.is_some() {
+                } else if self.viewing() {
                     self.preview_scroll(lines, pixels);
                 } else if self.menu.is_some() {
                     self.menu_wheel(lines, pixels);
+                } else if self.layout().pane.contains(self.pointer.0, self.pointer.1) {
+                    self.preview_scroll(lines, pixels);
                 } else if self.suggest_scroller().is_some_and(|sc| sc.most() > 0) && self.suggestions_rect().is_some_and(|(r, _)| r.contains(self.pointer.0, self.pointer.1)) {
                     // Over suggestions taller than the window, the wheel scrolls them.
                     self.suggest_wheel(lines, pixels);
@@ -6688,13 +6729,15 @@ impl App {
             self.dialog_key(sym, utf8, m);
         } else if self.menu.is_some() {
             self.menu_key(sym);
-        } else if self.preview.is_some() {
+        } else if self.viewing() {
             self.preview_key(sym, m);
         } else if self.tab_key(sym, m) {
         } else if !matches!(self.edit, Edit::None) {
             self.field_key(sym, utf8, m);
         } else if self.side_focus().is_some() {
             self.side_key(sym, utf8, m);
+        } else if self.pane.focus.is_some() {
+            self.pane_key(sym, utf8, m);
         } else {
             self.list_or_chooser_key(sym, utf8, m);
         }
@@ -6717,7 +6760,7 @@ impl App {
         true
     }
 
-    fn list_or_chooser_key(&mut self, sym: u32, utf8: &str, m: Mods) {
+    pub(crate) fn list_or_chooser_key(&mut self, sym: u32, utf8: &str, m: Mods) {
         // A gone folder's buttons come before a chooser's bar, except while its name field has
         // the keyboard: Tab goes from the list to them, and on from the last.
         if !self.chooser.as_ref().is_some_and(|c| c.name_focused) && self.gone_key(sym, m) {
@@ -6772,8 +6815,9 @@ impl App {
     /// Gives the sidebar the keyboard, on the place showing or else the first.
     fn focus_sidebar(&mut self) {
         if self.places.is_empty() {
-            return;
+            return self.focus_pane(PaneStop::Line);
         }
+        self.leave_pane();
         self.focus_gone(None);
         let i = self.places.iter().position(|p| self.is_here(p)).unwrap_or(0);
         self.set_side_cursor(i);
@@ -6812,6 +6856,8 @@ impl App {
             k::KEY_Menu | k::KEY_F10 => return self.keyboard_place_menu(i),
             // Holding Escape to close a menu doesn't go on to leave the sidebar.
             k::KEY_Escape | k::KEY_F6 if self.key_is_repeat => return,
+            // F6 goes on to the preview pane, if it's showing.
+            k::KEY_F6 if self.pane_shows() => return self.focus_pane(PaneStop::Line),
             k::KEY_Escape | k::KEY_F6 => return self.leave_sidebar(),
             // Tab goes on to do what it does in the list, as the Save dialog's name field is
             // reached with it.
@@ -7109,6 +7155,11 @@ impl App {
     fn list_key(&mut self, sym: u32, utf8: &str, m: Mods) {
         let page = self.page_rows() as isize;
         match (sym, m.ctrl, m.alt) {
+            (k::KEY_p | k::KEY_P, false, true) => {
+                if !self.key_is_repeat {
+                    self.toggle_pane();
+                }
+            }
             (k::KEY_Up, _, true) => self.go_up(),
             (k::KEY_Left, _, true) => self.go_back(),
             (k::KEY_Right, _, true) => self.go_forward(),
@@ -7278,7 +7329,7 @@ impl App {
             }
             return rects.iter().position(|r| r.contains(x, y)).map_or(Hit::Outside, Hit::DialogButton);
         }
-        if self.preview.is_some() {
+        if self.viewing() {
             return if self.preview_rect().contains(x, y) { Hit::PreviewBody } else { Hit::Outside };
         }
         // The recent servers offered under the path bar are over the list.
@@ -7317,6 +7368,9 @@ impl App {
             return if on { Hit::EmptyTrash } else { Hit::None };
         }
         if l.toolbar.contains(x, y) {
+            if self.pane_button().is_some_and(|r| r.contains(x, y)) {
+                return Hit::PaneButton;
+            }
             for (i, hit) in [Hit::Back, Hit::Forward, Hit::Up].into_iter().enumerate() {
                 if self.nav_rect(i).contains(x, y) {
                     return hit;
@@ -7346,6 +7400,12 @@ impl App {
             }
             return Hit::None;
         }
+        if !l.notices.contains(x, y) && self.pane_grip().is_some_and(|r| r.contains(x, y)) {
+            return Hit::PaneLine;
+        }
+        if l.pane.contains(x, y) {
+            return Hit::PreviewBody;
+        }
         if l.header.contains(x, y) {
             // Recent's order is fixed, so its headings aren't buttons.
             if self.is_recent_view() {
@@ -7353,9 +7413,9 @@ impl App {
             }
             let date_x = l.header.right() - self.px(spacing::SPACE_14) - l.col_date;
             let size_x = date_x - l.col_size;
-            return Hit::Header(if x >= date_x {
+            return Hit::Header(if x >= date_x && l.col_date > 0 {
                 SortKey::Modified
-            } else if x >= size_x {
+            } else if x >= size_x && l.col_size > 0 {
                 SortKey::Size
             } else {
                 SortKey::Name
@@ -7423,13 +7483,13 @@ impl App {
         }
         let w = self.px(size::FILTER_WIDTH);
         let l = self.layout();
-        Some(Rect::new(l.toolbar.right() - w - self.px(spacing::SPACE_8), self.px(spacing::SPACE_7), w, l.toolbar.h - self.px(spacing::SPACE_7 * 2.0)))
+        Some(Rect::new(self.toolbar_end() - w, self.px(spacing::SPACE_7), w, l.toolbar.h - self.px(spacing::SPACE_7 * 2.0)))
     }
 
     /// The path's clickable parts: (start x, width, folder), trimmed from the left to fit.
     pub fn crumbs(&mut self) -> Vec<(i32, i32, PathBuf)> {
         let start = self.crumbs_start();
-        let end = self.filter_rect().map_or(self.w - self.px(spacing::SPACE_8), |r| r.x - self.px(spacing::SPACE_8));
+        let end = self.filter_rect().map_or(self.toolbar_end(), |r| r.x - self.px(spacing::SPACE_8));
         let parts = self.crumb_parts();
         let gap = self.px(spacing::SPACE_14) as f32;
         // A short name, like "/", is a narrow target, so larger targets make it wider.
@@ -7564,6 +7624,9 @@ impl App {
                 Hit::Row(r) => self.invalidate_row(r),
                 Hit::None => {}
                 Hit::Gone(_) => self.invalidate(self.layout().list),
+                Hit::PaneLine => self.invalidate(self.layout().pane),
+                // Nothing in it looks different under the pointer.
+                Hit::PreviewBody => {}
                 _ => self.invalidate_chrome(),
             }
         }
@@ -7609,7 +7672,7 @@ impl App {
         let from = self.pointer;
         self.set_pointer(x, y);
         let (px, py) = self.pointer;
-        if self.preview_drag(px, py) || self.pin_drag_moved(px, py) || self.tab_drag_moved(px) {
+        if self.pane_dragged(px) || self.preview_drag(px, py) || self.pin_drag_moved(px, py) || self.tab_drag_moved(px) {
             return;
         }
         if let Some(FileDrag::Pressed { at, band, .. }) = &self.file_drag {
@@ -7687,6 +7750,7 @@ impl App {
             if button == BTN_LEFT {
                 self.drag_scroll = None;
                 self.preview_release();
+                self.pane_released();
                 self.pin_released();
                 self.tab_released();
                 self.finish_file_drag();
@@ -7769,13 +7833,16 @@ impl App {
             }
             return;
         }
-        if self.preview.is_some() {
+        if self.viewing() {
             return self.preview_button(button, hit);
         }
         // A click gives the keyboard back to the list, though not one on an item of a menu the
         // sidebar opened, which goes back to it.
         if !matches!(hit, Hit::MenuItem(_) | Hit::SubmenuItem(_)) {
             self.leave_sidebar();
+            if !matches!(hit, Hit::PreviewBody | Hit::PaneLine) {
+                self.leave_pane();
+            }
         }
         match button {
             BTN_SIDE => return self.go_back(),
@@ -7849,6 +7916,9 @@ impl App {
             return;
         }
         match hit {
+            Hit::PaneButton => self.toggle_pane(),
+            Hit::PaneLine => self.pane_line_pressed(x),
+            Hit::PreviewBody => self.pane_pressed(x, y),
             Hit::MenuItem(i) => {
                 let item = self.menu.as_ref().and_then(|m| m.items.get(i)).filter(|i| i.enabled).map(|i| i.action);
                 // "Sort by" opens its submenu, if the pointer coming over it hasn't already.
@@ -7933,7 +8003,7 @@ impl App {
                     self.stop_job(id);
                 }
             }
-            Hit::DialogButton(_) | Hit::DialogCheck | Hit::DialogField(_) | Hit::ServerField(_) | Hit::FormatName | Hit::FormatKind(_) | Hit::Suggestion(_) | Hit::Popup | Hit::PreviewBody | Hit::PinGap(_) => {}
+            Hit::DialogButton(_) | Hit::DialogCheck | Hit::DialogField(_) | Hit::ServerField(_) | Hit::FormatName | Hit::FormatKind(_) | Hit::Suggestion(_) | Hit::Popup | Hit::PinGap(_) => {}
             Hit::ChooserName | Hit::ChooserFilter | Hit::ChooserAccept | Hit::ChooserCancel => self.chooser_click(hit, x),
             Hit::Row(row) => {
                 self.chooser_clicked_list(Some(row));
@@ -7964,7 +8034,7 @@ impl App {
     pub fn path_box(&mut self) -> Rect {
         let l = self.layout();
         let start = self.crumbs_start();
-        let end = self.filter_rect().map_or(self.w - self.px(spacing::SPACE_8), |r| r.x - self.px(spacing::SPACE_8));
+        let end = self.filter_rect().map_or(self.toolbar_end(), |r| r.x - self.px(spacing::SPACE_8));
         Rect::new(start, self.px(spacing::SPACE_7), end - start, l.toolbar.h - self.px(spacing::SPACE_7 * 2.0))
     }
 
@@ -8345,7 +8415,7 @@ impl App {
     fn refresh_file_drag(&mut self) {
         // A menu or dialog that opens takes over the pointer and the keys, and a press that
         // hasn't become a drag yet goes with it.
-        if self.menu.is_some() || self.dialog.is_some() || self.preview.is_some() {
+        if self.menu.is_some() || self.dialog.is_some() || self.viewing() {
             self.cancel_file_drag();
             return;
         }
@@ -8564,7 +8634,7 @@ impl App {
             return None;
         }
         if !i.moved {
-            let refused = self.list_takes_no_drops() || self.dialog.is_some() || self.menu.is_some() || self.preview.is_some();
+            let refused = self.list_takes_no_drops() || self.dialog.is_some() || self.menu.is_some() || self.viewing();
             return (!refused).then(|| DropTarget { hit: Hit::None, dest: self.dir.clone(), trash: false, pin: None });
         }
         let (x, y) = self.pointer;
@@ -8943,8 +9013,9 @@ fn look_for_gone(home: &Path, uid: u32, dir: &Path, above: &Path, now_at: Option
 
 fn cursor_for(h: Hit) -> Cursor {
     match h {
-        Hit::Header(_) | Hit::Crumb(_) | Hit::Back | Hit::Forward | Hit::Up | Hit::Tab(_) | Hit::CloseTab(_) | Hit::NewTab | Hit::EarlierTabs | Hit::LaterTabs | Hit::EmptyTrash | Hit::Gone(_) | Hit::Place(_) | Hit::Eject(_) | Hit::MenuItem(_) | Hit::SubmenuItem(_) | Hit::NoticeClose(_) | Hit::JobCancel(_) | Hit::DialogButton(_) | Hit::DialogCheck | Hit::FormatKind(_) | Hit::ChooserFilter | Hit::ChooserAccept | Hit::ChooserCancel => Cursor::Pointer,
+        Hit::Header(_) | Hit::Crumb(_) | Hit::Back | Hit::Forward | Hit::Up | Hit::PaneButton | Hit::Tab(_) | Hit::CloseTab(_) | Hit::NewTab | Hit::EarlierTabs | Hit::LaterTabs | Hit::EmptyTrash | Hit::Gone(_) | Hit::Place(_) | Hit::Eject(_) | Hit::MenuItem(_) | Hit::SubmenuItem(_) | Hit::NoticeClose(_) | Hit::JobCancel(_) | Hit::DialogButton(_) | Hit::DialogCheck | Hit::FormatKind(_) | Hit::ChooserFilter | Hit::ChooserAccept | Hit::ChooserCancel => Cursor::Pointer,
         Hit::PathBar | Hit::FilterBox | Hit::ChooserName | Hit::DialogField(_) | Hit::FormatName => Cursor::Text,
+        Hit::PaneLine => Cursor::Sideways,
         _ => Cursor::Default,
     }
 }
@@ -14688,7 +14759,7 @@ mod tests {
         let mut r = Rig::new("trash-path-box");
         trash_names(&mut r, &["a.txt"]);
         open_trash(&mut r);
-        assert_eq!(r.app.path_box().right(), r.app.w - r.app.px(8.0), "Empty Trash is in the strip, not the toolbar");
+        assert_eq!(r.app.path_box().right(), r.app.pane_button().unwrap().x - r.app.px(8.0), "Empty Trash is in the strip, not the toolbar");
     }
 
     #[test]

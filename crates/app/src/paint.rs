@@ -28,6 +28,8 @@ pub(crate) struct NameColumns {
     pub origin: Option<(i32, i32)>,
     /// How wide a name can be beside a short size.
     pub name_max: f32,
+    /// Whether the Size column shows.
+    pub sizes: bool,
 }
 
 /// What the list had on it when it was last drawn: how far right its names reached and how far
@@ -75,6 +77,9 @@ impl App {
         let clip = c.clip();
         if clip.intersects(l.list) {
             self.paint_list(c);
+        }
+        if clip.intersects(l.pane) {
+            self.paint_pane(c);
         }
         if clip.intersects(l.header) {
             self.paint_header(c);
@@ -285,6 +290,7 @@ impl App {
             }
             self.icons.draw(c, ic, b.x + (b.w - icon) / 2, b.y + (b.h - icon) / 2, icon, if on { co.foreground } else { co.border });
         }
+        self.paint_pane_button(c);
         let y = self.baseline(0, l.toolbar.h);
         if let Edit::Path(f) = &self.edit {
             let f = f.clone();
@@ -628,6 +634,10 @@ impl App {
         };
         let cols = [(SortKey::Name, "Name", name_x, name_end), (SortKey::Size, "Size", size_x, size_end), (SortKey::Modified, date, date_x, date_end)];
         for (key, label, x, end) in cols {
+            // Left out beside the preview pane.
+            if (key == SortKey::Size && l.col_size == 0) || (key == SortKey::Modified && l.col_date == 0) {
+                continue;
+            }
             let on = sort.key == key;
             let color = if on || self.hover == Hit::Header(key) { co.foreground } else { co.muted };
             let room = if on { self.px(spacing::SPACE_3) + arrow } else { 0 };
@@ -668,13 +678,13 @@ impl App {
         let offset = (self.scroll - first as f64 * row_h as f64) as i32;
         let clip = c.clip().intersect(area);
         let cols = self.name_columns(&listing);
-        let NameColumns { date_x, name_x, origin, name_max } = cols;
+        let NameColumns { date_x, name_x, origin, name_max, .. } = cols;
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let icon = self.px(size::ICON);
         let now = time::now();
         let hover_row = if let Hit::Row(r) = self.hover { Some(r) } else { None };
         // While the sidebar has the keyboard, its place shows that instead of the list's cursor.
-        let cursor_shown = self.cursor_shown && self.side_focus().is_none();
+        let cursor_shown = self.cursor_shown && self.side_focus().is_none() && self.pane.focus.is_none();
         let thumb_room = if self.scrollbar_visible(Pane::List) { self.px(size::SCROLLBAR_ROOM) } else { 0 };
         Self::with_clip(c, area, |c| {
             let visible = (area.h + offset) / row_h.max(1) + 1;
@@ -725,7 +735,7 @@ impl App {
                 let by = y + ((row_h as f32 + self.text.ascent - self.text.descent) / 2.0).round() as i32;
                 // A file's size, or how many items a folder holds. A long count, like "10,000+
                 // items", reaches left of its column, and the name beside it stops short of it.
-                let size_text = format::size_cell(&listing, id, self.show_hidden);
+                let size_text = self.size_text(&cols, &listing, id);
                 let size_w = if size_text.is_empty() { 0.0 } else { self.text.measure(&size_text) };
                 let size_left = (date_x - self.px(spacing::SPACE_16)) as f32 - size_w;
                 let row_name_max = self.name_room(&cols, size_w);
@@ -777,6 +787,7 @@ impl App {
                     self.text.draw_str(c, &size_text, size_left, by, dim);
                 }
                 match listing.stat(id) {
+                    _ if l.col_date == 0 => {}
                     Stat::Known { mtime, .. } => {
                         let d = format::date(mtime, now);
                         self.text.draw_str(c, &d, date_x as f32, by, dim);
@@ -855,14 +866,14 @@ impl App {
         let row_h = self.layout().row_h.max(1);
         let first = (self.scroll / row_h as f64) as usize;
         let offset = (self.scroll - first as f64 * row_h as f64) as i32;
-        let cursor_shown = self.cursor_shown && self.side_focus().is_none();
+        let cursor_shown = self.cursor_shown && self.side_focus().is_none() && self.pane.focus.is_none();
         let now = time::now();
         let mut words = std::hash::DefaultHasher::new();
         let (mut left, mut right) = (cols.name_x as f32, cols.date_x as f32);
         let mut strips = Vec::new();
         for vis in 0..((area.h + offset) / row_h + 1) as usize {
             let Some(&id) = self.rows.get(first + vis) else { break };
-            let size_text = format::size_cell(&listing, id, self.show_hidden);
+            let size_text = self.size_text(&cols, &listing, id);
             let size_w = if size_text.is_empty() { 0.0 } else { self.text.measure(&size_text) };
             let name = String::from_utf8_lossy(listing.name(id));
             left = left.max(cols.name_x as f32 + self.text.measure(&name).min(self.name_room(&cols, size_w)));
@@ -892,7 +903,7 @@ impl App {
         let name_x = l.list.x + self.px(size::NAME_INSET);
         let origin = self.origin_column(l.list, size_x).filter(|_| listing.is_trash() || listing.is_recent() || listing.search().is_some());
         let name_max = (origin.map_or(size_x, |(ox, _)| ox) - self.px(spacing::SPACE_10) - name_x) as f32;
-        NameColumns { date_x, name_x, origin, name_max }
+        NameColumns { date_x, name_x, origin, name_max, sizes: l.col_size > 0 }
     }
 
     /// How wide a row's name can be, beside a size or count `size_w` wide.

@@ -50,6 +50,10 @@ pub enum Icon {
     Scissors,
     /// A tick before the option a menu's in now, such as the sort, so it isn't told by colour.
     Check,
+    /// The preview pane's button: a window with a line down its right side.
+    Pane,
+    /// The same while the pane shows, its side filled, so that isn't told by colour alone.
+    PaneShown,
 }
 
 // Each drawn pixel by pixel on a 16x16 grid: every pixel is fully on or off, so they're sharp
@@ -112,6 +116,8 @@ fn path_of(i: Icon) -> &'static str {
         Icon::Alert => "M22 12a10 10 0 1 1-20 0a10 10 0 1 1 20 0ZM12 8L12 12M12 16L12.01 16",
         // Lucide's check.
         Icon::Check => "M20 6L9 17l-5-5",
+        Icon::Pane => "M2 2h12v1h-12ZM2 13h12v1h-12ZM2 3h1v10h-1ZM9 3h1v10h-1ZM13 3h1v10h-1Z",
+        Icon::PaneShown => "M2 2h12v1h-12ZM2 13h12v1h-12ZM2 3h1v10h-1ZM9 3h5v10h-5Z",
     }
 }
 
@@ -218,7 +224,7 @@ mod tests {
     #[test]
     fn icons_are_whole_pixels() {
         use Icon::*;
-        for i in [Folder, FolderLink, File, FileLink, Image, Archive, Code, Document, Home, Eject, Download, Close, Pause] {
+        for i in [Folder, FolderLink, File, FileLink, Image, Archive, Code, Document, Home, Eject, Download, Close, Pause, Pane, PaneShown] {
             for times in [1, 2] {
                 let size = grid_of(i) as i32 * times;
                 let mut px = vec![0u32; (size * size) as usize];

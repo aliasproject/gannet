@@ -21,6 +21,7 @@ pub mod mime;
 pub mod mounts;
 pub mod open;
 pub mod ops;
+pub mod pane_state;
 pub mod places;
 pub mod recent;
 pub mod rename_many;

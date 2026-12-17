@@ -2,6 +2,7 @@
 //! window of its own, in a process of its own (`gannet --preview`), which is an `App` with
 //! `viewer` set: its folder listing is what the arrows walk through. The file manager's side of
 //! it is at the end: opening and closing that process, and following each other's cursor.
+//! The preview pane beside the list (see `pane`) is the same component, in the list's own window.
 //! Nothing here decodes. That happens in yet another process (see `decode`), and this thread
 //! only ever draws pixels that are ready.
 
@@ -42,6 +43,8 @@ use crate::format;
 use crate::icons::{self, Icon};
 use crate::media::{self, Ending, Frames, PlayState, Remote, Said, StartError};
 use crate::wl::Mods;
+
+pub mod pane;
 
 /// A file arriving this fast never shows its thumbnail, or a flash of one.
 const THUMBNAIL_AFTER: Duration = motion::THUMBNAIL_AFTER;
@@ -222,6 +225,11 @@ impl Kinds {
         self.thumbnailers.get_or_init(|| Thumbnailers::load(&self.thumbnailer_dirs))
     }
 
+    /// The database if it's been read, for a caller that can't wait for that.
+    fn ready(&self) -> Option<&MimeDb> {
+        self.db.get()
+    }
+
     pub(crate) fn db(&self) -> &MimeDb {
         self.db.get_or_init(|| MimeDb::load(&self.dirs))
     }
@@ -234,6 +242,7 @@ impl Default for Kinds {
 }
 
 /// What can be said about any file, for the ones that have nothing better to show.
+#[derive(Clone)]
 pub struct Info {
     pub mime: String,
     pub description: String,
@@ -267,6 +276,11 @@ pub enum Found {
     PdfPage { index: usize, width: i32, image: Option<Arc<ImageBuf>> },
     /// A picture of the file that one of the system's thumbnailers made, and which one.
     Picture { image: Arc<ImageBuf>, by: String },
+    /// A video or sound that isn't to play yet, and a picture of it if there is one.
+    /// `more` if a sharper picture is on its way.
+    Still { image: Option<Arc<ImageBuf>>, info: Info, more: bool },
+    /// A picture of one of the files selected together.
+    Stacked(Arc<ImageBuf>),
     /// Reading a file ahead came to nothing, so it'll be read when it's asked for.
     NotAhead,
 }
@@ -384,7 +398,8 @@ impl Job {
     }
 
     /// Reads a picture that isn't showing yet, as long as it's still the file the list knows.
-    fn ahead(hub: Hub, generation: u64, path: PathBuf, seen: (u64, i64), area: (i32, i32)) -> Option<Self> {
+    /// A video's is its still, which takes `stills`.
+    fn ahead(hub: Hub, generation: u64, path: PathBuf, seen: (u64, i64), area: (i32, i32), stills: Option<(Arc<Kinds>, Option<PathBuf>)>) -> Option<Self> {
         Self::run(hub, generation, move |cancel, _| {
             let read = || {
                 // Looked up first as well, as opening a file on a share that's gone can hang.
@@ -397,6 +412,11 @@ impl Job {
                 let real = std::fs::read_link(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&file))).ok()?;
                 if gannet_core::mounts::on_network(&gannet_core::mounts::read_mounts(), &real) {
                     return None;
+                }
+                if let Some((kinds, cache_home)) = &stills {
+                    let place = Place { path: &path, kinds, cache_home: cache_home.as_deref() };
+                    let found = fetch(&place, None, Room { area, shrink: true, pane: true, play: false }, cancel, &|_| {});
+                    return found.filter(|f| matches!(f, Found::Still { image: Some(_), .. }));
                 }
                 let mut helper = Helper::spawn(file, Some(&format!("{}{},{}", decode::AHEAD_ARG, area.0, area.1))).ok()?;
                 match helper.wait(cancel, DECODE_LIMIT) {
@@ -447,10 +467,14 @@ struct Place<'a> {
 struct Room {
     area: (i32, i32),
     shrink: bool,
+    /// For the pane, which shows whatever's selected without being asked: a video waits for Play,
+    /// and a folder is counted only for so long.
+    pane: bool,
+    play: bool,
 }
 
 /// Gets one file on screen. Returns its final answer, or `None` if it's been cancelled.
-fn fetch(at: &Place, slow: Option<Duration>, Room { area, shrink }: Room, cancel: &OwnedFd, send: &dyn Fn(Found)) -> Option<Found> {
+fn fetch(at: &Place, slow: Option<Duration>, Room { area, shrink, pane, play: plays }: Room, cancel: &OwnedFd, send: &dyn Fn(Found)) -> Option<Found> {
     let path = at.path;
     // Folders, pipes, sockets and devices are only described, never opened: a socket can't be,
     // and a device may not be yours to read.
@@ -461,9 +485,23 @@ fn fetch(at: &Place, slow: Option<Duration>, Room { area, shrink }: Room, cancel
         if !meta.is_dir() {
             return Some(found);
         }
+        // The pane counts whatever's selected, so not across a network, where it could take minutes.
+        if pane && gannet_core::mounts::on_network(&gannet_core::mounts::read_mounts(), path) {
+            return Some(found);
+        }
         send(found);
-        let tally = foldersize::measure(path, &|| cancelled_within(cancel, Duration::ZERO), &mut |tally| send(Found::Folder(tally)))?;
-        return Some(Found::Folder(tally));
+        let give_up = pane.then(|| Instant::now() + pane::COUNT_LIMIT);
+        let mut last = Tally::default();
+        let tally = foldersize::measure(path, &|| cancelled_within(cancel, Duration::ZERO) || give_up.is_some_and(|t| Instant::now() >= t), &mut |tally| {
+            last = tally;
+            send(Found::Folder(tally));
+        });
+        return match tally {
+            Some(tally) => Some(Found::Folder(tally)),
+            None if cancelled_within(cancel, Duration::ZERO) => None,
+            // Out of time: what's been counted is the least it holds.
+            None => Some(Found::Folder(Tally { incomplete: true, done: true, ..last })),
+        };
     }
     // Non-blocking so a FIFO swapped in since can't hang this on open. It's turned away just below.
     let file = match File::options().read(true).custom_flags(libc::O_NONBLOCK).open(path) {
@@ -536,6 +574,7 @@ fn fetch(at: &Place, slow: Option<Duration>, Room { area, shrink }: Room, cancel
         Waited::Cancelled => None,
         Waited::TimedOut => message("This file is taking too long to read"),
         Waited::Exited(status) if status.code() == Some(decode::EXIT_UNSUPPORTED) && is_pdf(at, head.as_deref()) => open_pdf(at, cancel, &|| describe(at, &meta, head.as_deref(), looked.clone(), cancel)).or_else(|| other_picture(at, head.as_deref(), area, cancel)).or_else(unsupported),
+        Waited::Exited(status) if status.code() == Some(decode::EXIT_UNSUPPORTED) && !plays && playable(at, head.as_deref()) => still(at, &meta, head.as_deref(), looked.flatten(), area, cancel, send),
         Waited::Exited(status) if status.code() == Some(decode::EXIT_UNSUPPORTED) && playable(at, head.as_deref()) => play(path, area, cancel, send, &|| describe(at, &meta, head.as_deref(), looked.clone(), cancel)),
         Waited::Exited(status) if status.code() == Some(decode::EXIT_UNSUPPORTED) => other_picture(at, head.as_deref(), area, cancel).or_else(unsupported),
         Waited::Exited(status) => answer(status, &helper.output, meta.len()).or_else(unsupported),
@@ -798,6 +837,45 @@ fn playable(at: &Place, head: Option<&[u8]>) -> bool {
     mime.starts_with("audio/") || mime.starts_with("video/")
 }
 
+/// The frame of a video the list's thumbnails show, big enough for `area`, made as they are by
+/// `ffmpeg` in the jail. `None` for a sound, or without `ffmpeg`.
+fn video_frame(at: &Place, area: (i32, i32), cancel: &OwnedFd) -> Option<Found> {
+    if !Path::new(tools::PROGRAMS).join("ffmpeg").is_file() {
+        return None;
+    }
+    let ext = tools::extension(at.path);
+    let size = area.0.max(area.1).clamp(256, 2048) as u32;
+    let run = |exact| run_tool(&tools::video_frame(&ext, size, exact), reopen(at.path)?, Some(&ext), cancel).ok();
+    let (mut status, mut output) = run(false)?;
+    // A stream with no key frames marked gives nothing that way.
+    if status.success() && rustix::fs::fstat(&output).is_ok_and(|s| s.st_size == 0) && !cancelled_within(cancel, Duration::ZERO) {
+        (status, output) = run(true)?;
+    }
+    let image = status.success().then(|| decode_output(&output, cancel)).flatten()?;
+    Some(Found::Picture { image: Arc::new(image), by: "ffmpeg".into() })
+}
+
+/// A video or sound as it is before Play: a picture of it, from a thumbnail some program has
+/// already made or else one made now, and what it is. One too small for `area` is
+/// sent to show meanwhile, while a sharp one is made.
+#[allow(clippy::too_many_arguments)]
+fn still(at: &Place, meta: &std::fs::Metadata, head: Option<&[u8]>, looked: Option<Arc<ImageBuf>>, area: (i32, i32), cancel: &OwnedFd, send: &dyn Fn(Found)) -> Option<Found> {
+    let Found::Info(info) = describe(at, meta, head, looked.map(Some), cancel) else { return None };
+    let made = info.thumbnail.clone();
+    if made.as_ref().is_some_and(|i| i.w as i32 >= area.0 || i.h as i32 >= area.1) {
+        return Some(Found::Still { image: made, info, more: false });
+    }
+    if made.is_some() {
+        send(Found::Still { image: made.clone(), info: info.clone(), more: true });
+    }
+    let image = match video_frame(at, area, cancel).or_else(|| picture(at, &info.mime, area, cancel)) {
+        Some(Found::Picture { image, .. }) => Some(image),
+        _ if cancelled_within(cancel, Duration::ZERO) => return None,
+        _ => made,
+    };
+    Some(Found::Still { image, info, more: false })
+}
+
 /// Plays a video, or sound, until it's cancelled or something stops it. Returns the words to show
 /// if so. A file with no picture plays with `otherwise`'s description of it in the picture's place.
 fn play(path: &Path, size: (i32, i32), cancel: &OwnedFd, send: &dyn Fn(Found), otherwise: &dyn Fn() -> Found) -> Option<Found> {
@@ -940,6 +1018,12 @@ pub enum Content {
     Doc { doc: Doc, info: Info },
     Pdf(Pdf),
     Message(String),
+    /// In the pane, a video or sound before Play.
+    Still { image: Option<Arc<ImageBuf>>, info: Info },
+    /// In the pane, pictures of some of the files selected.
+    Several(Vec<Arc<ImageBuf>>),
+    /// In the pane with nothing selected, the folder itself.
+    Here,
 }
 
 /// A PDF being shown: its pages' sizes, and the ones drawn so far, at the width they were drawn.
@@ -1135,6 +1219,14 @@ pub struct Preview {
     /// How many times the document has been laid out, so a screen reader is told a line laid
     /// out again is a new one.
     pub layouts: u64,
+    /// In the pane, what was showing before this, until this is ready. It has no work under way.
+    before: Option<Box<Preview>>,
+    /// A small picture of this, to show if the sharp one isn't here by `loading_at`.
+    soft: Option<Found>,
+    /// The picture a video had before Play, until its first frame.
+    poster: Option<Arc<ImageBuf>>,
+    /// In the pane, Play was pressed on this video or sound.
+    plays: bool,
 }
 
 /// A picture next to the one showing: being read, read, or (with neither) not worth trying again.
@@ -1146,6 +1238,8 @@ struct Ahead {
     area: (i32, i32),
     job: Option<Job>,
     image: Option<(Arc<ImageBuf>, u64)>,
+    /// What it is, for a video, whose `image` is its still.
+    still: Option<Info>,
 }
 
 /// The pictures either side of the one showing, so a step to one shows it at once. They're shrunk
@@ -1191,6 +1285,47 @@ impl Drop for Preview {
 }
 
 impl Preview {
+    /// A file that's about to be read, with nothing of it to show yet.
+    fn waiting(generation: u64, path: PathBuf, seen: Option<(u64, i64)>, now: Instant) -> Self {
+        Preview {
+            generation,
+            path,
+            content: Content::Waiting,
+            size: None,
+            zoom: None,
+            pan: (0.0, 0.0),
+            loading_shown: false,
+            frame: 0,
+            frame_at: None,
+            scroll: 0.0,
+            doc_layout: None,
+            made_by: None,
+            seen,
+            scaled: None,
+            scale_gen: 0,
+            scale_wanted: (0, 0),
+            scale_cancel: Arc::new(AtomicBool::new(false)),
+            job: None,
+            job_at: now,
+            asked: ((0, 0), true),
+            refetching: false,
+            start_at: None,
+            refit_at: None,
+            loading_at: Some(now + LOADING_AFTER),
+            drag: None,
+            scrub: None,
+            text_sel: None,
+            text_clicks: None,
+            caret: None,
+            caret_escaped: false,
+            layouts: 0,
+            before: None,
+            soft: None,
+            poster: None,
+            plays: false,
+        }
+    }
+
     #[cfg(feature = "bench")]
     pub fn has_scaled(&self) -> bool {
         self.scaled.is_some() || matches!(&self.content, Content::Image { image, thumbnail: false } if image.is_shrunk() && !self.refetching && self.refit_at.is_none())
@@ -1286,8 +1421,18 @@ impl App {
         Some(self.listing.as_ref()?.path(id))
     }
 
-    fn stat_at_cursor(&self) -> Option<(u64, i64)> {
-        match self.listing.as_ref()?.stat(*self.rows.get(self.cursor)?) {
+    /// The row the preview is about: the cursor's, or in the pane the one selected.
+    fn shown_row(&self) -> Option<usize> {
+        if self.viewer { Some(self.cursor) } else { self.pane.row }
+    }
+
+    fn shown_path(&self) -> Option<PathBuf> {
+        let id = *self.rows.get(self.shown_row()?)?;
+        Some(self.listing.as_ref()?.path(id))
+    }
+
+    fn shown_stat(&self) -> Option<(u64, i64)> {
+        match self.listing.as_ref()?.stat(*self.rows.get(self.shown_row()?)?) {
             Stat::Known { size, mtime } => Some((size, mtime)),
             _ => None,
         }
@@ -1298,7 +1443,7 @@ impl App {
         let now = Instant::now();
         let old = self.preview_frame();
         // Only the cursor's row is this file, and only once the listing has caught up.
-        let seen = if self.path_at_cursor().as_ref() == Some(&path) { self.stat_at_cursor() } else { None };
+        let seen = if self.shown_path().as_ref() == Some(&path) { self.shown_stat() } else { None };
         // Taken, so a step that isn't from a key isn't told by the last one.
         let held = settle && (std::mem::take(&mut self.key_is_repeat) || self.ahead.stepped_at.is_some_and(|t| now.duration_since(t) < HELD));
         self.ahead.held = held;
@@ -1309,47 +1454,25 @@ impl App {
         self.keep_shown();
         self.prune_ahead();
         let ready = self.take_ahead(&path, seen);
-        // Replacing the old one stops its decoder and frees its image.
-        self.preview = Some(Preview {
-            generation: self.preview_gen,
-            path: path.clone(),
-            content: Content::Waiting,
-            size: None,
-            zoom: None,
-            pan: (0.0, 0.0),
-            loading_shown: false,
-            frame: 0,
-            frame_at: None,
-            scroll: 0.0,
-            doc_layout: None,
-            made_by: None,
-            seen,
-            scaled: None,
-            scale_gen: 0,
-            scale_wanted: (0, 0),
-            scale_cancel: Arc::new(AtomicBool::new(false)),
-            job: None,
-            job_at: now,
-            asked: ((0, 0), true),
-            refetching: false,
-            start_at: None,
-            refit_at: None,
-            loading_at: Some(now + LOADING_AFTER),
-            drag: None,
-            scrub: None,
-            text_sel: None,
-            text_clicks: None,
-            caret: None,
-            caret_escaped: false,
-            layouts: 0,
-        });
+        // Replacing the old one stops its decoder and frees its image. The pane keeps its picture up
+        // until the next is ready.
+        let before = if self.viewer { None } else { self.preview.take().and_then(Preview::stand_in) };
+        self.preview = Some(Preview::waiting(self.preview_gen, path.clone(), seen, now));
         let p = self.preview.as_mut().expect("just set");
+        if before.is_some() {
+            p.loading_at = Some(now + pane::HOLD);
+        }
+        p.before = before;
         match ready {
-            Some(Ahead { image: Some((image, size)), area, .. }) => {
-                p.content = Content::Image { image, thumbnail: false };
+            Some(Ahead { image: Some((image, size)), area, still, .. }) => {
+                p.content = match still {
+                    Some(info) => Content::Still { image: Some(image), info },
+                    None => Content::Image { image, thumbnail: false },
+                };
                 p.size = Some(size);
                 p.loading_at = None;
                 p.asked = (area, true);
+                p.before = None;
                 self.read_ahead_soon(now);
             }
             // Nearly here, so it carries on as this file's own.
@@ -1374,11 +1497,12 @@ impl App {
     fn preview_start_job(&mut self) {
         let (hub, kinds, cache_home, slow) = (self.hub.clone(), self.kinds.clone(), self.cache_home.clone(), self.slow_preview);
         let area = self.preview_geometry().area;
+        let pane = !self.viewer;
         let Some(p) = self.preview.as_mut() else { return };
         p.start_at = None;
         p.refit_at = None;
         p.job_at = Instant::now();
-        let room = Room { area: (area.w.max(1), area.h.max(1)), shrink: p.zoom.is_none() };
+        let room = Room { area: (area.w.max(1), area.h.max(1)), shrink: p.zoom.is_none(), pane, play: !pane || p.plays };
         p.asked = (room.area, room.shrink);
         p.job = Job::start(hub, p.generation, p.path.clone(), kinds, cache_home, slow, room);
         if p.job.is_none() && p.refetching {
@@ -1406,7 +1530,7 @@ impl App {
     // ---- Reading ahead ----
 
     fn fit_area(&self) -> (i32, i32) {
-        let area = self.preview_geometry().area;
+        let area = if self.viewer { self.preview_geometry().area } else { self.pane_area(None) };
         (area.w.max(1), area.h.max(1))
     }
 
@@ -1414,18 +1538,28 @@ impl App {
     fn keep_shown(&mut self) {
         let area = self.fit_area();
         let Some(p) = &self.preview else { return };
+        // Kept for the size it was made at, so after a resize a new one is made.
+        if let (Content::Still { image: Some(image), info }, Some(seen), None) = (&p.content, p.seen, &p.job) {
+            let area = p.asked.0;
+            if area == (0, 0) {
+                return;
+            }
+            let kept = Ahead { generation: 0, path: p.path.clone(), seen, area, job: None, image: Some((image.clone(), seen.0)), still: Some(info.clone()) };
+            return self.ahead.items.push(kept);
+        }
         let (Content::Image { image, thumbnail: false }, Some(seen), Some(size), None) = (&p.content, p.seen, p.size, &p.made_by) else { return };
         // Not one that moves, was zoomed into, or was fitted to another size.
         if image.frames() > 1 || (image.w, image.h) != decode::fitted(image.full.0, image.full.1, area).unwrap_or(image.full) {
             return;
         }
-        self.ahead.items.push(Ahead { generation: 0, path: p.path.clone(), seen, area, job: None, image: Some((image.clone(), size)) });
+        self.ahead.items.push(Ahead { generation: 0, path: p.path.clone(), seen, area, job: None, image: Some((image.clone(), size)), still: None });
     }
 
     /// The rows either side of the cursor, the way it's going first.
     fn ahead_rows(&self) -> [Option<usize>; 2] {
-        let next = (self.cursor + 1 < self.rows.len()).then_some(self.cursor + 1);
-        let previous = self.cursor.checked_sub(1);
+        let Some(at) = self.shown_row() else { return [None, None] };
+        let next = (at + 1 < self.rows.len()).then_some(at + 1);
+        let previous = at.checked_sub(1);
         if self.ahead.back { [previous, next] } else { [next, previous] }
     }
 
@@ -1435,7 +1569,7 @@ impl App {
             return;
         }
         let near: Vec<PathBuf> = match &self.listing {
-            Some(l) => self.ahead_rows().into_iter().flatten().chain([self.cursor]).filter_map(|row| self.rows.get(row)).map(|&id| l.path(id)).collect(),
+            Some(l) => self.ahead_rows().into_iter().flatten().chain(self.shown_row()).filter_map(|row| self.rows.get(row)).map(|&id| l.path(id)).collect(),
             None => Vec::new(),
         };
         self.ahead.items.retain(|a| near.contains(&a.path));
@@ -1449,11 +1583,21 @@ impl App {
         (Some(found.seen) == seen && found.area == area).then_some(found)
     }
 
+    /// Whether what's showing is all here, so its neighbours can be got ready. In the pane that's
+    /// after anything, as photos and videos are often among other files.
+    fn can_read_ahead(&self) -> bool {
+        self.preview.as_ref().is_some_and(|p| {
+            p.job.is_none()
+                && match p.content {
+                    Content::Image { thumbnail: false, .. } => true,
+                    Content::Waiting | Content::Video(_) => false,
+                    _ => !self.viewer,
+                }
+        })
+    }
+
     /// Something's showing, so there's time to get its neighbours ready.
     fn read_ahead_soon(&mut self, now: Instant) {
-        if !self.viewer {
-            return;
-        }
         if self.ahead.held { self.ahead.at = Some(now + HELD) } else { self.read_ahead() }
     }
 
@@ -1462,7 +1606,8 @@ impl App {
         self.ahead.at = None;
         self.ahead.waiting = false;
         // Only while looking through pictures: a video playing wants the processor more.
-        if !self.preview.as_ref().is_some_and(|p| p.job.is_none() && matches!(p.content, Content::Image { thumbnail: false, .. })) {
+        let pane = !self.viewer;
+        if !self.can_read_ahead() {
             return;
         }
         let area = self.fit_area();
@@ -1471,7 +1616,7 @@ impl App {
         if self.ahead.items.iter().any(|a| a.job.is_some()) {
             return;
         }
-        if self.loading || self.path_at_cursor().is_none_or(|path| self.preview.as_ref().is_none_or(|p| p.path != path)) {
+        if self.loading || self.shown_path().is_none_or(|path| self.preview.as_ref().is_none_or(|p| p.path != path)) {
             self.ahead.waiting = true;
             return;
         }
@@ -1491,13 +1636,15 @@ impl App {
             self.ahead.items.retain(|a| a.path != path || a.seen == (size, mtime));
             // A link's size and time aren't its file's, and over a network this would fetch
             // whole files nobody may look at.
-            if l.kind(id) != gannet_core::listing::Kind::File || size > AHEAD_MAX || !worth_reading_ahead(l.name(id)) || self.over_network(&path) || self.ahead.items.iter().any(|a| a.path == path) {
+            // Only a little of a video is read for its still, however big it is.
+            let video = pane && crate::icons::icon_for_name(l.name(id)) == Icon::Video;
+            if l.kind(id) != gannet_core::listing::Kind::File || !(video || (size <= AHEAD_MAX && worth_reading_ahead(l.name(id)))) || self.over_network(&path) || self.ahead.items.iter().any(|a| a.path == path) {
                 continue;
             }
             self.preview_gen += 1;
             let generation = self.preview_gen;
-            let job = Job::ahead(self.hub.clone(), generation, path.clone(), (size, mtime), area);
-            self.ahead.items.push(Ahead { generation, path, seen: (size, mtime), area, job, image: None });
+            let job = Job::ahead(self.hub.clone(), generation, path.clone(), (size, mtime), area, video.then(|| (self.kinds.clone(), self.cache_home.clone())));
+            self.ahead.items.push(Ahead { generation, path, seen: (size, mtime), area, job, image: None, still: None });
             return;
         }
     }
@@ -1505,8 +1652,10 @@ impl App {
     fn on_ahead(&mut self, e: Event) {
         let Some(a) = self.ahead.items.iter_mut().find(|a| a.generation == e.generation && a.job.is_some()) else { return };
         a.job = None;
-        if let Found::Full { image, size } = e.found {
-            a.image = Some((image, size));
+        match e.found {
+            Found::Full { image, size } => a.image = Some((image, size)),
+            Found::Still { image: Some(image), info, more: false } => (a.image, a.still) = (Some((image, a.seen.0)), Some(info)),
+            _ => {}
         }
         self.read_ahead();
     }
@@ -1522,6 +1671,8 @@ impl App {
             self.step(0, Mods { ctrl: self.sel_count > 0, ..Mods::default() });
         }
         let Some(path) = self.path_at_cursor() else { return };
+        // One thing playing at a time.
+        self.pane_stop_playing();
         if self.previewer.is_some() {
             // Asked for by name, so it's shown even if the cursor hasn't moved: the window may
             // have walked off somewhere the list doesn't follow.
@@ -1569,11 +1720,11 @@ impl App {
     /// what's there. Only ever compares the listing with itself, as its numbers can differ from
     /// the file's own (it describes a symlink, not what it points at).
     pub fn preview_sync(&mut self) {
-        if self.preview.is_none() || self.loading {
+        if !self.viewer || self.preview.is_none() || self.loading {
             return;
         }
-        let Some(path) = self.path_at_cursor() else { return self.close_preview() };
-        let stat = self.stat_at_cursor();
+        let Some(path) = self.shown_path() else { return self.close_preview() };
+        let stat = self.shown_stat();
         let Some(p) = self.preview.as_mut() else { return };
         let overwritten = stat.is_some() && p.seen.is_some() && stat != p.seen;
         if p.seen.is_none() {
@@ -1594,6 +1745,11 @@ impl App {
         let Some(p) = self.preview.as_mut() else { return };
         if p.loading_at.is_some_and(|t| t <= now) {
             p.loading_at = None;
+            if let Some(found) = p.soft.take() {
+                let generation = p.generation;
+                return self.on_preview(Event { generation, found });
+            }
+            p.before = None;
             p.loading_shown = true;
             self.invalidate(self.preview_rect());
         }
@@ -1665,6 +1821,13 @@ impl App {
             }
             return;
         }
+        // While the last picture's still up, a photo's blurry one waits: the sharp one is usually right
+        // behind. A video's sharp still takes longer than anyone should wait, so its blurry one shows.
+        if p.loading_at.is_some() && p.before.is_some() && matches!(e.found, Found::Thumbnail(_)) {
+            p.soft = Some(e.found);
+            return;
+        }
+        p.soft = None;
         match e.found {
             Found::NotAhead => return self.preview_start_job(),
             Found::Thumbnail(image) => {
@@ -1684,6 +1847,18 @@ impl App {
                 p.scaled = None;
                 p.scale_wanted = (0, 0);
                 self.preview_rescale();
+            }
+            Found::Still { image, info, more } => {
+                p.content = Content::Still { image, info };
+                p.loading_at = None;
+                if !more {
+                    p.job = None;
+                }
+            }
+            Found::Stacked(image) => {
+                if let Content::Several(stack) = &mut p.content {
+                    stack.push(image);
+                }
             }
             Found::Message(text) => {
                 p.content = Content::Message(text);
@@ -1749,6 +1924,9 @@ impl App {
                 remote.set_size(area.w.max(1) as u32, area.h.max(1) as u32);
                 // What it starts as, so a key pressed before it first reports does the right thing.
                 let state = PlayState { volume: 100.0, ..PlayState::default() };
+                if let Content::Still { image, .. } = &p.content {
+                    p.poster = image.clone();
+                }
                 p.content = Content::Video(Video { remote, frames, frame: None, state, frames_shown: 0, sound: None, settled_at: Instant::now(), held: None, settling: None });
             }
             Found::VideoFrame { index, w, h } => {
@@ -1793,7 +1971,10 @@ impl App {
                 }
             }
         }
-        if self.ahead.at.is_none() && self.preview.as_ref().is_some_and(|p| p.job.is_none() && matches!(p.content, Content::Image { thumbnail: false, .. })) {
+        if let Some(p) = self.preview.as_mut().filter(|p| !matches!(p.content, Content::Waiting)) {
+            p.before = None;
+        }
+        if self.ahead.at.is_none() && self.can_read_ahead() {
             self.read_ahead_soon(Instant::now());
         }
         self.invalidate_popup(old);
@@ -1803,6 +1984,9 @@ impl App {
 
     /// The whole window: a line for the name, the picture, and a line for what it is.
     fn preview_geometry(&self) -> Frame {
+        if !self.viewer {
+            return self.pane_frame(self.preview.as_ref().map(|p| &p.content));
+        }
         let (title, foot) = (self.px(TITLE_H), self.foot_h());
         Frame { rect: Rect::new(0, 0, self.w, self.h), area: Rect::new(0, title, self.w, (self.h - title - foot).max(0)) }
     }
@@ -1824,7 +2008,8 @@ impl App {
         let button = self.px(crate::app::TARGET);
         let play = Rect::new(frame.rect.x + pad, y, button, h);
         let time_x = play.right() + self.px(spacing::SPACE_6);
-        let volume_w = self.px(size::VOLUME_WIDTH);
+        // The pane has no room for how loud it is, only for Mute.
+        let volume_w = if self.viewer { self.px(size::VOLUME_WIDTH) } else { 0 };
         // The same margin on the right as the play icon has on the left: the knob, which overhangs
         // the track's end by half its width at full volume, stops as far from the edge as the
         // icon starts.
@@ -1832,26 +2017,34 @@ impl App {
         // paint_track draws the knob from knob / 2 before the track's end, so this much is past it.
         let knob = self.px(size::SEEK_KNOB);
         let volume = Rect::new(frame.rect.right() - margin - (knob - knob / 2) - volume_w, y, volume_w, h);
-        let mute = Rect::new(volume.x - button - self.px(spacing::SPACE_2), y, button, h);
-        let seek_x = time_x + self.px(size::TIME_WIDTH);
+        let mute_x = if self.viewer { volume.x - button - self.px(spacing::SPACE_2) } else { frame.rect.right() - pad - button };
+        let mute = Rect::new(mute_x, y, button, h);
+        // In a narrow pane there may be no room left for the track.
+        let seek_x = (time_x + self.px(size::TIME_WIDTH)).min(mute.x);
         let seek = Rect::new(seek_x, y, (mute.x - self.px(spacing::SPACE_10) - seek_x).max(0), h);
         Controls { play, time_x, seek, mute, volume }
     }
 
     /// Play or Mute, named for what it does now, while the preview's controls show.
     pub(crate) fn tip_button(&self, b: Spot) -> Option<PreviewButton> {
-        let Content::Video(video) = &self.preview.as_ref()?.content else { return None };
         let frame = self.preview_geometry();
-        if frame.area.is_empty() || !self.notices.is_empty() {
+        // A notice takes the window's controls' place, but not the pane's.
+        if frame.area.is_empty() || (self.viewer && !self.notices.is_empty()) {
             return None;
         }
         let c = self.video_controls(frame);
+        let video = match &self.preview.as_ref()?.content {
+            Content::Video(video) => video,
+            Content::Still { .. } if b == Spot::Play => return Some(PreviewButton { rect: c.play, name: "Play", key: "" }),
+            _ => return None,
+        };
         let (rect, name, key) = match b {
             Spot::Play => (c.play, if video.state.paused { "Play" } else { "Pause" }, "p"),
             Spot::Mute => (c.mute, if video.state.muted { "Unmute" } else { "Mute" }, "m"),
             Spot::At(_) => return None,
         };
-        Some(PreviewButton { rect, name, key })
+        // In the list's window, a letter goes to the file that starts with it.
+        Some(PreviewButton { rect, name, key: if self.viewer { key } else { "" } })
     }
 
     pub fn preview_rect(&self) -> Rect {
@@ -1864,14 +2057,16 @@ impl App {
     }
 
     fn preview_view(&self) -> Option<View> {
-        let p = self.preview.as_ref()?;
+        Self::view_in(self.preview.as_ref()?, self.preview_frame()?.area)
+    }
+
+    fn view_in(p: &Preview, area: Rect) -> Option<View> {
         let Content::Image { image, thumbnail } = &p.content else { return None };
-        let frame = self.preview_frame()?;
-        if frame.area.is_empty() {
+        if area.is_empty() {
             return None;
         }
-        let (scale, fit) = image_scale((frame.area.w, frame.area.h), image.full.0, image.full.1, *thumbnail, p.zoom);
-        Some(place(frame.area, image.full.0, image.full.1, scale, fit, p.pan))
+        let (scale, fit) = image_scale((area.w, area.h), image.full.0, image.full.1, *thumbnail, p.zoom);
+        Some(place(area, image.full.0, image.full.1, scale, fit, p.pan))
     }
 
     /// Shrinking a big image well takes longer than a frame, so it happens off to the side.
@@ -2011,6 +2206,9 @@ impl App {
     /// These change what's shown straight away, so a second press before the player has answered
     /// builds on the first rather than repeating it.
     pub(crate) fn toggle_pause(&mut self) {
+        if self.preview.as_ref().is_some_and(|p| matches!(p.content, Content::Still { .. })) {
+            return self.pane_play();
+        }
         if let Some(video) = self.video_mut() {
             video.state.paused = !video.state.paused;
             video.settled_at = Instant::now() + REPORTS_CATCH_UP;
@@ -2469,6 +2667,38 @@ impl App {
 
     // ---- Drawing ----
 
+    /// What's shown of a file, in `area`.
+    fn paint_content(&mut self, c: &mut Canvas, area: Rect, p: &mut Preview, open: Option<Rect>) {
+        let co = self.colors;
+        let view = Self::view_in(p, area);
+        match (&p.content, &view) {
+            (Content::Image { image, .. }, Some(view)) => {
+                App::with_clip(c, area, |c| match &p.scaled {
+                    Some(s) if (s.w, s.h) == (view.dest.w, view.dest.h) => c.image(&s.rgba, s.w, s.h, view.dest),
+                    _ => c.image(image.frame(p.frame), image.w as i32, image.h as i32, view.dest),
+                });
+            }
+            (Content::Video(Video { frame: Some((index, w, h)), frames, .. }), _) => {
+                let (scale, fit) = image_scale((area.w, area.h), *w, *h, true, None);
+                let dest = place(area, *w, *h, scale, fit, (0.0, 0.0)).dest;
+                App::with_clip(c, area, |c| c.xrgb(frames.frame(*index, *w, *h), *w as i32, *h as i32, dest));
+            }
+            (Content::Video(Video { sound: Some(info), .. }), _) => self.paint_info(c, area, info, None),
+            // Drawn below, as laying it out changes the preview.
+            (Content::Doc { .. }, _) => {}
+            (Content::Message(text), _) => self.paint_center(c, area, text, co.muted),
+            (Content::Info(info), _) => self.paint_info(c, area, info, open),
+            _ if p.loading_shown => self.paint_center(c, area, "Loading…", co.muted),
+            _ => {}
+        }
+        if matches!(p.content, Content::Doc { .. }) {
+            self.paint_doc(c, area, p);
+        }
+        if matches!(p.content, Content::Pdf(_)) {
+            self.paint_pdf(c, area, p);
+        }
+    }
+
     pub fn paint_preview(&mut self, c: &mut Canvas) {
         let Some(Frame { rect: r, area }) = self.preview_frame() else { return };
         if r.is_empty() || !c.clip().intersects(r) {
@@ -2489,32 +2719,7 @@ impl App {
         self.text.draw_fitted(c, &name, (r.x + pad) as f32, title_y, max, co.foreground);
         if !area.is_empty() {
             c.fill(area, co.base);
-            match (&p.content, &view) {
-                (Content::Image { image, .. }, Some(view)) => {
-                    App::with_clip(c, area, |c| match &p.scaled {
-                        Some(s) if (s.w, s.h) == (view.dest.w, view.dest.h) => c.image(&s.rgba, s.w, s.h, view.dest),
-                        _ => c.image(image.frame(p.frame), image.w as i32, image.h as i32, view.dest),
-                    });
-                }
-                (Content::Video(Video { frame: Some((index, w, h)), frames, .. }), _) => {
-                    let (scale, fit) = image_scale((area.w, area.h), *w, *h, true, None);
-                    let dest = place(area, *w, *h, scale, fit, (0.0, 0.0)).dest;
-                    App::with_clip(c, area, |c| c.xrgb(frames.frame(*index, *w, *h), *w as i32, *h as i32, dest));
-                }
-                (Content::Video(Video { sound: Some(info), .. }), _) => self.paint_info(c, area, info, None),
-                // Drawn below, as laying it out changes the preview.
-                (Content::Doc { .. }, _) => {}
-                (Content::Message(text), _) => self.paint_center(c, area, text, co.muted),
-                (Content::Info(info), _) => self.paint_info(c, area, info, open),
-                _ if p.loading_shown => self.paint_center(c, area, "Loading…", co.muted),
-                _ => {}
-            }
-            if matches!(p.content, Content::Doc { .. }) {
-                self.paint_doc(c, area, &mut p);
-            }
-            if matches!(p.content, Content::Pdf(_)) {
-                self.paint_pdf(c, area, &mut p);
-            }
+            self.paint_content(c, area, &mut p, open);
             let foot = foot_parts(&p, view.as_ref(), pdf_shown).join("  ·  ");
             let foot_y = self.baseline(area.bottom(), self.foot_h());
             // The window has no other place for something going wrong, like a file that
@@ -2785,9 +2990,12 @@ impl App {
             Content::Doc { info, .. } => (info.description.clone(), foot_parts(p, None, None).into_iter().skip(1).collect()),
             Content::Pdf(pdf) => (pdf.info.description.clone(), [pdf.info.size.map(format::size), Some(format::count(pdf.pages.len(), "page", "pages"))].into_iter().flatten().collect()),
             Content::Message(m) => (String::new(), vec![m.clone()]),
+            Content::Still { info, .. } => (info.description.clone(), info.size.map(format::size).into_iter().collect()),
+            // The pane says these its own way (`pane_text`).
+            Content::Several(_) | Content::Here => (String::new(), Vec::new()),
         };
-        // Something going wrong is said where the footer would be.
-        if let Some(n) = self.notices.last() {
+        // Something going wrong is said where the window's footer would be.
+        if let Some(n) = self.notices.last().filter(|_| self.viewer) {
             shows.push(n.clone());
         }
         // In caret mode, the line the caret is on, which is what a screen reader reads as it moves.
@@ -2850,7 +3058,7 @@ impl App {
     /// The Open button, when the view for any file is showing.
     pub(crate) fn info_open_rect(&self) -> Option<Rect> {
         let p = self.preview.as_ref()?;
-        matches!(p.content, Content::Info(_)).then(|| self.info_layout(self.preview_geometry().area).open)
+        (self.viewer && matches!(p.content, Content::Info(_))).then(|| self.info_layout(self.preview_geometry().area).open)
     }
 
     fn paint_info(&mut self, c: &mut Canvas, area: Rect, info: &Info, open: Option<Rect>) {
@@ -3074,6 +3282,7 @@ mod tests {
     #[test]
     fn play_and_mute_are_pressed_44_wide_and_44_tall_with_larger_targets() {
         let mut app = bare_app(960, 720);
+        app.viewer = true;
         for (large, foot) in [(false, 32), (true, 44)] {
             app.set_large_targets(large);
             let frame = app.preview_geometry();
@@ -3086,6 +3295,63 @@ mod tests {
             assert!(c.play.right() < c.time_x && c.seek.x > c.time_x && c.seek.right() < c.mute.x && c.mute.right() < c.volume.x, "none overlapping: {:?} {:?} {:?} {:?}", c.play, c.seek, c.mute, c.volume);
             assert_eq!(app.info_layout(frame.area).open.h, 44, "the Open button, 44 either way (ALI-2669)");
         }
+    }
+
+    /// The pane at its narrowest and widest, at each scale: the list keeps its room, the parts
+    /// don't overlap, and it's gone where there isn't room for both.
+    #[test]
+    fn the_panes_parts_fit_at_every_width() {
+        for scale in [1.0, 1.5, 2.0] {
+            let mut app = bare_app(960, 720);
+            app.resized((960.0 * scale) as i32, (720.0 * scale) as i32, scale);
+            app.toggle_pane();
+            for wanted in [1.0, 220.0, 320.0, 9999.0] {
+                app.set_pane_width(Some(wanted));
+                let l = app.layout();
+                assert!(l.pane.w >= app.px(220.0) && l.list.w >= app.px(240.0), "{scale}x, {wanted}: {:?} {:?}", l.pane, l.list);
+                assert_eq!((l.list.right(), l.pane.right()), (l.pane.x, app.w));
+                for large in [false, true] {
+                    app.set_large_targets(large);
+                    let still = Content::Still { image: None, info: Info { size: None, mime: "video/mp4".into(), description: String::new(), icon: Icon::Video, modified: None, thumbnail: None, folder: None } };
+                    let frame = app.pane_frame(Some(&still));
+                    let c = app.video_controls(frame);
+                    assert!(c.play.w == app.px(44.0) && c.mute.w == app.px(44.0), "{:?} {:?}", c.play, c.mute);
+                    assert!(c.play.x >= l.pane.x && c.play.right() <= c.time_x && c.time_x < c.mute.x && c.mute.right() <= l.pane.right(), "{scale}x, {wanted}: {:?} {} {:?}", c.play, c.time_x, c.mute);
+                    assert!(c.seek.w <= 0 || (c.seek.x > c.time_x && c.seek.right() <= c.mute.x), "{scale}x, {wanted}: {:?}", c.seek);
+                }
+            }
+            app.resized((640.0 * scale) as i32, (720.0 * scale) as i32, scale);
+            assert!(app.pane.state.shown && !app.pane_shows());
+            assert_eq!(app.layout().list.right(), app.w, "the list has it all");
+        }
+    }
+
+    /// A video's still is kept for going back to only at the size it was made for: after the pane
+    /// is made wider, going back makes a new one rather than showing the small one blown up.
+    #[test]
+    fn a_kept_still_is_for_the_size_it_was_made_at() {
+        let mut app = bare_app(1280, 800);
+        app.toggle_pane();
+        let path = PathBuf::from("/nowhere/clip.mp4");
+        let seen = Some((1000, 1));
+        let made_for = app.fit_area();
+        let still = |app: &mut App| {
+            let mut p = Preview::waiting(1, path.clone(), seen, Instant::now());
+            let info = Info { size: None, mime: "video/mp4".into(), description: String::new(), icon: Icon::Video, modified: None, thumbnail: None, folder: None };
+            p.content = Content::Still { image: Some(Arc::new(ImageBuf::animation_for_test(&[100, 300]))), info };
+            p.asked = (made_for, true);
+            app.preview = Some(p);
+        };
+        // Left and come back to at the same size, it's the same still.
+        still(&mut app);
+        app.keep_shown();
+        assert!(app.take_ahead(&path, seen).is_some_and(|a| a.still.is_some()));
+        // Made wider meanwhile, it's made again.
+        still(&mut app);
+        app.set_pane_width(Some(600.0));
+        assert_ne!(app.fit_area(), made_for);
+        app.keep_shown();
+        assert!(app.take_ahead(&path, seen).is_none(), "the small still came back at the new size");
     }
 
     #[test]
@@ -3177,7 +3443,7 @@ mod tests {
         let cancel = event();
         let socket = dir.join("socket");
         let at = Place { path: &socket, kinds: &kinds, cache_home: None };
-        match fetch(&at, None, Room { area: (100, 100), shrink: true }, &cancel, &|_| {}) {
+        match fetch(&at, None, Room { area: (100, 100), shrink: true, pane: false, play: true }, &cancel, &|_| {}) {
             Some(Found::Info(info)) => assert_eq!(info.mime, "inode/socket"),
             Some(Found::Message(m)) => panic!("socket: {m}"),
             _ => panic!("socket: no answer"),
@@ -3186,7 +3452,7 @@ mod tests {
         let folder = dir.join("folder");
         let at = Place { path: &folder, kinds: &kinds, cache_home: None };
         let sent = std::cell::RefCell::new(Vec::new());
-        match fetch(&at, None, Room { area: (100, 100), shrink: true }, &cancel, &|found| sent.borrow_mut().push(found)) {
+        match fetch(&at, None, Room { area: (100, 100), shrink: true, pane: false, play: true }, &cancel, &|found| sent.borrow_mut().push(found)) {
             Some(Found::Folder(tally)) => assert_eq!((tally.items, tally.bytes, tally.done), (1, 1234, true)),
             _ => panic!("folder: no count"),
         }

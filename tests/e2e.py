@@ -51,6 +51,8 @@ class App:
             s = json.loads(self.state_file.read_text())
         except (OSError, ValueError):
             return {}
+        # What the preview pane shows, which is the list's own.
+        s["in_pane"] = s.get("preview")
         if s.get("previewing") is None:
             # The window has gone, so whatever it last wrote is out of date.
             self.preview_file.unlink(missing_ok=True)
@@ -8075,8 +8077,9 @@ def tip_of(s):
     return (s.get("tooltip") or {}).get("text")
 
 
-def middle(r):
-    return r[0] + r[2] // 2, r[1] + r[3] // 2
+def names(o):
+    """The name of a part in a dump, and of everything in it."""
+    return [o["name"], *(n for c in o.get("children", []) for n in names(c))]
 
 
 @check
@@ -8412,6 +8415,284 @@ def a_screen_reader_reads_switches_and_closes_tabs(h):
         a.key("w", mods=["ctrl"])
         a.wait(lambda s: len(s["targets"]["tabs"]) == 1, "one left")
         sr.until(f'dump ["{w}"]', lambda d: find(d, "page tab list") is None, "the bar went")
+        assert a.alive()
+    finally:
+        if a:
+            a.close()
+        sr.stop()
+
+
+def pane_files(fs):
+    """A folder of each kind of thing the pane shows."""
+    for name, size, look in [("a-hills.jpg", "1600x1000", "gradients=c0=0x1d3557:c1=0xe9c46a:x0=0:y0=0:x1=1600:y1=1000"), ("b-tall.png", "600x1200", "gradients=c0=0x2a9d8f:c1=0x264653"), ("c-wide.jpg", "2400x600", "gradients=c0=0xe76f51:c1=0xf4a261")]:
+        ffmpeg("-f", "lavfi", "-i", f"{look}:size={size}:duration=1:speed=0.00001", "-frames:v", "1", fs / name)
+    make_video(fs / "d-clip.mp4", seconds=6, size="640x360")
+    tree(fs, {
+        "e-notes.md": "# Trip notes\n\nPack the **big** tent.\n\n- stove\n- map\n\n" + "\n\n".join(f"Line {i} of the plan." for i in range(80)),
+        "f-folder/one.txt": "1", "f-folder/two.txt": "22",
+        "g-data.bin": bytes(range(256)) * 40,
+    })
+    for f in fs.iterdir():
+        os.utime(f, (1_700_000_000, 1_700_000_000))
+
+
+def middle(r):
+    return r[0] + r[2] // 2, r[1] + r[3] // 2
+
+
+def full_size(s):
+    """Listed, and as big as the compositor makes it, which the first frame can be too early for."""
+    b = s["pane"]["button"]
+    return s["count"] == 7 and b[0] + b[2] == 1272
+
+
+@check
+def the_preview_pane_follows_the_selection(h):
+    fs = fresh_fs()
+    pane_files(fs)
+    a = App(h, fs)
+    try:
+        s = a.wait(full_size, "the folder")
+        assert not s["pane"]["on"] and s["pane"]["rect"] == [0, 0, 0, 0] and s["in_pane"] is None, f"off at first: {s['pane']}"
+        a.shot("pane-off")
+        a.click(*middle(s["pane"]["button"]))
+        s = a.wait(lambda s: s["pane"]["shows"] and s["pane"]["about"] == "here", "the folder itself, with nothing selected")
+        assert s["pane"]["name"] == fs.name and s["pane"]["details"] == ["Type: Folder", "Holds: 7 items"], s["pane"]
+        assert s["pane"]["rect"][0] + s["pane"]["rect"][2] == 1280 and s["pane"]["rect"][2] == 320, s["pane"]
+        a.shot("pane-folder-itself")
+        for i, (name, state, details) in enumerate([
+            ("f-folder", "info", ["Type: Folder", "Holds: 2 items, 3 B in all"]),
+            ("a-hills.jpg", "image", ["Type: JPEG image", "Dimensions: 1600 × 1000"]),
+            ("b-tall.png", "image", ["Type: PNG image", "Dimensions: 600 × 1200"]),
+            ("c-wide.jpg", "image", ["Dimensions: 2400 × 600"]),
+            ("d-clip.mp4", "still", ["Type: MPEG-4 video"]),
+            ("e-notes.md", "markdown", ["Type: Markdown document"]),
+            ("g-data.bin", "info", ["Size: 10.2 kB"]),
+        ]):
+            a.key("Down") if i else a.click(ROW_X, row_y(0))
+            s = a.wait(lambda s: s["pane"]["name"] == name and s["in_pane"]["state"] == state and all(d in s["pane"]["details"] for d in details), f"{name} as {state} with {details}")
+            a.shot(f"pane-{state}-{name}")
+        assert s["preview"] is None, "no window of its own"
+        # Several at once: how many, their size and what they are.
+        a.click(ROW_X, row_y(1))
+        a.key("Down", "Down", mods=["shift"])
+        s = a.wait(lambda s: s["pane"]["about"] == "several" and s["in_pane"]["w"] == 3, "a stack of three pictures")
+        assert s["pane"]["name"] == "3 items selected" and "Types: 2 × JPEG image" in s["pane"]["details"], s["pane"]
+        a.shot("pane-several")
+        # Nothing selected is the folder again.
+        a.click(BESIDE_X - 200, row_y(12))
+        a.wait(lambda s: s["pane"]["about"] == "here", "the folder again")
+        # A file written again is read again.
+        a.click(ROW_X, row_y(6))
+        a.wait(lambda s: s["pane"]["name"] == "g-data.bin", "the data")
+        (fs / "g-data.bin").write_bytes(b"now it is text\n")
+        a.wait(lambda s: s["in_pane"]["state"] == "text" and "Size: 15 B" in s["pane"]["details"], "its new contents")
+        # Alt+P hides it, and then nothing's held.
+        a.key("p", mods=["alt"])
+        a.wait(lambda s: not s["pane"]["shows"] and s["in_pane"] is None and s["pane"]["about"] == "", "gone")
+        assert a.alive()
+    finally:
+        a.close()
+
+
+@check
+def the_preview_panes_line_drags_and_is_remembered(h):
+    fs = fresh_fs()
+    pane_files(fs)
+    a = App(h, fs)
+    try:
+        a.wait(full_size, "the folder")
+        a.key("p", mods=["alt"])
+        s = a.wait(lambda s: s["pane"]["shows"], "the pane")
+        x, y, w, hh = s["pane"]["rect"]
+        a.click(ROW_X, row_y(1))
+        a.wait(lambda s: s["in_pane"]["state"] == "image", "a picture")
+        a.move(x + 1, y + 200)
+        a.h.pointer("button 272 1")
+        a.move(x - 99, y + 210)
+        s = a.wait(lambda s: s["pane"]["rect"][2] == w + 100, "100 wider")
+        assert s["pane"]["rect"][0] + s["pane"]["rect"][2] == 1280
+        a.shot("pane-dragging")
+        a.move(200, y + 210)
+        s = a.wait(lambda s: s["pane"]["rect"][2] == 1280 - SIDE - 240, "as wide as leaves the list 240")
+        assert s["pane"]["columns"] == [0, 0], f"the narrow list is names alone: {s['pane']}"
+        a.shot("pane-widest")
+        a.move(1279, y + 210)
+        a.wait(lambda s: s["pane"]["rect"][2] == 220, "no narrower than 220")
+        a.move(1280 - 400, y + 210)
+        a.h.pointer("button 272 0")
+        s = a.wait(lambda s: abs(s["pane"]["rect"][2] - 400) < 3, "about 400")
+        kept = s["pane"]["rect"][2]
+        a.close()
+        a = App(h, fs)
+        s = a.wait(lambda s: full_size(s) and s["pane"]["shows"], "still on in a new window")
+        assert s["pane"]["rect"][2] == kept, f"its width too: {s['pane']}"
+        # A double click puts it back.
+        a.move(s["pane"]["rect"][0] + 3, 300)
+        for _ in range(2):
+            a.h.pointer("button 272 1")
+            a.h.pointer("button 272 0")
+        a.wait(lambda s: s["pane"]["rect"][2] == 320, "back to 320")
+        # The keyboard: F6 to the sidebar, the line, what's showing, and the list.
+        a.click(ROW_X, row_y(5))
+        a.wait(lambda s: s["in_pane"]["state"] == "markdown", "the notes")
+        a.key("F6")
+        a.wait(lambda s: s["side_focus"] >= 0, "the sidebar")
+        a.key("F6")
+        a.wait(lambda s: s["pane"]["focus"] == "Line", "the line")
+        a.key("Left", "Left")
+        a.wait(lambda s: s["pane"]["rect"][2] == 352, "two steps wider")
+        a.shot("pane-line-focus")
+        a.key("Home")
+        a.wait(lambda s: s["pane"]["rect"][2] == 320, "back")
+        a.key("F6")
+        a.wait(lambda s: s["pane"]["focus"] == "Body", "the notes have the keyboard")
+        a.key("Down", "Down")
+        a.wait(lambda s: s["in_pane"]["doc"]["scroll"] > 0 and s["cursor"] == 5, "they scroll, and the list doesn't move")
+        a.shot("pane-body-focus")
+        a.key("Escape")
+        s = a.wait(lambda s: s["pane"]["focus"] is None, "the list")
+        before = s["in_pane"]["doc"]["scroll"]
+        a.move(1100, 300)
+        a.scroll(3)
+        a.wait(lambda s: s["in_pane"]["doc"]["scroll"] > before and s["scroll"] == 0, "the wheel scrolls what it's over")
+        # With no room it hides, and comes back with it.
+        a.sway("floating enable, resize set 600 600")
+        s = a.wait(lambda s: s["pane"]["on"] and not s["pane"]["shows"], "hidden in a narrow window")
+        a.shot("pane-no-room")
+        a.sway("resize set 660 600")
+        a.wait(lambda s: s["pane"]["shows"] and s["pane"]["rect"][2] >= 220, "back")
+        a.shot("pane-narrow")
+        assert a.alive()
+    finally:
+        a.close()
+
+
+@check
+def videos_in_the_pane_wait_for_play(h):
+    fs = fresh_fs()
+    pane_files(fs)
+    a = App(h, fs)
+    try:
+        a.wait(full_size, "the folder")
+        a.key("p", mods=["alt"])
+        a.click(ROW_X, row_y(4))
+        s = a.wait(lambda s: s["in_pane"]["state"] == "still" and s["pane"]["play"], "a still")
+        # The list's own small thumbnail at first, then one as big as the pane needs.
+        a.wait(lambda s: s["in_pane"]["w"] >= 280, "a sharp still")
+        time.sleep(0.5)
+        assert a.state()["in_pane"]["state"] == "still", "it doesn't start on its own"
+        a.shot("pane-sharp-still")
+        a.click(*middle(s["pane"]["play"]))
+        s = a.wait(lambda s: s["in_pane"]["state"] == "video" and s["in_pane"]["video"]["position"] > 0.3, "playing")
+        assert "Length: 0:06" in s["pane"]["details"], s["pane"]
+        a.shot("pane-playing")
+        a.key("space")
+        a.wait(lambda s: s["in_pane"]["video"]["paused"], "Space pauses it, as it has the keyboard")
+        # Moving on stops it, and coming back is the still again.
+        a.key("Escape", "Down")
+        a.wait(lambda s: s["in_pane"]["state"] == "markdown", "the notes")
+        a.key("Up")
+        a.wait(lambda s: s["in_pane"]["state"] == "still", "the still")
+        # Space in the list still opens the window, and the pane stays quiet.
+        a.key("space")
+        a.wait(lambda s: s["preview"] and s["preview"]["state"] == "video" and s["in_pane"]["state"] == "still", "the window plays it")
+        a.key("Escape")
+        a.wait(lambda s: s["preview"] is None, "closed")
+        assert a.alive()
+    finally:
+        a.close()
+
+
+@check
+def stepping_in_the_pane_never_shows_a_blurry_picture(h):
+    """Photos and videos both, with a small thumbnail of each already cached to tempt it."""
+    fs = fresh_fs()
+    for i in range(3):
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=size=4000x3000", "-frames:v", "1", fs / f"a{i}.jpg")
+        make_video(fs / f"b{i}.mp4", seconds=12, size="1920x1080", audio=False)
+    a = App(h, fs)
+    try:
+        a.wait(lambda s: s["count"] == 6 and len(s["thumbs"]["shown"]) == 6, "the folder, with its thumbnails", timeout=20)
+        a.key("p", mods=["alt"])
+        a.wait(lambda s: s["pane"]["shows"], "the pane")
+        a.key("Down")
+        a.wait(lambda s: s["in_pane"]["state"] == "image", "the first")
+        blurry, slowest = [], 0
+        # Down through them all, then back up.
+        for key in ["Down"] * 5 + ["Up"] * 5:
+            time.sleep(0.6)  # A look at it.
+            was = a.state()["pane"]["name"]
+            # Watched from the moment of the press, or a flash could be over before it's looked for.
+            pressed = subprocess.Popen(["wtype", "-k", key], env=a.env)
+            start = time.monotonic()
+            while True:
+                s = a.state()
+                p = s.get("in_pane")
+                if p and s["pane"]["name"] != was and not s["pane"]["standing_in"]:
+                    if p["state"] == "thumbnail" or (p["state"] == "still" and p["w"] < 280):
+                        blurry.append(s["pane"]["name"])
+                    if p["state"] == "image" or (p["state"] == "still" and p["w"] >= 280):
+                        break
+                assert time.monotonic() - start < 5, s.get("in_pane")
+            pressed.wait()
+            slowest = max(slowest, time.monotonic() - start)
+        print(f"      slowest step {slowest * 1000:.0f} ms", flush=True)
+        assert not blurry, f"blurry first: {blurry}"
+        assert a.alive()
+    finally:
+        a.close()
+
+
+@check
+def a_screen_reader_uses_the_preview_pane(h):
+    fs = fresh_fs()
+    pane_files(fs)
+    sr = ScreenReader()
+    a = None
+    try:
+        a = App(h, fs, extra_env={"DBUS_SESSION_BUS_ADDRESS": sr.session.address})
+        a.wait(full_size, "the folder")
+        sr.screen_reader(True)
+        sr.until("apps", lambda x: x == ["Gannet"], "registered")
+        w = f"{fs.name} - Gannet"
+        d = sr.until(f'dump ["{w}"]', lambda d: find(d, "toggle button"), "its button")
+        assert "checked" not in find(d, "toggle button")["states"]
+        assert sr.ask(f'do ["{w}", "Preview pane"]') is True
+        a.wait(lambda s: s["pane"]["shows"], "shown")
+        a.click(ROW_X, row_y(1))
+        a.wait(lambda s: s["in_pane"]["state"] == "image", "a picture")
+        d = sr.until(f'dump ["{w}", "Preview"]', lambda d: "Dimensions: 1600 × 1000" in names(d), "its details")
+        assert "a-hills.jpg" in names(d), names(d)
+        assert sr.ask(f'grab ["{w}", "Preview pane size"]') is True
+        a.wait(lambda s: s["pane"]["focus"] == "Line", "the line has the keyboard")
+        # Its value is the pane's width, and setting it sizes the pane.
+        now, least, most = sr.ask(f'value ["{w}", "Preview pane size"]')
+        assert (now, least) == (320, 220) and most > 320, (now, least, most)
+        assert sr.ask(f'set_value ["{w}", "Preview pane size", 400]') is True
+        a.wait(lambda s: s["pane"]["rect"][2] == 400, "400 wide")
+        sr.until(f'value ["{w}", "Preview pane size"]', lambda v: v[0] == 400, "said to be 400")
+        # A window too narrow for it: the button is dimmed, and nothing says it was turned off.
+        sr.ask("events")
+        a.sway("floating enable, resize set 600 600")
+        a.wait(lambda s: s["pane"]["on"] and not s["pane"]["shows"], "hidden")
+        heard = sr.until("events", lambda e: any(x["type"] == "object:state-changed:sensitive" and x["source"] == "Preview pane" and x["detail1"] == 0 for x in e), "the button dimmed")
+        time.sleep(0.3)
+        heard += sr.ask("events")
+        assert not [x for x in announced(heard) if x.startswith("Preview pane")], announced(heard)
+        a.sway("resize set 1280 800")
+        a.wait(lambda s: s["pane"]["shows"], "back")
+        sr.until(f'dump ["{w}"]', lambda d: "enabled" in find(d, "toggle button")["states"], "the button usable again")
+        assert sr.ask(f'do ["{w}", "Preview pane"]') is True
+        sr.until("events", lambda e: "Preview pane off" in announced(e), "pressing it is said")
+        assert sr.ask(f'do ["{w}", "Preview pane"]') is True
+        a.wait(lambda s: s["pane"]["shows"], "on again")
+        a.key("Escape", "Down", "Down", "Down")
+        a.wait(lambda s: s["in_pane"]["state"] == "still", "a still")
+        assert sr.until(f'do ["{w}", "Preview", "Play"]', lambda r: r is True, "Play") is True
+        a.wait(lambda s: s["in_pane"]["state"] == "video", "playing")
+        assert sr.until(f'do ["{w}", "Preview", "Pause"]', lambda r: r is True, "Pause") is True
+        a.wait(lambda s: s["in_pane"]["video"]["paused"], "paused")
         assert a.alive()
     finally:
         if a:

@@ -544,8 +544,18 @@ fn by_ffmpeg(path: &Path, stop: &OwnedFd) -> Result<ImageBuf, Why> {
         return Err(Why::CantRun);
     }
     let ext = tools::extension(path);
-    let file = preview::reopen(path).ok_or(Why::CantRun)?;
-    let output = ran(preview::run_tool(&tools::video_frame(&ext, thumbcache::NORMAL_PIXELS), file, Some(&ext), stop), stop)?;
+    let run = |exact| {
+        let file = preview::reopen(path).ok_or(Why::CantRun)?;
+        ran(preview::run_tool(&tools::video_frame(&ext, thumbcache::NORMAL_PIXELS, exact), file, Some(&ext), stop), stop)
+    };
+    let mut output = run(false)?;
+    // A stream with no key frames marked gives nothing that way.
+    if rustix::fs::fstat(&output).is_ok_and(|s| s.st_size == 0) {
+        if preview::cancelled_within(stop, Duration::ZERO) {
+            return Err(Why::Stopped);
+        }
+        output = run(true)?;
+    }
     decode_output(output, stop)
 }
 
