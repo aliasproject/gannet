@@ -32,3 +32,18 @@ uses a Trash folder inside `.bench/`, not the real one. The whole run is inside
 bubblewrap with the desktop's runtime folder covered, so Nautilus's `dbus-run-session` can't
 start an accessibility bus over the desktop's (see "Keeping tests off the desktop's buses"
 in the main README).
+
+## What scrolling costs the compositor
+
+`bench/run.py` counts only Gannet's own work. The compositor also has to copy what changed to the
+graphics card, and on a 4K screen that can cost as much again. `bench/scroll/run.py` counts both,
+on headless sway or Hyprland drawing with the graphics card:
+
+    (cd bench/scroll/probe && CARGO_TARGET_DIR=../../../target/scroll cargo build --release)
+    python3 -B bench/scroll/run.py --on hyprland
+    python3 -B bench/scroll/run.py --on hyprland --folder .bench/fixture-100k --apps gannet=$PWD/target/release/gannet
+
+The first run compares ways of handing a scrolled list over, with a made-up list, and drops any
+that leave the wrong picture. The second times whole programs with real keys. Needs a graphics
+card, and `Hyprland` for that half. On a processor with fast and slow cores, put
+`taskset` on the fast ones in front, or the figures wander. Sway's wander anyway.

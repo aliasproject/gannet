@@ -24,7 +24,7 @@ use wayland_protocols::xdg::foreign::zv2::client::{zxdg_exported_v2, zxdg_export
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use xkbcommon::xkb;
 
-use crate::canvas::{Canvas, Rect};
+use crate::canvas::{Canvas, Rect, Region};
 use crate::ime::{self, Composing, Fed, FieldId, Step, Typing};
 
 /// The smallest the window can be dragged, in logical pixels: the sidebar, a usable list
@@ -113,7 +113,7 @@ struct Buffer {
     h: i32,
     busy: bool,
     /// Everything changed since this buffer last held the current picture.
-    stale: Rect,
+    stale: Region,
     retired: bool,
     id: u32,
 }
@@ -260,7 +260,7 @@ pub struct State {
     integer_scale: i32,
 
     buffers: Vec<Buffer>,
-    pending_damage: Rect,
+    pending_damage: Region,
     next_buffer_id: u32,
     frame_pending: bool,
     last_frame: Option<Instant>,
@@ -362,7 +362,7 @@ impl Wl {
             scale120: 120,
             integer_scale: 1,
             buffers: Vec::new(),
-            pending_damage: Rect::default(),
+            pending_damage: Region::default(),
             next_buffer_id: 0,
             frame_pending: false,
             last_frame: None,
@@ -500,11 +500,11 @@ impl Wl {
         self.state.needs_commit
     }
 
-    /// Paints one frame. `damage` is what changed since the last frame; `paint` gets
-    /// a buffer and the clip it must redraw, which also covers what this buffer missed.
-    pub fn paint<F: FnOnce(&mut Canvas)>(&mut self, damage: Rect, paint: F) {
+    /// Paints one frame. `damage` is what changed since the last frame. `paint` is called for each
+    /// place it must redraw, which is the canvas's clip, and covers what this buffer missed too.
+    pub fn paint<F: FnMut(&mut Canvas)>(&mut self, damage: &Region, mut paint: F) {
         // Kept until a frame goes out, so damage isn't lost if this one can't.
-        self.state.pending_damage = self.state.pending_damage.union(damage);
+        self.state.pending_damage.extend(damage);
         let (w, h) = self.physical_size();
         if w <= 0 || h <= 0 {
             return;
@@ -514,23 +514,25 @@ impl Wl {
             return;
         };
         let full = Rect::new(0, 0, w, h);
-        let damage = std::mem::take(&mut self.state.pending_damage).intersect(full);
+        let damage = std::mem::take(&mut self.state.pending_damage).within(full);
         for b in self.state.buffers.iter_mut() {
-            b.stale = b.stale.union(damage);
+            b.stale.extend(&damage);
         }
         let surface = self.state.surface.clone().expect("surface exists once connected");
         let b = &mut self.state.buffers[i];
-        let clip = b.stale.intersect(full);
         // SAFETY: ptr maps w*h u32s for this buffer's lifetime, and the compositor doesn't
         // read it: `busy` is false, so it has released the buffer.
         let px = unsafe { std::slice::from_raw_parts_mut(b.ptr, (w * h) as usize) };
         let mut canvas = Canvas::new(px, w, h);
-        canvas.set_clip(clip);
-        paint(&mut canvas);
-        b.stale = Rect::default();
+        for &clip in std::mem::take(&mut b.stale).within(full).rects() {
+            canvas.set_clip(clip);
+            paint(&mut canvas);
+        }
         b.busy = true;
         surface.attach(Some(&b.wl), 0, 0);
-        surface.damage_buffer(damage.x, damage.y, damage.w, damage.h);
+        for r in damage.rects() {
+            surface.damage_buffer(r.x, r.y, r.w, r.h);
+        }
         if let Some(v) = &self.state.viewport {
             v.set_destination(self.state.width, self.state.height);
         } else {
@@ -822,7 +824,7 @@ impl State {
         self.next_buffer_id = id.wrapping_add(1);
         let wl = pool.create_buffer(0, w, h, w * 4, wl_shm::Format::Xrgb8888, qh, id);
         pool.destroy();
-        Some(Buffer { wl, ptr, size, w, h, busy: false, stale: Rect::new(0, 0, w, h), retired: false, id })
+        Some(Buffer { wl, ptr, size, w, h, busy: false, stale: Region::all(), retired: false, id })
     }
 
     /// After a quiet spell, frees buffers kept only for smooth scrolling.

@@ -846,6 +846,10 @@ pub struct App {
     /// can ask. See [`App::target`].
     pub large_targets: bool,
     pub dirty: Rect,
+    /// The list, and the status bar under it, have moved or changed. Most of a wide list is the
+    /// blank between its columns, so what to draw again is worked out from `list_drawn`.
+    pub(crate) list_dirty: bool,
+    pub(crate) list_drawn: Option<crate::paint::ListInk>,
     pub cmds: Vec<Cmd>,
 
     pub dir: PathBuf,
@@ -1188,6 +1192,8 @@ impl App {
             scale,
             large_targets: false,
             dirty: FULL,
+            list_dirty: false,
+            list_drawn: None,
             cmds: Vec::new(),
             dir,
             listing: None,
@@ -2040,8 +2046,10 @@ impl App {
             }
             Msg::Stats(g) => {
                 if g == self.stater_gen {
-                    self.invalidate(self.layout().list);
-                    self.invalidate(self.layout().status);
+                    // They're read for rows past the edges too, and then nothing on screen changes.
+                    if self.chooser.is_some() || self.list_drawn.is_none() || self.list_ink() != self.list_drawn {
+                        self.invalidate_list();
+                    }
                     // A row's time can show it's changed since its thumbnail was made.
                     self.request_thumbnails();
                 }
@@ -2844,9 +2852,11 @@ impl App {
     }
 
     fn invalidate_list(&mut self) {
-        let l = self.layout();
-        self.invalidate(l.list);
-        self.invalidate(l.status);
+        self.list_dirty = true;
+    }
+
+    pub fn needs_paint(&self) -> bool {
+        self.list_dirty || !self.dirty.is_empty()
     }
 
     /// The selected entries, in view order.
@@ -2925,7 +2935,7 @@ impl App {
         self.clamp_scroll();
         if self.scroll != old {
             self.request_stats();
-            self.invalidate(self.layout().list);
+            self.invalidate_list();
             // What's under the pointer just changed.
             if matches!(&self.file_drag, Some(FileDrag::Band(b)) if b.active) {
                 self.band_update();
@@ -13002,6 +13012,109 @@ mod tests {
         r.app.on_msg(Msg::Preview(Event { generation, found: Found::Doc { doc, info } }));
         paint_all(&mut r);
         Some(r)
+    }
+
+    /// Paints only what's said to have changed, over what was there, and checks that comes to the
+    /// same picture as painting it all. Returns how much of the window was painted.
+    fn paint_changes(r: &mut Rig, px: &mut [u32], step: &str) -> f64 {
+        let (w, h) = (r.app.w, r.app.h);
+        let mut painted = 0;
+        for &clip in r.app.take_damage(false).within(Rect::new(0, 0, w, h)).rects() {
+            painted += clip.w * clip.h;
+            let mut canvas = crate::canvas::Canvas::new(px, w, h);
+            canvas.set_clip(clip);
+            r.app.paint(&mut canvas);
+        }
+        let mut whole = vec![0u32; (w * h) as usize];
+        r.app.paint(&mut crate::canvas::Canvas::new(&mut whole, w, h));
+        if let Some(i) = (0..whole.len()).find(|&i| whole[i] != px[i]) {
+            panic!("{step}: {} pixels left wrong, the first at {}, {}", whole.iter().zip(px.iter()).filter(|(a, b)| a != b).count(), i as i32 % w, i as i32 / w);
+        }
+        painted as f64 / (w * h) as f64
+    }
+
+    #[test]
+    fn painting_only_what_changed_leaves_the_same_picture_as_painting_it_all() {
+        walk_painting_changes("paint-changes", None);
+    }
+
+    /// Its bar says what's picked, which changes with the cursor.
+    #[test]
+    fn a_chooser_painting_only_what_changed_keeps_its_bar_right() {
+        use crate::chooser::Mode;
+        walk_painting_changes("paint-chooser-open", Some(Mode::Open));
+        walk_painting_changes("paint-chooser-folder", Some(Mode::Folder));
+    }
+
+    fn walk_painting_changes(tag: &str, chooser: Option<crate::chooser::Mode>) {
+        let Some((font, index)) = crate::text::fc_match("sans") else { return };
+        let mut r = Rig::new(tag);
+        let choosing = chooser.is_some();
+        if let Some(mode) = chooser {
+            let spec = crate::chooser::Spec { mode, ..crate::chooser::Spec::default() };
+            r.app.chooser = Some(crate::chooser::Chooser::new(spec, &[], None));
+            r.open(r.work());
+        }
+        for i in 0..300 {
+            let name = format!("{}{i:03}.txt", ["a", "a longer name ", "W", "one with rather a lot to say for itself in its name "][i % 4]);
+            // All one size in a chooser, so only its own words tell one pick from the next.
+            fs::write(r.work().join(name), vec![b'x'; if choosing { 0 } else { i * 37 }]).unwrap();
+            if i % 9 == 0 {
+                fs::create_dir(r.work().join(format!("b{i:03}"))).unwrap();
+            }
+        }
+        r.app.text.add_font(&font, index);
+        r.app.resized(1600, 700, 1.0);
+        r.app.reload();
+        r.pump_until("loaded", |a| !a.loading && a.rows.len() > if choosing { 30 } else { 300 });
+        let mut px = vec![0u32; 1600 * 700];
+        r.app.invalidate_all();
+        paint_changes(&mut r, &mut px, "at first");
+        // The same walk every time: a small generator, so a failure can be run again.
+        let mut seed = 7u32;
+        let mut roll = |n: u32| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 16) % n
+        };
+        let l = r.app.layout();
+        for i in 0..400 {
+            let what = roll(13);
+            match what {
+                0 | 1 => r.key(k::KEY_Down, ""),
+                2 => r.key(k::KEY_Up, ""),
+                3 => r.key(k::KEY_Page_Down, ""),
+                4 => r.key(k::KEY_Page_Up, ""),
+                5 => r.app.step(1, Mods { shift: true, ..Mods::default() }),
+                6 => r.app.scroll_to(roll(5000) as f64),
+                7 => {
+                    let at = r.app.scroll + roll(90) as f64 - 45.0;
+                    r.app.scroll_to(at);
+                }
+                8 => {
+                    r.app.pointer = (l.list.x + roll(l.list.w as u32) as i32, l.list.y + roll(l.list.h as u32) as i32);
+                    let hit = r.app.hit(r.app.pointer.0, r.app.pointer.1);
+                    r.app.set_hover(hit);
+                }
+                9 => r.key(if roll(2) == 0 { k::KEY_Home } else { k::KEY_End }, ""),
+                10 => r.app.select_all(),
+                11 => r.key(k::KEY_Tab, ""),
+                _ => r.pump_until("sizes read", |_| true),
+            }
+            paint_changes(&mut r, &mut px, &format!("step {i}, a {what}"));
+        }
+        if choosing {
+            return;
+        }
+        // A row's scroll paints the columns, not the blank between them.
+        r.app.set_hover(Hit::None);
+        r.app.pointer = (-1, -1);
+        r.key(k::KEY_End, "");
+        (0..60).for_each(|_| r.key(k::KEY_Up, ""));
+        r.pump_until("sizes read", |_| true);
+        paint_changes(&mut r, &mut px, "settled");
+        r.key(k::KEY_Up, "");
+        let part = paint_changes(&mut r, &mut px, "one more row");
+        assert!(part > 0.0 && part < 0.5, "painted {part:.2} of the window");
     }
 
     fn paint_all(r: &mut Rig) {

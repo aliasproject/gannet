@@ -399,12 +399,11 @@ fn main() {
         }
         // Before painting, so what's left of it isn't drawn.
         app.drop_left_composing();
-        if wl.must_paint() || (!app.dirty.is_empty() && wl.can_paint() && app.hold_paint.is_none()) {
-            let damage = if wl.must_paint() { canvas::Rect::new(0, 0, i32::MAX / 2, i32::MAX / 2) } else { std::mem::take(&mut app.dirty) };
-            app.dirty = canvas::Rect::default();
+        if wl.must_paint() || (app.needs_paint() && wl.can_paint() && app.hold_paint.is_none()) {
+            let damage = app.take_damage(wl.must_paint());
             #[cfg(feature = "bench")]
             let t0 = Instant::now();
-            wl.paint(damage, |c| app.paint(c));
+            wl.paint(&damage, |c| app.paint(c));
             #[cfg(feature = "bench")]
             bench.painted(t0.elapsed(), &app);
             if first_frame {

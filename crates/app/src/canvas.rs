@@ -50,6 +50,47 @@ impl Rect {
     }
 }
 
+/// Places to draw again, as few as still leave out most of what needn't be.
+#[derive(Clone, Debug, Default)]
+pub struct Region(Vec<Rect>);
+
+impl Region {
+    const MOST: usize = 24;
+
+    pub fn all() -> Self {
+        Self(vec![Rect::new(0, 0, i32::MAX / 2, i32::MAX / 2)])
+    }
+
+    pub fn rects(&self) -> &[Rect] {
+        &self.0
+    }
+
+    /// Adds a place, joining it to any it can be drawn with at no more cost than on its own.
+    pub fn add(&mut self, mut r: Rect) {
+        if r.is_empty() {
+            return;
+        }
+        let area = |r: Rect| r.w as i64 * r.h as i64;
+        while let Some(i) = self.0.iter().position(|&o| area(o.union(r)) <= area(o) + area(r)) {
+            r = r.union(self.0.swap_remove(i));
+        }
+        self.0.push(r);
+        if self.0.len() > Self::MOST {
+            self.0 = vec![self.0.iter().fold(Rect::default(), |a, &b| a.union(b))];
+        }
+    }
+
+    pub fn extend(&mut self, other: &Region) {
+        other.0.iter().for_each(|&r| self.add(r));
+    }
+
+    pub fn within(&self, bounds: Rect) -> Region {
+        let mut out = Region::default();
+        self.0.iter().for_each(|r| out.add(r.intersect(bounds)));
+        out
+    }
+}
+
 pub struct Canvas<'a> {
     pub px: &'a mut [u32],
     pub w: i32,
@@ -240,6 +281,23 @@ pub fn blend(dst: u32, src: u32, a: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_region_joins_what_touches_and_keeps_apart_what_doesnt() {
+        let mut r = Region::default();
+        r.add(Rect::new(0, 0, 10, 100));
+        r.add(Rect::new(90, 0, 10, 100));
+        assert_eq!(r.rects().len(), 2, "the blank between them is left out");
+        r.add(Rect::new(0, 0, 14, 100));
+        r.add(Rect::new(2, 5, 3, 3));
+        r.add(Rect::default());
+        assert_eq!(r.rects().len(), 2);
+        assert!(r.rects().contains(&Rect::new(0, 0, 14, 100)));
+        assert_eq!(r.within(Rect::new(0, 0, 50, 50)).rects(), [Rect::new(0, 0, 14, 50)]);
+        (0..100).for_each(|i| r.add(Rect::new(i * 20, i * 200, 1, 1)));
+        assert!(r.rects().len() <= Region::MOST);
+        assert!(r.rects().iter().any(|o| o.contains(1980, 19800)) && r.rects().iter().any(|o| o.contains(99, 99)), "none are lost");
+    }
 
     #[test]
     fn rects_intersect_and_union() {
