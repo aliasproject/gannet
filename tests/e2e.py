@@ -8274,6 +8274,9 @@ def a_screen_reader_reads_switches_and_closes_tabs(h):
         assert sr.ask(f'do ["{w}", "Tabs", "{fs.name}", "Close {fs.name}"]') is True
         s = a.wait(lambda s: s["targets"]["tabs"] == ["docs", "docs"], "closed")
         assert s["targets"]["tab"] == 1, s["targets"]["tab"]
+        # A screen reader moving to a tab shows it, as moving to a place does.
+        assert sr.ask(f'grab ["{w}", "Tabs", "docs"]') is True
+        a.wait(lambda s: s["targets"]["tab"] == 0, "the first shown")
         a.key("w", mods=["ctrl"])
         a.wait(lambda s: len(s["targets"]["tabs"]) == 1, "one left")
         sr.until(f'dump ["{w}"]', lambda d: find(d, "page tab list") is None, "the bar went")

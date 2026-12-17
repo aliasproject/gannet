@@ -222,8 +222,9 @@ impl App {
     /// Puts away the tab in front, as it is now.
     fn park(&mut self) -> Parked {
         // Its folder may not have been read yet since it came to the front. Then what it's
-        // waiting to show is what's kept.
-        let waiting = self.tab_view.take();
+        // waiting to show is what's kept, unless rows have been selected since among the first
+        // ones read.
+        let waiting = self.tab_view.take().filter(|v| v.epoch == self.selection_epoch);
         let mut stop = self.current_stop();
         let view = waiting.or_else(|| {
             let l = self.listing.clone()?;
@@ -473,7 +474,7 @@ impl App {
         let (id, active) = (d.id, d.active);
         let (Some(s), Some(from)) = (self.tab_strip(), self.tabs.find(id)) else { return false };
         if active {
-            self.move_tab(from, s.at(x.clamp(s.view.x, s.view.right() - 1)).min(self.tabs.len() - 1));
+            self.move_tab(from, s.at(x.min(s.view.right() - 1).max(s.view.x)).min(self.tabs.len() - 1));
         }
         active
     }

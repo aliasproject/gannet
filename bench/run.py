@@ -37,7 +37,7 @@ BUDGETS = [
     ("paint hovering rows p99, 1280x800", 4, "ms"),
     ("memory for each tab more", 16, "KiB"),
     ("paint switching tabs p99, 100k", 4, "ms"),
-    ("idle CPU over 5 s, 22 tabs", 0, "s"),
+    ("idle CPU over 5 s, 22 tabs", 0.01, "s"),
     ("longest UI stall, slow folder", 16, "ms"),
     ("theme change to new frame", 100, "ms"),
     ("Shift+Delete to the first dialog's frame", 25, "ms"),

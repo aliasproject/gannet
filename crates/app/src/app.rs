@@ -19228,6 +19228,46 @@ mod tests {
         settle(&mut r);
     }
 
+    /// A big folder's first rows show before the rest are read, so they can be selected while the
+    /// tab still waits to put back what it had.
+    #[test]
+    fn rows_selected_while_a_tab_is_still_read_are_what_it_keeps() {
+        let mut r = tab_rig("tabs-early-click");
+        r.select("f03");
+        r.ctrl(k::KEY_t);
+        settle(&mut r);
+        r.app.key(k::KEY_Tab, "", CTRL);
+        settle(&mut r);
+        assert_eq!(r.selected_names(), ["f03"]);
+        // As it is between the first rows and the rest: the view waits, and a row is picked.
+        r.app.tab_view = Some(Default::default());
+        r.select("f07");
+        r.app.switch_tab(1);
+        settle(&mut r);
+        r.app.switch_tab(0);
+        settle(&mut r);
+        assert_eq!(r.selected_names(), ["f07"], "the row picked, not what was waiting");
+    }
+
+    #[test]
+    fn a_copy_carries_on_when_the_tab_that_started_it_closes() {
+        let mut r = tab_rig("tabs-copy");
+        let w = r.work();
+        fs::write(w.join("b/f01"), "old").unwrap();
+        r.app.open_in_tabs(vec![w.join("b")]);
+        r.app.start_job(Request::Copy { sources: (1..4).map(|i| w.join(format!("a/f{i:02}"))).collect(), dest: w.join("b") });
+        // It waits on the clash, so it can't have finished before the tab closes.
+        r.pump_until("the clash", |a| matches!(a.dialog, Some(Dialog::Conflict { .. })));
+        r.app.close_tab(0);
+        assert_eq!((r.app.tabs.len(), r.app.dir.clone(), r.app.jobs.len()), (1, w.join("b"), 1), "still going");
+        std::thread::sleep(DIALOG_GUARD);
+        r.key(k::KEY_Return, "");
+        r.idle();
+        for i in 1..4 {
+            assert!(w.join(format!("b/f{i:02}")).exists(), "f{i:02} was copied");
+        }
+    }
+
     #[test]
     fn tabs_of_one_name_say_where_each_is_and_move_along_the_bar() {
         let mut r = tab_rig("tabs-names");

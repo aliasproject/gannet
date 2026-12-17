@@ -857,6 +857,11 @@ impl Ctx {
                         self.hub.send(Msg::A11y(Act::Focus(n.id)));
                         true
                     }
+                    // Nor does it go to the tabs, but one moved to comes to the front.
+                    Target::Fixed(n) if n.role == Role::Tab && n.enabled => {
+                        self.hub.send(Msg::A11y(Act::Press(n.id)));
+                        true
+                    }
                     // An entry, or an item of another list, which moving to picks.
                     Target::Fixed(n) if matches!(n.role, Role::Entry | Role::ListItem) && n.enabled && n.parent != a11y::RENAME_NAMES => {
                         self.hub.send(Msg::A11y(Act::Focus(n.id)));

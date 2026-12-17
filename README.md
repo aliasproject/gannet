@@ -126,7 +126,7 @@ the small SVG itself: keep it, and render the small PNGs from it again when the 
 | Context menu, of a file or of a place in the sidebar | Menu key, F10 or Shift+F10 |
 | New tab on this folder, open the selected folders in tabs | Ctrl+T, Ctrl+Enter |
 | Next tab, last tab | Ctrl+Tab, Ctrl+Shift+Tab |
-| Move the tab along the bar | Ctrl+Shift+Left, Ctrl+Shift+Right |
+| Move the tab along the bar, from the list | Ctrl+Shift+Left, Ctrl+Shift+Right |
 | Close the tab (the window with its last one), open it again | Ctrl+W, Ctrl+Shift+T |
 | Reload, new window, close the window | F5 or Ctrl+R, Ctrl+N, Ctrl+Q |
 
@@ -166,11 +166,13 @@ click on a folder or a place in the sidebar, "Open in new tab" in its menu, or C
 folders selected, opens it in a tab behind the one in front.
 
 Each tab keeps its folder, its history, what's selected, how far it's scrolled, and its filter or
-search. Tabs with the same folder name say where each one is: "photos · coast". Drag a tab to move
+search. The order belongs to the folder, as [Sorting](#sorting) says, so two tabs on one folder
+share it. Tabs with the same folder name say where each one is: "photos · coast". Drag a tab to move
 it along the bar, middle click it to close it, and right click it for its menu. Drop files on a
 tab to move them to its folder, by the same rules as a drop on a place in the sidebar.
 
-File operations and notices belong to the window, so closing a tab doesn't stop a copy. Only the
+File operations, undo and notices belong to the window, so closing a tab doesn't stop a copy, and
+Ctrl+Z undoes the last thing done in any tab. Only the
 tab in front is read and watched: one behind it is read again when it comes to the front. Tabs
 aren't kept after the window closes.
 
