@@ -1111,6 +1111,36 @@ pub mod size {
     /// The sidebar's width, at most a third of the window.
     pub const SIDEBAR: f32 = 190.0;
 
+    /// The preview pane's width until it's dragged to another (crates/app/src/pane.rs).
+    pub const PANE_WIDTH: f32 = 320.0;
+
+    /// The narrowest the preview pane gets. With less room than this beside the list, it hides.
+    pub const PANE_MIN_WIDTH: f32 = 220.0;
+
+    /// The least of the list the preview pane leaves.
+    pub const PANE_LIST_MIN: f32 = 240.0;
+
+    /// How much of the line between the list and the preview pane can be pressed to drag it: pane-grip-left over the list, the rest in the pane's own margin.
+    pub const PANE_GRIP: f32 = 20.0;
+
+    /// The part of pane-grip that's over the list.
+    pub const PANE_GRIP_LEFT: f32 = 4.0;
+
+    /// A line of the preview pane's details: Type, Size and so on.
+    pub const PANE_ROW: f32 = 22.0;
+
+    /// From the start of a detail's label in the preview pane to its value.
+    pub const PANE_LABEL: f32 = 100.0;
+
+    /// The icon in the preview pane of a file with no picture, or a folder: six times the icons' grid, so it's sharp.
+    pub const PANE_ICON: f32 = 96.0;
+
+    /// Beside the preview pane, a list narrower than this leaves out Modified, which the pane shows.
+    pub const PANE_DATE_FROM: f32 = 420.0;
+
+    /// Beside the preview pane, a list narrower than this leaves out Size as well.
+    pub const PANE_SIZE_FROM: f32 = 300.0;
+
     /// The column headings' height (Name, Size, Modified).
     pub const HEADER: f32 = 28.0;
 
@@ -1436,6 +1466,9 @@ pub mod motion {
 
     /// After going to a folder, how long drawing waits for its first rows, so the old folder doesn't flash empty.
     pub const HOLD_FOR_LOAD: Duration = Duration::from_millis(16);
+
+    /// Preview pane: how long the last picture stays up while the next is read, before a small blurry one or Loading takes its place. Long enough for most photos to come sharp, and too short to feel like a wait (crates/app/src/preview/pane.rs HOLD).
+    pub const PANE_HOLD: Duration = Duration::from_millis(100);
 
     /// Quick View: a file arriving this fast never shows its thumbnail first (crates/app/src/preview.rs THUMBNAIL_AFTER).
     pub const THUMBNAIL_AFTER: Duration = Duration::from_millis(30);

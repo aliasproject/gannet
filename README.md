@@ -106,10 +106,11 @@ the small SVG itself: keep it, and render the small PNGs from it again when the 
 | Move, extend, move without selecting | Arrows, Page Up/Down, Home/End; add Shift; add Ctrl |
 | Toggle selection, select all | Ctrl+Space, Ctrl+A |
 | Preview | Space |
+| Show or hide the preview pane | Alt+P |
 | Open | Enter |
 | Up, back, forward, home | Backspace or Alt+Up, Alt+Left, Alt+Right, Alt+Home |
 | Places in the sidebar | Alt+1 to Alt+9 |
-| Move to the sidebar and back | F6, then Up/Down, Enter, Escape |
+| Move to the sidebar, the preview pane and back | F6, then Up/Down, Enter, Escape |
 | Jump to a name | Just type it |
 | Search here and in the folders inside | Ctrl+F |
 | Filter this folder, type a path | `/`, Ctrl+L |
@@ -626,7 +627,7 @@ Only the rows on screen get thumbnails, and scrolling past a row drops it from t
 stops it if it's being made, so scrolling never waits. They're made in the background, two at
 a time, at the lowest CPU priority and a low disk priority. Pictures are read by the preview's sandboxed
 decoder, and ones it can't read, like HEIC and SVG, by the system's thumbnailers. Videos get a
-frame from a tenth of the way in, from `ffmpeg`. Both run as the preview's do (see
+frame from the key frame nearest a tenth of the way in, from `ffmpeg`. Both run as the preview's do (see
 [Sandboxing](#sandboxing)).
 
 ## Preview
@@ -698,6 +699,31 @@ Anything else shows what it is, from the system's file type database (shared-mim
 icon, or a thumbnail another program made, its type ("PDF document"), size and date, and an
 Open button. The type comes from the file's name, or from its first few kilobytes when the
 name doesn't say.
+
+### The preview pane
+
+Alt+P, or the button at the right of the toolbar, shows a preview pane beside the list. Its
+picture is read the same way as the preview window's, and under it are the file's details: its
+type, size, dimensions or pages, and when it was modified. A folder says how many items it
+holds and their size, counting for up to two seconds, and not at all on a network share. With several files selected it shows a
+few of their pictures, their total size and their types, and with nothing selected, the folder
+itself.
+
+Videos and sound wait for Play. Until then a video shows a still from the key frame nearest
+a tenth of the way in, made for the pane's size, and the list's small thumbnail meanwhile.
+Moving to another file stops it. While one file shows, the photos and videos either side are
+got ready, so the arrows go from one to the next at once. Clicking further away keeps the last
+picture up for up to 100 ms, and then shows a small thumbnail if the full picture isn't ready.
+
+Drag the line between the list and the pane to make it wider or narrower, and double-click the
+line to put it back to 320 pixels. The list keeps at least 240 pixels, and leaves out its
+Modified and then its Size column when it's narrow, as the pane shows both. In a window too
+narrow for both, the pane hides until there's room again. Whether it shows and how wide it is
+are kept in `$XDG_STATE_HOME/gannet/pane`, for the next window.
+
+F6 goes from the list to the sidebar, then the line, where Left and Right make the pane wider
+and narrower and Home puts it back, then to what the pane shows when it can be played or
+scrolled, and back to the list. Escape goes back to the list. Open and Save dialogs have no pane.
 
 ### Sandboxing
 

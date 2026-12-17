@@ -108,7 +108,7 @@ impl App {
     }
 
     fn tip_spot(h: Hit) -> Option<Spot> {
-        matches!(h, Hit::Back | Hit::Forward | Hit::Up | Hit::Tab(_) | Hit::CloseTab(_) | Hit::NewTab | Hit::EarlierTabs | Hit::LaterTabs | Hit::Crumb(_) | Hit::Place(_) | Hit::Eject(_) | Hit::Row(_) | Hit::JobCancel(_) | Hit::NoticeClose(_)).then_some(Spot::At(h))
+        matches!(h, Hit::Back | Hit::Forward | Hit::Up | Hit::PaneButton | Hit::Tab(_) | Hit::CloseTab(_) | Hit::NewTab | Hit::EarlierTabs | Hit::LaterTabs | Hit::Crumb(_) | Hit::Place(_) | Hit::Eject(_) | Hit::Row(_) | Hit::JobCancel(_) | Hit::NoticeClose(_)).then_some(Spot::At(h))
     }
 
     /// Whether `x`, `y`, which would be `hit`, is on the tooltip and not on what it's about: what's
@@ -194,7 +194,7 @@ impl App {
 
     /// After a key: the name the keyboard is on now gets a tooltip if it's cut.
     pub(crate) fn tip_after_key(&mut self) {
-        if self.preview.is_some() || !matches!(self.edit, Edit::None) {
+        if self.viewing() || self.pane.focus.is_some() || !matches!(self.edit, Edit::None) {
             return;
         }
         let at = self.side_focus().map(Hit::Place).or_else(|| (self.cursor_shown && self.cursor < self.rows.len()).then_some(Hit::Row(self.cursor)));
@@ -276,7 +276,8 @@ impl App {
         let hit = match spot {
             Spot::Play | Spot::Mute => {
                 let b = self.tip_button(spot)?;
-                return Some(About { text: format!("{} ({})", b.name, b.key.to_uppercase()), anchor: b.rect, side: Side::Above });
+                let text = if b.key.is_empty() { b.name.to_string() } else { format!("{} ({})", b.name, b.key.to_uppercase()) };
+                return Some(About { text, anchor: b.rect, side: Side::Above });
             }
             Spot::At(hit) => hit,
         };
@@ -285,6 +286,14 @@ impl App {
             Hit::Back => about("Back (Alt+Left)".into(), self.nav_rect(0), Side::Below),
             Hit::Forward => about("Forward (Alt+Right)".into(), self.nav_rect(1), Side::Below),
             Hit::Up => about("Up (Alt+Up)".into(), self.nav_rect(2), Side::Below),
+            Hit::PaneButton => {
+                let text = match (self.pane_has_room(), self.pane.state.shown) {
+                    (false, _) => "Make the window wider to see the preview pane",
+                    (_, true) => "Hide preview pane (Alt+P)",
+                    _ => "Show preview pane (Alt+P)",
+                };
+                about(text.into(), self.pane_button()?, Side::Below)
+            }
             Hit::NewTab => about("New tab (Ctrl+T)".into(), self.tab_strip()?.new, Side::Below),
             Hit::EarlierTabs => about("Earlier tabs".into(), self.tab_strip()?.arrows?.0, Side::Below),
             Hit::LaterTabs => about("Later tabs".into(), self.tab_strip()?.arrows?.1, Side::Below),
@@ -325,7 +334,7 @@ impl App {
                 let listing = self.listing.clone()?;
                 let &id = self.rows.get(row)?;
                 let cols = self.name_columns(&listing);
-                let size = crate::format::size_cell(&listing, id, self.show_hidden);
+                let size = self.size_text(&listing, id);
                 let size_w = if size.is_empty() { 0.0 } else { self.text.measure(&size) };
                 let name = String::from_utf8_lossy(listing.name(id)).into_owned();
                 if self.text.measure(&name) <= self.name_room(&cols, size_w) {
