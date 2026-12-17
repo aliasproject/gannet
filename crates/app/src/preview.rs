@@ -387,6 +387,10 @@ impl Job {
     fn ahead(hub: Hub, generation: u64, path: PathBuf, seen: (u64, i64), area: (i32, i32)) -> Option<Self> {
         Self::run(hub, generation, move |cancel, _| {
             let read = || {
+                // Looked up first as well, as opening a file on a share that's gone can hang.
+                if gannet_core::mounts::on_network(&gannet_core::mounts::read_mounts(), &path) {
+                    return None;
+                }
                 let file = File::options().read(true).custom_flags(libc::O_NONBLOCK).open(&path).ok()?;
                 let meta = file.metadata().ok().filter(|m| m.is_file() && (m.len(), m.mtime()) == seen)?;
                 // Where it really is, links resolved. From the kernel's memory, so it can't hang.
@@ -1295,7 +1299,8 @@ impl App {
         let old = self.preview_frame();
         // Only the cursor's row is this file, and only once the listing has caught up.
         let seen = if self.path_at_cursor().as_ref() == Some(&path) { self.stat_at_cursor() } else { None };
-        let held = settle && (self.key_is_repeat || self.ahead.stepped_at.is_some_and(|t| now.duration_since(t) < HELD));
+        // Taken, so a step that isn't from a key isn't told by the last one.
+        let held = settle && (std::mem::take(&mut self.key_is_repeat) || self.ahead.stepped_at.is_some_and(|t| now.duration_since(t) < HELD));
         self.ahead.held = held;
         self.ahead.at = None;
         if settle {
@@ -1379,6 +1384,7 @@ impl App {
         if p.job.is_none() && p.refetching {
             // What's showing can stay.
             p.refetching = false;
+            p.asked = ((0, 0), true);
             return;
         }
         if p.job.is_none() {
@@ -1878,6 +1884,10 @@ impl App {
             video.remote.set_size(area.w.max(1) as u32, area.h.max(1) as u32);
         }
         let fit = self.fit_area();
+        // What's been read for another size is no use, so once this one settles it's read again.
+        if self.ahead.items.iter().any(|a| a.area != fit) {
+            self.ahead.at = Some(Instant::now() + HELD);
+        }
         // The window often gets its real size just after it opens: start again to fit that, while
         // little has been done.
         if self.preview.as_ref().is_some_and(|p| p.job.is_some() && p.asked.0 != fit && p.job_at.elapsed() < MOVE_SETTLE && matches!(p.content, Content::Waiting | Content::Image { thumbnail: true, .. })) {

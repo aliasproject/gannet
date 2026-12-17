@@ -5320,6 +5320,9 @@ def photos_either_side_are_ready_before_a_step(h):
     s = a.wait(lambda s: preview_of(s).get("name") == "b.png" and sorted(preview_of(s)["ahead"]) == ["a.png", "c.png"], "both sides ready")
     assert preview_of(s)["state"] == "image" and preview_of(s)["size"] == (fs / "b.png").stat().st_size
     a.shot("preview-ahead")
+    # They're read again when the window's another size.
+    h.cmd.call(0, b'[app_id="com.aliasproject.Gannet.Preview"] resize set 700 500')
+    s = a.wait(lambda s: preview_of(s)["rect"][2] == 700 and preview_of(s)["pixels"][0] <= 700 and sorted(preview_of(s)["ahead"]) == ["a.png", "c.png"], "all three fitted to the new size")
     # One that's changed since is read again, never shown as it was.
     (fs / "c.png").write_bytes(png_bytes(2400, 1800, (200, 30, 30)))
     size = (fs / "c.png").stat().st_size
