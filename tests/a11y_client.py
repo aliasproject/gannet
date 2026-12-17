@@ -46,6 +46,8 @@ its name, the rest of the list being the names on the way down. "NAME@ROLE" also
   dump ["WINDOW"]               the window's parts: role, name, description, states, children
   do ["WINDOW", "NAME"...]      does that part's action
   grab ["WINDOW", "NAME"...]    moves to that part through its Component interface
+  value ["WINDOW", "NAME"...]   that part's value through its Value interface: [now, least, most]
+  set_value ["WINDOW", "NAME"..., N]  sets it
   select ["WINDOW", "NAME"..., N]  selects child N of that list through its Selection interface
 
 A menu has no name, so its items are found under "".
@@ -273,6 +275,12 @@ def run(cmd, arg):
         return part(json.loads(arg)).do_action(0)
     if cmd == "grab":
         return part(json.loads(arg)).grab_focus()
+    if cmd == "value":
+        p = part(json.loads(arg))
+        return [Atspi.Value.get_current_value(p), Atspi.Value.get_minimum_value(p), Atspi.Value.get_maximum_value(p)]
+    if cmd == "set_value":
+        a = json.loads(arg)
+        return Atspi.Value.set_current_value(part(a[:-1]), float(a[-1]))
     if cmd == "select":
         a = json.loads(arg)
         return part(a[:-1]).select_child(a[-1])

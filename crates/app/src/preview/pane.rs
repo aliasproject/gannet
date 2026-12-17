@@ -335,7 +335,7 @@ impl App {
         self.pane_show(self.dir.clone(), Content::Several(Vec::new()));
         let Some(l) = self.listing.clone() else { return };
         let wanted = |id: &u32| l.kind(*id) == Kind::File && worth_reading_ahead(l.name(*id));
-        let files: Vec<PathBuf> = self.selected_ids().into_iter().take(TYPES_MAX).filter(wanted).take(STACK).map(|id| l.path(id)).filter(|p| !self.over_network(p)).collect();
+        let files: Vec<PathBuf> = self.selected_in_order().take(TYPES_MAX).filter(wanted).take(STACK).map(|id| l.path(id)).filter(|p| !self.over_network(p)).collect();
         if files.is_empty() {
             return;
         }
@@ -597,7 +597,7 @@ impl App {
         let Some(l) = self.listing.as_ref().filter(|_| self.sel_count <= TYPES_MAX) else { return Vec::new() };
         let (mut bytes, mut known) = (0u64, true);
         let mut kinds: Vec<(String, usize)> = Vec::new();
-        for id in self.selected_ids() {
+        for id in self.selected_in_order() {
             if !l.kind(id).is_dirlike() {
                 match l.stat(id) {
                     gannet_core::listing::Stat::Known { size, .. } => bytes += size,
@@ -713,7 +713,7 @@ impl App {
             },
             Content::Here => self.pane_icon(c, area, Icon::Folder, true, None),
             Content::Several(stack) if stack.is_empty() => {
-                let all_folders = self.listing.as_ref().is_some_and(|l| self.selected_ids().iter().take(TYPES_MAX).all(|&id| l.kind(id).is_dirlike()));
+                let all_folders = self.listing.as_ref().is_some_and(|l| self.selected_in_order().take(TYPES_MAX).all(|id| l.kind(id).is_dirlike()));
                 self.pane_icon(c, area, if all_folders { Icon::Folder } else { Icon::File }, all_folders, None);
             }
             Content::Several(stack) => self.pane_stack(c, area, &stack.clone()),

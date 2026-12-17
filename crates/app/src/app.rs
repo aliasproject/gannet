@@ -1406,8 +1406,9 @@ impl App {
     }
 
     /// What a row's Size column says: nothing while the pane has taken that column's place.
-    pub(crate) fn size_text(&self, l: &Listing, id: u32) -> String {
-        if self.layout().col_size > 0 { crate::format::size_cell(l, id, self.show_hidden) } else { String::new() }
+    /// A row's size or count, while the Size column shows (`cols.sizes`).
+    pub(crate) fn size_text(&self, cols: &crate::paint::NameColumns, l: &Listing, id: u32) -> String {
+        if cols.sizes { crate::format::size_cell(l, id, self.show_hidden) } else { String::new() }
     }
 
     pub fn invalidate(&mut self, r: Rect) {
@@ -2895,10 +2896,12 @@ impl App {
 
     /// The selected entries, in view order.
     pub fn selected_ids(&self) -> Vec<u32> {
-        if self.sel_count == 0 {
-            return Vec::new();
-        }
-        self.rows.iter().copied().filter(|&i| self.is_selected(i)).collect()
+        self.selected_in_order().collect()
+    }
+
+    /// The selected rows in the list's order, stopping at the last, for taking only the first few.
+    pub fn selected_in_order(&self) -> impl Iterator<Item = u32> + '_ {
+        self.rows.iter().copied().filter(|&i| self.is_selected(i)).take(self.sel_count)
     }
 
     fn content_height(&self) -> f64 {

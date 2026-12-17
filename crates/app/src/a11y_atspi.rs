@@ -1398,12 +1398,13 @@ impl Ctx {
                 state(&path, "checked", n.checked == Some(true));
                 if n.role == Role::ToggleButton {
                     state(&path, "pressed", n.checked == Some(true));
-                    self.event(&frame, OBJECT_EVENT, "Announcement", ("", POLITE), Variant::from(format!("{} {}", n.name, if n.checked == Some(true) { "on" } else { "off" })));
-                    continue;
-                }
-                // A screen reader reads that only of the part with the keyboard, and a box is
-                // often ticked from elsewhere: Space in Open With's list, A in a clash.
-                if !focused(new, n.id) && o.checked.is_some() && n.checked.is_some() {
+                    // Not when it went because the window got too narrow: its being dimmed says that.
+                    if o.enabled && n.enabled {
+                        self.event(&frame, OBJECT_EVENT, "Announcement", ("", POLITE), Variant::from(format!("{} {}", n.name, if n.checked == Some(true) { "on" } else { "off" })));
+                    }
+                } else if !focused(new, n.id) && o.checked.is_some() && n.checked.is_some() {
+                    // A screen reader reads that only of the part with the keyboard, and a box is
+                    // often ticked from elsewhere: Space in Open With's list, A in a clash.
                     let said = format!("{}, {}", n.name, if n.checked == Some(true) { "checked" } else { "not checked" });
                     self.event(&frame, OBJECT_EVENT, "Announcement", ("", POLITE), Variant::from(said));
                 }

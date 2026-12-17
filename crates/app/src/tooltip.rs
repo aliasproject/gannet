@@ -334,7 +334,7 @@ impl App {
                 let listing = self.listing.clone()?;
                 let &id = self.rows.get(row)?;
                 let cols = self.name_columns(&listing);
-                let size = self.size_text(&listing, id);
+                let size = self.size_text(&cols, &listing, id);
                 let size_w = if size.is_empty() { 0.0 } else { self.text.measure(&size) };
                 let name = String::from_utf8_lossy(listing.name(id)).into_owned();
                 if self.text.measure(&name) <= self.name_room(&cols, size_w) {

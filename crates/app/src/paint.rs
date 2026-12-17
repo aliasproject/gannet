@@ -28,6 +28,8 @@ pub(crate) struct NameColumns {
     pub origin: Option<(i32, i32)>,
     /// How wide a name can be beside a short size.
     pub name_max: f32,
+    /// Whether the Size column shows.
+    pub sizes: bool,
 }
 
 /// What the list had on it when it was last drawn: how far right its names reached and how far
@@ -676,7 +678,7 @@ impl App {
         let offset = (self.scroll - first as f64 * row_h as f64) as i32;
         let clip = c.clip().intersect(area);
         let cols = self.name_columns(&listing);
-        let NameColumns { date_x, name_x, origin, name_max } = cols;
+        let NameColumns { date_x, name_x, origin, name_max, .. } = cols;
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let icon = self.px(size::ICON);
         let now = time::now();
@@ -733,7 +735,7 @@ impl App {
                 let by = y + ((row_h as f32 + self.text.ascent - self.text.descent) / 2.0).round() as i32;
                 // A file's size, or how many items a folder holds. A long count, like "10,000+
                 // items", reaches left of its column, and the name beside it stops short of it.
-                let size_text = self.size_text(&listing, id);
+                let size_text = self.size_text(&cols, &listing, id);
                 let size_w = if size_text.is_empty() { 0.0 } else { self.text.measure(&size_text) };
                 let size_left = (date_x - self.px(spacing::SPACE_16)) as f32 - size_w;
                 let row_name_max = self.name_room(&cols, size_w);
@@ -871,7 +873,7 @@ impl App {
         let mut strips = Vec::new();
         for vis in 0..((area.h + offset) / row_h + 1) as usize {
             let Some(&id) = self.rows.get(first + vis) else { break };
-            let size_text = self.size_text(&listing, id);
+            let size_text = self.size_text(&cols, &listing, id);
             let size_w = if size_text.is_empty() { 0.0 } else { self.text.measure(&size_text) };
             let name = String::from_utf8_lossy(listing.name(id));
             left = left.max(cols.name_x as f32 + self.text.measure(&name).min(self.name_room(&cols, size_w)));
@@ -901,7 +903,7 @@ impl App {
         let name_x = l.list.x + self.px(size::NAME_INSET);
         let origin = self.origin_column(l.list, size_x).filter(|_| listing.is_trash() || listing.is_recent() || listing.search().is_some());
         let name_max = (origin.map_or(size_x, |(ox, _)| ox) - self.px(spacing::SPACE_10) - name_x) as f32;
-        NameColumns { date_x, name_x, origin, name_max }
+        NameColumns { date_x, name_x, origin, name_max, sizes: l.col_size > 0 }
     }
 
     /// How wide a row's name can be, beside a size or count `size_w` wide.

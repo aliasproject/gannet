@@ -845,7 +845,12 @@ fn video_frame(at: &Place, area: (i32, i32), cancel: &OwnedFd) -> Option<Found> 
     }
     let ext = tools::extension(at.path);
     let size = area.0.max(area.1).clamp(256, 2048) as u32;
-    let (status, output) = run_tool(&tools::video_frame(&ext, size), reopen(at.path)?, Some(&ext), cancel).ok()?;
+    let run = |exact| run_tool(&tools::video_frame(&ext, size, exact), reopen(at.path)?, Some(&ext), cancel).ok();
+    let (mut status, mut output) = run(false)?;
+    // A stream with no key frames marked gives nothing that way.
+    if status.success() && rustix::fs::fstat(&output).is_ok_and(|s| s.st_size == 0) && !cancelled_within(cancel, Duration::ZERO) {
+        (status, output) = run(true)?;
+    }
     let image = status.success().then(|| decode_output(&output, cancel)).flatten()?;
     Some(Found::Picture { image: Arc::new(image), by: "ffmpeg".into() })
 }
@@ -1533,7 +1538,12 @@ impl App {
     fn keep_shown(&mut self) {
         let area = self.fit_area();
         let Some(p) = &self.preview else { return };
+        // Kept for the size it was made at, so after a resize a new one is made.
         if let (Content::Still { image: Some(image), info }, Some(seen), None) = (&p.content, p.seen, &p.job) {
+            let area = p.asked.0;
+            if area == (0, 0) {
+                return;
+            }
             let kept = Ahead { generation: 0, path: p.path.clone(), seen, area, job: None, image: Some((image.clone(), seen.0)), still: Some(info.clone()) };
             return self.ahead.items.push(kept);
         }
@@ -3314,6 +3324,34 @@ mod tests {
             assert!(app.pane.state.shown && !app.pane_shows());
             assert_eq!(app.layout().list.right(), app.w, "the list has it all");
         }
+    }
+
+    /// A video's still is kept for going back to only at the size it was made for: after the pane
+    /// is made wider, going back makes a new one rather than showing the small one blown up.
+    #[test]
+    fn a_kept_still_is_for_the_size_it_was_made_at() {
+        let mut app = bare_app(1280, 800);
+        app.toggle_pane();
+        let path = PathBuf::from("/nowhere/clip.mp4");
+        let seen = Some((1000, 1));
+        let made_for = app.fit_area();
+        let still = |app: &mut App| {
+            let mut p = Preview::waiting(1, path.clone(), seen, Instant::now());
+            let info = Info { size: None, mime: "video/mp4".into(), description: String::new(), icon: Icon::Video, modified: None, thumbnail: None, folder: None };
+            p.content = Content::Still { image: Some(Arc::new(ImageBuf::animation_for_test(&[100, 300]))), info };
+            p.asked = (made_for, true);
+            app.preview = Some(p);
+        };
+        // Left and come back to at the same size, it's the same still.
+        still(&mut app);
+        app.keep_shown();
+        assert!(app.take_ahead(&path, seen).is_some_and(|a| a.still.is_some()));
+        // Made wider meanwhile, it's made again.
+        still(&mut app);
+        app.set_pane_width(Some(600.0));
+        assert_ne!(app.fit_area(), made_for);
+        app.keep_shown();
+        assert!(app.take_ahead(&path, seen).is_none(), "the small still came back at the new size");
     }
 
     #[test]

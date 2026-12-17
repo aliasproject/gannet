@@ -8666,6 +8666,27 @@ def a_screen_reader_uses_the_preview_pane(h):
         assert "a-hills.jpg" in names(d), names(d)
         assert sr.ask(f'grab ["{w}", "Preview pane size"]') is True
         a.wait(lambda s: s["pane"]["focus"] == "Line", "the line has the keyboard")
+        # Its value is the pane's width, and setting it sizes the pane.
+        now, least, most = sr.ask(f'value ["{w}", "Preview pane size"]')
+        assert (now, least) == (320, 220) and most > 320, (now, least, most)
+        assert sr.ask(f'set_value ["{w}", "Preview pane size", 400]') is True
+        a.wait(lambda s: s["pane"]["rect"][2] == 400, "400 wide")
+        sr.until(f'value ["{w}", "Preview pane size"]', lambda v: v[0] == 400, "said to be 400")
+        # A window too narrow for it: the button is dimmed, and nothing says it was turned off.
+        sr.ask("events")
+        a.sway("floating enable, resize set 600 600")
+        a.wait(lambda s: s["pane"]["on"] and not s["pane"]["shows"], "hidden")
+        heard = sr.until("events", lambda e: any(x["type"] == "object:state-changed:sensitive" and x["source"] == "Preview pane" and x["detail1"] == 0 for x in e), "the button dimmed")
+        time.sleep(0.3)
+        heard += sr.ask("events")
+        assert not [x for x in announced(heard) if x.startswith("Preview pane")], announced(heard)
+        a.sway("resize set 1280 800")
+        a.wait(lambda s: s["pane"]["shows"], "back")
+        sr.until(f'dump ["{w}"]', lambda d: "enabled" in find(d, "toggle button")["states"], "the button usable again")
+        assert sr.ask(f'do ["{w}", "Preview pane"]') is True
+        sr.until("events", lambda e: "Preview pane off" in announced(e), "pressing it is said")
+        assert sr.ask(f'do ["{w}", "Preview pane"]') is True
+        a.wait(lambda s: s["pane"]["shows"], "on again")
         a.key("Escape", "Down", "Down", "Down")
         a.wait(lambda s: s["in_pane"]["state"] == "still", "a still")
         assert sr.until(f'do ["{w}", "Preview", "Play"]', lambda r: r is True, "Play") is True
