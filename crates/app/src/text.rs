@@ -459,22 +459,27 @@ pub fn title_lines(s: &str, max: f32, mut measure: impl FnMut(&str) -> f32) -> V
     let rest = s[end..].trim_start();
     let next = rest.split(' ').next().unwrap_or(rest);
     if end == 0 || (measure(rest) > max && measure(next) > max) {
-        // The longest start that fits, found by halving: a name can be 255 bytes long.
-        let ends = character_starts(s);
-        let (mut lo, mut hi) = (0, ends.len());
-        while lo < hi {
-            let mid = (lo + hi).div_ceil(2);
-            if measure(&s[..ends[mid - 1]]) <= max {
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        // Not even one character fits: it goes on the first line anyway, as one would alone.
-        end = if lo == 0 { ends.first().copied().unwrap_or(s.len()) } else { ends[lo - 1] };
+        end = longest_start(s, max, measure);
     }
     let (first, second) = (s[..end].trim_end(), s[end..].trim_start());
     if second.is_empty() { vec![first.to_string()] } else { vec![first.to_string(), second.to_string()] }
+}
+
+/// Where the longest start of `s` no wider than `max` ends, between two characters as a person
+/// counts them. Not even one fitting, it's the first, as one would be drawn alone anyway.
+pub fn longest_start(s: &str, max: f32, mut measure: impl FnMut(&str) -> f32) -> usize {
+    // Found by halving: a name can be 255 bytes long.
+    let ends = character_starts(s);
+    let (mut lo, mut hi) = (0, ends.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if measure(&s[..ends[mid - 1]]) <= max {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo == 0 { ends.first().copied().unwrap_or(s.len()) } else { ends[lo - 1] }
 }
 
 /// Where each character after the first starts, as a person counts them: a letter with its

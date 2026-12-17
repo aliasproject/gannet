@@ -901,7 +901,8 @@ impl App {
             self.dialog = Some(d);
             return;
         }
-        let (title, line2) = self.dialog_text(&d);
+        let (title, _) = self.dialog_text(&d);
+        let message = self.dialog_message(&d);
         let at = App::dialog_default(&d);
         let x = (r.x + self.px(spacing::SPACE_16)) as f32;
         let max = (r.w - self.px(spacing::SPACE_16 * 2.0)) as f32;
@@ -911,7 +912,7 @@ impl App {
         self.draw_dialog_title(c, &title, x, top, row, max);
         let under = top + row * title.len() as i32;
         let line2_color = if matches!(&d, Dialog::Unlock { error: Some(_), waiting: false, .. }) { co.danger } else { co.muted };
-        for (i, line) in line2.split('\n').enumerate() {
+        for (i, line) in message.iter().enumerate() {
             self.text.draw_fitted(c, line, x, self.baseline(under + row * i as i32, row), max, line2_color);
         }
         if let Dialog::Unlock { field, .. } = &d {
