@@ -107,7 +107,7 @@
       <h1 class="text-[clamp(2.75rem,7vw,5.25rem)] leading-none font-bold tracking-[-0.035em] text-balance text-ink">A hundred thousand files. Twenty-eight milliseconds.</h1>
       <p class="max-w-[640px] text-xl leading-normal text-pretty text-muted">Gannet is written in Rust and draws on the CPU, with no toolkit and no GPU. Your biggest folder is sorted and on screen before your finger has left the key.</p>
       <div class="mt-2 flex flex-wrap items-center gap-x-5 gap-y-3">
-        <a href="#get" class="flex min-h-[52px] items-center rounded-[10px] bg-accent px-6 font-semibold text-on-accent hover:opacity-85">Get Gannet 0.1.27</a>
+        <a href="#get" class="flex min-h-[52px] items-center rounded-[10px] bg-accent px-6 font-semibold text-on-accent hover:opacity-85">Get Gannet 0.1.28</a>
         <span class="text-[0.9375rem] text-muted">MIT licensed. Wayland only.</span>
       </div>
     </header>
@@ -200,7 +200,7 @@
       </div>
       <div class="flex flex-col gap-4">
         <h2 class="text-[clamp(2rem,4vw,3.25rem)] leading-[1.05] font-bold tracking-[-0.03em] text-balance text-ink">Press Space. Previews run in a sandbox.</h2>
-        <p class="text-pretty text-muted">Space previews any file in a window of its own: images and animations, video and sound, text, Markdown and PDFs, and what a folder holds. Anything else the system has a thumbnailer for, like HEIC photos and office documents, shows as a picture. The arrow keys go to the next file, and plus and minus zoom.</p>
+        <p class="text-pretty text-muted">Space previews any file in a window of its own: images and animations, video and sound, text, Markdown and PDFs, and what a folder holds. Anything else the system has a thumbnailer for, like HEIC photos and office documents, shows as a picture. The arrow keys go to the next file, and plus and minus zoom. Alt+P shows the same preview in a pane beside the list, which follows the selection.</p>
         <p class="text-pretty text-muted">Decoding a file you downloaded shouldn't put your home folder at risk. Each image or text file is read in its own process under a seccomp sandbox, with no network and no other files. Video and sound play in a bubblewrap jail with no home folder and no network.</p>
       </div>
     </section>
@@ -216,6 +216,8 @@
         <div class="flex min-h-12 items-center justify-between gap-4 border-b border-line"><dt>Show a match in its folder</dt><dd><kbd class="rounded-md border border-line bg-surface px-2 py-[3px] font-mono text-sm whitespace-nowrap">Alt+Enter</kbd></dd></div>
         <div class="flex min-h-12 items-center justify-between gap-4 border-b border-line"><dt>Type a path</dt><dd><kbd class="rounded-md border border-line bg-surface px-2 py-[3px] font-mono text-sm whitespace-nowrap">Ctrl+L</kbd></dd></div>
         <div class="flex min-h-12 items-center justify-between gap-4 border-b border-line"><dt>Preview</dt><dd><kbd class="rounded-md border border-line bg-surface px-2 py-[3px] font-mono text-sm whitespace-nowrap">Space</kbd></dd></div>
+        <div class="flex min-h-12 items-center justify-between gap-4 border-b border-line"><dt>Show or hide the preview pane</dt><dd><kbd class="rounded-md border border-line bg-surface px-2 py-[3px] font-mono text-sm whitespace-nowrap">Alt+P</kbd></dd></div>
+        <div class="flex min-h-12 items-center justify-between gap-4 border-b border-line"><dt>New tab</dt><dd><kbd class="rounded-md border border-line bg-surface px-2 py-[3px] font-mono text-sm whitespace-nowrap">Ctrl+T</kbd></dd></div>
         <div class="flex min-h-12 items-center justify-between gap-4 border-b border-line"><dt>Jump to a place in the sidebar</dt><dd><kbd class="rounded-md border border-line bg-surface px-2 py-[3px] font-mono text-sm whitespace-nowrap">Alt+1 to Alt+9</kbd></dd></div>
         <div class="flex min-h-12 items-center justify-between gap-4 border-b border-line"><dt>Sort by name, size, modified</dt><dd><kbd class="rounded-md border border-line bg-surface px-2 py-[3px] font-mono text-sm whitespace-nowrap">Ctrl+1, 2, 3</kbd></dd></div>
         <div class="flex min-h-12 items-center justify-between gap-4 border-b border-line"><dt>Copy the path as text</dt><dd><kbd class="rounded-md border border-line bg-surface px-2 py-[3px] font-mono text-sm whitespace-nowrap">Ctrl+Shift+C</kbd></dd></div>
@@ -241,7 +243,6 @@
         <p class="text-pretty text-muted">Gannet is young. If one of these is a dealbreaker, it's better to know now.</p>
       </div>
       <ul class="grid gap-x-8 sm:grid-cols-2">
-        <li class="border-b border-line py-3">Tabs</li>
         <li class="border-b border-line py-3">Right-to-left text</li>
         <li class="border-b border-line py-3">Keeping ownership and hard links on copies</li>
         <li class="border-b border-line py-3">X11</li>
@@ -258,7 +259,7 @@
           <span class="text-[44px] font-bold tracking-[-0.03em]">Gannet</span>
         </div>
         <p class="max-w-[460px] text-pretty text-muted">Build it from source with Rust. It needs libxkbcommon to link, and at run time fontconfig for fonts, xdg-open for opening files, xdg-terminal-exec for Open in terminal, libmpv and bubblewrap for video and sound previews, poppler for PDFs, and ffmpeg for videos' thumbnails.</p>
-        <a href="https://github.com/aliasproject/gannet" class="flex min-h-[52px] items-center rounded-[10px] bg-accent px-6 font-semibold text-on-accent hover:opacity-85">Get Gannet 0.1.27</a>
+        <a href="https://github.com/aliasproject/gannet" class="flex min-h-[52px] items-center rounded-[10px] bg-accent px-6 font-semibold text-on-accent hover:opacity-85">Get Gannet 0.1.28</a>
       </div>
       <pre class="min-w-0 overflow-x-auto rounded-xl border border-line bg-surface p-6 font-mono text-[0.9375rem] leading-[1.8]">git clone https://github.com/aliasproject/gannet
 cd gannet
