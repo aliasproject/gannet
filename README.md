@@ -123,15 +123,19 @@ the small SVG itself: keep it, and render the small PNGs from it again when the 
 | Move to Trash, delete for good | Delete, Shift+Delete |
 | Undo, redo | Ctrl+Z, Ctrl+Shift+Z |
 | Stop the newest operation | Ctrl+. |
-| Context menu, of a file or of a pin or drive in the sidebar | Menu key, F10 or Shift+F10 |
-| Reload, new window, close | F5 or Ctrl+R, Ctrl+N, Ctrl+Q or Ctrl+W |
+| Context menu, of a file or of a place in the sidebar | Menu key, F10 or Shift+F10 |
+| New tab on this folder, open the selected folders in tabs | Ctrl+T, Ctrl+Enter |
+| Next tab, last tab | Ctrl+Tab, Ctrl+Shift+Tab |
+| Move the tab along the bar, from the list | Ctrl+Shift+Left, Ctrl+Shift+Right |
+| Close the tab (the window with its last one), open it again | Ctrl+W, Ctrl+Shift+T |
+| Reload, new window, close the window | F5 or Ctrl+R, Ctrl+N, Ctrl+Q |
 
 The list's context menu holds what applies to what was clicked. Right-click a file (which
 selects it), or press the Menu key with files selected, for what can be done to them: Open,
 Open with…, Preview and the like, then Cut, Copy and Rename, then Move to Trash and Delete
 for good, which is in the danger colour with an alert icon. Right-click empty space (which
 clears the selection) for what can be done in the folder: Paste and New folder, then Sort by
-and Show hidden files, then Open in terminal, Reload and New window, and Undo or Redo when
+and Show hidden files, then Open in terminal, Reload, New tab and New window, and Undo or Redo when
 there's something to undo or redo. Sort by opens a submenu with the sort in use checked:
 Right or Enter opens it, Left or Escape closes it, and the pointer opens it too. Recent,
 search results and the Trash split their menus the same way.
@@ -153,6 +157,24 @@ for a drive or "Disconnect nas" for a share, Back, Forward and Up with their key
 path whose name is cut off shows it whole, also when the keyboard stops on it in the list or the
 sidebar. While one is up, the next shows at once. A click, scrolling or typing hides it, Escape
 hides it and does nothing else, and it stays while the pointer is on it.
+
+## Tabs
+
+One window can hold several folders. The bar of tabs shows over the list from the second one, so
+a window with one folder looks as it always has. Ctrl+T opens a tab on the same folder. A middle
+click on a folder or a place in the sidebar, "Open in new tab" in its menu, or Ctrl+Enter with
+folders selected, opens it in a tab behind the one in front.
+
+Each tab keeps its folder, its history, what's selected, how far it's scrolled, and its filter or
+search. The order belongs to the folder, as [Sorting](#sorting) says, so two tabs on one folder
+share it. Tabs with the same folder name say where each one is: "photos · coast". Drag a tab to move
+it along the bar, middle click it to close it, and right click it for its menu. Drop files on a
+tab to move them to its folder, by the same rules as a drop on a place in the sidebar.
+
+File operations, undo and notices belong to the window, so closing a tab doesn't stop a copy, and
+Ctrl+Z undoes the last thing done in any tab. Only the
+tab in front is read and watched: one behind it is read again when it comes to the front. Tabs
+aren't kept after the window closes.
 
 ## Searching
 
@@ -802,7 +824,6 @@ To find a name that needs one, use the filter.
 
 ## Known gaps
 
-- No tabs yet.
 - No right-to-left text yet.
 - Copies keep mode, times and extended attributes, but not ownership or hard links.
 - Wayland only, so there's no X11 support.

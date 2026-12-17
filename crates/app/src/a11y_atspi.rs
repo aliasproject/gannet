@@ -259,6 +259,8 @@ fn role_of(r: Role) -> (u32, &'static str) {
         Role::RadioMenuItem => (45, "radio menu item"),
         Role::Separator => (50, "separator"),
         Role::RadioButton => (44, "radio button"),
+        Role::Tab => (37, "page tab"),
+        Role::TabList => (38, "page tab list"),
     }
 }
 
@@ -611,7 +613,7 @@ impl Ctx {
                     Role::Frame | Role::Dialog if snap.window_focused => on.push(STATE_ACTIVE),
                     // The rename dialog's names can only be read.
                     Role::ListItem if n.parent == a11y::RENAME_NAMES => {}
-                    Role::ListItem => on.extend([STATE_SELECTABLE, STATE_FOCUSABLE]),
+                    Role::ListItem | Role::Tab => on.extend([STATE_SELECTABLE, STATE_FOCUSABLE]),
                     Role::Menu => on.push(STATE_FOCUSABLE),
                     Role::PushButton => on.push(STATE_FOCUSABLE),
                     Role::CheckBox | Role::RadioButton => on.extend([STATE_FOCUSABLE, STATE_CHECKABLE]),
@@ -855,6 +857,11 @@ impl Ctx {
                         self.hub.send(Msg::A11y(Act::Focus(n.id)));
                         true
                     }
+                    // Nor does it go to the tabs, but one moved to comes to the front.
+                    Target::Fixed(n) if n.role == Role::Tab && n.enabled && snap.modal.is_none() => {
+                        self.hub.send(Msg::A11y(Act::Press(n.id)));
+                        true
+                    }
                     // An entry, or an item of another list, which moving to picks.
                     Target::Fixed(n) if matches!(n.role, Role::Entry | Role::ListItem) && n.enabled && n.parent != a11y::RENAME_NAMES => {
                         self.hub.send(Msg::A11y(Act::Focus(n.id)));
@@ -962,7 +969,7 @@ impl Ctx {
     /// Whether a list picks among its children through Selection. The path bar's links and the
     /// rename dialog's names don't.
     fn selects(n: &Node) -> bool {
-        matches!(n.role, Role::List | Role::Table) && n.id != a11y::PATH && n.id != a11y::RENAME_NAMES
+        matches!(n.role, Role::List | Role::Table | Role::TabList) && n.id != a11y::PATH && n.id != a11y::RENAME_NAMES
     }
 
     /// A column heading's sort order, as Orca reads it, the folder shown as the current part of
@@ -986,6 +993,13 @@ impl Ctx {
                 let places: Vec<u64> = snap.get(a11y::SIDEBAR).map(|s| s.children.iter().copied().filter(|&c| snap.get(c).is_some_and(Self::is_place)).collect()).unwrap_or_default();
                 a.insert("setsize", places.len().to_string());
                 if let Some(i) = places.iter().position(|&c| c == n.id) {
+                    a.insert("posinset", (i + 1).to_string());
+                }
+            }
+            Target::Fixed(n) if n.role == Role::Tab => {
+                let all = snap.get(a11y::TABS).map(|t| t.children.as_slice()).unwrap_or_default();
+                a.insert("setsize", all.len().to_string());
+                if let Some(i) = all.iter().position(|&c| c == n.id) {
                     a.insert("posinset", (i + 1).to_string());
                 }
             }
@@ -1074,6 +1088,10 @@ impl Ctx {
                     Some(at) if n.id == a11y::LIST => snap.rows.entry(at).is_some_and(|e| self.tell_row(snap, e, |d, k| Act::SelectRow(d, k, true))),
                     Some(at) if n.id == a11y::SIDEBAR => n.children.get(at).and_then(|&c| snap.get(c)).filter(|c| Self::is_place(c)).and_then(|c| Self::place_index(c, snap)).is_some_and(|i| {
                         self.hub.send(Msg::A11y(Act::OpenPlace(i)));
+                        true
+                    }),
+                    Some(at) if n.id == a11y::TABS => n.children.get(at).is_some_and(|&c| {
+                        self.hub.send(Msg::A11y(Act::Press(c)));
                         true
                     }),
                     Some(at) => n.children.get(at).and_then(|&c| snap.get(c)).filter(|c| c.role == Role::ListItem && c.enabled).is_some_and(|c| {
@@ -1384,7 +1402,7 @@ impl Ctx {
             // current part of the path, which isn't a selection either.
             if o.selected != n.selected && n.parent != a11y::SIDEBAR && n.role != Role::Link {
                 state(&path, "selected", n.selected);
-                if n.role == Role::ListItem {
+                if matches!(n.role, Role::ListItem | Role::Tab) {
                     self.event(&self.path(n.parent), OBJECT_EVENT, "SelectionChanged", ("", 0), Variant::from(0i32));
                 }
             }

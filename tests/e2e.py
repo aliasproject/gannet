@@ -799,7 +799,7 @@ def open_in_terminal_asks_xdg_terminal_exec_for_the_folder(h):
     a.wait(lambda s: s["names"] == ["broken", "my project", "notes.txt"], "listed")
     # The empty space: the folder on screen.
     items = menu_at(row_y(6))
-    assert items[-3:] == ["Open in terminal", "Reload", "New window"], items
+    assert items[-4:] == ["Open in terminal", "Reload", "New tab", "New window"], items
     a.shot("terminal-menu-empty")
     menu_choose(a, "Open in terminal")
     assert logged(1) == [f"{fs}|--dir={fs}"], logged(1)
@@ -2456,7 +2456,7 @@ def network_shares_browse_and_disconnect_from_the_sidebar(h):
         gvfs.say(f"idle {shares / 'nas'}")
         # Disconnected from its menu.
         a.click(60, place_y(s, "photos-on-nas"), 0x111)
-        assert a.wait(lambda s: s["menu"], "the share's menu")["menu_items"] == ["Open", "Disconnect"]
+        assert a.wait(lambda s: s["menu"], "the share's menu")["menu_items"] == ["Open", "Open in new tab", "Disconnect"]
         menu_choose(a, "Disconnect")
         s = a.wait(lambda s: place_flags(s, "photos-on-nas") is None, "disconnected", timeout=10)
         # One that goes while it's shown, disconnected by something else, sends the window home.
@@ -3798,18 +3798,19 @@ def pin_and_drive_menus_open_from_the_keyboard_and_a_screen_reader(h):
         a.wait(lambda s: s["cursor_shown"], "the cursor on a.txt")
         a.key("F6")
         a.wait(lambda s: s["side_focus"] == 0, "the sidebar has the keyboard")
-        # Home has no menu.
+        # Home can't be unpinned.
         a.key("Menu")
-        time.sleep(0.2)
-        assert not a.state()["menu"], "Home has no menu"
+        assert a.wait(lambda s: s["menu"], "Home's menu")["menu_items"] == ["Open", "Open in new tab"]
+        a.key("Escape")
+        a.wait(lambda s: not s["menu"], "closed")
         projects = place_index(s, "Projects")
         a.key(*["Down"] * projects)
         a.wait(lambda s: s["side_focus"] == projects, "on the pin")
         a.shot("sidebar-keyboard")
         a.key("F10", mods=("shift",))
-        assert a.wait(lambda s: s["menu"], "the pin's menu")["menu_items"] == ["Open", "Unpin"]
+        assert a.wait(lambda s: s["menu"], "the pin's menu")["menu_items"] == ["Open", "Open in new tab", "Unpin"]
         a.shot("pin-menu-from-the-keyboard")
-        a.key("Down", "Return")
+        a.key("Down", "Down", "Return")
         s = a.wait(lambda s: "Projects" not in s["places"] and not s["menu"], "unpinned")
         assert "Projects" not in conf.read_text() and (fs / "pins/Projects/p").exists()
         assert s["side_focus"] == projects, "the keyboard stays in the sidebar"
@@ -3841,16 +3842,17 @@ def pin_and_drive_menus_open_from_the_keyboard_and_a_screen_reader(h):
         a.key("Escape")
         sr.until("tree", lambda t: t["place_focus"] == [], "back to the list")
 
-        # A place with a menu has a second action that opens it, and one without has only Open.
+        # A place with a menu has a second action that opens it, and one without, as Connect… is,
+        # has only Open.
         t = sr.ask("tree")
-        home, notes, photos = (t["places"].index(n) for n in ["Home", "Notes", "PHOTOS"])
-        assert sr.ask(f"place_actions {home}") == [["activate", "Open", "Open", ""]]
+        connect, notes, photos = (t["places"].index(n) for n in ["Connect…", "Notes", "PHOTOS"])
+        assert sr.ask(f"place_actions {connect}") == [["activate", "Open", "Open", ""]]
         assert sr.ask(f"place_actions {notes}") == [["activate", "Open", "Open", ""], ["menu", "Show menu", "Show menu", "Shift+F10"]]
         assert len(sr.ask(f"place_actions {photos}")) == 2
-        assert sr.ask(f"place_do {home} 1") is False
+        assert sr.ask(f"place_do {connect} 1") is False
         sr.ask("events")
         assert sr.ask(f"place_do {notes} 1") is True
-        assert a.wait(lambda s: s["menu"], "the pin's menu")["menu_items"] == ["Open", "Unpin"]
+        assert a.wait(lambda s: s["menu"], "the pin's menu")["menu_items"] == ["Open", "Open in new tab", "Unpin"]
         # Read as it opens, from its first item, as the list's menu is.
         heard = sr.until("events", lambda e: any(x["type"] == "object:state-changed:focused" and x["detail1"] == 1 for x in e), "focus moves into the menu")
         assert [x["source"] for x in heard if x["type"] == "object:state-changed:focused" and x["detail1"] == 1] == ["Open"], heard
@@ -3863,7 +3865,7 @@ def pin_and_drive_menus_open_from_the_keyboard_and_a_screen_reader(h):
         t = sr.until("tree", lambda t: "Notes" not in t["places"], "the pin gone")
         photos = t["places"].index("PHOTOS")
         assert sr.ask(f"place_do {photos} 1") is True
-        assert a.wait(lambda s: s["menu"], "the drive's menu")["menu_items"] == ["Open", "Unmount", "Eject", "Format…"]
+        assert a.wait(lambda s: s["menu"], "the drive's menu")["menu_items"] == ["Open", "Open in new tab", "Unmount", "Eject", "Format…"]
         assert sr.ask(f'do ["{w}", "", "Unmount"]') is True
         a.wait(lambda s: place_flags(s, "PHOTOS") == {"eject"}, "unmounted", timeout=10)
         a.close()
@@ -5005,7 +5007,7 @@ def the_context_menu_is_what_can_be_done_to_the_files_or_in_the_folder(h):
     tree(fs, {"a.txt": "aaaa", "b.txt": "bb", "c.txt": "cccccc"})
     gtk = SCRATCH / "client/config/gtk-4.0"
     files = ["Open", "Open with…", "Preview", "Compress to ZIP", "-", "Cut", "Copy", "Rename", "-", "Move to Trash", "Delete for good"]
-    folder = ["Paste", "New folder", "-", "Sort by", "Show hidden files", "-", "Reload", "New window"]
+    folder = ["Paste", "New folder", "-", "Sort by", "Show hidden files", "-", "Reload", "New tab", "New window"]
     centre = lambda r: (r[0] + r[2] // 2, r[1] + r[3] // 2)
     try:
         for theme in ("light", "dark"):
@@ -7548,10 +7550,10 @@ def folders_pin_to_the_sidebar_by_dragging_and_reorder_there(h):
     sa = a.state()
     y = place_y(sa, "Projects")
     a.click(60, y, button=BTN_LEFT + 1)
-    assert a.wait(lambda s: s["menu"], "the pin's menu")["menu_items"] == ["Open", "Unpin"]
+    assert a.wait(lambda s: s["menu"], "the pin's menu")["menu_items"] == ["Open", "Open in new tab", "Unpin"]
     a.shot("pin-menu")
-    # The second item, Unpin: menu items are 44 px tall.
-    a.click(80, y + 4 + 44 + 22)
+    # The third item, Unpin: menu items are 44 px tall.
+    a.click(80, y + 4 + 2 * 44 + 22)
     b.wait(lambda s: "Projects" not in s["places"], "unpinned in the other window too")
     assert (fs / "work/Projects/p").exists()
     assert conf.read_text().startswith("sftp://server/srv Server\n")
@@ -8083,6 +8085,206 @@ def tooltips_in_the_preview_say_what_its_buttons_do_now(h):
         a.wait(lambda s: s["previewing"] is None, "closed by the next")
     finally:
         a.close()
+
+
+@check
+def tabs_hold_several_folders_in_one_window(h):
+    """Design A of ALI-3266: by the keyboard, the pointer and the menus, in light and dark."""
+    fs = fresh_fs()
+    tree(fs, {**{f"docs/f{i:02}.txt": "x" for i in range(40)}, "coast/photos/sea.txt": "s", "hills/photos/rock.txt": "r", "new.txt": "n"})
+    gtk = SCRATCH / "client/config/gtk-4.0"
+    # The built-in themes, whatever theme an earlier check left.
+    shutil.rmtree(SCRATCH / "client/home/.local/state/aliasos", ignore_errors=True)
+    BTN_MIDDLE = 0x112
+    tab = lambda s, i: s["targets"]["tab_rects"][i]
+    tabs = lambda s: s["targets"]["tabs"]
+    front = lambda s: s["targets"]["tab"]
+    row = lambda s, name: s["targets"]["header"][1] + s["targets"]["header"][3] + s["names"].index(name) * ROW + ROW // 2
+    try:
+        a = App(h, fs)
+        s = a.wait(lambda s: s["names"] == ["coast", "docs", "hills", "new.txt"], "listed")
+        one = s["targets"]["header"]
+        assert s["base"] == 0xfafafa, "light"
+        assert tabs(s) == [fs.name] and s["targets"]["tab_rects"] == [], "no bar with one tab"
+        a.shot("tabs-one")
+        # A middle click opens a folder behind this one.
+        a.click(ROW_X, row(s, "docs"), BTN_MIDDLE)
+        s = a.wait(lambda s: tabs(s) == [fs.name, "docs"], "docs in a tab")
+        assert front(s) == 0 and s["dir"] == str(fs), s["dir"]
+        assert s["targets"]["header"][1] == one[1] + 44, "the bar is over the headings"
+        assert all(r[3] == 44 and r[2] >= 120 for r in s["targets"]["tab_rects"]) and s["targets"]["new_tab"][2:] == [44, 44]
+        a.shot("tabs-two")
+        # A middle click on a file does nothing.
+        a.click(ROW_X, row(s, "new.txt"), BTN_MIDDLE)
+        # Ctrl+Tab shows it. It keeps its place and selection while another is in front.
+        a.key("Tab", mods=["ctrl"])
+        s = a.wait(lambda s: s["dir"].endswith("/docs") and s["count"] == 40, "docs in front")
+        assert len(tabs(s)) == 2
+        a.key("End")
+        s = a.wait(lambda s: s["selected"] == ["f39.txt"] and s["scroll"] > 0, "at the end")
+        scroll = s["scroll"]
+        a.click(*middle(tab(s, 0)))
+        a.wait(lambda s: s["dir"] == str(fs) and s["count"] == 4, "back in the first")
+        a.key("Tab", mods=["ctrl"])
+        s = a.wait(lambda s: s["dir"].endswith("/docs") and not s["loading"] and s["selected"] == ["f39.txt"], "as it was left")
+        assert s["scroll"] == scroll, (s["scroll"], scroll)
+        a.shot("tabs-came-back")
+        # Files dropped on a tab go to its folder.
+        x, y = middle(tab(s, 0))
+        a.move(ROW_X, row(s, "f39.txt") - int(scroll))
+        h.pointer("button 272 1")
+        a.move(ROW_X + 20, row(s, "f39.txt") - int(scroll) - 4)
+        a.move(x, y)
+        a.wait(lambda s: s["drag"] == f"Move “f39.txt” to {fs.name}", "says what the drop will do")
+        a.shot("tabs-drop")
+        # Not on the tab of the folder it's in.
+        a.move(*middle(tab(s, 1)))
+        a.wait(lambda s: not s["drag"].startswith("Move"), "nowhere to go")
+        a.move(x, y)
+        a.wait(lambda s: s["drag"].startswith("Move"), "over it again")
+        h.pointer("button 272 0")
+        a.wait(lambda s: s["count"] == 39 and s["jobs"] == 0, "moved")
+        assert (fs / "f39.txt").read_text() == "x"
+        # Ctrl+T, and folders of one name say where each is.
+        a.key("t", mods=["ctrl"])
+        s = a.wait(lambda s: tabs(s) == [fs.name, "docs", "docs"] and front(s) == 2, "a new tab")
+        a.key("w", mods=["ctrl"])
+        a.wait(lambda s: len(tabs(s)) == 2, "closed")
+        a.key("Tab", mods=["ctrl", "shift"])
+        s = a.wait(lambda s: s["dir"] == str(fs) and s["count"] == 5, "the first again")
+        a.click(ROW_X, row(s, "coast"))
+        a.wait(lambda s: s["selected"] == ["coast"], "coast picked")
+        a.key("Return")
+        s = a.wait(lambda s: s["names"] == ["photos"], "in coast")
+        # From the folder's menu.
+        a.click(ROW_X, row(s, "photos"), 0x111)
+        s = a.wait(lambda s: s["menu"], "the folder's menu")
+        assert s["menu_items"][:2] == ["Open", "Open in new tab"], s["menu_items"]
+        a.shot("tabs-folder-menu")
+        a.click(*middle(s["targets"]["menu"][1]))
+        a.wait(lambda s: len(tabs(s)) == 3, "a third")
+        a.key("Left", mods=["alt"])
+        s = a.wait(lambda s: s["dir"] == str(fs), "back, in this tab")
+        a.click(ROW_X, row(s, "hills"))
+        a.wait(lambda s: s["selected"] == ["hills"], "hills picked")
+        a.key("Return")
+        a.wait(lambda s: s["names"] == ["photos"] and s["dir"].endswith("hills"), "in hills")
+        a.key("Home")
+        # Ctrl+Enter opens what's selected in a tab.
+        a.key("Return", mods=["ctrl"])
+        s = a.wait(lambda s: tabs(s) == ["hills", "docs", "photos · coast", "photos · hills"], "told apart")
+        # Carried along the bar.
+        a.move(*middle(tab(s, 3)))
+        h.pointer("button 272 1")
+        a.wait(lambda s: front(s) == 3, "pressing shows it")
+        for x in (tab(s, 2)[0] + 90, tab(s, 1)[0] + 60, tab(s, 0)[0] + 60):
+            a.move(x, tab(s, 0)[1] + 20)
+        a.shot("tabs-carried")
+        h.pointer("button 272 0")
+        s = a.wait(lambda s: tabs(s) == ["photos · hills", "hills", "docs", "photos · coast"] and front(s) == 0, "moved to the front")
+        # Its menu, and the ones under the pointer.
+        a.click(*middle(tab(s, 1)), 0x111)
+        s = a.wait(lambda s: s["menu"], "a tab's menu")
+        assert [i for i in s["menu_items"] if i != "-"] == ["New tab", "Reopen closed tab", "Move left", "Move right", "Close tab", "Close other tabs"]
+        a.shot("tabs-menu")
+        a.key("Escape")
+        a.wait(lambda s: not s["menu"], "closed")
+        r = tab(s, 2)
+        a.move(r[0] + r[2] - 22, r[1] + 22)
+        a.wait(lambda s: tip_of(s) == "Close tab", "its tooltip")
+        a.shot("tabs-close-tooltip")
+        a.click(r[0] + r[2] - 22, r[1] + 22)
+        s = a.wait(lambda s: tabs(s) == ["photos · hills", "hills", "photos · coast"] and front(s) == 0, "docs closed")
+        a.click(*middle(tab(s, 1)), BTN_MIDDLE)
+        a.wait(lambda s: tabs(s) == ["photos · hills", "photos · coast"], "hills closed")
+        a.key("t", mods=["ctrl", "shift"])
+        a.wait(lambda s: tabs(s) == ["photos · hills", "hills", "photos · coast"] and front(s) == 1 and s["dir"].endswith("hills"), "hills again")
+        # A place in the sidebar.
+        a.click(60, place_y(s, "Home"), BTN_MIDDLE)
+        s = a.wait(lambda s: len(tabs(s)) == 4 and front(s) == 1, "Home in a tab")
+        # More than fit.
+        for _ in range(8):
+            a.click(60, place_y(s, "Home"), BTN_MIDDLE)
+        s = a.wait(lambda s: len(tabs(s)) == 12, "twelve")
+        a.key("Tab", mods=["ctrl", "shift"])
+        a.key("Tab", mods=["ctrl", "shift"])
+        s = a.wait(lambda s: front(s) == 11, "round to the last")
+        assert tab(s, 11)[0] + tab(s, 11)[2] <= s["targets"]["new_tab"][0], "in view"
+        a.shot("tabs-scrolled")
+        a.move(SIDE + 22, tab(s, 0)[1] + 22)
+        a.wait(lambda s: tip_of(s) == "Earlier tabs", "the arrow's tooltip")
+        a.click(SIDE + 22, tab(s, 0)[1] + 22)
+        a.wait(lambda n: tab(n, 0)[0] > tab(s, 0)[0], "scrolled back")
+        # Ctrl+W down to the last tab, then the window.
+        for n in range(11, 0, -1):
+            a.key("w", mods=["ctrl"])
+            a.wait(lambda s: len(tabs(s)) == n, f"{n} left")
+        a.key("w", mods=["ctrl"])
+        a.proc.wait(5)
+        a.close()
+
+        # Dark, at twice the scale, and in the smallest window.
+        gtk.mkdir(parents=True, exist_ok=True)
+        (gtk / "settings.ini").write_text("[Settings]\ngtk-application-prefer-dark-theme=1\n")
+        a = App(h, fs)
+        a.wait(lambda s: s["count"] == 5 and s["base"] != 0xfafafa, "listed, dark")
+        a.key("t", mods=["ctrl"])
+        a.key("t", mods=["ctrl"])
+        a.wait(lambda s: len(tabs(s)) == 3, "three")
+        a.shot("tabs-dark")
+        a.sway("output * scale 2")
+        s = a.wait(lambda s: tab(s, 0)[3] == 88, "twice the scale")
+        a.shot("tabs-dark-2x")
+    finally:
+        a.sway("output * scale 1")
+        a.close()
+        shutil.rmtree(gtk, ignore_errors=True)
+
+
+@check
+def a_screen_reader_reads_switches_and_closes_tabs(h):
+    assert REGISTRYD.exists(), "needs at-spi2-core"
+    fs = fresh_fs()
+    tree(fs, {"docs/a.txt": "a", "music/b.txt": "b"})
+    sr = ScreenReader()
+    a = None
+    try:
+        a = App(h, fs, extra_env={"DBUS_SESSION_BUS_ADDRESS": sr.session.address})
+        a.wait(lambda s: s["names"] == ["docs", "music"], "listed")
+        sr.screen_reader(True)
+        sr.until("apps", lambda x: x == ["Gannet"], "registered")
+        w = " - Gannet"
+        assert find(sr.ask(f'dump ["{w}"]'), "page tab list") is None, "no bar with one tab"
+        a.key("Down")
+        a.wait(lambda s: s["cursor_shown"], "on docs")
+        sr.ask("events")
+        # Opened behind: it says so, as nothing else moves.
+        a.key("Return", mods=["ctrl"])
+        heard = sr.until("events", lambda e: announced(e), "told")
+        assert announced(heard) == ["Opened docs in a new tab"], heard
+        d = sr.until(f'dump ["{w}"]', lambda d: find(d, "page tab list") is not None, "the tabs")
+        bar = find(d, "page tab list")
+        assert [(t["name"], t["role"], "selected" in t["states"]) for t in bar["children"]] == [(fs.name, "page tab", True), ("docs", "page tab", False)], bar
+        # Shown and closed through the tree.
+        assert sr.ask(f'do ["{w}", "Tabs", "docs"]') is True
+        a.wait(lambda s: s["names"] == ["a.txt"], "docs in front")
+        d = sr.until(f'dump ["{w}"]', lambda d: [t["name"] for t in find(d, "page tab list")["children"] if "selected" in t["states"]] == ["docs"], "docs selected")
+        assert sr.ask(f'do ["{w}", "New tab"]') is True
+        a.wait(lambda s: s["targets"]["tabs"] == [fs.name, "docs", "docs"], "a new one")
+        assert sr.ask(f'do ["{w}", "Tabs", "{fs.name}", "Close {fs.name}"]') is True
+        s = a.wait(lambda s: s["targets"]["tabs"] == ["docs", "docs"], "closed")
+        assert s["targets"]["tab"] == 1, s["targets"]["tab"]
+        # A screen reader moving to a tab shows it, as moving to a place does.
+        assert sr.ask(f'grab ["{w}", "Tabs", "docs"]') is True
+        a.wait(lambda s: s["targets"]["tab"] == 0, "the first shown")
+        a.key("w", mods=["ctrl"])
+        a.wait(lambda s: len(s["targets"]["tabs"]) == 1, "one left")
+        sr.until(f'dump ["{w}"]', lambda d: find(d, "page tab list") is None, "the bar went")
+        assert a.alive()
+    finally:
+        if a:
+            a.close()
+        sr.stop()
 
 
 def main():

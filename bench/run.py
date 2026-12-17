@@ -34,6 +34,10 @@ BUDGETS = [
     ("idle wakeups", 1, "per s"),
     ("paint scrolling 100k p99, 1280x800", 4, "ms"),
     ("paint scrolling 100k p99, 3840x2160", 8.3, "ms"),
+    ("paint hovering rows p99, 1280x800", 4, "ms"),
+    ("memory for each tab more", 16, "KiB"),
+    ("paint switching tabs p99, 100k", 4, "ms"),
+    ("idle CPU over 5 s, 22 tabs", 0.01, "s"),
     ("longest UI stall, slow folder", 16, "ms"),
     ("theme change to new frame", 100, "ms"),
     ("Shift+Delete to the first dialog's frame", 25, "ms"),
@@ -789,6 +793,74 @@ def nautilus(h, runs):
     return out
 
 
+def measure_hover(h, results):
+    """The pointer going down the rows of the 100,000-file folder, a row at a time."""
+    log, env = log_env(h, "hover")
+    p = subprocess.Popen([str(BENCH), str(BIG)], env=env, stderr=subprocess.DEVNULL)
+    h.wait_window(30)
+    wait_log(log, "rows")
+    time.sleep(0.3)
+    start = len(read_log(log))
+    for _ in range(4):
+        for row in range(25):
+            h.pointer(f"move 600 {72 + 26 * row + 13} 1280 800")
+            time.sleep(0.02)
+    time.sleep(0.3)
+    paints = [int(l.split()[1]) / 1000 for l in read_log(log)[start:] if l.startswith("paint")]
+    assert len(paints) > 50, f"only {len(paints)} paints"
+    stop(p)
+    results["paint hovering rows p99, 1280x800"] = p99(paints)
+    results["_hover_median"] = median(paints)
+
+
+def measure_tabs(h, results, runs):
+    """What each of 40 more tabs takes in memory, and how long switching among 22 on the
+    100,000-file folder takes to paint. The memory is measured on the small folder: opening or
+    switching a tab reads its folder again, and with 100,000 files, what the allocator keeps of
+    each read (as F5 and Back do too) is far more than a tab."""
+    grew, idle, paints = [], [], []
+    for _ in range(runs):
+        p = subprocess.Popen([str(BENCH), str(SMALL)], env=env_for(h, "tabs"), stderr=subprocess.DEVNULL)
+        h.wait_window(30)
+        settle(p.pid)
+        # 20 tabs first, so the tab bar and the reads aren't counted.
+        sizes = []
+        for more in (20, 40):
+            for _ in range(more):
+                key(env_for(h, "tabs"), "t", mods=("ctrl",))
+            settle(p.pid)
+            sizes.append(own_pss_mib(p.pid))
+        grew.append((sizes[1] - sizes[0]) * 1024 / 40)
+        stop(p)
+
+        state = Path("/tmp/gnbench-client/tabs.json")
+        state.unlink(missing_ok=True)
+        log, env = log_env(h, "tabs", {"GANNET_STATE": str(state)})
+        tabs = lambda: len(json.loads(state.read_text())["targets"]["tabs"] or [])
+        p = subprocess.Popen([str(BENCH), str(BIG)], env=env, stderr=subprocess.DEVNULL)
+        h.wait_window(30)
+        wait_log(log, "rows")
+        for _ in range(21):
+            key(env, "t", mods=("ctrl",))
+        settle(p.pid)
+        assert tabs() == 22, tabs()
+        start = len(read_log(log))
+        for _ in range(21):
+            key(env, "Tab", mods=("ctrl",))
+            time.sleep(0.03)
+        time.sleep(0.2)
+        paints += [int(l.split()[1]) / 1000 for l in read_log(log)[start:] if l.startswith("paint")]
+        settle(p.pid)
+        c0 = cpu_seconds(p.pid)
+        time.sleep(5)
+        idle.append(cpu_seconds(p.pid) - c0)
+        stop(p)
+    assert len(paints) >= 21 * runs, len(paints)
+    results["memory for each tab more"] = median(grew)
+    results["paint switching tabs p99, 100k"] = p99(paints)
+    results["idle CPU over 5 s, 22 tabs"] = max(idle)
+
+
 def gannet_same_way(h, runs):
     out = {}
     for folder, tag in ((SMALL, "small"), (BIG, "100k")):
@@ -811,11 +883,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--runs", type=int, default=7)
     ap.add_argument("--no-nautilus", action="store_true")
-    ap.add_argument("--only", choices=["compress", "dialog", "listing", "typing"], help="run just this measure and print it")
+    ap.add_argument("--only", choices=["compress", "dialog", "hover", "listing", "scroll", "tabs", "typing"], help="run just this measure and print it")
     a = ap.parse_args()
     if a.only:
         results = {}
-        if a.only in ("dialog", "listing", "typing"):
+        if a.only != "compress":
             fixture()
         h = Headless("/tmp/gnbench-h")
         try:
@@ -823,6 +895,12 @@ def main():
                 measure_dialog(h, results, a.runs)
             elif a.only == "listing":
                 measure(a.runs, results, h)
+            elif a.only == "hover":
+                measure_hover(h, results)
+            elif a.only == "scroll":
+                results["paint scrolling 100k p99, 1280x800"] = p99(scroll_paints(h, "scroll"))
+            elif a.only == "tabs":
+                measure_tabs(h, results, a.runs)
             elif a.only == "typing":
                 measure_typing(h, results, a.runs)
             else:
@@ -841,6 +919,8 @@ def main():
     try:
         measure(a.runs, results, h)
         results["paint scrolling 100k p99, 1280x800"] = p99(scroll_paints(h, "scroll"))
+        measure_hover(h, results)
+        measure_tabs(h, results, a.runs)
         measure_stall(h, results)
         measure_theme(h, results, a.runs)
         measure_typing(h, results, a.runs)
