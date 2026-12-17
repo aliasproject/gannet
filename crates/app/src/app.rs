@@ -1123,6 +1123,8 @@ pub struct App {
     /// Where other programs keep thumbnails.
     pub cache_home: Option<PathBuf>,
     pub slow_preview: Option<Duration>,
+    /// The preview window's pictures either side of the one showing.
+    pub ahead: crate::preview::ReadAhead,
     pub(crate) key_is_repeat: bool,
     /// Set when this window is an Open or Save dialog for another program.
     pub chooser: Option<crate::chooser::Chooser>,
@@ -1337,6 +1339,7 @@ impl App {
             title_bold_asked: false,
             cache_home: None,
             slow_preview: None,
+            ahead: Default::default(),
             key_is_repeat: false,
             chooser: None,
             thumbs: None,
@@ -12950,6 +12953,38 @@ mod tests {
         assert_eq!(frame(&r), 1);
         assert_eq!(r.app.next_deadline(), Some(late + Duration::from_millis(300)));
         assert!(matches!(r.app.preview.as_ref().unwrap().content, Content::Image { .. }));
+    }
+
+    fn still_for_test() -> crate::preview::Found {
+        crate::preview::Found::Full { image: Arc::new(crate::preview::ImageBuf::animation_for_test(&[100, 100])), size: 1 }
+    }
+
+    #[test]
+    fn a_photo_that_shows_before_the_folder_still_gets_its_neighbours_read() {
+        let mut r = viewer_rig("ahead-late", "a");
+        fs::write(r.work().join("a.png"), b"not read here").unwrap();
+        r.app.reload();
+        assert!(r.app.loading);
+        let generation = r.app.preview_gen;
+        r.app.on_msg(Msg::Preview(crate::preview::Event { generation, found: still_for_test() }));
+        assert!(r.app.ahead.started().is_empty(), "nothing's known about the folder yet");
+        r.pump_until("the neighbour's read", |a| a.ahead.started() == ["a.png"]);
+    }
+
+    #[test]
+    fn nothing_on_a_share_is_read_ahead() {
+        let mut r = viewer_rig("ahead-share", "a");
+        fs::write(r.work().join("a.png"), b"not read here").unwrap();
+        r.app.gvfs_root = Some(r.root.clone());
+        r.app.reload();
+        r.pump_until("loaded", |a| !a.loading && a.rows.len() > 1);
+        let generation = r.app.preview_gen;
+        r.app.on_msg(Msg::Preview(crate::preview::Event { generation, found: still_for_test() }));
+        assert!(r.app.ahead.started().is_empty());
+        r.app.gvfs_root = None;
+        r.app.ahead = Default::default();
+        r.app.on_msg(Msg::Preview(crate::preview::Event { generation, found: still_for_test() }));
+        assert_eq!(r.app.ahead.started(), ["a.png"], "as it is anywhere else");
     }
 
     /// A viewer showing `text` as plain text or Markdown, painted once so it's laid out. The

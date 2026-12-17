@@ -49,6 +49,10 @@ const THUMBNAIL_AFTER: Duration = motion::THUMBNAIL_AFTER;
 const LOADING_AFTER: Duration = motion::LOADING_AFTER;
 /// Holding an arrow runs through files. Only stopping on one is worth a process.
 const MOVE_SETTLE: Duration = motion::MOVE_SETTLE;
+/// Steps closer together than this are a key being held.
+const HELD: Duration = Duration::from_millis(100);
+/// The biggest file worth reading before anyone's asked for it.
+const AHEAD_MAX: u64 = 64 << 20;
 const THUMBNAIL_LIMIT: Duration = Duration::from_secs(2);
 /// Longer than the decoder's CPU limit, for a file on a stalled disk.
 const DECODE_LIMIT: Duration = Duration::from_secs(30);
@@ -78,8 +82,12 @@ const NO_SANDBOX: &str = "Previews are off: this system can't run the previewer 
 pub struct ImageBuf {
     ptr: *mut std::ffi::c_void,
     len: usize,
+    /// The pixels here, which are fewer than the file's if the decoder shrank it to fit.
     pub w: u32,
     pub h: u32,
+    /// The size the picture has in its file.
+    pub full: (u32, u32),
+    header: usize,
     /// How long each frame shows, for an image that moves. Empty for a still one.
     pub delays: Vec<Duration>,
 }
@@ -101,15 +109,24 @@ impl ImageBuf {
         // SAFETY: a new read-only mapping of a sealed file, at an address the kernel chooses.
         let ptr = unsafe { mmap(std::ptr::null_mut(), len, ProtFlags::READ, MapFlags::SHARED, fd, 0) }.ok()?;
         // Unmapped again by `drop` if it turns out to be wrong.
-        let mut image = Self { ptr, len, w: 0, h: 0, delays: Vec::new() };
+        let mut image = Self { ptr, len, w: 0, h: 0, full: (0, 0), header: decode::HEADER, delays: Vec::new() };
         // SAFETY: `len` bytes are mapped until `image` is dropped, and at least `HEADER` exist.
         let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
         let word = |at: usize| Some(u32::from_ne_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
         image.w = word(4)?;
         image.h = word(8)?;
+        image.full = (image.w, image.h);
         let frame = (image.w as u64).checked_mul(image.h as u64)?.checked_mul(4)?;
         let frames = match &bytes[..4] {
             magic if magic == decode::MAGIC => 1,
+            magic if magic == decode::FITTED_MAGIC => {
+                image.header = decode::FITTED_HEADER;
+                image.full = (word(12)?, word(16)?);
+                if image.full.0 < image.w || image.full.1 < image.h {
+                    return None;
+                }
+                1
+            }
             magic if magic == decode::ANIMATION_MAGIC => {
                 let count = word(len.checked_sub(4)?)? as u64;
                 if !(2..=decode::MAX_FRAMES as u64).contains(&count) {
@@ -119,7 +136,7 @@ impl ImageBuf {
             }
             _ => return None,
         };
-        let pixels_end = frame.checked_mul(frames)?.checked_add(decode::HEADER as u64)?;
+        let pixels_end = frame.checked_mul(frames)?.checked_add(image.header as u64)?;
         let want = if frames == 1 { pixels_end } else { pixels_end.checked_add(4 * frames + 4)? };
         if image.w == 0 || image.h == 0 || want != len as u64 {
             return None;
@@ -135,6 +152,11 @@ impl ImageBuf {
         self.delays.len().max(1)
     }
 
+    /// Whether the file has more pixels than this.
+    pub fn is_shrunk(&self) -> bool {
+        self.full != (self.w, self.h)
+    }
+
     /// The first frame, which is the whole of a still image.
     pub fn pixels(&self) -> &[u8] {
         self.frame(0)
@@ -142,7 +164,7 @@ impl ImageBuf {
 
     pub fn frame(&self, index: usize) -> &[u8] {
         let size = self.w as usize * self.h as usize * 4;
-        let start = decode::HEADER + index.min(self.frames() - 1) * size;
+        let start = self.header + index.min(self.frames() - 1) * size;
         // SAFETY: mapped for `len` bytes until drop, and `from_memfd` checked every frame fits.
         unsafe { std::slice::from_raw_parts((self.ptr as *const u8).add(start), size) }
     }
@@ -245,6 +267,8 @@ pub enum Found {
     PdfPage { index: usize, width: i32, image: Option<Arc<ImageBuf>> },
     /// A picture of the file that one of the system's thumbnailers made, and which one.
     Picture { image: Arc<ImageBuf>, by: String },
+    /// Reading a file ahead came to nothing, so it'll be read when it's asked for.
+    NotAhead,
 }
 
 pub struct Event {
@@ -352,10 +376,36 @@ pub struct Job {
 }
 
 impl Job {
-    fn start(hub: Hub, generation: u64, path: PathBuf, kinds: Arc<Kinds>, cache_home: Option<PathBuf>, slow: Option<Duration>, video_size: (i32, i32)) -> Option<Self> {
+    fn start(hub: Hub, generation: u64, path: PathBuf, kinds: Arc<Kinds>, cache_home: Option<PathBuf>, slow: Option<Duration>, room: Room) -> Option<Self> {
         Self::run(hub, generation, move |cancel, send| {
             let place = Place { path: &path, kinds: &kinds, cache_home: cache_home.as_deref() };
-            fetch(&place, slow, video_size, cancel, send)
+            fetch(&place, slow, room, cancel, send)
+        })
+    }
+
+    /// Reads a picture that isn't showing yet, as long as it's still the file the list knows.
+    fn ahead(hub: Hub, generation: u64, path: PathBuf, seen: (u64, i64), area: (i32, i32)) -> Option<Self> {
+        Self::run(hub, generation, move |cancel, _| {
+            let read = || {
+                // Looked up first as well, as opening a file on a share that's gone can hang.
+                if gannet_core::mounts::on_network(&gannet_core::mounts::read_mounts(), &path) {
+                    return None;
+                }
+                let file = File::options().read(true).custom_flags(libc::O_NONBLOCK).open(&path).ok()?;
+                let meta = file.metadata().ok().filter(|m| m.is_file() && (m.len(), m.mtime()) == seen)?;
+                // Where it really is, links resolved. From the kernel's memory, so it can't hang.
+                let real = std::fs::read_link(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&file))).ok()?;
+                if gannet_core::mounts::on_network(&gannet_core::mounts::read_mounts(), &real) {
+                    return None;
+                }
+                let mut helper = Helper::spawn(file, Some(&format!("{}{},{}", decode::AHEAD_ARG, area.0, area.1))).ok()?;
+                match helper.wait(cancel, DECODE_LIMIT) {
+                    Waited::Exited(status) => answer(status, &helper.output, meta.len()).filter(|f| matches!(f, Found::Full { .. })),
+                    _ => None,
+                }
+            };
+            let found = read();
+            (!cancelled_within(cancel, Duration::ZERO)).then(|| found.unwrap_or(Found::NotAhead))
         })
     }
 
@@ -392,8 +442,15 @@ struct Place<'a> {
     cache_home: Option<&'a Path>,
 }
 
+/// The window's space for a file, and whether a bigger image comes back shrunk to fit it.
+#[derive(Clone, Copy)]
+struct Room {
+    area: (i32, i32),
+    shrink: bool,
+}
+
 /// Gets one file on screen. Returns its final answer, or `None` if it's been cancelled.
-fn fetch(at: &Place, slow: Option<Duration>, video_size: (i32, i32), cancel: &OwnedFd, send: &dyn Fn(Found)) -> Option<Found> {
+fn fetch(at: &Place, slow: Option<Duration>, Room { area, shrink }: Room, cancel: &OwnedFd, send: &dyn Fn(Found)) -> Option<Found> {
     let path = at.path;
     // Folders, pipes, sockets and devices are only described, never opened: a socket can't be,
     // and a device may not be yours to read.
@@ -428,12 +485,13 @@ fn fetch(at: &Place, slow: Option<Duration>, video_size: (i32, i32), cancel: &Ow
     if let Some(h) = text
         && let mime = at.kinds.db().guess(file_name(at.path), Some(h))
         && mime.starts_with("image/")
-        && let Some(found) = picture(at, mime, video_size, cancel)
+        && let Some(found) = picture(at, mime, area, cancel)
     {
         return Some(found);
     }
     let mode = text.map(|h| if is_markdown(at, h) { decode::MARKDOWN_ARG } else { decode::TEXT_ARG });
-    let mut helper = match Helper::spawn(file, mode) {
+    let fit = shrink.then(|| format!("{}{},{}", decode::FIT_ARG, area.0, area.1));
+    let mut helper = match Helper::spawn(file, mode.or(fit.as_deref())) {
         Ok(h) => h,
         Err(_) => return message("The previewer couldn't start"),
     };
@@ -477,9 +535,9 @@ fn fetch(at: &Place, slow: Option<Duration>, video_size: (i32, i32), cancel: &Ow
     match waited {
         Waited::Cancelled => None,
         Waited::TimedOut => message("This file is taking too long to read"),
-        Waited::Exited(status) if status.code() == Some(decode::EXIT_UNSUPPORTED) && is_pdf(at, head.as_deref()) => open_pdf(at, cancel, &|| describe(at, &meta, head.as_deref(), looked.clone(), cancel)).or_else(|| other_picture(at, head.as_deref(), video_size, cancel)).or_else(unsupported),
-        Waited::Exited(status) if status.code() == Some(decode::EXIT_UNSUPPORTED) && playable(at, head.as_deref()) => play(path, video_size, cancel, send, &|| describe(at, &meta, head.as_deref(), looked.clone(), cancel)),
-        Waited::Exited(status) if status.code() == Some(decode::EXIT_UNSUPPORTED) => other_picture(at, head.as_deref(), video_size, cancel).or_else(unsupported),
+        Waited::Exited(status) if status.code() == Some(decode::EXIT_UNSUPPORTED) && is_pdf(at, head.as_deref()) => open_pdf(at, cancel, &|| describe(at, &meta, head.as_deref(), looked.clone(), cancel)).or_else(|| other_picture(at, head.as_deref(), area, cancel)).or_else(unsupported),
+        Waited::Exited(status) if status.code() == Some(decode::EXIT_UNSUPPORTED) && playable(at, head.as_deref()) => play(path, area, cancel, send, &|| describe(at, &meta, head.as_deref(), looked.clone(), cancel)),
+        Waited::Exited(status) if status.code() == Some(decode::EXIT_UNSUPPORTED) => other_picture(at, head.as_deref(), area, cancel).or_else(unsupported),
         Waited::Exited(status) => answer(status, &helper.output, meta.len()).or_else(unsupported),
     }
 }
@@ -1056,7 +1114,14 @@ pub struct Preview {
     scale_wanted: (i32, i32),
     scale_cancel: Arc<AtomicBool>,
     job: Option<Job>,
+    /// When the job started, and whether it's only for more pixels of the picture showing.
+    job_at: Instant,
+    /// The space the last job was to fit, and whether it was to shrink to it.
+    asked: ((i32, i32), bool),
+    refetching: bool,
     start_at: Option<Instant>,
+    /// When to read the picture again, to fit the window's new size.
+    refit_at: Option<Instant>,
     loading_at: Option<Instant>,
     drag: Option<(i32, i32, f64, f64)>,
     scrub: Option<Scrub>,
@@ -1072,6 +1137,53 @@ pub struct Preview {
     pub layouts: u64,
 }
 
+/// A picture next to the one showing: being read, read, or (with neither) not worth trying again.
+struct Ahead {
+    generation: u64,
+    path: PathBuf,
+    /// The size and time the listing had for it, and the space it's shrunk to fit.
+    seen: (u64, i64),
+    area: (i32, i32),
+    job: Option<Job>,
+    image: Option<(Arc<ImageBuf>, u64)>,
+}
+
+/// The pictures either side of the one showing, so a step to one shows it at once. They're shrunk
+/// to fit, so each takes about what the window itself does.
+#[derive(Default)]
+pub struct ReadAhead {
+    items: Vec<Ahead>,
+    /// When to look for the next one to read.
+    at: Option<Instant>,
+    stepped_at: Option<Instant>,
+    /// A key is being held, so most of what's passed won't be looked at.
+    held: bool,
+    back: bool,
+    /// The listing wasn't ready when there was last something to read, so look again when it is.
+    waiting: bool,
+}
+
+#[cfg(any(test, feature = "bench"))]
+impl ReadAhead {
+    /// The names of those being read, or read.
+    #[cfg(test)]
+    pub fn started(&self) -> Vec<String> {
+        self.items.iter().map(|a| display_name(&a.path)).collect()
+    }
+
+    /// The names of the pictures that are ready.
+    #[cfg(feature = "bench")]
+    pub fn ready(&self) -> impl Iterator<Item = String> {
+        self.items.iter().filter(|a| a.image.is_some()).map(|a| display_name(&a.path))
+    }
+}
+
+/// Whether a file is a picture Gannet reads itself, by its name. Not GIFs, which mostly move.
+fn worth_reading_ahead(name: &[u8]) -> bool {
+    let Some(dot) = name.iter().rposition(|&b| b == b'.') else { return false };
+    [&b"jpg"[..], b"jpeg", b"png", b"webp", b"bmp", b"tif", b"tiff"].iter().any(|ext| name[dot + 1..].eq_ignore_ascii_case(ext))
+}
+
 impl Drop for Preview {
     fn drop(&mut self) {
         self.scale_cancel.store(true, Ordering::Relaxed);
@@ -1081,7 +1193,7 @@ impl Drop for Preview {
 impl Preview {
     #[cfg(feature = "bench")]
     pub fn has_scaled(&self) -> bool {
-        self.scaled.is_some()
+        self.scaled.is_some() || matches!(&self.content, Content::Image { image, thumbnail: false } if image.is_shrunk() && !self.refetching && self.refit_at.is_none())
     }
 }
 
@@ -1185,6 +1297,18 @@ impl App {
         self.preview_gen += 1;
         let now = Instant::now();
         let old = self.preview_frame();
+        // Only the cursor's row is this file, and only once the listing has caught up.
+        let seen = if self.path_at_cursor().as_ref() == Some(&path) { self.stat_at_cursor() } else { None };
+        // Taken, so a step that isn't from a key isn't told by the last one.
+        let held = settle && (std::mem::take(&mut self.key_is_repeat) || self.ahead.stepped_at.is_some_and(|t| now.duration_since(t) < HELD));
+        self.ahead.held = held;
+        self.ahead.at = None;
+        if settle {
+            self.ahead.stepped_at = Some(now);
+        }
+        self.keep_shown();
+        self.prune_ahead();
+        let ready = self.take_ahead(&path, seen);
         // Replacing the old one stops its decoder and frees its image.
         self.preview = Some(Preview {
             generation: self.preview_gen,
@@ -1199,14 +1323,17 @@ impl App {
             scroll: 0.0,
             doc_layout: None,
             made_by: None,
-            // Only the cursor's row is this file, and only once the listing has caught up.
-            seen: if self.path_at_cursor().as_ref() == Some(&path) { self.stat_at_cursor() } else { None },
+            seen,
             scaled: None,
             scale_gen: 0,
             scale_wanted: (0, 0),
             scale_cancel: Arc::new(AtomicBool::new(false)),
             job: None,
-            start_at: settle.then_some(now + MOVE_SETTLE),
+            job_at: now,
+            asked: ((0, 0), true),
+            refetching: false,
+            start_at: None,
+            refit_at: None,
             loading_at: Some(now + LOADING_AFTER),
             drag: None,
             scrub: None,
@@ -1216,8 +1343,23 @@ impl App {
             caret_escaped: false,
             layouts: 0,
         });
-        if !settle {
-            self.preview_start_job();
+        let p = self.preview.as_mut().expect("just set");
+        match ready {
+            Some(Ahead { image: Some((image, size)), area, .. }) => {
+                p.content = Content::Image { image, thumbnail: false };
+                p.size = Some(size);
+                p.loading_at = None;
+                p.asked = (area, true);
+                self.read_ahead_soon(now);
+            }
+            // Nearly here, so it carries on as this file's own.
+            Some(Ahead { job: Some(job), generation, area, .. }) => {
+                p.generation = generation;
+                p.job = Some(job);
+                p.asked = (area, true);
+            }
+            _ if held => p.start_at = Some(now + MOVE_SETTLE),
+            _ => self.preview_start_job(),
         }
         if self.viewer {
             // What went wrong with the last file isn't news about this one.
@@ -1234,11 +1376,139 @@ impl App {
         let area = self.preview_geometry().area;
         let Some(p) = self.preview.as_mut() else { return };
         p.start_at = None;
-        p.job = Job::start(hub, p.generation, p.path.clone(), kinds, cache_home, slow, (area.w.max(1), area.h.max(1)));
+        p.refit_at = None;
+        p.job_at = Instant::now();
+        let room = Room { area: (area.w.max(1), area.h.max(1)), shrink: p.zoom.is_none() };
+        p.asked = (room.area, room.shrink);
+        p.job = Job::start(hub, p.generation, p.path.clone(), kinds, cache_home, slow, room);
+        if p.job.is_none() && p.refetching {
+            // What's showing can stay.
+            p.refetching = false;
+            p.asked = ((0, 0), true);
+            return;
+        }
         if p.job.is_none() {
             p.content = Content::Message("The previewer couldn't start".into());
             p.loading_at = None;
         }
+    }
+
+    /// Reads the picture showing again, for the pixels that being shrunk left out. What's on
+    /// screen stays until they're here.
+    fn preview_refetch(&mut self) {
+        self.preview_gen += 1;
+        let Some(p) = self.preview.as_mut() else { return };
+        p.generation = self.preview_gen;
+        p.refetching = !matches!(p.content, Content::Waiting | Content::Image { thumbnail: true, .. });
+        self.preview_start_job();
+    }
+
+    // ---- Reading ahead ----
+
+    fn fit_area(&self) -> (i32, i32) {
+        let area = self.preview_geometry().area;
+        (area.w.max(1), area.h.max(1))
+    }
+
+    /// Keeps the picture being left, as going back to it is likely.
+    fn keep_shown(&mut self) {
+        let area = self.fit_area();
+        let Some(p) = &self.preview else { return };
+        let (Content::Image { image, thumbnail: false }, Some(seen), Some(size), None) = (&p.content, p.seen, p.size, &p.made_by) else { return };
+        // Not one that moves, was zoomed into, or was fitted to another size.
+        if image.frames() > 1 || (image.w, image.h) != decode::fitted(image.full.0, image.full.1, area).unwrap_or(image.full) {
+            return;
+        }
+        self.ahead.items.push(Ahead { generation: 0, path: p.path.clone(), seen, area, job: None, image: Some((image.clone(), size)) });
+    }
+
+    /// The rows either side of the cursor, the way it's going first.
+    fn ahead_rows(&self) -> [Option<usize>; 2] {
+        let next = (self.cursor + 1 < self.rows.len()).then_some(self.cursor + 1);
+        let previous = self.cursor.checked_sub(1);
+        if self.ahead.back { [previous, next] } else { [next, previous] }
+    }
+
+    /// Lets go of what isn't next to the cursor any more, stopping it if it's being read.
+    fn prune_ahead(&mut self) {
+        if self.ahead.items.is_empty() {
+            return;
+        }
+        let near: Vec<PathBuf> = match &self.listing {
+            Some(l) => self.ahead_rows().into_iter().flatten().chain([self.cursor]).filter_map(|row| self.rows.get(row)).map(|&id| l.path(id)).collect(),
+            None => Vec::new(),
+        };
+        self.ahead.items.retain(|a| near.contains(&a.path));
+    }
+
+    /// What's been read of this file ahead of time, if it's the same file at the same size.
+    fn take_ahead(&mut self, path: &Path, seen: Option<(u64, i64)>) -> Option<Ahead> {
+        let area = self.fit_area();
+        let at = self.ahead.items.iter().position(|a| a.path == path)?;
+        let found = self.ahead.items.swap_remove(at);
+        (Some(found.seen) == seen && found.area == area).then_some(found)
+    }
+
+    /// Something's showing, so there's time to get its neighbours ready.
+    fn read_ahead_soon(&mut self, now: Instant) {
+        if !self.viewer {
+            return;
+        }
+        if self.ahead.held { self.ahead.at = Some(now + HELD) } else { self.read_ahead() }
+    }
+
+    /// Starts reading one of the pictures either side, one at a time.
+    fn read_ahead(&mut self) {
+        self.ahead.at = None;
+        self.ahead.waiting = false;
+        // Only while looking through pictures: a video playing wants the processor more.
+        if !self.preview.as_ref().is_some_and(|p| p.job.is_none() && matches!(p.content, Content::Image { thumbnail: false, .. })) {
+            return;
+        }
+        let area = self.fit_area();
+        self.ahead.items.retain(|a| a.area == area);
+        self.prune_ahead();
+        if self.ahead.items.iter().any(|a| a.job.is_some()) {
+            return;
+        }
+        if self.loading || self.path_at_cursor().is_none_or(|path| self.preview.as_ref().is_none_or(|p| p.path != path)) {
+            self.ahead.waiting = true;
+            return;
+        }
+        let Some(l) = self.listing.as_ref() else { return };
+        for row in self.ahead_rows().into_iter().flatten() {
+            let id = self.rows[row];
+            let path = l.path(id);
+            let (size, mtime) = match l.stat(id) {
+                Stat::Known { size, mtime } => (size, mtime),
+                Stat::Unknown => {
+                    self.ahead.waiting = true;
+                    continue;
+                }
+                _ => continue,
+            };
+            // One that's been written to since is worth another go.
+            self.ahead.items.retain(|a| a.path != path || a.seen == (size, mtime));
+            // A link's size and time aren't its file's, and over a network this would fetch
+            // whole files nobody may look at.
+            if l.kind(id) != gannet_core::listing::Kind::File || size > AHEAD_MAX || !worth_reading_ahead(l.name(id)) || self.over_network(&path) || self.ahead.items.iter().any(|a| a.path == path) {
+                continue;
+            }
+            self.preview_gen += 1;
+            let generation = self.preview_gen;
+            let job = Job::ahead(self.hub.clone(), generation, path.clone(), (size, mtime), area);
+            self.ahead.items.push(Ahead { generation, path, seen: (size, mtime), area, job, image: None });
+            return;
+        }
+    }
+
+    fn on_ahead(&mut self, e: Event) {
+        let Some(a) = self.ahead.items.iter_mut().find(|a| a.generation == e.generation && a.job.is_some()) else { return };
+        a.job = None;
+        if let Found::Full { image, size } = e.found {
+            a.image = Some((image, size));
+        }
+        self.read_ahead();
     }
 
     /// Opens the preview window on the item under the cursor, or shows that item in the one
@@ -1285,6 +1555,7 @@ impl App {
     /// Goes to the next or previous file. The selection follows, as with plain arrows, unless
     /// that would lose a selection of several things.
     pub(crate) fn preview_move(&mut self, delta: isize) {
+        self.ahead.back = delta < 0;
         let keep_selection = self.sel_count > 1;
         self.step(delta, Mods { ctrl: keep_selection, ..Mods::default() });
         if let Some(path) = self.path_at_cursor()
@@ -1312,7 +1583,10 @@ impl App {
         // the start every time it grows.
         let overwritten = overwritten && !matches!(p.content, Content::Video(_));
         if p.path != path || overwritten {
-            self.preview_begin(path, false);
+            return self.preview_begin(path, false);
+        }
+        if self.ahead.waiting {
+            self.read_ahead();
         }
     }
 
@@ -1325,6 +1599,12 @@ impl App {
         }
         if self.preview.as_ref().is_some_and(|p| p.start_at.is_some_and(|t| t <= now)) {
             self.preview_start_job();
+        }
+        if self.preview.as_ref().is_some_and(|p| p.refit_at.is_some_and(|t| t <= now)) {
+            self.preview_refetch();
+        }
+        if self.ahead.at.is_some_and(|t| t <= now) {
+            self.read_ahead();
         }
         if let Some(video) = self.video_mut()
             && video.settled_at <= now
@@ -1354,7 +1634,7 @@ impl App {
             Content::Video(v) if v.settling.is_some() => Some(v.settled_at),
             _ => None,
         };
-        [p.start_at, p.loading_at, p.frame_at, held].into_iter().flatten().min()
+        [p.start_at, p.refit_at, p.loading_at, p.frame_at, held, self.ahead.at].into_iter().flatten().min()
     }
 
     /// Moves an animation on to the frame that's due.
@@ -1375,8 +1655,18 @@ impl App {
 
     pub fn on_preview(&mut self, e: Event) {
         let old = self.preview_rect();
-        let Some(p) = self.preview.as_mut().filter(|p| p.generation == e.generation) else { return };
+        let Some(p) = self.preview.as_mut().filter(|p| p.generation == e.generation) else { return self.on_ahead(e) };
+        if p.refetching && !matches!(e.found, Found::Full { .. } | Found::Scaled { .. }) {
+            // The file has gone or changed since. The listing says so if it matters, and what's
+            // showing was right when it was read.
+            if !matches!(e.found, Found::Thumbnail(_)) {
+                p.refetching = false;
+                p.job = None;
+            }
+            return;
+        }
         match e.found {
+            Found::NotAhead => return self.preview_start_job(),
             Found::Thumbnail(image) => {
                 if matches!(p.content, Content::Waiting) {
                     p.content = Content::Image { image, thumbnail: true };
@@ -1390,6 +1680,9 @@ impl App {
                 p.size = Some(size);
                 p.loading_at = None;
                 p.job = None;
+                p.refetching = false;
+                p.scaled = None;
+                p.scale_wanted = (0, 0);
                 self.preview_rescale();
             }
             Found::Message(text) => {
@@ -1500,6 +1793,9 @@ impl App {
                 }
             }
         }
+        if self.ahead.at.is_none() && self.preview.as_ref().is_some_and(|p| p.job.is_none() && matches!(p.content, Content::Image { thumbnail: false, .. })) {
+            self.read_ahead_soon(Instant::now());
+        }
         self.invalidate_popup(old);
     }
 
@@ -1574,8 +1870,8 @@ impl App {
         if frame.area.is_empty() {
             return None;
         }
-        let (scale, fit) = image_scale((frame.area.w, frame.area.h), image.w, image.h, *thumbnail, p.zoom);
-        Some(place(frame.area, image.w, image.h, scale, fit, p.pan))
+        let (scale, fit) = image_scale((frame.area.w, frame.area.h), image.full.0, image.full.1, *thumbnail, p.zoom);
+        Some(place(frame.area, image.full.0, image.full.1, scale, fit, p.pan))
     }
 
     /// Shrinking a big image well takes longer than a frame, so it happens off to the side.
@@ -1587,11 +1883,37 @@ impl App {
         if let Some(Preview { content: Content::Video(video), .. }) = self.preview.as_mut() {
             video.remote.set_size(area.w.max(1) as u32, area.h.max(1) as u32);
         }
+        let fit = self.fit_area();
+        // What's been read for another size is no use, so once this one settles it's read again.
+        if self.ahead.items.iter().any(|a| a.area != fit) {
+            self.ahead.at = Some(Instant::now() + HELD);
+        }
+        // The window often gets its real size just after it opens: start again to fit that, while
+        // little has been done.
+        if self.preview.as_ref().is_some_and(|p| p.job.is_some() && p.asked.0 != fit && p.job_at.elapsed() < MOVE_SETTLE && matches!(p.content, Content::Waiting | Content::Image { thumbnail: true, .. })) {
+            return self.preview_refetch();
+        }
         let Some(view) = self.preview_view() else { return };
         let hub = self.hub.clone();
         let Some(p) = self.preview.as_mut() else { return };
         let Content::Image { image, thumbnail: false } = &p.content else { return };
         let wanted = (view.dest.w, view.dest.h);
+        if image.is_shrunk() {
+            if (image.w as i32, image.h as i32) == wanted {
+                // Back to the size it was read for.
+                p.refit_at = None;
+                p.asked = (fit, true);
+                if std::mem::take(&mut p.refetching) {
+                    p.job = None;
+                }
+            } else if p.zoom.is_none() {
+                // Once the window stops changing size. Never twice for one size, whatever came.
+                p.refit_at = (p.asked != (fit, true)).then(|| Instant::now() + MOVE_SETTLE);
+            } else if p.asked.1 {
+                self.preview_refetch();
+            }
+            return;
+        }
         // A smooth copy of every frame of an animation would cost far more than it's worth.
         let smooth = worth_smoothing(&view) && image.frames() == 1;
         if p.scaled.as_ref().is_some_and(|s| (s.w, s.h) == wanted) || (p.scale_wanted == wanted && smooth) {
@@ -2410,7 +2732,7 @@ fn foot_parts(p: &Preview, view: Option<&View>, pdf_shown: Option<(usize, usize)
         (Content::Image { image, thumbnail: false }, Some(view)) => {
             let size = p.size.map(format::size);
             let by = p.made_by.as_ref().map(|by| format!("a picture by {by}"));
-            [Some(format!("{} × {}", image.w, image.h)), size, Some(format!("{:.0}%", view.scale * 100.0)), by].into_iter().flatten().collect()
+            [Some(format!("{} × {}", image.full.0, image.full.1)), size, Some(format!("{:.0}%", view.scale * 100.0)), by].into_iter().flatten().collect()
         }
         (Content::Pdf(pdf), _) => {
             let (shown, of) = pdf_shown.unwrap_or((1, pdf.pages.len()));
@@ -2441,7 +2763,7 @@ impl App {
             // What's said here is said again whenever it changes, so it leaves out what changes
             // while nothing new is shown: how far it's zoomed, the page scrolled to, and a count
             // still going.
-            Content::Image { image, thumbnail: false } => ("Picture".to_string(), [Some(format!("{} × {}", image.w, image.h)), p.size.map(format::size)].into_iter().flatten().collect()),
+            Content::Image { image, thumbnail: false } => ("Picture".to_string(), [Some(format!("{} × {}", image.full.0, image.full.1)), p.size.map(format::size)].into_iter().flatten().collect()),
             Content::Image { thumbnail: true, .. } => ("Picture".to_string(), vec!["Loading the full image…".to_string()]),
             Content::Info(info) => {
                 let contents = (info.mime == mime::FOLDER).then(|| match info.folder {
@@ -2611,7 +2933,10 @@ impl App {
         let dir = path.parent().map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
         let row = self.listing.as_ref().filter(|l| l.dir == dir && !self.loading).and_then(|l| name.as_ref().and_then(|n| self.rows.iter().position(|&i| *l.key(i) == **n)));
         match row {
-            Some(row) if !resort => self.move_cursor(row, Mods::default()),
+            Some(row) if !resort => {
+                self.ahead.back = row < self.cursor;
+                self.move_cursor(row, Mods::default());
+            }
             // Read again in the new order, for the arrows to walk.
             _ => self.go(Stop { dir, cursor_name: name, search: None }),
         }
@@ -2852,7 +3177,7 @@ mod tests {
         let cancel = event();
         let socket = dir.join("socket");
         let at = Place { path: &socket, kinds: &kinds, cache_home: None };
-        match fetch(&at, None, (100, 100), &cancel, &|_| {}) {
+        match fetch(&at, None, Room { area: (100, 100), shrink: true }, &cancel, &|_| {}) {
             Some(Found::Info(info)) => assert_eq!(info.mime, "inode/socket"),
             Some(Found::Message(m)) => panic!("socket: {m}"),
             _ => panic!("socket: no answer"),
@@ -2861,7 +3186,7 @@ mod tests {
         let folder = dir.join("folder");
         let at = Place { path: &folder, kinds: &kinds, cache_home: None };
         let sent = std::cell::RefCell::new(Vec::new());
-        match fetch(&at, None, (100, 100), &cancel, &|found| sent.borrow_mut().push(found)) {
+        match fetch(&at, None, Room { area: (100, 100), shrink: true }, &cancel, &|found| sent.borrow_mut().push(found)) {
             Some(Found::Folder(tally)) => assert_eq!((tally.items, tally.bytes, tally.done), (1, 1234, true)),
             _ => panic!("folder: no count"),
         }
@@ -2920,6 +3245,34 @@ mod tests {
         let image = ImageBuf::from_memfd(&memfd_with(&wrote(1, 2, &[1, 2, 3, 4, 5, 6, 7, 8]))).unwrap();
         assert_eq!((image.w, image.h), (1, 2));
         assert_eq!(image.pixels(), [1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    fn fitted(w: u32, h: u32, full: (u32, u32), pixels: &[u8]) -> Vec<u8> {
+        let mut out = decode::FITTED_MAGIC.to_vec();
+        [w, h, full.0, full.1].iter().for_each(|n| out.extend_from_slice(&n.to_ne_bytes()));
+        out.extend_from_slice(pixels);
+        out
+    }
+
+    #[test]
+    fn a_shrunk_picture_knows_the_size_it_had() {
+        let image = ImageBuf::from_memfd(&memfd_with(&fitted(1, 2, (100, 200), &[1, 2, 3, 4, 5, 6, 7, 8]))).unwrap();
+        assert_eq!((image.w, image.h, image.full, image.is_shrunk()), (1, 2, (100, 200), true));
+        assert_eq!(image.pixels(), [1, 2, 3, 4, 5, 6, 7, 8]);
+        // Fewer pixels than claimed, a picture that grew, and no room for the header.
+        assert!(ImageBuf::from_memfd(&memfd_with(&fitted(2, 2, (100, 200), &[0; 8]))).is_none());
+        assert!(ImageBuf::from_memfd(&memfd_with(&fitted(1, 2, (1, 1), &[0; 8]))).is_none());
+        assert!(ImageBuf::from_memfd(&memfd_with(&fitted(1, 2, (9, 9), &[])[..decode::HEADER + 2])).is_none());
+    }
+
+    #[test]
+    fn only_pictures_gannet_reads_itself_are_read_ahead() {
+        for name in ["a.jpg", "b.JPEG", "c.d.png", "e.webp"] {
+            assert!(worth_reading_ahead(name.as_bytes()), "{name}");
+        }
+        for name in ["jpg", "a.gif", "a.mp4", "a.pdf", "a.", "", "a.heic"] {
+            assert!(!worth_reading_ahead(name.as_bytes()), "{name}");
+        }
     }
 
     #[test]

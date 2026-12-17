@@ -425,10 +425,11 @@ fn main() {
                     if manager {
                         app.session_bus = Some(address.clone());
                     }
+                    // The preview reads nothing ahead from a share.
+                    app.gvfs_root = runtime.as_ref().map(|r| r.join("gvfs"));
                     // Any window with a sidebar shows the network shares, a chooser's too.
                     if !app.viewer {
                         app.network_bus = Some(address.clone());
-                        app.gvfs_root = runtime.as_ref().map(|r| r.join("gvfs"));
                     }
                     session::watch(hub.clone(), address, manager, !app.viewer, a11y.shared.clone(), std::env::var("AT_SPI_BUS_ADDRESS").ok());
                 }
@@ -1203,7 +1204,7 @@ mod bench {
             Content::Waiting if p.loading_shown => ("loading", 0, 0, ""),
             Content::Waiting => ("waiting", 0, 0, ""),
             Content::Image { image, thumbnail: true } => ("thumbnail", image.w, image.h, ""),
-            Content::Image { image, thumbnail: false } => ("image", image.w, image.h, ""),
+            Content::Image { image, thumbnail: false } => ("image", image.full.0, image.full.1, ""),
             Content::Video(Video { sound: Some(info), .. }) => ("sound", 0, 0, info.description.as_str()),
             Content::Video(video) => ("video", video.frame.map_or(0, |f| f.1), video.frame.map_or(0, |f| f.2), ""),
             Content::Message(m) => ("message", 0, 0, m.as_str()),
@@ -1265,9 +1266,14 @@ mod bench {
             Content::Info(crate::preview::Info { folder: Some(t), .. }) => format!("{{\"items\":{},\"bytes\":{},\"done\":{},\"incomplete\":{}}}", t.items, t.bytes, t.done, t.incomplete),
             _ => "null".to_string(),
         };
+        // How many pixels are held, which are fewer than the file's while it's shrunk to fit.
+        let pixels = match &p.content {
+            Content::Image { image, .. } => (image.w, image.h),
+            _ => (0, 0),
+        };
         let zoom = p.zoom.map_or_else(|| "null".to_string(), |z| format!("{z:.3}"));
         format!(
-            "{{\"name\":{},\"state\":{},\"kind\":{kind},\"w\":{w},\"h\":{h},\"frame\":{},\"frames\":{frames},\"message\":{},\"zoom\":{zoom},\"pan\":[{:.0},{:.0}],\"scaled\":{},\"size\":{},\"rect\":[{},{},{},{}],\"video\":{video},\"doc\":{doc},\"folder\":{folder},\"pdf\":{pdf},\"by\":{by}}}",
+            "{{\"name\":{},\"state\":{},\"kind\":{kind},\"w\":{w},\"h\":{h},\"frame\":{},\"frames\":{frames},\"message\":{},\"zoom\":{zoom},\"pan\":[{:.0},{:.0}],\"scaled\":{},\"pixels\":[{},{}],\"ahead\":[{}],\"size\":{},\"rect\":[{},{},{},{}],\"video\":{video},\"doc\":{doc},\"folder\":{folder},\"pdf\":{pdf},\"by\":{by}}}",
             esc(&name),
             esc(state),
             p.frame,
@@ -1275,6 +1281,9 @@ mod bench {
             p.pan.0,
             p.pan.1,
             p.has_scaled(),
+            pixels.0,
+            pixels.1,
+            a.ahead.ready().map(|n| esc(&n)).collect::<Vec<_>>().join(","),
             p.size.unwrap_or(0),
             rect.x,
             rect.y,

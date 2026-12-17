@@ -15,7 +15,7 @@ use image::codecs::png::PngDecoder;
 use image::codecs::webp::WebPDecoder;
 use image::error::ImageError;
 use image::metadata::Orientation;
-use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
+use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage};
 
 /// The argument that makes this program a decoder rather than a window.
 pub const ARG: &str = "--preview-helper";
@@ -42,6 +42,16 @@ pub const ANIMATION_MAGIC: &[u8; 4] = b"GNPA";
 /// More than this and an animation is cut short, as it is when all its frames would come to more
 /// pixels than one image may have.
 pub const MAX_FRAMES: u32 = 2000;
+
+/// After `ARG`, then the space as "960,640": shrink the image to fit it, if it's bigger.
+pub const FIT_ARG: &str = "fit=";
+/// The same, for a file that isn't showing yet. An image that moves is left alone, as all its
+/// frames would be a lot to hold for a file nobody may look at.
+pub const AHEAD_ARG: &str = "ahead=";
+/// An image shrunk to fit starts with this in `MAGIC`'s place, then its width and height, then the
+/// width and height it had in the file.
+pub const FITTED_MAGIC: &[u8; 4] = b"GNPF";
+pub const FITTED_HEADER: usize = 20;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 /// Past this, a photo is a poster scan or a trap. At 4 bytes a pixel, this is 600 MB.
@@ -73,6 +83,8 @@ pub fn helper_main(mode: Option<&str>) -> ! {
         Some(TEXT_ARG) => document(input, output, false),
         Some(MARKDOWN_ARG) => document(input, output, true),
         Some(THUMBNAIL_MODE) => thumbnail(input, output),
+        Some(fit) if let Some(area) = fit.strip_prefix(FIT_ARG).and_then(space) => decode_to_fit(input, output, area, false),
+        Some(fit) if let Some(area) = fit.strip_prefix(AHEAD_ARG).and_then(space) => decode_to_fit(input, output, area, true),
         _ => decode(input, output),
     };
     std::process::exit(match done {
@@ -470,6 +482,88 @@ pub fn decode<R: Read + Seek>(input: R, mut output: impl Write) -> Result<(), Fa
     write_still(still(input, format)?, &mut output)
 }
 
+fn space(text: &str) -> Option<(i32, i32)> {
+    let (w, h) = text.split_once(',')?;
+    Some((w.parse().ok()?, h.parse().ok()?))
+}
+
+/// The size an image of `w` by `h` has when it's shrunk to fit a space, or `None` if it fits as
+/// it is.
+pub fn fitted(w: u32, h: u32, area: (i32, i32)) -> Option<(u32, u32)> {
+    let scale = (area.0 as f64 / w as f64).min(area.1 as f64 / h as f64);
+    (scale < 1.0).then(|| (((w as f64 * scale).round() as u32).max(1), ((h as f64 * scale).round() as u32).max(1)))
+}
+
+/// Like `decode`, but a still image bigger than `area` comes out shrunk to fit it. That's far less
+/// to write, pass on and hold than the whole of a photo. With `ahead`, an image that moves is
+/// `Unsupported`.
+pub fn decode_to_fit<R: Read + Seek>(input: R, mut output: impl Write, area: (i32, i32), ahead: bool) -> Result<(), Failure> {
+    let reader = ImageReader::new(BufReader::new(input)).with_guessed_format().map_err(|_| Failure::Damaged)?;
+    let Some(format) = reader.format() else { return Err(Failure::Unsupported) };
+    let mut input = reader.into_inner();
+    if let Some(frames) = animation(format, &mut input)? {
+        return if ahead { Err(Failure::Unsupported) } else { write_animation(frames, &mut output) };
+    }
+    let (mut image, orientation) = as_stored(input, format)?;
+    let sideways = matches!(orientation, Orientation::Rotate90 | Orientation::Rotate270 | Orientation::Rotate90FlipH | Orientation::Rotate270FlipH);
+    let turned = |(w, h): (u32, u32)| if sideways { (h, w) } else { (w, h) };
+    let (w, h) = turned((image.width(), image.height()));
+    let Some(size) = fitted(w, h, area) else {
+        image.apply_orientation(orientation);
+        return write_still(image, &mut output);
+    };
+    // Turned once it's small, which is far less to move.
+    let (sw, sh) = turned(size);
+    let mut small = DynamicImage::ImageRgba8(shrink(image, sw, sh).ok_or(Failure::TooLarge)?);
+    small.apply_orientation(orientation);
+    let mut header = FITTED_MAGIC.to_vec();
+    for n in [size.0, size.1, w, h] {
+        header.extend_from_slice(&n.to_ne_bytes());
+    }
+    output.write_all(&header).map_err(|_| Failure::TooLarge)?;
+    output.write_all(small.as_bytes()).map_err(|_| Failure::TooLarge)
+}
+
+/// Shrinks by averaging, to the same pixels as `preview::box_scale` gives for the image as it's
+/// stored.
+fn shrink(image: DynamicImage, w: u32, h: u32) -> Option<RgbaImage> {
+    let (sw, sh, dw, dh) = (image.width() as usize, image.height() as usize, w as usize, h as usize);
+    let pixels = match &image {
+        // Most photos. With no alpha to weigh, and no copy with alpha made first.
+        DynamicImage::ImageRgb8(i) => shrink_opaque(i.as_raw(), sw, sh, dw, dh),
+        _ => crate::preview::box_scale(image.into_rgba8().as_raw(), sw, sh, dw, dh, &std::sync::atomic::AtomicBool::new(false))?,
+    };
+    RgbaImage::from_raw(w, h, pixels)
+}
+
+fn shrink_opaque(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
+    let columns: Vec<(usize, usize)> = (0..dw).map(|x| (x * sw / dw, ((x + 1) * sw / dw).max(x * sw / dw + 1))).collect();
+    let mut out = Vec::with_capacity(dw * dh * 4);
+    let mut sums = vec![[0u64; 3]; dw];
+    for y in 0..dh {
+        let y0 = y * sh / dh;
+        let y1 = ((y + 1) * sh / dh).max(y0 + 1);
+        sums.fill([0; 3]);
+        for line in src[y0 * sw * 3..y1 * sw * 3].chunks_exact(sw * 3) {
+            for (sum, &(x0, x1)) in sums.iter_mut().zip(&columns) {
+                // A line is at most `MAX_SIDE` pixels, so this can't overflow.
+                let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
+                for p in line[x0 * 3..x1 * 3].as_chunks::<3>().0 {
+                    r += p[0] as u32;
+                    g += p[1] as u32;
+                    b += p[2] as u32;
+                }
+                *sum = [sum[0] + r as u64, sum[1] + g as u64, sum[2] + b as u64];
+            }
+        }
+        for (sum, &(x0, x1)) in sums.iter().zip(&columns) {
+            let n = ((x1 - x0) * (y1 - y0)) as u64;
+            out.extend_from_slice(&[(sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8, 255]);
+        }
+    }
+    out
+}
+
 /// A picture of the image for a list row: its first frame, upright, shrunk to fit a "normal"
 /// freedesktop thumbnail if it's bigger.
 pub fn thumbnail<R: Read + Seek>(input: R, mut output: impl Write) -> Result<(), Failure> {
@@ -484,7 +578,14 @@ pub fn thumbnail<R: Read + Seek>(input: R, mut output: impl Write) -> Result<(),
 }
 
 /// The image `input` holds, or its first frame, upright.
-fn still<R: Read + Seek>(mut input: BufReader<R>, format: ImageFormat) -> Result<DynamicImage, Failure> {
+fn still<R: Read + Seek>(input: BufReader<R>, format: ImageFormat) -> Result<DynamicImage, Failure> {
+    let (mut image, orientation) = as_stored(input, format)?;
+    image.apply_orientation(orientation);
+    Ok(image)
+}
+
+/// The image as the file holds it, and how to turn it to be upright.
+fn as_stored<R: Read + Seek>(mut input: BufReader<R>, format: ImageFormat) -> Result<(DynamicImage, Orientation), Failure> {
     input.rewind().map_err(|_| Failure::Damaged)?;
     let mut reader = ImageReader::with_format(input, format);
     reader.limits(limits());
@@ -495,9 +596,7 @@ fn still<R: Read + Seek>(mut input: BufReader<R>, format: ImageFormat) -> Result
     }
     // Phones save photos on their side and record which way is up.
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
-    let mut image = DynamicImage::from_decoder(decoder).map_err(classify)?;
-    image.apply_orientation(orientation);
-    Ok(image)
+    Ok((DynamicImage::from_decoder(decoder).map_err(classify)?, orientation))
 }
 
 fn write_still(image: DynamicImage, output: &mut impl Write) -> Result<(), Failure> {
@@ -594,7 +693,7 @@ fn write_animation(frames: image::Frames, output: &mut impl Write) -> Result<(),
 mod tests {
     use super::*;
     use image::codecs::jpeg::JpegEncoder;
-    use image::{ImageEncoder, RgbImage, RgbaImage};
+    use image::{ImageEncoder, RgbImage};
     use std::io::Cursor;
 
     fn run(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), Failure> {
@@ -740,6 +839,55 @@ mod tests {
         assert_eq!(thumb(&png[..png.len() / 2]).unwrap_err(), Failure::Damaged);
     }
 
+    fn fit(bytes: &[u8], area: (i32, i32), ahead: bool) -> Result<Vec<u8>, Failure> {
+        let mut out = Vec::new();
+        decode_to_fit(Cursor::new(bytes), &mut out, area, ahead)?;
+        Ok(out)
+    }
+
+    fn fit_header(out: &[u8]) -> [u32; 4] {
+        assert_eq!(&out[..4], FITTED_MAGIC);
+        std::array::from_fn(|i| u32::from_ne_bytes(out[4 + i * 4..8 + i * 4].try_into().unwrap()))
+    }
+
+    #[test]
+    fn shrinking_to_fit_gives_the_pixels_the_window_would_make() {
+        let noise = |x: u32, y: u32, n: u32| ((x * 31 + y * 17 + x * y * 7 + n * 91) % 256) as u8;
+        let opaque = RgbImage::from_fn(317, 203, |x, y| image::Rgb([noise(x, y, 0), noise(x, y, 1), noise(x, y, 2)]));
+        let mut rgb = Cursor::new(Vec::new());
+        opaque.write_to(&mut rgb, image::ImageFormat::Png).unwrap();
+        let clear = RgbaImage::from_fn(317, 203, |x, y| image::Rgba([noise(x, y, 0), noise(x, y, 1), noise(x, y, 2), noise(x, y, 3)]));
+        for png in [rgb.into_inner(), encoded(&clear, image::ImageFormat::Png)] {
+            let (w, h, whole) = run(&png).unwrap();
+            let out = fit(&png, (100, 100), false).unwrap();
+            assert_eq!(fit_header(&out), [100, 64, 317, 203]);
+            let want = crate::preview::box_scale(&whole, w as usize, h as usize, 100, 64, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+            assert!(out[FITTED_HEADER..] == want, "the same pixels");
+        }
+    }
+
+    #[test]
+    fn a_small_image_isnt_shrunk_and_a_sideways_one_fits_upright() {
+        let png = encoded(&two_by_one(), image::ImageFormat::Png);
+        let mut whole = Vec::new();
+        decode(Cursor::new(&png), &mut whole).unwrap();
+        assert_eq!(fit(&png, (2, 1), false).unwrap(), whole);
+
+        let (w, h, _) = run(&sideways_jpeg()).unwrap();
+        assert!(h > w, "upright");
+        let out = fit(&sideways_jpeg(), (w as i32, h as i32 / 2), false).unwrap();
+        let [fw, fh, full_w, full_h] = fit_header(&out);
+        assert_eq!((full_w, full_h, fh), (w, h, h / 2));
+        assert_eq!(out.len(), FITTED_HEADER + (fw * fh * 4) as usize);
+    }
+
+    #[test]
+    fn an_image_that_moves_isnt_read_ahead() {
+        let moving = gif(&[(1, 50), (2, 50)]);
+        assert_eq!(fit(&moving, (1, 1), true).unwrap_err(), Failure::Unsupported);
+        assert_eq!(&fit(&moving, (1, 1), false).unwrap()[..4], ANIMATION_MAGIC);
+    }
+
     #[test]
     fn a_damaged_image_says_so() {
         let png = encoded(&two_by_one(), image::ImageFormat::Png);
@@ -796,6 +944,8 @@ mod tests {
             run(&jpeg).unwrap();
             others.iter().for_each(|other| drop(run(other).unwrap()));
             run(&big).unwrap();
+            fit(&big, (900, 600), false).unwrap();
+            fit(&jpeg, (1, 1), true).unwrap();
             std::process::exit(REACHED_THE_END);
         }
         // Past the harness, which isn't allowed to carry on as normal in here.
