@@ -10,13 +10,13 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, OsStr, OsString};
 use std::mem::MaybeUninit;
-use std::os::unix::ffi::OsStrExt;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
-use rustix::fs::{Mode, OFlags, RawDir};
 use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
+use rustix::fs::{Mode, OFlags, RawDir};
 use rustix::io::Errno;
 
 use crate::mounts::Mount;
@@ -37,7 +37,11 @@ pub struct Count {
 
 impl Count {
     pub fn new(all: u32, shown: u32) -> Self {
-        Self { all, shown, more: false }
+        Self {
+            all,
+            shown,
+            more: false,
+        }
     }
 
     /// The count the list shows, by the show-hidden setting.
@@ -88,7 +92,14 @@ impl Stamp {
     /// seconds old, normally `STAMP_SETTLE_SECS`.
     pub fn of(fd: BorrowedFd<'_>, settle: i64) -> Option<Self> {
         let st = rustix::fs::fstat(fd).ok()?;
-        let stamp = Self { dev: st.st_dev as u64, ino: st.st_ino as u64, sec: st.st_mtime as i64, nsec: st.st_mtime_nsec as u32, ctime_sec: st.st_ctime as i64, ctime_nsec: st.st_ctime_nsec as u32 };
+        let stamp = Self {
+            dev: st.st_dev as u64,
+            ino: st.st_ino as u64,
+            sec: st.st_mtime as i64,
+            nsec: st.st_mtime_nsec as u32,
+            ctime_sec: st.st_ctime as i64,
+            ctime_nsec: st.st_ctime_nsec as u32,
+        };
         stamp.taken(crate::time::now(), settle)
     }
 
@@ -103,10 +114,20 @@ impl Stamp {
 /// handed to `opened`, to be watched before it's read, so a change during the count isn't
 /// missed; it returns false when the folder needn't be read after all. Reading stops once more
 /// than `CAP` items that aren't hidden are found, or `READ_CEILING` entries are read.
-pub fn count_in(dir: BorrowedFd<'_>, name: &CStr, buf: &mut [MaybeUninit<u8>], opened: impl FnOnce(BorrowedFd<'_>) -> bool) -> Result<Opened, Errno> {
+pub fn count_in(
+    dir: BorrowedFd<'_>,
+    name: &CStr,
+    buf: &mut [MaybeUninit<u8>],
+    opened: impl FnOnce(BorrowedFd<'_>) -> bool,
+) -> Result<Opened, Errno> {
     // O_NONBLOCK and O_DIRECTORY: anything that isn't a folder fails at once, and nothing hangs
     // opening it. NOFOLLOW isn't set, as a link to a folder is counted as the folder.
-    let fd = rustix::fs::openat(dir, name, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty())?;
+    let fd = rustix::fs::openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
     if !opened(fd.as_fd()) {
         return Ok(Opened::Kept);
     }
@@ -116,7 +137,10 @@ pub fn count_in(dir: BorrowedFd<'_>, name: &CStr, buf: &mut [MaybeUninit<u8>], o
 /// Whether a count that failed this way could work if tried again: out of file descriptors, or
 /// interrupted. Anything else, as no permission or nothing there, stays failed.
 pub fn transient(e: Errno) -> bool {
-    matches!(e, Errno::MFILE | Errno::NFILE | Errno::AGAIN | Errno::INTR | Errno::NOMEM)
+    matches!(
+        e,
+        Errno::MFILE | Errno::NFILE | Errno::AGAIN | Errno::INTR | Errno::NOMEM
+    )
 }
 
 fn count_open(fd: &OwnedFd, buf: &mut [MaybeUninit<u8>], ceiling: u32) -> Result<Count, Errno> {
@@ -132,7 +156,11 @@ fn count_open(fd: &OwnedFd, buf: &mut [MaybeUninit<u8>], ceiling: u32) -> Result
         // So many entries, mostly hidden, that how many show can't be told without reading on,
         // and here's one more: at least what's been seen.
         if read >= ceiling {
-            return Ok(Count { all: CAP + 1, shown: c.shown, more: true });
+            return Ok(Count {
+                all: CAP + 1,
+                shown: c.shown,
+                more: true,
+            });
         }
         read += 1;
         c.all = c.all.saturating_add(1);
@@ -175,7 +203,8 @@ impl Policy {
     /// it, so nothing here touches a network place, and a dead one can't hang the check.
     pub fn allows(&self, name: &[u8]) -> bool {
         let Some(real) = &self.real else { return false };
-        self.resolve(real.clone(), Path::new(OsStr::from_bytes(name))).is_some()
+        self.resolve(real.clone(), Path::new(OsStr::from_bytes(name)))
+            .is_some()
     }
 
     fn counted(&self, path: &Path) -> bool {
@@ -208,7 +237,9 @@ impl Policy {
                     push_components(&mut todo, &mut base, &target);
                 }
                 // Not a link (EINVAL): a real step.
-                Err(e) if e.raw_os_error() == Some(rustix::io::Errno::INVAL.raw_os_error()) => base = next,
+                Err(e) if e.raw_os_error() == Some(rustix::io::Errno::INVAL.raw_os_error()) => {
+                    base = next
+                }
                 Err(_) => return None,
             }
         }
@@ -240,9 +271,12 @@ fn push_components(todo: &mut Vec<OsString>, base: &mut PathBuf, path: &Path) {
 /// Whether `path` is on a filesystem that's counted. `/` always is, even as a container's
 /// fuse-overlayfs root, as the path bar's suggestions treat it.
 fn counted_in(mounts: &[Mount], path: &Path) -> bool {
-    mounts.iter().filter(|m| path.starts_with(&m.point)).max_by_key(|m| m.point.as_os_str().len()).is_none_or(|m| m.point == Path::new("/") || !uncounted(&m.fs_type))
+    mounts
+        .iter()
+        .filter(|m| path.starts_with(&m.point))
+        .max_by_key(|m| m.point.as_os_str().len())
+        .is_none_or(|m| m.point == Path::new("/") || !uncounted(&m.fs_type))
 }
-
 
 /// How many folders one listing watches at most. Scrolling through a folder of more folders
 /// than this still counts each, but those past it aren't kept up to date until they're on screen
@@ -252,7 +286,12 @@ pub const MAX_WATCHES: usize = 1024;
 /// What a change in a counted folder looks like. A watch goes after its first event, as
 /// `ONESHOT`, and counting the folder again watches it again, so a busy folder wakes the
 /// window at most once each time it's counted.
-const MASK: WatchFlags = WatchFlags::CREATE.union(WatchFlags::DELETE).union(WatchFlags::MOVED_FROM).union(WatchFlags::MOVED_TO).union(WatchFlags::ONLYDIR).union(WatchFlags::ONESHOT);
+const MASK: WatchFlags = WatchFlags::CREATE
+    .union(WatchFlags::DELETE)
+    .union(WatchFlags::MOVED_FROM)
+    .union(WatchFlags::MOVED_TO)
+    .union(WatchFlags::ONLYDIR)
+    .union(WatchFlags::ONESHOT);
 
 /// The watches on counted folders. The window polls `as_fd`, and `drain` says which rows'
 /// folders changed. Each listing starts a new generation, which lets go of the last one's
@@ -288,12 +327,17 @@ pub enum Added {
 impl Watches {
     pub fn new() -> rustix::io::Result<Self> {
         let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?;
-        Ok(Self { fd, inner: Mutex::new(Inner::default()) })
+        Ok(Self {
+            fd,
+            inner: Mutex::new(Inner::default()),
+        })
     }
 
     /// Lets go of every watch, for a new listing, and returns its generation.
     pub fn begin(&self) -> u64 {
-        let Ok(mut inner) = self.inner.lock() else { return 0 };
+        let Ok(mut inner) = self.inner.lock() else {
+            return 0;
+        };
         for wd in std::mem::take(&mut inner.rows).into_keys() {
             let _ = inotify::remove_watch(&self.fd, wd);
         }
@@ -305,7 +349,9 @@ impl Watches {
     /// Watches an open folder for a row of the listing of `generation`, unless a newer listing
     /// has started. Added through `/proc/self/fd`, so no name is looked up.
     pub fn add(&self, generation: u64, folder: BorrowedFd<'_>, row: u32) -> Added {
-        let Ok(mut inner) = self.inner.lock() else { return Added::Failed };
+        let Ok(mut inner) = self.inner.lock() else {
+            return Added::Failed;
+        };
         if inner.generation != generation {
             return Added::Old;
         }
@@ -314,7 +360,13 @@ impl Watches {
             return Added::Failed;
         }
         let full = inner.rows.len() >= MAX_WATCHES;
-        let Ok(wd) = inotify::add_watch(&self.fd, format!("/proc/self/fd/{}", folder.as_raw_fd()), MASK) else { return Added::Failed };
+        let Ok(wd) = inotify::add_watch(
+            &self.fd,
+            format!("/proc/self/fd/{}", folder.as_raw_fd()),
+            MASK,
+        ) else {
+            return Added::Failed;
+        };
         // A folder already watched, as through a link to it, takes no more room: only a new
         // watch counts against the limit.
         if full && !inner.rows.contains_key(&wd) {
@@ -373,7 +425,9 @@ impl Watches {
                 Err(_) => break,
             }
         }
-        let Ok(mut inner) = self.inner.lock() else { return Vec::new() };
+        let Ok(mut inner) = self.inner.lock() else {
+            return Vec::new();
+        };
         let mut out = Vec::new();
         // Events were lost: every folder watched counts again.
         if wds.contains(&-1) {
@@ -417,7 +471,14 @@ mod tests {
     fn count(dir: &Path, name: &str) -> Option<Count> {
         let d = fs::File::open(dir).unwrap();
         let mut buf = vec![MaybeUninit::uninit(); 32 * 1024];
-        match count_in(d.as_fd(), &std::ffi::CString::new(name).unwrap(), &mut buf, |_| true).ok()? {
+        match count_in(
+            d.as_fd(),
+            &std::ffi::CString::new(name).unwrap(),
+            &mut buf,
+            |_| true,
+        )
+        .ok()?
+        {
             Opened::Counted(c) => Some(c),
             Opened::Kept => None,
         }
@@ -463,7 +524,11 @@ mod tests {
     }
 
     fn mount(point: &str, fs_type: &str) -> Mount {
-        Mount { point: point.into(), fs_type: fs_type.into(), source: String::new() }
+        Mount {
+            point: point.into(),
+            fs_type: fs_type.into(),
+            source: String::new(),
+        }
     }
 
     #[test]
@@ -476,7 +541,13 @@ mod tests {
         s.dir("gvfs/share/photos");
         s.dir("win/x");
         s.dir("auto");
-        let mounts = vec![mount("/", "ext4"), mount(&p("home/nas"), "nfs4"), mount(&p("gvfs"), "fuse.gvfsd-fuse"), mount(&p("win"), "fuseblk"), mount(&p("auto"), "autofs")];
+        let mounts = vec![
+            mount("/", "ext4"),
+            mount(&p("home/nas"), "nfs4"),
+            mount(&p("gvfs"), "fuse.gvfsd-fuse"),
+            mount(&p("win"), "fuseblk"),
+            mount(&p("auto"), "autofs"),
+        ];
         let link = |target: &str, at: &str| symlink(target, root.join(at)).unwrap();
         let home = Policy::new(Some(root.join("home")), mounts.clone());
         assert!(home.allows(b"Documents"));
@@ -487,14 +558,42 @@ mod tests {
         assert!(!home.allows(b"up"), "a link into a share, by way of ..");
         link(&p("home/Documents"), "home/docs");
         assert!(home.allows(b"docs"), "an absolute link to a local folder");
-        assert!(!Policy::new(Some(root.join("gvfs/share")), mounts.clone()).allows(b"photos"), "inside a GVfs share");
-        assert!(!Policy::new(Some(root.join("home/nas/films")), mounts.clone()).allows(b"x"), "inside an NFS share");
-        assert!(Policy::new(Some(root.join("win")), mounts.clone()).allows(b"x"), "a local disk through FUSE");
-        assert!(!Policy::new(Some(root.clone()), mounts.clone()).allows(b"auto"), "an automount that isn't mounted yet");
-        assert!(!Policy::new(None, mounts).allows(b"x"), "a folder with no real path");
+        assert!(
+            !Policy::new(Some(root.join("gvfs/share")), mounts.clone()).allows(b"photos"),
+            "inside a GVfs share"
+        );
+        assert!(
+            !Policy::new(Some(root.join("home/nas/films")), mounts.clone()).allows(b"x"),
+            "inside an NFS share"
+        );
+        assert!(
+            Policy::new(Some(root.join("win")), mounts.clone()).allows(b"x"),
+            "a local disk through FUSE"
+        );
+        assert!(
+            !Policy::new(Some(root.clone()), mounts.clone()).allows(b"auto"),
+            "an automount that isn't mounted yet"
+        );
+        assert!(
+            !Policy::new(None, mounts).allows(b"x"),
+            "a folder with no real path"
+        );
         // The same kinds the path bar's suggestions avoid, and never the root.
-        assert!(uncounted("sshfs") && uncounted("afs") && uncounted("fuse.rclone") && !uncounted("fuseblk") && !uncounted("ext4"));
-        assert!(Policy::new(Some(root.join("home")), vec![mount("/", "fuse.fuse-overlayfs")]).allows(b"Documents"), "a container's root through FUSE is still counted");
+        assert!(
+            uncounted("sshfs")
+                && uncounted("afs")
+                && uncounted("fuse.rclone")
+                && !uncounted("fuseblk")
+                && !uncounted("ext4")
+        );
+        assert!(
+            Policy::new(
+                Some(root.join("home")),
+                vec![mount("/", "fuse.fuse-overlayfs")]
+            )
+            .allows(b"Documents"),
+            "a container's root through FUSE is still counted"
+        );
     }
 
     #[test]
@@ -504,7 +603,10 @@ mod tests {
         s.dir("here");
         s.dir("nas/films");
         s.dir("local/stuff");
-        let mounts = vec![mount("/", "ext4"), mount(&root.join("nas").to_string_lossy(), "nfs4")];
+        let mounts = vec![
+            mount("/", "ext4"),
+            mount(&root.join("nas").to_string_lossy(), "nfs4"),
+        ];
         let link = |target: &str, at: &str| symlink(target, root.join(at)).unwrap();
         let here = Policy::new(Some(root.join("here")), mounts);
         // A link to a link to the share.
@@ -514,7 +616,10 @@ mod tests {
         // A link through a linked folder that's the share.
         link("nas", "via");
         link("../via/films", "here/through");
-        assert!(!here.allows(b"through"), "a link through a linked folder into a share");
+        assert!(
+            !here.allows(b"through"),
+            "a link through a linked folder into a share"
+        );
         // Links that stay local are followed to the end.
         link("local", "loc");
         link("../loc/stuff", "here/fine");
@@ -540,9 +645,25 @@ mod tests {
         let c = count_open(&fd, &mut buf, 10).unwrap();
         // Exactly as many as the ceiling: all read, nothing more to guess.
         let fd30: OwnedFd = fs::File::open(&d).unwrap().into();
-        assert_eq!(count_open(&fd30, &mut buf, 30), Ok(Count::new(30, 0)), "exactly the ceiling isn't \"0+\"");
-        assert_eq!(c, Count { all: CAP + 1, shown: 0, more: true }, "past the ceiling: what showed so far, and maybe more");
-        assert!((c.items(false), c.more(false)) == (0, true) && (c.items(true), c.more(true)) == (CAP + 1, false), "with hidden ones showing, over the cap");
+        assert_eq!(
+            count_open(&fd30, &mut buf, 30),
+            Ok(Count::new(30, 0)),
+            "exactly the ceiling isn't \"0+\""
+        );
+        assert_eq!(
+            c,
+            Count {
+                all: CAP + 1,
+                shown: 0,
+                more: true
+            },
+            "past the ceiling: what showed so far, and maybe more"
+        );
+        assert!(
+            (c.items(false), c.more(false)) == (0, true)
+                && (c.items(true), c.more(true)) == (CAP + 1, false),
+            "with hidden ones showing, over the cap"
+        );
         fs::File::create(d.join("shown")).unwrap();
         let fd: OwnedFd = fs::File::open(&d).unwrap().into();
         assert_eq!(count_open(&fd, &mut buf, 100), Ok(Count::new(31, 1)));
@@ -556,12 +677,19 @@ mod tests {
         let g = w.begin();
         let d = fs::File::open(s.path()).unwrap();
         let mut buf = vec![MaybeUninit::uninit(); 4096];
-        count_in(d.as_fd(), c"sub", &mut buf, |f| w.add(g, f, 7) == Added::Watched).unwrap();
+        count_in(d.as_fd(), c"sub", &mut buf, |f| {
+            w.add(g, f, 7) == Added::Watched
+        })
+        .unwrap();
         assert_eq!(w.drain(), Vec::<u32>::new(), "counting isn't a change");
         fs::File::create(sub.join("new")).unwrap();
         assert_eq!(w.drain(), [7]);
         fs::File::create(sub.join("newer")).unwrap();
-        assert_eq!(w.drain(), Vec::<u32>::new(), "a watch fires once, until counted again");
+        assert_eq!(
+            w.drain(),
+            Vec::<u32>::new(),
+            "a watch fires once, until counted again"
+        );
     }
 
     #[test]
@@ -602,10 +730,16 @@ mod tests {
         let d = fs::File::open(s.path()).unwrap();
         let mut buf = vec![MaybeUninit::uninit(); 4096];
         w.fail_adds(true);
-        count_in(d.as_fd(), c"a", &mut buf, |f| w.add(g, f, 1) == Added::Failed).unwrap();
+        count_in(d.as_fd(), c"a", &mut buf, |f| {
+            w.add(g, f, 1) == Added::Failed
+        })
+        .unwrap();
         w.fail_adds(false);
         let before = w.freed();
-        count_in(d.as_fd(), c"a", &mut buf, |f| w.add(g, f, 1) == Added::Watched).unwrap();
+        count_in(d.as_fd(), c"a", &mut buf, |f| {
+            w.add(g, f, 1) == Added::Watched
+        })
+        .unwrap();
         assert_eq!(w.freed(), before, "adding frees nothing");
         fs::File::create(s.path().join("a/x")).unwrap();
         assert_eq!(w.drain(), [1]);
@@ -622,7 +756,10 @@ mod tests {
         for n in 0..MAX_WATCHES as u32 {
             let name = std::ffi::CString::new(format!("d{n}")).unwrap();
             fs::create_dir(s.path().join(format!("d{n}"))).unwrap();
-            count_in(d.as_fd(), &name, &mut buf, |f| w.add(g, f, n) == Added::Watched).unwrap();
+            count_in(d.as_fd(), &name, &mut buf, |f| {
+                w.add(g, f, n) == Added::Watched
+            })
+            .unwrap();
         }
         assert_eq!(w.len(), MAX_WATCHES);
         // A link to a folder already watched is the same watch.
@@ -644,20 +781,46 @@ mod tests {
 
     #[test]
     fn transient_failures_are_told_apart() {
-        assert!(transient(Errno::MFILE) && transient(Errno::NFILE) && transient(Errno::AGAIN) && transient(Errno::INTR));
+        assert!(
+            transient(Errno::MFILE)
+                && transient(Errno::NFILE)
+                && transient(Errno::AGAIN)
+                && transient(Errno::INTR)
+        );
         assert!(!transient(Errno::ACCESS) && !transient(Errno::NOENT) && !transient(Errno::NOTDIR));
     }
 
     #[test]
     fn a_stamp_is_trusted_only_once_its_time_has_settled() {
-        let st = Stamp { dev: 1, ino: 2, sec: 1000, nsec: 0, ctime_sec: 1000, ctime_nsec: 0 };
-        assert_eq!(st.taken(1000, STAMP_SETTLE_SECS), None, "just changed: a disk with coarse times could miss the next change");
+        let st = Stamp {
+            dev: 1,
+            ino: 2,
+            sec: 1000,
+            nsec: 0,
+            ctime_sec: 1000,
+            ctime_nsec: 0,
+        };
+        assert_eq!(
+            st.taken(1000, STAMP_SETTLE_SECS),
+            None,
+            "just changed: a disk with coarse times could miss the next change"
+        );
         assert_eq!(st.taken(1001, STAMP_SETTLE_SECS), None);
-        assert_eq!(st.taken(1000 + STAMP_SETTLE_SECS, STAMP_SETTLE_SECS), Some(st));
+        assert_eq!(
+            st.taken(1000 + STAMP_SETTLE_SECS, STAMP_SETTLE_SECS),
+            Some(st)
+        );
         // Its modified time set back, as rsync -t does: its changed time still says it's new.
         let set_back = Stamp { sec: 10, ..st };
         assert_eq!(set_back.taken(1001, STAMP_SETTLE_SECS), None);
-        assert_ne!(set_back, Stamp { ctime_sec: 1005, ..set_back }, "and a later change differs, whatever the modified time says");
+        assert_ne!(
+            set_back,
+            Stamp {
+                ctime_sec: 1005,
+                ..set_back
+            },
+            "and a later change differs, whatever the modified time says"
+        );
     }
 
     #[test]
@@ -668,13 +831,27 @@ mod tests {
         let old = w.begin();
         let d = fs::File::open(s.path()).unwrap();
         let mut buf = vec![MaybeUninit::uninit(); 4096];
-        count_in(d.as_fd(), c"sub", &mut buf, |f| { w.add(old, f, 1); true }).unwrap();
+        count_in(d.as_fd(), c"sub", &mut buf, |f| {
+            w.add(old, f, 1);
+            true
+        })
+        .unwrap();
         assert_eq!(w.len(), 1);
         let new = w.begin();
         assert!(w.is_empty());
-        count_in(d.as_fd(), c"sub", &mut buf, |f| { w.add(old, f, 1); true }).unwrap();
-        assert!(w.is_empty(), "an old listing's thread can't add to the new one");
-        count_in(d.as_fd(), c"sub", &mut buf, |f| w.add(new, f, 2) == Added::Watched).unwrap();
+        count_in(d.as_fd(), c"sub", &mut buf, |f| {
+            w.add(old, f, 1);
+            true
+        })
+        .unwrap();
+        assert!(
+            w.is_empty(),
+            "an old listing's thread can't add to the new one"
+        );
+        count_in(d.as_fd(), c"sub", &mut buf, |f| {
+            w.add(new, f, 2) == Added::Watched
+        })
+        .unwrap();
         fs::File::create(sub.join("x")).unwrap();
         assert_eq!(w.drain(), [2]);
     }

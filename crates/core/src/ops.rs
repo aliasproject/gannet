@@ -38,7 +38,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use rustix::fs::{AtFlags, CWD, RenameFlags, StatxAttributes, StatxFlags, Timespec, Timestamps, XattrFlags, copy_file_range, fgetxattr, flistxattr, fsetxattr, futimens, renameat_with, sendfile, statx, syncfs};
+use rustix::fs::{
+    AtFlags, CWD, RenameFlags, StatxAttributes, StatxFlags, Timespec, Timestamps, XattrFlags,
+    copy_file_range, fgetxattr, flistxattr, fsetxattr, futimens, renameat_with, sendfile, statx,
+    syncfs,
+};
 use rustix::io::Errno;
 
 use crate::listing::{describe, size};
@@ -47,24 +51,51 @@ use crate::trash::{self, MountCache, TrashConfig, TrashError, Trashed};
 
 #[derive(Clone, Debug)]
 pub enum Request {
-    Copy { sources: Vec<PathBuf>, dest: PathBuf },
-    Move { sources: Vec<PathBuf>, dest: PathBuf },
+    Copy {
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+    },
+    Move {
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+    },
     /// Makes a symbolic link in `dest` to each source.
-    Link { sources: Vec<PathBuf>, dest: PathBuf },
-    Trash { paths: Vec<PathBuf> },
+    Link {
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+    },
+    Trash {
+        paths: Vec<PathBuf>,
+    },
     /// Deletes for good. The UI must have asked first.
-    Delete { paths: Vec<PathBuf> },
-    Rename { from: PathBuf, to_name: OsString },
+    Delete {
+        paths: Vec<PathBuf>,
+    },
+    Rename {
+        from: PathBuf,
+        to_name: OsString,
+    },
     /// Renames each item to its new name, in its own folder, all or nothing. Items can take
     /// each other's names. See [`Run::rename_many`].
-    RenameMany { renames: Vec<(PathBuf, OsString)> },
-    NewFolder { parent: PathBuf, name: OsString },
+    RenameMany {
+        renames: Vec<(PathBuf, OsString)>,
+    },
+    NewFolder {
+        parent: PathBuf,
+        name: OsString,
+    },
     /// Puts items from the Trash back where they came from. Never overwrites.
-    Restore { items: Vec<Trashed> },
+    Restore {
+        items: Vec<Trashed>,
+    },
     /// Unpacks each archive into a new folder beside it. See [`crate::archive`].
-    Extract { archives: Vec<PathBuf> },
+    Extract {
+        archives: Vec<PathBuf>,
+    },
     /// Makes one zip of the items. See [`zip_place`] for where it goes and its name.
-    Compress { items: Vec<PathBuf> },
+    Compress {
+        items: Vec<PathBuf>,
+    },
     /// Reverses a finished operation. Its outcome's `undo` is how to redo it.
     Undo(Undo),
     /// The same as `Undo`, for something undo reversed, so it's labelled as a redo.
@@ -117,42 +148,78 @@ impl Identity {
         fn same<T: PartialEq>(a: Option<T>, b: Option<T>) -> bool {
             a.zip(b).is_none_or(|(a, b)| a == b)
         }
-        self.dev == o.dev && self.ino == o.ino && same(self.born, o.born) && same(self.generation, o.generation)
+        self.dev == o.dev
+            && self.ino == o.ino
+            && same(self.born, o.born)
+            && same(self.generation, o.generation)
     }
 
     fn of(path: &Path) -> io::Result<Identity> {
-        let st = match statx(CWD, path, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::TYPE | StatxFlags::INO | StatxFlags::BTIME) {
+        let st = match statx(
+            CWD,
+            path,
+            AtFlags::SYMLINK_NOFOLLOW,
+            StatxFlags::TYPE | StatxFlags::INO | StatxFlags::BTIME,
+        ) {
             Ok(st) => st,
             // Some sandboxes refuse statx; plain stat still says which inode it is.
             Err(Errno::NOSYS | Errno::PERM) => {
                 let m = fs::symlink_metadata(path)?;
-                return Ok(Identity { dev: m.dev(), ino: m.ino(), born: None, generation: None });
+                return Ok(Identity {
+                    dev: m.dev(),
+                    ino: m.ino(),
+                    born: None,
+                    generation: None,
+                });
             }
             Err(e) => return Err(e.into()),
         };
         let dev = rustix::fs::makedev(st.stx_dev_major, st.stx_dev_minor);
-        let born = StatxFlags::from_bits_retain(st.stx_mask).contains(StatxFlags::BTIME).then_some((st.stx_btime.tv_sec, st.stx_btime.tv_nsec));
+        let born = StatxFlags::from_bits_retain(st.stx_mask)
+            .contains(StatxFlags::BTIME)
+            .then_some((st.stx_btime.tv_sec, st.stx_btime.tv_nsec));
         // Only files and folders are opened to ask: opening a device or a pipe can do things.
         let kind = u32::from(st.stx_mode) & libc::S_IFMT;
-        let generation = (kind == libc::S_IFREG || kind == libc::S_IFDIR).then(|| generation(path)).flatten();
-        Ok(Identity { dev, ino: st.stx_ino, born, generation })
+        let generation = (kind == libc::S_IFREG || kind == libc::S_IFDIR)
+            .then(|| generation(path))
+            .flatten();
+        Ok(Identity {
+            dev,
+            ino: st.stx_ino,
+            born,
+            generation,
+        })
     }
 }
 
 /// The inode's generation number, where the filesystem has one and the item can be opened.
 fn generation(path: &Path) -> Option<u32> {
     use rustix::fs::{Mode, OFlags, open};
-    let fd = open(path, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC, Mode::empty()).ok()?;
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
     // ext4, btrfs and xfs write an int, though the request is sized for a long, which another
     // driver might write in full. Room for either, and the int is the first.
     let mut g: [libc::c_int; 2] = [0; 2];
-    let r = unsafe { libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(&fd), libc::FS_IOC_GETVERSION, g.as_mut_ptr()) };
+    let r = unsafe {
+        libc::ioctl(
+            std::os::fd::AsRawFd::as_raw_fd(&fd),
+            libc::FS_IOC_GETVERSION,
+            g.as_mut_ptr(),
+        )
+    };
     (r == 0).then_some(g[0] as u32)
 }
 
 impl Stamp {
     pub fn of(path: &Path) -> Option<Stamp> {
-        Identity::of(path).ok().map(|id| Stamp { path: path.to_path_buf(), id })
+        Identity::of(path).ok().map(|id| Stamp {
+            path: path.to_path_buf(),
+            id,
+        })
     }
 
     /// Why this item can't be undone or redone now, if it can't.
@@ -255,7 +322,13 @@ pub enum Event {
     /// Something went wrong, told when the job ends, one message for each reason. `path` is
     /// the item when only one failed this way, and empty when the message counts several or is
     /// about no one item. `paths` holds the first few that failed this way, of `count` in all.
-    Error { job: u64, path: PathBuf, message: String, paths: Vec<PathBuf>, count: usize },
+    Error {
+        job: u64,
+        path: PathBuf,
+        message: String,
+        paths: Vec<PathBuf>,
+        count: usize,
+    },
     Finished(Outcome),
 }
 
@@ -289,7 +362,19 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(trash: TrashConfig, sink: Sink) -> Self {
-        Self { trash, sink, next_id: Arc::new(AtomicU64::new(1)), force_exdev: false, force_sync_error: false, force_no_sendfile: false, skip_space_check: false, tell_each: false, slow_copy: None, extractor: crate::archive::BSDTAR.into(), extract_limits: crate::archive::Limits::default() }
+        Self {
+            trash,
+            sink,
+            next_id: Arc::new(AtomicU64::new(1)),
+            force_exdev: false,
+            force_sync_error: false,
+            force_no_sendfile: false,
+            skip_space_check: false,
+            tell_each: false,
+            slow_copy: None,
+            extractor: crate::archive::BSDTAR.into(),
+            extract_limits: crate::archive::Limits::default(),
+        }
     }
 
     /// A job for work done somewhere else, like formatting a drive, so it shows and can be
@@ -297,13 +382,23 @@ impl Engine {
     /// keeps its progress and says when it's over; nothing here runs it.
     pub fn outside_job(&self, label: String) -> Job {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        Job { id, label, progress: Arc::new(Progress::default()), cancel: Arc::new(AtomicBool::new(false)) }
+        Job {
+            id,
+            label,
+            progress: Arc::new(Progress::default()),
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     pub fn start(&self, request: Request) -> Job {
         let request = clean_request(request);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let job = Job { id, label: label_for(&request), progress: Arc::new(Progress::default()), cancel: Arc::new(AtomicBool::new(false)) };
+        let job = Job {
+            id,
+            label: label_for(&request),
+            progress: Arc::new(Progress::default()),
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
         let mut run = Run {
             job: job.clone(),
             sink: self.sink.clone(),
@@ -385,16 +480,38 @@ fn clean_path(p: PathBuf) -> PathBuf {
 fn clean_request(r: Request) -> Request {
     let many = |v: Vec<PathBuf>| v.into_iter().map(clean_path).collect::<Vec<_>>();
     match r {
-        Request::Copy { sources, dest } => Request::Copy { sources: many(sources), dest: clean_path(dest) },
-        Request::Move { sources, dest } => Request::Move { sources: many(sources), dest: clean_path(dest) },
-        Request::Link { sources, dest } => Request::Link { sources: many(sources), dest: clean_path(dest) },
+        Request::Copy { sources, dest } => Request::Copy {
+            sources: many(sources),
+            dest: clean_path(dest),
+        },
+        Request::Move { sources, dest } => Request::Move {
+            sources: many(sources),
+            dest: clean_path(dest),
+        },
+        Request::Link { sources, dest } => Request::Link {
+            sources: many(sources),
+            dest: clean_path(dest),
+        },
         Request::Trash { paths } => Request::Trash { paths: many(paths) },
         Request::Delete { paths } => Request::Delete { paths: many(paths) },
-        Request::Rename { from, to_name } => Request::Rename { from: clean_path(from), to_name },
-        Request::RenameMany { renames } => Request::RenameMany { renames: renames.into_iter().map(|(from, name)| (clean_path(from), name)).collect() },
-        Request::NewFolder { parent, name } => Request::NewFolder { parent: clean_path(parent), name },
+        Request::Rename { from, to_name } => Request::Rename {
+            from: clean_path(from),
+            to_name,
+        },
+        Request::RenameMany { renames } => Request::RenameMany {
+            renames: renames
+                .into_iter()
+                .map(|(from, name)| (clean_path(from), name))
+                .collect(),
+        },
+        Request::NewFolder { parent, name } => Request::NewFolder {
+            parent: clean_path(parent),
+            name,
+        },
         Request::Restore { items } => Request::Restore { items },
-        Request::Extract { archives } => Request::Extract { archives: many(archives) },
+        Request::Extract { archives } => Request::Extract {
+            archives: many(archives),
+        },
         Request::Compress { items } => Request::Compress { items: many(items) },
         Request::Undo(u) => Request::Undo(u),
         Request::Redo(u) => Request::Redo(u),
@@ -404,23 +521,43 @@ fn clean_request(r: Request) -> Request {
 fn label_for(r: &Request) -> String {
     fn count(paths: &[PathBuf]) -> String {
         match paths {
-            [one] => format!("“{}”", one.file_name().unwrap_or(OsStr::new("/")).to_string_lossy()),
+            [one] => format!(
+                "“{}”",
+                one.file_name().unwrap_or(OsStr::new("/")).to_string_lossy()
+            ),
             many => format!("{} items", many.len()),
         }
     }
     fn folder(p: &Path) -> String {
-        p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned()
+        p.file_name()
+            .unwrap_or(p.as_os_str())
+            .to_string_lossy()
+            .into_owned()
     }
     match r {
-        Request::Copy { sources, dest } => format!("Copying {} to {}", count(sources), folder(dest)),
+        Request::Copy { sources, dest } => {
+            format!("Copying {} to {}", count(sources), folder(dest))
+        }
         Request::Move { sources, dest } => format!("Moving {} to {}", count(sources), folder(dest)),
-        Request::Link { sources, dest } => format!("Linking {} in {}", count(sources), folder(dest)),
+        Request::Link { sources, dest } => {
+            format!("Linking {} in {}", count(sources), folder(dest))
+        }
         Request::Trash { paths } => format!("Moving {} to Trash", count(paths)),
         Request::Delete { paths } => format!("Deleting {}", count(paths)),
-        Request::Rename { from, to_name } => format!("Renaming {} to “{}”", count(std::slice::from_ref(from)), to_name.to_string_lossy()),
-        Request::RenameMany { renames } => format!("Renaming {}", count(&renames.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>())),
+        Request::Rename { from, to_name } => format!(
+            "Renaming {} to “{}”",
+            count(std::slice::from_ref(from)),
+            to_name.to_string_lossy()
+        ),
+        Request::RenameMany { renames } => format!(
+            "Renaming {}",
+            count(&renames.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>())
+        ),
         Request::NewFolder { name, .. } => format!("Creating “{}”", name.to_string_lossy()),
-        Request::Restore { items } => format!("Restoring {}", count(&items.iter().map(|t| t.original.clone()).collect::<Vec<_>>())),
+        Request::Restore { items } => format!(
+            "Restoring {}",
+            count(&items.iter().map(|t| t.original.clone()).collect::<Vec<_>>())
+        ),
         Request::Extract { archives } => format!("Extracting {}", count(archives)),
         Request::Compress { items } => format!("Compressing {}", count(items)),
         Request::Undo(_) => "Undoing".to_string(),
@@ -488,7 +625,11 @@ enum Sent {
 /// Copies from the input's current position to its end. Faster than reading and writing
 /// when `copy_file_range` won't cross filesystems. `chunk_done` gets each chunk's size
 /// and returns false to stop.
-fn sendfile_rest(input: &File, output: &File, mut chunk_done: impl FnMut(u64) -> bool) -> io::Result<Sent> {
+fn sendfile_rest(
+    input: &File,
+    output: &File,
+    mut chunk_done: impl FnMut(u64) -> bool,
+) -> io::Result<Sent> {
     const CHUNK: usize = 8 * 1024 * 1024;
     let mut sent = 0u64;
     loop {
@@ -502,7 +643,9 @@ fn sendfile_rest(input: &File, output: &File, mut chunk_done: impl FnMut(u64) ->
                 }
             }
             Err(Errno::INTR) => continue,
-            Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP | Errno::BADF | Errno::PERM) => return Ok(Sent::Unsupported(sent)),
+            Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP | Errno::BADF | Errno::PERM) => {
+                return Ok(Sent::Unsupported(sent));
+            }
             Err(e) => return Err(e.into()),
         }
     }
@@ -562,13 +705,20 @@ struct Reason {
 
 impl Reason {
     fn same(text: String) -> Reason {
-        Reason { key: text.clone(), one: text.clone(), many: text }
+        Reason {
+            key: text.clone(),
+            one: text.clone(),
+            many: text,
+        }
     }
 }
 
 /// `“name”`, for a path in a message.
 fn quoted(p: &Path) -> String {
-    format!("“{}”", p.file_name().unwrap_or(p.as_os_str()).to_string_lossy())
+    format!(
+        "“{}”",
+        p.file_name().unwrap_or(p.as_os_str()).to_string_lossy()
+    )
 }
 
 /// Says why `item` failed, by the kind of error rather than the system's words for it, which
@@ -580,29 +730,57 @@ fn reason(e: &io::Error, item: &Path, side: Side) -> Reason {
         Side::Change => item.parent().filter(|p| !p.as_os_str().is_empty()),
     };
     let kind = e.raw_os_error().map(Errno::from_raw_os_error);
-    let fixed = |key: &str, one: &str, many: &str| Reason { key: key.into(), one: one.into(), many: many.into() };
+    let fixed = |key: &str, one: &str, many: &str| Reason {
+        key: key.into(),
+        one: one.into(),
+        many: many.into(),
+    };
     match (kind, folder) {
         (Some(Errno::NOSPC | Errno::DQUOT), Some(f)) => {
             let short = format!("There isn't enough space in {}", quoted(f));
             // Asking a share costs a round trip that can hang.
-            let free = if space::is_remote(f) { None } else { space::free(f) };
+            let free = if space::is_remote(f) {
+                None
+            } else {
+                space::free(f)
+            };
             let text = match free {
                 Some(free) => format!("{short}, which has {} free", size(free)),
                 None => short,
             };
-            Reason { key: format!("no space {}", f.display()), one: text.clone(), many: text }
+            Reason {
+                key: format!("no space {}", f.display()),
+                one: text.clone(),
+                many: text,
+            }
         }
-        (Some(Errno::ACCESS | Errno::PERM), Some(f)) => Reason::same(format!("You don't have permission to change {}", quoted(f))),
-        (Some(Errno::ACCESS | Errno::PERM), None) => fixed("read permission", "You don't have permission to read it", "You don't have permission to read them"),
-        (Some(Errno::ROFS), Some(f)) => Reason::same(format!("{} is on a read-only drive", quoted(f))),
-        (Some(Errno::NAMETOOLONG), Some(f)) => Reason { key: format!("too long {}", f.display()), one: format!("The name is too long for {}", quoted(f)), many: format!("The names are too long for {}", quoted(f)) },
+        (Some(Errno::ACCESS | Errno::PERM), Some(f)) => {
+            Reason::same(format!("You don't have permission to change {}", quoted(f)))
+        }
+        (Some(Errno::ACCESS | Errno::PERM), None) => fixed(
+            "read permission",
+            "You don't have permission to read it",
+            "You don't have permission to read them",
+        ),
+        (Some(Errno::ROFS), Some(f)) => {
+            Reason::same(format!("{} is on a read-only drive", quoted(f)))
+        }
+        (Some(Errno::NAMETOOLONG), Some(f)) => Reason {
+            key: format!("too long {}", f.display()),
+            one: format!("The name is too long for {}", quoted(f)),
+            many: format!("The names are too long for {}", quoted(f)),
+        },
         (Some(Errno::IO), _) => Reason {
             key: "io".into(),
-            one: "The drive couldn't read or write it. It may be failing or have been unplugged".into(),
-            many: "The drive couldn't read or write them. It may be failing or have been unplugged".into(),
+            one: "The drive couldn't read or write it. It may be failing or have been unplugged"
+                .into(),
+            many: "The drive couldn't read or write them. It may be failing or have been unplugged"
+                .into(),
         },
         // The folder being written in has gone.
-        (Some(Errno::NOENT), Some(f)) if matches!(side, Side::Write(_)) => Reason::same(format!("{} is no longer there", quoted(f))),
+        (Some(Errno::NOENT), Some(f)) if matches!(side, Side::Write(_)) => {
+            Reason::same(format!("{} is no longer there", quoted(f)))
+        }
         (Some(Errno::NOENT), _) => fixed("gone", "It's no longer there", "They're no longer there"),
         _ => Reason::same(describe(e)),
     }
@@ -610,7 +788,10 @@ fn reason(e: &io::Error, item: &Path, side: Side) -> Reason {
 
 /// Whether an error means the destination has no room left, on the disk or in the user's quota.
 fn is_full(e: &io::Error) -> bool {
-    matches!(e.raw_os_error().map(Errno::from_raw_os_error), Some(Errno::NOSPC | Errno::DQUOT))
+    matches!(
+        e.raw_os_error().map(Errno::from_raw_os_error),
+        Some(Errno::NOSPC | Errno::DQUOT)
+    )
 }
 
 /// `20000` as `20,000`.
@@ -652,7 +833,13 @@ impl Failures {
             Some(&i) => i,
             None => {
                 self.by_key.insert(reason.key.clone(), self.groups.len());
-                self.groups.push(Group { one: reason.one.clone(), many: String::new(), paths: Vec::new(), count: 0, folders: false });
+                self.groups.push(Group {
+                    one: reason.one.clone(),
+                    many: String::new(),
+                    paths: Vec::new(),
+                    count: 0,
+                    folders: false,
+                });
                 self.groups.len() - 1
             }
         };
@@ -674,10 +861,20 @@ impl Failures {
             .into_iter()
             .map(|g| {
                 if g.count == 1 {
-                    return Told { path: g.paths[0].clone(), message: g.one, paths: g.paths, count: 1 };
+                    return Told {
+                        path: g.paths[0].clone(),
+                        message: g.one,
+                        paths: g.paths,
+                        count: 1,
+                    };
                 }
                 let noun = if g.folders { "items" } else { "files" };
-                Told { path: PathBuf::new(), message: format!("{} {noun}: {}", thousands(g.count), g.many), paths: g.paths, count: g.count }
+                Told {
+                    path: PathBuf::new(),
+                    message: format!("{} {noun}: {}", thousands(g.count), g.many),
+                    paths: g.paths,
+                    count: g.count,
+                }
             })
             .collect()
     }
@@ -738,7 +935,12 @@ const WINDOW: i64 = 10;
 
 impl Seen {
     fn of(m: &Metadata) -> Seen {
-        Seen { ino: m.ino(), len: m.len(), mtime: (m.mtime(), m.mtime_nsec()), ctime: (m.ctime(), m.ctime_nsec()) }
+        Seen {
+            ino: m.ino(),
+            len: m.len(),
+            mtime: (m.mtime(), m.mtime_nsec()),
+            ctime: (m.ctime(), m.ctime_nsec()),
+        }
     }
 
     /// Whether `now` is still the file as it was. `reference` is when it was looked at before
@@ -769,7 +971,12 @@ impl Seen {
 /// See [`crate::mounts::inodes_renumbered`].
 fn care_in(all: &[crate::mounts::Mount], path: &Path) -> Care {
     let point = crate::mounts::mount_point_of(all, path);
-    match all.iter().rev().find(|m| Some(&m.point) == point.as_ref()).map(|m| m.fs_type.as_str()) {
+    match all
+        .iter()
+        .rev()
+        .find(|m| Some(&m.point) == point.as_ref())
+        .map(|m| m.fs_type.as_str())
+    {
         Some(t) if crate::mounts::inodes_renumbered(t) => Care::Loose,
         Some("vfat" | "exfat" | "msdos" | "ext3") => Care::Coarse,
         _ => Care::Strict,
@@ -780,7 +987,12 @@ fn care_in(all: &[crate::mounts::Mount], path: &Path) -> Care {
 enum Moved {
     /// With what it was before it was copied, and the reference time for that (see
     /// [`Seen::unchanged`]), so a file changed since is kept.
-    File { src: PathBuf, was: Seen, reference: i64, care: Care },
+    File {
+        src: PathBuf,
+        was: Seen,
+        reference: i64,
+        care: Care,
+    },
     /// Removed once empty. `clean` if nothing in it failed or was left on purpose.
     Folder { src: PathBuf, clean: bool },
 }
@@ -871,10 +1083,20 @@ impl Run {
                 }
             }
             Request::Move { sources, dest } => {
-                self.job.progress.total_items.store(sources.len() as u64, Ordering::Relaxed);
+                self.job
+                    .progress
+                    .total_items
+                    .store(sources.len() as u64, Ordering::Relaxed);
                 // What goes to another disk is copied, so it's measured first, as a copy is.
                 let dest_dev = fs::metadata(&dest).map(|m| m.dev()).ok();
-                let copied: Vec<PathBuf> = sources.iter().filter(|s| self.force_exdev || fs::symlink_metadata(s).is_ok_and(|m| Some(m.dev()) != dest_dev)).cloned().collect();
+                let copied: Vec<PathBuf> = sources
+                    .iter()
+                    .filter(|s| {
+                        self.force_exdev
+                            || fs::symlink_metadata(s).is_ok_and(|m| Some(m.dev()) != dest_dev)
+                    })
+                    .cloned()
+                    .collect();
                 let (need, away) = self.measure(&copied, &dest, Mode::Move);
                 self.measured = copied.into_iter().collect();
                 if self.room_for(&away, &dest, need) {
@@ -882,7 +1104,10 @@ impl Run {
                 }
             }
             Request::Link { sources, dest } => {
-                self.job.progress.total_items.store(sources.len() as u64, Ordering::Relaxed);
+                self.job
+                    .progress
+                    .total_items
+                    .store(sources.len() as u64, Ordering::Relaxed);
                 self.link_all(&sources, &dest);
             }
             Request::Trash { paths } => self.trash_all(paths),
@@ -908,7 +1133,10 @@ impl Run {
             Request::RenameMany { renames } => self.rename_many(renames),
             Request::NewFolder { parent, name } => {
                 let target = parent.join(&name);
-                match validate_name(&name.to_string_lossy()).map_err(io::Error::other).and_then(|_| fs::create_dir(&target)) {
+                match validate_name(&name.to_string_lossy())
+                    .map_err(io::Error::other)
+                    .and_then(|_| fs::create_dir(&target))
+                {
                     Ok(()) => {
                         if let Some(stamp) = Stamp::of(&target) {
                             self.steps.push(Step::NewFolder(stamp));
@@ -927,7 +1155,10 @@ impl Run {
     }
 
     fn restore_all(&mut self, items: Vec<Trashed>) {
-        self.job.progress.total_items.store(items.len() as u64, Ordering::Relaxed);
+        self.job
+            .progress
+            .total_items
+            .store(items.len() as u64, Ordering::Relaxed);
         for t in items {
             if self.job.is_cancelled() {
                 break;
@@ -942,8 +1173,16 @@ impl Run {
                     self.touch_parent(&t.file);
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    let at = t.original.parent().map_or_else(String::new, |p| format!(" in {}", p.display()));
-                    self.report(&t.original, format!("Something with this name is already{at}, so it stayed in the Trash"));
+                    let at = t
+                        .original
+                        .parent()
+                        .map_or_else(String::new, |p| format!(" in {}", p.display()));
+                    self.report(
+                        &t.original,
+                        format!(
+                            "Something with this name is already{at}, so it stayed in the Trash"
+                        ),
+                    );
                 }
                 Err(e) => self.fail(&t.original, &e),
             }
@@ -953,9 +1192,18 @@ impl Run {
     }
 
     fn extract_all(&mut self, archives: Vec<PathBuf>) {
-        let sizes: Vec<u64> = archives.iter().map(|a| fs::metadata(a).map_or(0, |m| m.len())).collect();
-        self.job.progress.total_bytes.store(sizes.iter().sum(), Ordering::Relaxed);
-        self.job.progress.total_items.store(archives.len() as u64, Ordering::Relaxed);
+        let sizes: Vec<u64> = archives
+            .iter()
+            .map(|a| fs::metadata(a).map_or(0, |m| m.len()))
+            .collect();
+        self.job
+            .progress
+            .total_bytes
+            .store(sizes.iter().sum(), Ordering::Relaxed);
+        self.job
+            .progress
+            .total_items
+            .store(archives.len() as u64, Ordering::Relaxed);
         let mut before = 0;
         for (a, size) in archives.iter().zip(sizes) {
             if self.job.is_cancelled() {
@@ -963,7 +1211,10 @@ impl Run {
             }
             self.extract_one(a, before, size);
             before += size;
-            self.job.progress.done_bytes.store(before, Ordering::Relaxed);
+            self.job
+                .progress
+                .done_bytes
+                .store(before, Ordering::Relaxed);
             self.job.progress.done_items.fetch_add(1, Ordering::Relaxed);
             self.tick();
         }
@@ -974,7 +1225,9 @@ impl Run {
     /// When everything is in one folder, that folder is what goes into place.
     fn extract_one(&mut self, archive: &Path, before: u64, size: u64) {
         self.set_current(archive);
-        let Some(parent) = archive.parent() else { return };
+        let Some(parent) = archive.parent() else {
+            return;
+        };
         let file = match File::open(archive) {
             Ok(f) => f,
             Err(e) => return self.fail_as(archive, &e, Side::Read),
@@ -983,7 +1236,12 @@ impl Run {
         if let Err(e) = fs::create_dir(&tmp) {
             return self.fail(archive, &e);
         }
-        let (progress, sink, job, cancel) = (self.job.progress.clone(), self.sink.clone(), self.job.id, self.job.cancel.clone());
+        let (progress, sink, job, cancel) = (
+            self.job.progress.clone(),
+            self.sink.clone(),
+            self.job.id,
+            self.job.cancel.clone(),
+        );
         let mut last = Instant::now();
         let mut asked = self.asked_expands;
         let unpacked = crate::archive::unpack(
@@ -994,13 +1252,20 @@ impl Run {
             crate::archive::has_index(archive.file_name().map_or(&b""[..], |n| n.as_bytes())),
             |name| {
                 if let Ok(mut c) = progress.current.lock() {
-                    *c = name.trim_end_matches('/').rsplit('/').next().unwrap_or(name).to_string();
+                    *c = name
+                        .trim_end_matches('/')
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(name)
+                        .to_string();
                 }
             },
             |at| {
                 // Zip and 7z read their tables at the end first, then go back for the entries, so
                 // this follows where it's reading now rather than the furthest it has been.
-                progress.done_bytes.store(before + at.min(size), Ordering::Relaxed);
+                progress
+                    .done_bytes
+                    .store(before + at.min(size), Ordering::Relaxed);
                 if last.elapsed() >= Duration::from_millis(50) {
                     last = Instant::now();
                     sink(Event::Progress(job));
@@ -1013,13 +1278,20 @@ impl Run {
                 }
                 asked = true;
                 let (tx, rx) = mpsc::sync_channel(1);
-                sink(Event::Expands(Expands { job, archive: archive.to_path_buf(), size, written, reply: tx }));
+                sink(Event::Expands(Expands {
+                    job,
+                    archive: archive.to_path_buf(),
+                    size,
+                    written,
+                    reply: tx,
+                }));
                 loop {
                     match rx.recv_timeout(Duration::from_millis(100)) {
                         Ok(true) => return true,
                         // Stop is Cancel, for the rest of the job too.
                         Ok(false) => break,
-                        Err(mpsc::RecvTimeoutError::Timeout) if !cancel.load(Ordering::Relaxed) => {}
+                        Err(mpsc::RecvTimeoutError::Timeout) if !cancel.load(Ordering::Relaxed) => {
+                        }
                         // Cancelled, or the UI went away.
                         Err(_) => break,
                     }
@@ -1035,10 +1307,25 @@ impl Run {
                 crate::archive::Failed::Cancelled => {}
                 // Said in full, as a copy that won't fit is, since it names the folder too.
                 crate::archive::Failed::WontFit { needs, keep, free } => {
-                    let what = format!("Extracting {} needs {}", quoted(archive), crate::listing::size(needs));
+                    let what = format!(
+                        "Extracting {} needs {}",
+                        quoted(archive),
+                        crate::listing::size(needs)
+                    );
                     // The archive alone would fit, so what's kept free is why it doesn't start.
-                    let kept = if needs <= free { format!(" plus {} kept free", crate::listing::size(keep)) } else { String::new() };
-                    self.report(Path::new(""), format!("{what}{kept}, but {} only has {} free", quoted(parent), crate::listing::size(free)));
+                    let kept = if needs <= free {
+                        format!(" plus {} kept free", crate::listing::size(keep))
+                    } else {
+                        String::new()
+                    };
+                    self.report(
+                        Path::new(""),
+                        format!(
+                            "{what}{kept}, but {} only has {} free",
+                            quoted(parent),
+                            crate::listing::size(free)
+                        ),
+                    );
                 }
                 why => self.report(archive, why.message()),
             }
@@ -1049,7 +1336,10 @@ impl Run {
         let only = only_folder(&tmp);
         let (from, name) = match &only {
             Some(n) => (tmp.join(n), n.as_bytes().to_vec()),
-            None => (tmp.clone(), crate::archive::folder_name(archive.file_name().map_or(&b""[..], |n| n.as_bytes()))),
+            None => (
+                tmp.clone(),
+                crate::archive::folder_name(archive.file_name().map_or(&b""[..], |n| n.as_bytes())),
+            ),
         };
         let opened = match crate::archive::check_links(&from, &self.job.cancel) {
             Ok(o) => o,
@@ -1093,7 +1383,9 @@ impl Run {
     /// half-made zip never shows under the real name, and a failure leaves nothing. The folder
     /// on screen sees the hidden file appear, close and move: a few changes whatever the size.
     fn compress(&mut self, items: Vec<PathBuf>) {
-        let Some(place) = zip_place(&items).map(|p| through_links(p, &items)) else { return };
+        let Some(place) = zip_place(&items).map(|p| through_links(p, &items)) else {
+            return;
+        };
         self.touched.push(place.folder.clone());
         let full: Vec<PathBuf> = place.names.iter().map(|n| place.folder.join(n)).collect();
         self.scan(&full, false);
@@ -1114,11 +1406,21 @@ impl Run {
         let tmp = temp_name(&place.folder.join("zip"));
         // A zip holding anything other users can't read is only for its owner too.
         let mode = if self.private_seen { 0o600 } else { 0o666 };
-        let file = match fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp) {
+        let file = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&tmp)
+        {
             Ok(f) => f,
             Err(e) => return self.cant_make_zip_in(&place.folder, &e),
         };
-        let (progress, sink, job, cancel) = (self.job.progress.clone(), self.sink.clone(), self.job.id, self.job.cancel.clone());
+        let (progress, sink, job, cancel) = (
+            self.job.progress.clone(),
+            self.sink.clone(),
+            self.job.id,
+            self.job.cancel.clone(),
+        );
         let mut last = Instant::now();
         // bsdtar tells of an entry once it's done, so progress says what's done.
         let folder = place.folder.clone();
@@ -1128,11 +1430,16 @@ impl Run {
             &place.names,
             &file,
             |name| {
-                let bytes = fs::symlink_metadata(folder.join(name)).map_or(0, |m| if m.is_dir() { 0 } else { m.len() });
+                let bytes = fs::symlink_metadata(folder.join(name))
+                    .map_or(0, |m| if m.is_dir() { 0 } else { m.len() });
                 progress.done_bytes.fetch_add(bytes, Ordering::Relaxed);
                 progress.done_items.fetch_add(1, Ordering::Relaxed);
                 if let Ok(mut c) = progress.current.lock() {
-                    *c = name.file_name().unwrap_or(name.as_os_str()).to_string_lossy().into_owned();
+                    *c = name
+                        .file_name()
+                        .unwrap_or(name.as_os_str())
+                        .to_string_lossy()
+                        .into_owned();
                 }
             },
             || {
@@ -1147,7 +1454,13 @@ impl Run {
         // come while that's done, and then the zip doesn't take its name either.
         let packed = packed
             .and_then(|()| file.sync_all().map_err(crate::archive::Failed::Io))
-            .and_then(|()| if self.job.is_cancelled() { Err(crate::archive::Failed::Cancelled) } else { Ok(()) });
+            .and_then(|()| {
+                if self.job.is_cancelled() {
+                    Err(crate::archive::Failed::Cancelled)
+                } else {
+                    Ok(())
+                }
+            });
         drop(file);
         if let Err(why) = packed {
             let _ = fs::remove_file(&tmp);
@@ -1180,8 +1493,14 @@ impl Run {
     /// The zip couldn't be made in `folder`, or put in place there. Said without an item's name in
     /// front, since it's about the folder, which can be one the user never opened, as `/`.
     fn cant_make_zip_in(&mut self, folder: &Path, e: &io::Error) {
-        let name = folder.file_name().map_or_else(|| folder.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned());
-        self.report(Path::new(""), format!("Gannet couldn't make the ZIP in “{name}”: {}", describe(e)));
+        let name = folder.file_name().map_or_else(
+            || folder.to_string_lossy().into_owned(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        self.report(
+            Path::new(""),
+            format!("Gannet couldn't make the ZIP in “{name}”: {}", describe(e)),
+        );
     }
 
     fn rename(&mut self, from: PathBuf, to_name: OsString) {
@@ -1210,8 +1529,13 @@ impl Run {
     /// undo reverses them all, in reverse order, through the same names. If a rename fails or
     /// the job is cancelled, the ones done are put back and nothing is left to undo.
     fn rename_many(&mut self, renames: Vec<(PathBuf, OsString)>) {
-        let Some((moves, case_only)) = self.plan_renames(&renames) else { return };
-        self.job.progress.total_items.store(moves.len() as u64, Ordering::Relaxed);
+        let Some((moves, case_only)) = self.plan_renames(&renames) else {
+            return;
+        };
+        self.job
+            .progress
+            .total_items
+            .store(moves.len() as u64, Ordering::Relaxed);
         for (from, _) in &moves {
             self.touch_parent(from);
         }
@@ -1229,9 +1553,16 @@ impl Run {
         }
         // Which item is waiting for each name. Names are unique, so each item waits on at most
         // one other and at most one waits on it: once nothing is ready, what's left is loops.
-        let wants: std::collections::HashMap<&Path, usize> = moves.iter().enumerate().map(|(i, (_, to))| (to.as_path(), i)).collect();
+        let wants: std::collections::HashMap<&Path, usize> = moves
+            .iter()
+            .enumerate()
+            .map(|(i, (_, to))| (to.as_path(), i))
+            .collect();
         let held: std::collections::HashSet<&Path> = at.iter().map(PathBuf::as_path).collect();
-        let mut ready: Vec<usize> = (0..moves.len()).rev().filter(|&i| !held.contains(moves[i].1.as_path())).collect();
+        let mut ready: Vec<usize> = (0..moves.len())
+            .rev()
+            .filter(|&i| !held.contains(moves[i].1.as_path()))
+            .collect();
         let mut finished = vec![false; moves.len()];
         let mut left = moves.len();
         let mut next_loop = 0;
@@ -1276,10 +1607,23 @@ impl Run {
 
     /// One rename of a batch, from where the item is to `to`, noted in `done`. `item` is where it
     /// started, to name it if this fails. False if it failed, which has been reported.
-    fn rename_step(&mut self, from: &Path, to: &Path, item: &Path, done: &mut Vec<(PathBuf, PathBuf, Option<Stamp>)>) -> bool {
+    fn rename_step(
+        &mut self,
+        from: &Path,
+        to: &Path,
+        item: &Path,
+        done: &mut Vec<(PathBuf, PathBuf, Option<Stamp>)>,
+    ) -> bool {
         self.set_current(item);
         // A temporary name means nothing to the user, so a failure there names the item.
-        let shown = if to.file_name().is_some_and(|n| n.as_bytes().starts_with(RENAME_TEMP.as_bytes())) { item } else { to };
+        let shown = if to
+            .file_name()
+            .is_some_and(|n| n.as_bytes().starts_with(RENAME_TEMP.as_bytes()))
+        {
+            item
+        } else {
+            to
+        };
         if let Err(e) = rename_noreplace(from, to) {
             self.report(shown, format!("{}, so nothing was renamed", describe(&e)));
             return false;
@@ -1289,7 +1633,10 @@ impl Run {
         done.push((from.to_path_buf(), to.to_path_buf(), stamp));
         // Without knowing which item it is, undo couldn't take it back through this step.
         if !found {
-            self.report(shown, "It couldn't be found after renaming, so nothing was renamed".into());
+            self.report(
+                shown,
+                "It couldn't be found after renaming, so nothing was renamed".into(),
+            );
         }
         found
     }
@@ -1299,7 +1646,10 @@ impl Run {
     /// of them only change the case of letters, or find the item itself at its new name, as a
     /// disk that ignores case does.
     #[allow(clippy::type_complexity)]
-    fn plan_renames(&mut self, renames: &[(PathBuf, OsString)]) -> Option<(Vec<(PathBuf, PathBuf)>, Vec<usize>)> {
+    fn plan_renames(
+        &mut self,
+        renames: &[(PathBuf, OsString)],
+    ) -> Option<(Vec<(PathBuf, PathBuf)>, Vec<usize>)> {
         let mut moves = Vec::new();
         let mut targets = std::collections::HashSet::new();
         for (from, name) in renames {
@@ -1310,29 +1660,45 @@ impl Run {
                 return None;
             }
             if !unchanged && fs::symlink_metadata(from).is_err() {
-                self.report(from, "This isn't here any more, so nothing was renamed".into());
+                self.report(
+                    from,
+                    "This isn't here any more, so nothing was renamed".into(),
+                );
                 return None;
             }
             if !targets.insert(target.clone()) {
-                self.report(&target, "Two items would get this name, so nothing was renamed".into());
+                self.report(
+                    &target,
+                    "Two items would get this name, so nothing was renamed".into(),
+                );
                 return None;
             }
             if !unchanged {
                 moves.push((from.clone(), target));
             }
         }
-        let moving: std::collections::HashSet<&Path> = moves.iter().map(|(from, _)| from.as_path()).collect();
+        let moving: std::collections::HashSet<&Path> =
+            moves.iter().map(|(from, _)| from.as_path()).collect();
         let mut case_only = Vec::new();
         for (i, (from, to)) in moves.iter().enumerate() {
             // Only a name that differs in case: a hard link under another name is the same
             // item too, but it's another name, and taken.
-            let same_but_case = from.file_name().zip(to.file_name()).is_some_and(|(a, b)| a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase());
-            let itself = same_but_case && Identity::of(to).ok().zip(Identity::of(from).ok()).is_some_and(|(a, b)| a.same_item(&b));
+            let same_but_case = from.file_name().zip(to.file_name()).is_some_and(|(a, b)| {
+                a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+            });
+            let itself = same_but_case
+                && Identity::of(to)
+                    .ok()
+                    .zip(Identity::of(from).ok())
+                    .is_some_and(|(a, b)| a.same_item(&b));
             if same_but_case {
                 case_only.push(i);
             }
             if !itself && !moving.contains(to.as_path()) && fs::symlink_metadata(to).is_ok() {
-                self.report(to, "Something already has this name, so nothing was renamed".into());
+                self.report(
+                    to,
+                    "Something already has this name, so nothing was renamed".into(),
+                );
                 return None;
             }
         }
@@ -1344,8 +1710,17 @@ impl Run {
     fn unrename(&mut self, mut done: Vec<(PathBuf, PathBuf, Option<Stamp>)>) {
         while let Some((from, to, stamp)) = done.pop() {
             if let Err(e) = rename_noreplace(&to, &from) {
-                let name = from.file_name().unwrap_or(from.as_os_str()).to_string_lossy();
-                self.report(&to, format!("Couldn't be put back as “{name}”: {}. Undo can try again", describe(&e)));
+                let name = from
+                    .file_name()
+                    .unwrap_or(from.as_os_str())
+                    .to_string_lossy();
+                self.report(
+                    &to,
+                    format!(
+                        "Couldn't be put back as “{name}”: {}. Undo can try again",
+                        describe(&e)
+                    ),
+                );
                 done.push((from, to, stamp));
                 break;
             }
@@ -1359,7 +1734,10 @@ impl Run {
     }
 
     fn trash_all(&mut self, paths: Vec<PathBuf>) {
-        self.job.progress.total_items.store(paths.len() as u64, Ordering::Relaxed);
+        self.job
+            .progress
+            .total_items
+            .store(paths.len() as u64, Ordering::Relaxed);
         for p in &paths {
             if self.job.is_cancelled() {
                 break;
@@ -1380,7 +1758,10 @@ impl Run {
             e => e.to_string(),
         })?;
         if let Some(at) = Stamp::of(&t.file) {
-            self.steps.push(Step::Trashed { item: t.clone(), at });
+            self.steps.push(Step::Trashed {
+                item: t.clone(),
+                at,
+            });
         }
         self.trashed.push(t.clone());
         Ok(t)
@@ -1398,9 +1779,19 @@ impl Run {
             }
         }
         for folder in folders {
-            let synced = if self.force_sync_error { Err(Errno::IO.into()) } else { File::open(folder).and_then(|d| syncfs(&d).map_err(io::Error::from)) };
+            let synced = if self.force_sync_error {
+                Err(Errno::IO.into())
+            } else {
+                File::open(folder).and_then(|d| syncfs(&d).map_err(io::Error::from))
+            };
             if let Err(e) = synced {
-                self.report(folder, format!("Moved to the Trash, but it may not be saved to disk yet: {}", describe(&e)));
+                self.report(
+                    folder,
+                    format!(
+                        "Moved to the Trash, but it may not be saved to disk yet: {}",
+                        describe(&e)
+                    ),
+                );
             }
         }
     }
@@ -1410,7 +1801,10 @@ impl Run {
     fn reverse(&mut self, u: Undo) {
         let total = u.0.len();
         let mut done = 0;
-        self.job.progress.total_items.store(total as u64, Ordering::Relaxed);
+        self.job
+            .progress
+            .total_items
+            .store(total as u64, Ordering::Relaxed);
         for step in u.0.into_iter().rev() {
             if self.job.is_cancelled() {
                 break;
@@ -1444,13 +1838,22 @@ impl Run {
                 let flow = self.place(&to.path, from.clone(), Mode::Move);
                 let top = self.top(&to.path);
                 let back_in = from.parent().unwrap_or(&from).to_path_buf();
-                self.settle(vec![top], std::slice::from_ref(&to.path), &back_in, Mode::Move);
+                self.settle(
+                    vec![top],
+                    std::slice::from_ref(&to.path),
+                    &back_in,
+                    Mode::Move,
+                );
                 self.touch_parent(&from);
                 self.touch_parent(&to.path);
                 return flow;
             }
             Step::Made(at) => {
-                if self.trash_one(&at.path).map_err(|e| self.report(&at.path, e)).is_ok() {
+                if self
+                    .trash_one(&at.path)
+                    .map_err(|e| self.report(&at.path, e))
+                    .is_ok()
+                {
                     self.touch_parent(&at.path);
                 }
             }
@@ -1461,7 +1864,11 @@ impl Run {
                 }
                 // Something was put in it since, so it goes to the Trash with that.
                 Err(e) if e.raw_os_error() == Some(Errno::NOTEMPTY.raw_os_error()) => {
-                    if self.trash_one(&at.path).map_err(|e| self.report(&at.path, e)).is_ok() {
+                    if self
+                        .trash_one(&at.path)
+                        .map_err(|e| self.report(&at.path, e))
+                        .is_ok()
+                    {
                         self.touch_parent(&at.path);
                     }
                 }
@@ -1487,7 +1894,10 @@ impl Run {
                     self.touch_parent(&item.file);
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    self.report(&item.original, "Something else has this name now, so this stayed in the Trash".into());
+                    self.report(
+                        &item.original,
+                        "Something else has this name now, so this stayed in the Trash".into(),
+                    );
                 }
                 Err(e) => self.fail(&item.original, &e),
             },
@@ -1520,7 +1930,13 @@ impl Run {
     fn note_failure(&mut self, path: &Path, reason: Reason) {
         self.errors += 1;
         if self.tell_each {
-            (self.sink)(Event::Error { job: self.job.id, path: path.to_path_buf(), message: reason.one, paths: vec![path.to_path_buf()], count: 1 });
+            (self.sink)(Event::Error {
+                job: self.job.id,
+                path: path.to_path_buf(),
+                message: reason.one,
+                paths: vec![path.to_path_buf()],
+                count: 1,
+            });
         } else {
             self.failures.add(path, reason);
         }
@@ -1530,7 +1946,13 @@ impl Run {
     /// failed the same way gives one notice and one announcement, not one for each file.
     fn tell_failures(&mut self) {
         for t in std::mem::take(&mut self.failures).told() {
-            (self.sink)(Event::Error { job: self.job.id, path: t.path, message: t.message, paths: t.paths, count: t.count });
+            (self.sink)(Event::Error {
+                job: self.job.id,
+                path: t.path,
+                message: t.message,
+                paths: t.paths,
+                count: t.count,
+            });
         }
     }
 
@@ -1554,7 +1976,11 @@ impl Run {
 
     fn set_current(&self, p: &Path) {
         if let Ok(mut c) = self.job.progress.current.lock() {
-            *c = p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned();
+            *c = p
+                .file_name()
+                .unwrap_or(p.as_os_str())
+                .to_string_lossy()
+                .into_owned();
         }
     }
 
@@ -1591,10 +2017,17 @@ impl Run {
             return true;
         }
         // In this order, so nothing on a share is looked up.
-        if !space::worth_checking(dest) || away.iter().any(|s| s.file_name().is_some_and(|n| fs::symlink_metadata(dest.join(n)).is_ok())) {
+        if !space::worth_checking(dest)
+            || away.iter().any(|s| {
+                s.file_name()
+                    .is_some_and(|n| fs::symlink_metadata(dest.join(n)).is_ok())
+            })
+        {
             return true;
         }
-        let Some(free) = space::free(dest) else { return true };
+        let Some(free) = space::free(dest) else {
+            return true;
+        };
         if need <= free {
             return true;
         }
@@ -1602,7 +2035,15 @@ impl Run {
             [one] => format!("{} needs", quoted(one)),
             many => format!("These {} items need", thousands(many.len())),
         };
-        self.report(Path::new(""), format!("{what} {}, but {} only has {} free", size(need), quoted(dest), size(free)));
+        self.report(
+            Path::new(""),
+            format!(
+                "{what} {}, but {} only has {} free",
+                size(need),
+                quoted(dest),
+                size(free)
+            ),
+        );
         false
     }
 
@@ -1613,12 +2054,15 @@ impl Run {
         let progress = self.job.progress.clone();
         progress.scanning.store(true, Ordering::Relaxed);
         // Each with the device of the item it's inside, given, or None for one given.
-        let mut stack: Vec<(PathBuf, Option<u64>)> = paths.iter().map(|p| (p.clone(), None)).collect();
+        let mut stack: Vec<(PathBuf, Option<u64>)> =
+            paths.iter().map(|p| (p.clone(), None)).collect();
         while let Some((p, top)) = stack.pop() {
             if self.job.is_cancelled() {
                 break;
             }
-            let Ok(m) = fs::symlink_metadata(&p) else { continue };
+            let Ok(m) = fs::symlink_metadata(&p) else {
+                continue;
+            };
             let top = top.unwrap_or(m.dev());
             if stop_at_mounts && m.is_dir() && is_mount_boundary(&p, &m, top) {
                 continue;
@@ -1739,14 +2183,24 @@ impl Run {
     /// How files where `src` is can be told apart. Its folder is resolved for the mount table;
     /// the item itself isn't followed.
     fn care_at(&mut self, src: &Path) -> Care {
-        let real = src.parent().and_then(|d| fs::canonicalize(d).ok()).map(|d| src.file_name().map_or(d.clone(), |n| d.join(n)));
-        let table = self.mount_table.get_or_insert_with(crate::mounts::read_mounts);
+        let real = src
+            .parent()
+            .and_then(|d| fs::canonicalize(d).ok())
+            .map(|d| src.file_name().map_or(d.clone(), |n| d.join(n)));
+        let table = self
+            .mount_table
+            .get_or_insert_with(crate::mounts::read_mounts);
         real.map_or(Care::Strict, |r| care_in(table, &r))
     }
 
     /// What `place` noted about the top-level item it just placed.
     fn top(&mut self, src: &Path) -> Top {
-        Top { src: src.to_path_buf(), target: self.last_target.take(), merged: std::mem::take(&mut self.last_merged), replaced: self.last_replaced.take() }
+        Top {
+            src: src.to_path_buf(),
+            target: self.last_target.take(),
+            merged: std::mem::take(&mut self.last_merged),
+            replaced: self.last_replaced.take(),
+        }
     }
 
     /// Ends a copy or move. If the destination filled up, everything the job made is taken away
@@ -1757,7 +2211,11 @@ impl Run {
         // A move stopped partway across disks is taken back too, so nothing is half moved:
         // no original goes until all of it has arrived.
         // Only copies are taken back: what was renamed on its own disk is where it was asked to go.
-        let copied = !self.made.is_empty() || self.to_delete.iter().any(|m| matches!(m, Moved::File { .. }));
+        let copied = !self.made.is_empty()
+            || self
+                .to_delete
+                .iter()
+                .any(|m| matches!(m, Moved::File { .. }));
         let cancelled_before = self.job.is_cancelled();
         let stopped = mode == Mode::Move && cancelled_before && copied;
         if !full && !stopped {
@@ -1785,14 +2243,27 @@ impl Run {
             [one] => quoted(one),
             many => format!("{} items", thousands(many.len())),
         };
-        let (verb, done) = if mode == Mode::Copy { ("copy", "copied") } else { ("move", "moved") };
+        let (verb, done) = if mode == Mode::Copy {
+            ("copy", "copied")
+        } else {
+            ("move", "moved")
+        };
         let rest = match moved {
             0 => format!("Nothing was {done}"),
             1 => format!("1 on the same drive was {done}, and the rest were left where they were"),
-            n => format!("{} on the same drive were {done}, and the rest were left where they were", thousands(n)),
+            n => format!(
+                "{} on the same drive were {done}, and the rest were left where they were",
+                thousands(n)
+            ),
         };
         if full {
-            self.report(Path::new(""), format!("Couldn't {verb} {what}: there isn't enough space in {}. {rest}", quoted(dest)));
+            self.report(
+                Path::new(""),
+                format!(
+                    "Couldn't {verb} {what}: there isn't enough space in {}. {rest}",
+                    quoted(dest)
+                ),
+            );
         } else {
             self.stopped = Some(format!("Stopped moving {what}. {rest}"));
         }
@@ -1807,7 +2278,8 @@ impl Run {
                     self.touch_parent(&p);
                 }
                 Made::Replaced(t) => {
-                    self.steps.retain(|s| !matches!(s, Step::Trashed { item, .. } if *item == t));
+                    self.steps
+                        .retain(|s| !matches!(s, Step::Trashed { item, .. } if *item == t));
                     self.trashed.retain(|x| *x != t);
                     self.touch_parent(&t.original);
                     self.put_back(t);
@@ -1825,12 +2297,19 @@ impl Run {
         let pending = std::mem::take(&mut self.to_delete);
         // Removing them is part of the move, so the bar goes on until they're gone.
         let progress = self.job.progress.clone();
-        progress.total_items.fetch_add(pending.len() as u64, Ordering::Relaxed);
+        progress
+            .total_items
+            .fetch_add(pending.len() as u64, Ordering::Relaxed);
         for m in pending {
             progress.done_items.fetch_add(1, Ordering::Relaxed);
             self.tick();
             match m {
-                Moved::File { src, was, reference, care } => match fs::symlink_metadata(&src) {
+                Moved::File {
+                    src,
+                    was,
+                    reference,
+                    care,
+                } => match fs::symlink_metadata(&src) {
                     Ok(now) if was.unchanged(&Seen::of(&now), care, reference) => {
                         if let Err(e) = fs::remove_file(&src) {
                             self.fail(&src, &e);
@@ -1871,7 +2350,9 @@ impl Run {
     /// select: undoing a folder's move or copy takes its contents with it.
     fn record_top_level(&mut self, top: Top, mode: Mode) {
         let Some(target) = top.target else { return };
-        let Some(stamp) = Stamp::of(&target) else { return };
+        let Some(stamp) = Stamp::of(&target) else {
+            return;
+        };
         if top.replaced == Some(false) {
             return;
         }
@@ -1879,7 +2360,10 @@ impl Run {
         if !top.merged {
             match mode {
                 // A move that left its source behind went only partway, and isn't undone as a whole.
-                Mode::Move if is_gone(&top.src) => self.steps.push(Step::Moved { from: top.src, to: stamp }),
+                Mode::Move if is_gone(&top.src) => self.steps.push(Step::Moved {
+                    from: top.src,
+                    to: stamp,
+                }),
                 Mode::Move => {}
                 Mode::Copy => self.steps.push(Step::Made(stamp)),
             }
@@ -1909,8 +2393,14 @@ impl Run {
                 self.care = None;
                 self.moving_top = Some(src.to_path_buf());
             }
-        } else if mode == Mode::Move && smeta.is_dir() && is_mount_boundary(src, &smeta, self.top_dev) {
-            self.report(src, "This is a mount point, so it was left where it is".into());
+        } else if mode == Mode::Move
+            && smeta.is_dir()
+            && is_mount_boundary(src, &smeta, self.top_dev)
+        {
+            self.report(
+                src,
+                "This is a mount point, so it was left where it is".into(),
+            );
             return Flow::Go;
         }
         let mut merge = false;
@@ -1959,7 +2449,13 @@ impl Run {
             self.last_merged = merge;
         }
         // To another disk, Replace has to wait until the copy is made, so the rename isn't tried.
-        let other_disk = || self.force_exdev || target.parent().and_then(|p| fs::metadata(p).ok()).is_some_and(|m| m.dev() != smeta.dev());
+        let other_disk = || {
+            self.force_exdev
+                || target
+                    .parent()
+                    .and_then(|p| fs::metadata(p).ok())
+                    .is_some_and(|m| m.dev() != smeta.dev())
+        };
         if mode == Mode::Move && !merge && !(replace && other_disk()) {
             let old = match replace {
                 true => match self.trash_replaced(src, &target) {
@@ -1974,7 +2470,10 @@ impl Run {
                         self.kept_replaced(t);
                     }
                     self.renamed += usize::from(self.depth == 0);
-                    self.job.progress.done_bytes.fetch_add(if smeta.is_dir() { 0 } else { smeta.len() }, Ordering::Relaxed);
+                    self.job.progress.done_bytes.fetch_add(
+                        if smeta.is_dir() { 0 } else { smeta.len() },
+                        Ordering::Relaxed,
+                    );
                     return Flow::Go;
                 }
                 Err(e) if e.raw_os_error() == Some(Errno::XDEV.raw_os_error()) => {
@@ -1998,7 +2497,11 @@ impl Run {
                         return self.copy_failed(src, &e, Side::Write(into));
                     }
                     // A move changes both folders, so name the one it can't write in.
-                    let side = if rustix::fs::access(into, rustix::fs::Access::WRITE_OK).is_err() { Side::Write(into) } else { Side::Change };
+                    let side = if rustix::fs::access(into, rustix::fs::Access::WRITE_OK).is_err() {
+                        Side::Write(into)
+                    } else {
+                        Side::Change
+                    };
                     self.fail_as(src, &e, side);
                     return Flow::Go;
                 }
@@ -2014,7 +2517,10 @@ impl Run {
         } else if ft.is_file() {
             self.copy_file(src, &target, &smeta, replace, mode)
         } else {
-            self.report(src, "Special files like sockets and devices aren't copied".into());
+            self.report(
+                src,
+                "Special files like sockets and devices aren't copied".into(),
+            );
             Flow::Go
         }
     }
@@ -2048,7 +2554,10 @@ impl Run {
         if self.depth == 0 {
             self.last_replaced = Some(true);
             if let Some(at) = Stamp::of(&t.file) {
-                self.steps.push(Step::Trashed { item: t.clone(), at });
+                self.steps.push(Step::Trashed {
+                    item: t.clone(),
+                    at,
+                });
             }
         }
         self.trashed.push(t);
@@ -2057,18 +2566,31 @@ impl Run {
     /// The new item couldn't go in, so the one it would have replaced comes back.
     fn put_back(&mut self, t: Trashed) {
         if let Err(e) = trash::restore(&t) {
-            self.report(&t.original, format!("This was moved to the Trash to be replaced, and couldn't be put back: {}", describe(&e)));
+            self.report(
+                &t.original,
+                format!(
+                    "This was moved to the Trash to be replaced, and couldn't be put back: {}",
+                    describe(&e)
+                ),
+            );
         }
     }
 
     fn count_skipped(&self, m: &Metadata) {
         if !m.is_dir() {
-            self.job.progress.done_bytes.fetch_add(m.len(), Ordering::Relaxed);
+            self.job
+                .progress
+                .done_bytes
+                .fetch_add(m.len(), Ordering::Relaxed);
         }
     }
 
     fn ask(&mut self, src: &Path, target: &Path, both_folders: bool, can_replace: bool) -> Choice {
-        let sticky = if both_folders { self.sticky_folders } else { self.sticky_files };
+        let sticky = if both_folders {
+            self.sticky_folders
+        } else {
+            self.sticky_files
+        };
         if let Some(a) = sticky {
             // A sticky Replace can't apply where Replace isn't possible.
             if a.choice != Choice::Replace || can_replace {
@@ -2076,7 +2598,14 @@ impl Run {
             }
         }
         let (tx, rx) = mpsc::sync_channel(1);
-        (self.sink)(Event::Conflict(Conflict { job: self.job.id, source: src.to_path_buf(), target: target.to_path_buf(), both_folders, can_replace, reply: tx }));
+        (self.sink)(Event::Conflict(Conflict {
+            job: self.job.id,
+            source: src.to_path_buf(),
+            target: target.to_path_buf(),
+            both_folders,
+            can_replace,
+            reply: tx,
+        }));
         loop {
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(a) => {
@@ -2096,7 +2625,14 @@ impl Run {
         }
     }
 
-    fn copy_dir(&mut self, src: &Path, target: &Path, smeta: &Metadata, mode: Mode, merging: bool) -> Flow {
+    fn copy_dir(
+        &mut self,
+        src: &Path,
+        target: &Path,
+        smeta: &Metadata,
+        mode: Mode,
+        merging: bool,
+    ) -> Flow {
         let mut created = false;
         if !merging {
             // Writable while we fill it; the real mode goes on at the end.
@@ -2154,14 +2690,27 @@ impl Run {
         if mode == Mode::Move {
             // Removed once the whole move has been copied. It stays if anything in it was
             // skipped or failed, which is right.
-            self.to_delete.push(Moved::Folder { src: src.to_path_buf(), clean: self.errors + self.noted_leftovers == leftovers_before });
+            self.to_delete.push(Moved::Folder {
+                src: src.to_path_buf(),
+                clean: self.errors + self.noted_leftovers == leftovers_before,
+            });
         }
-        self.job.progress.done_items.fetch_add(u64::from(mode == Mode::Copy), Ordering::Relaxed);
+        self.job
+            .progress
+            .done_items
+            .fetch_add(u64::from(mode == Mode::Copy), Ordering::Relaxed);
         self.tick();
         Flow::Go
     }
 
-    fn copy_symlink(&mut self, src: &Path, target: &Path, smeta: &Metadata, replace: bool, mode: Mode) -> Flow {
+    fn copy_symlink(
+        &mut self,
+        src: &Path,
+        target: &Path,
+        smeta: &Metadata,
+        replace: bool,
+        mode: Mode,
+    ) -> Flow {
         let points_to = match fs::read_link(src) {
             Ok(p) => p,
             Err(e) => {
@@ -2178,7 +2727,15 @@ impl Run {
 
     /// Renames a finished copy at `tmp` to `target`, first moving what's there to the Trash
     /// if it replaces it. Whatever goes wrong, the copy is removed and the rest is left as it was.
-    fn put_in_place(&mut self, src: &Path, tmp: &Path, target: &Path, smeta: &Metadata, replace: bool, mode: Mode) -> Flow {
+    fn put_in_place(
+        &mut self,
+        src: &Path,
+        tmp: &Path,
+        target: &Path,
+        smeta: &Metadata,
+        replace: bool,
+        mode: Mode,
+    ) -> Flow {
         let old = match replace {
             true => match self.trash_replaced(src, target) {
                 Some(t) => Some(t),
@@ -2215,7 +2772,9 @@ impl Run {
     fn finish_item(&mut self, src: &Path, target: &Path, smeta: &Metadata, mode: Mode) -> Flow {
         if mode == Mode::Move {
             // The name must be on disk too before the only other copy goes away.
-            let synced = target.parent().map_or(Ok(()), |p| File::open(p).and_then(|d| self.sync_for_move(&d)));
+            let synced = target.parent().map_or(Ok(()), |p| {
+                File::open(p).and_then(|d| self.sync_for_move(&d))
+            });
             if let Err(e) = synced {
                 if is_full(&e) {
                     self.full = true;
@@ -2227,13 +2786,21 @@ impl Run {
             let care = match self.care {
                 Some(c) => c,
                 None => {
-                    let c = self.moving_top.clone().map_or(Care::Strict, |top| self.care_at(&top));
+                    let c = self
+                        .moving_top
+                        .clone()
+                        .map_or(Care::Strict, |top| self.care_at(&top));
                     self.care = Some(c);
                     c
                 }
             };
             let reference = reference_time(self.looked_at, self.started);
-            self.to_delete.push(Moved::File { src: src.to_path_buf(), was: Seen::of(smeta), reference, care });
+            self.to_delete.push(Moved::File {
+                src: src.to_path_buf(),
+                was: Seen::of(smeta),
+                reference,
+                care,
+            });
         } else {
             self.job.progress.done_items.fetch_add(1, Ordering::Relaxed);
         }
@@ -2241,7 +2808,14 @@ impl Run {
         Flow::Go
     }
 
-    fn copy_file(&mut self, src: &Path, target: &Path, smeta: &Metadata, replace: bool, mode: Mode) -> Flow {
+    fn copy_file(
+        &mut self,
+        src: &Path,
+        target: &Path,
+        smeta: &Metadata,
+        replace: bool,
+        mode: Mode,
+    ) -> Flow {
         let tmp = temp_name(target);
         match self.copy_contents(src, &tmp, smeta, mode) {
             Ok(true) => {}
@@ -2264,9 +2838,24 @@ impl Run {
 
     /// Copies bytes and metadata to `tmp`. `Ok(false)` means cancelled. An error says which
     /// file it came from.
-    fn copy_contents(&mut self, src: &Path, tmp: &Path, smeta: &Metadata, mode: Mode) -> Result<bool, (io::Error, End)> {
-        let input = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(src).map_err(|e| (e, End::Source))?;
-        let output = OpenOptions::new().write(true).create_new(true).mode(0o600).open(tmp).map_err(|e| (e, End::Copy))?;
+    fn copy_contents(
+        &mut self,
+        src: &Path,
+        tmp: &Path,
+        smeta: &Metadata,
+        mode: Mode,
+    ) -> Result<bool, (io::Error, End)> {
+        let input = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(src)
+            .map_err(|e| (e, End::Source))?;
+        let output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(tmp)
+            .map_err(|e| (e, End::Copy))?;
         let mut copied = 0u64;
         let mut fallback = false;
         const CHUNK: usize = 8 * 1024 * 1024;
@@ -2285,7 +2874,14 @@ impl Run {
                         std::thread::sleep(pause);
                     }
                 }
-                Err(Errno::XDEV | Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP | Errno::BADF | Errno::PERM) => {
+                Err(
+                    Errno::XDEV
+                    | Errno::INVAL
+                    | Errno::NOSYS
+                    | Errno::OPNOTSUPP
+                    | Errno::BADF
+                    | Errno::PERM,
+                ) => {
                     fallback = true;
                     break;
                 }
@@ -2336,13 +2932,25 @@ impl Run {
             }
         }
         if copied < smeta.len() {
-            return Err((io::Error::other("The file got shorter while it was being copied"), End::Source));
+            return Err((
+                io::Error::other("The file got shorter while it was being copied"),
+                End::Source,
+            ));
         }
         copy_xattrs(&input, &output);
         // Setuid and setgid are dropped: the copy belongs to whoever made it. Some
         // filesystems (FAT, some FUSE) refuse chmod, and that's no reason to fail.
-        match output.set_permissions(fs::Permissions::from_mode(smeta.permissions().mode() & 0o777)) {
-            Err(e) if !matches!(e.raw_os_error().map(Errno::from_raw_os_error), Some(Errno::PERM | Errno::OPNOTSUPP)) => return Err((e, End::Copy)),
+        match output.set_permissions(fs::Permissions::from_mode(
+            smeta.permissions().mode() & 0o777,
+        )) {
+            Err(e)
+                if !matches!(
+                    e.raw_os_error().map(Errno::from_raw_os_error),
+                    Some(Errno::PERM | Errno::OPNOTSUPP)
+                ) =>
+            {
+                return Err((e, End::Copy));
+            }
             _ => {}
         }
         let _ = set_mtime(&output, smeta);
@@ -2374,7 +2982,10 @@ impl Run {
         };
         if meta.is_dir() {
             if is_mount_boundary(path, &meta, self.top_dev) {
-                self.report(path, "This is a mount point, so its contents were not deleted".into());
+                self.report(
+                    path,
+                    "This is a mount point, so its contents were not deleted".into(),
+                );
                 return;
             }
             let errors_before = self.errors;
@@ -2400,14 +3011,21 @@ impl Run {
                 if !not_empty {
                     self.fail(path, &e);
                 } else if self.errors == errors_before {
-                    self.report(path, "Something new appeared here during the delete, so the folder was kept".into());
+                    self.report(
+                        path,
+                        "Something new appeared here during the delete, so the folder was kept"
+                            .into(),
+                    );
                 }
             }
         } else {
             if let Err(e) = fs::remove_file(path) {
                 self.fail(path, &e);
             }
-            self.job.progress.done_bytes.fetch_add(meta.len(), Ordering::Relaxed);
+            self.job
+                .progress
+                .done_bytes
+                .fetch_add(meta.len(), Ordering::Relaxed);
         }
         self.job.progress.done_items.fetch_add(1, Ordering::Relaxed);
         self.tick();
@@ -2422,7 +3040,8 @@ fn reference_time(looked_at: std::time::SystemTime, started: std::time::SystemTi
 
 /// Seconds since the epoch, as file times are kept.
 fn epoch_secs(t: std::time::SystemTime) -> i64 {
-    t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+    t.duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 /// Whether nothing is at `path` now. An error other than "not found", as from a folder that
@@ -2433,7 +3052,9 @@ fn is_gone(path: &Path) -> bool {
 
 /// The folder `path` is in, for saying where something couldn't be written.
 fn parent_of(path: &Path) -> &Path {
-    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(path)
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(path)
 }
 
 /// True if `path`, a folder below a top-level item on device `top_dev`, is a mount point.
@@ -2442,7 +3063,16 @@ fn is_mount_boundary(path: &Path, m: &Metadata, top_dev: u64) -> bool {
     if m.dev() != top_dev {
         return true;
     }
-    statx(CWD, path, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::BASIC_STATS).is_ok_and(|st| st.stx_attributes_mask.contains(StatxAttributes::MOUNT_ROOT) && st.stx_attributes.contains(StatxAttributes::MOUNT_ROOT))
+    statx(
+        CWD,
+        path,
+        AtFlags::SYMLINK_NOFOLLOW,
+        StatxFlags::BASIC_STATS,
+    )
+    .is_ok_and(|st| {
+        st.stx_attributes_mask.contains(StatxAttributes::MOUNT_ROOT)
+            && st.stx_attributes.contains(StatxAttributes::MOUNT_ROOT)
+    })
 }
 
 /// True if both paths name the same directory entry. Two hard links are one file but
@@ -2451,14 +3081,21 @@ fn same_location(a: &Path, b: &Path) -> bool {
     if a.file_name() != b.file_name() {
         return false;
     }
-    let canon = |p: &Path| p.parent().filter(|d| !d.as_os_str().is_empty()).and_then(|d| fs::canonicalize(d).ok());
+    let canon = |p: &Path| {
+        p.parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .and_then(|d| fs::canonicalize(d).ok())
+    };
     matches!((canon(a), canon(b)), (Some(x), Some(y)) if x == y)
 }
 
 /// Restores what a finished or interrupted folder copy should have.
 fn finish_folder(target: &Path, smeta: &Metadata) {
     // Keep sticky on folders, drop setuid and setgid.
-    let _ = fs::set_permissions(target, fs::Permissions::from_mode(smeta.permissions().mode() & 0o1777));
+    let _ = fs::set_permissions(
+        target,
+        fs::Permissions::from_mode(smeta.permissions().mode() & 0o1777),
+    );
     if let Ok(f) = File::open(target) {
         let _ = set_mtime(&f, smeta);
     }
@@ -2468,10 +3105,14 @@ fn finish_folder(target: &Path, smeta: &Metadata) {
 /// filesystem takes them, and security labels often can't be set.
 fn copy_xattrs(from: &File, to: &File) {
     let mut names = vec![0u8; 4096];
-    let Ok(n) = flistxattr(from, &mut names) else { return };
+    let Ok(n) = flistxattr(from, &mut names) else {
+        return;
+    };
     let mut value = vec![0u8; 64 * 1024];
     for name in names[..n].split(|&b| b == 0).filter(|b| !b.is_empty()) {
-        let Ok(name) = std::ffi::CString::new(name) else { continue };
+        let Ok(name) = std::ffi::CString::new(name) else {
+            continue;
+        };
         if let Ok(len) = fgetxattr(from, name.as_c_str(), &mut value) {
             let _ = fsetxattr(to, name.as_c_str(), &value[..len], XattrFlags::empty());
         }
@@ -2493,8 +3134,14 @@ fn close_checked(f: File) -> io::Result<()> {
 
 fn set_mtime(f: &File, m: &Metadata) -> io::Result<()> {
     let times = Timestamps {
-        last_access: Timespec { tv_sec: m.atime(), tv_nsec: m.atime_nsec() as _ },
-        last_modification: Timespec { tv_sec: m.mtime(), tv_nsec: m.mtime_nsec() as _ },
+        last_access: Timespec {
+            tv_sec: m.atime(),
+            tv_nsec: m.atime_nsec() as _,
+        },
+        last_modification: Timespec {
+            tv_sec: m.mtime(),
+            tv_nsec: m.mtime_nsec() as _,
+        },
     };
     futimens(f.as_fd(), &times).map_err(Into::into)
 }
@@ -2518,7 +3165,9 @@ const RENAME_TEMP: &str = ".gannet-renaming-";
 /// True if `dest` is `src` or anywhere below it. Follows symlinks on both sides, except
 /// that a symlink source is only itself: copying a link never recurses into its target.
 fn is_inside_itself(src: &Path, dest: &Path) -> bool {
-    let Ok(m) = fs::symlink_metadata(src) else { return false };
+    let Ok(m) = fs::symlink_metadata(src) else {
+        return false;
+    };
     if !m.is_dir() {
         return false;
     }
@@ -2544,7 +3193,10 @@ pub(crate) fn char_boundary_at_most(b: &[u8], max: usize) -> usize {
 fn only_folder(dir: &Path) -> Option<OsString> {
     let mut rd = fs::read_dir(dir).ok()?;
     let one = rd.next()?.ok()?;
-    if rd.next().is_some() || one.file_name().as_bytes().starts_with(b".") || !one.file_type().ok()?.is_dir() {
+    if rd.next().is_some()
+        || one.file_name().as_bytes().starts_with(b".")
+        || !one.file_type().ok()?.is_dir()
+    {
         return None;
     }
     Some(one.file_name())
@@ -2554,7 +3206,9 @@ fn only_folder(dir: &Path) -> Option<OsString> {
 /// whatever the job's cancel says. It never follows a link, and stays on the disk it started on.
 fn remove_partial(path: &Path) {
     fn go(path: &Path, dev: u64) {
-        let Ok(m) = fs::symlink_metadata(path) else { return };
+        let Ok(m) = fs::symlink_metadata(path) else {
+            return;
+        };
         if m.is_dir() {
             if m.dev() != dev {
                 return;
@@ -2609,7 +3263,13 @@ pub struct ZipPlace {
 /// deepest folder that holds them all, each with its path from there. An item inside another
 /// that's also given is left to that one, so nothing is in the zip twice.
 pub fn zip_place(items: &[PathBuf]) -> Option<ZipPlace> {
-    let kept = outermost(items.iter().filter(|p| p.parent().is_some_and(|d| !d.as_os_str().is_empty())).cloned().collect());
+    let kept = outermost(
+        items
+            .iter()
+            .filter(|p| p.parent().is_some_and(|d| !d.as_os_str().is_empty()))
+            .cloned()
+            .collect(),
+    );
     let kept: Vec<&PathBuf> = kept.iter().collect();
     let mut folder = kept.first()?.parent()?.to_path_buf();
     for p in &kept[1..] {
@@ -2617,7 +3277,11 @@ pub fn zip_place(items: &[PathBuf]) -> Option<ZipPlace> {
             folder = folder.parent()?.to_path_buf();
         }
     }
-    let names = kept.iter().map(|p| p.strip_prefix(&folder).map(Path::to_path_buf)).collect::<Result<Vec<_>, _>>().ok()?;
+    let names = kept
+        .iter()
+        .map(|p| p.strip_prefix(&folder).map(Path::to_path_buf))
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
     let stem = match kept.as_slice() {
         [one] => {
             let name = one.file_name()?.as_bytes();
@@ -2627,9 +3291,15 @@ pub fn zip_place(items: &[PathBuf]) -> Option<ZipPlace> {
                 _ => name.to_vec(),
             }
         }
-        _ => folder.file_name().map_or_else(|| b"Archive".to_vec(), |n| n.as_bytes().to_vec()),
+        _ => folder
+            .file_name()
+            .map_or_else(|| b"Archive".to_vec(), |n| n.as_bytes().to_vec()),
     };
-    Some(ZipPlace { folder, stem, names })
+    Some(ZipPlace {
+        folder,
+        stem,
+        names,
+    })
 }
 
 /// `paths` without repeats or any inside another. Sorted by parts, everything inside a path comes
@@ -2659,19 +3329,36 @@ fn through_links(place: ZipPlace, items: &[PathBuf]) -> ZipPlace {
             .iter()
             .map(|n| match n.parent().filter(|d| !d.as_os_str().is_empty()) {
                 None => Some(n.clone()),
-                Some(d) => Some(place.folder.join(d).canonicalize().ok()?.strip_prefix(&real).ok()?.join(n.file_name()?)),
+                Some(d) => Some(
+                    place
+                        .folder
+                        .join(d)
+                        .canonicalize()
+                        .ok()?
+                        .strip_prefix(&real)
+                        .ok()?
+                        .join(n.file_name()?),
+                ),
             })
             .collect()
     };
     if let Some(names) = inside() {
         // Two ways to one file, as `Documents/a.txt` beside `docs/a.txt`, meet here.
-        return ZipPlace { names: outermost(names), ..place };
+        return ZipPlace {
+            names: outermost(names),
+            ..place
+        };
     }
     let real: Vec<PathBuf> = items
         .iter()
-        .map(|p| match (p.parent().and_then(|d| d.canonicalize().ok()), p.file_name()) {
-            (Some(dir), Some(name)) => dir.join(name),
-            _ => p.clone(),
+        .map(|p| {
+            match (
+                p.parent().and_then(|d| d.canonicalize().ok()),
+                p.file_name(),
+            ) {
+                (Some(dir), Some(name)) => dir.join(name),
+                _ => p.clone(),
+            }
         })
         .collect();
     zip_place(&real).unwrap_or(place)
@@ -2681,8 +3368,14 @@ fn through_links(place: ZipPlace, items: &[PathBuf]) -> ZipPlace {
 /// that's taken.
 pub fn numbered_file_name(dir: &Path, stem: &[u8], ending: &[u8]) -> PathBuf {
     for n in 1u32.. {
-        let suffix = if n == 1 { String::new() } else { format!(" ({n})") };
-        let mut out = stem[..char_boundary_at_most(stem, 255usize.saturating_sub(suffix.len() + ending.len()))].to_vec();
+        let suffix = if n == 1 {
+            String::new()
+        } else {
+            format!(" ({n})")
+        };
+        let mut out = stem
+            [..char_boundary_at_most(stem, 255usize.saturating_sub(suffix.len() + ending.len()))]
+            .to_vec();
         out.extend_from_slice(suffix.as_bytes());
         out.extend_from_slice(ending);
         let candidate = dir.join(OsString::from_vec(out));
@@ -2704,7 +3397,11 @@ pub fn unique_copy_name(target: &Path) -> PathBuf {
         _ => (name, &b""[..]),
     };
     for n in 1u32.. {
-        let suffix = if n == 1 { " (copy)".to_string() } else { format!(" (copy {n})") };
+        let suffix = if n == 1 {
+            " (copy)".to_string()
+        } else {
+            format!(" (copy {n})")
+        };
         let mut out = stem.to_vec();
         // Keep within the 255-byte limit by shortening the stem.
         let room = 255usize.saturating_sub(suffix.len() + ext.len());
@@ -2754,7 +3451,10 @@ mod tests {
     fn finish(rx: &Receiver<Event>, mut answers: Vec<Answer>) -> Done {
         let mut errors = Vec::new();
         loop {
-            match rx.recv_timeout(Duration::from_secs(20)).expect("job should finish") {
+            match rx
+                .recv_timeout(Duration::from_secs(20))
+                .expect("job should finish")
+            {
                 Event::Progress(_) => {}
                 Event::Error { path, message, .. } => errors.push((path, message)),
                 Event::Conflict(c) => {
@@ -2774,7 +3474,10 @@ mod tests {
     fn finish_replacing(rx: &Receiver<Event>) -> Done {
         let mut errors = Vec::new();
         loop {
-            match rx.recv_timeout(Duration::from_secs(20)).expect("job should finish") {
+            match rx
+                .recv_timeout(Duration::from_secs(20))
+                .expect("job should finish")
+            {
                 Event::Error { path, message, .. } => errors.push((path, message)),
                 Event::Conflict(c) => c.reply.send(all(Choice::Replace)).unwrap(),
                 Event::Expands(q) => panic!("unexpected question about {:?}", q.archive),
@@ -2785,16 +3488,28 @@ mod tests {
     }
 
     fn answer(choice: Choice) -> Answer {
-        Answer { choice, apply_to_all: false }
+        Answer {
+            choice,
+            apply_to_all: false,
+        }
     }
 
     fn all(choice: Choice) -> Answer {
-        Answer { choice, apply_to_all: true }
+        Answer {
+            choice,
+            apply_to_all: true,
+        }
     }
 
     fn no_partials(dir: &Path) {
         for e in fs::read_dir(dir).unwrap().flatten() {
-            assert!(!e.file_name().to_string_lossy().starts_with(".gannet-partial"), "partial file left: {:?}", e.path());
+            assert!(
+                !e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".gannet-partial"),
+                "partial file left: {:?}",
+                e.path()
+            );
             if e.file_type().unwrap().is_dir() {
                 no_partials(&e.path());
             }
@@ -2808,9 +3523,25 @@ mod tests {
         let f = s.file("a.sh", b"#!/bin/sh\n");
         fs::set_permissions(&f, fs::Permissions::from_mode(0o751)).unwrap();
         let old = File::open(&f).unwrap();
-        futimens(old.as_fd(), &Timestamps { last_access: Timespec { tv_sec: 1000, tv_nsec: 0 }, last_modification: Timespec { tv_sec: 2000, tv_nsec: 0 } }).unwrap();
+        futimens(
+            old.as_fd(),
+            &Timestamps {
+                last_access: Timespec {
+                    tv_sec: 1000,
+                    tv_nsec: 0,
+                },
+                last_modification: Timespec {
+                    tv_sec: 2000,
+                    tv_nsec: 0,
+                },
+            },
+        )
+        .unwrap();
         let d = s.dir("dest");
-        e.start(Request::Copy { sources: vec![f.clone()], dest: d.clone() });
+        e.start(Request::Copy {
+            sources: vec![f.clone()],
+            dest: d.clone(),
+        });
         let done = finish(&rx, vec![]);
         assert!(done.errors.is_empty());
         let m = fs::metadata(d.join("a.sh")).unwrap();
@@ -2832,14 +3563,23 @@ mod tests {
         symlink("x/y/deep", s.path().join("src/link")).unwrap();
         symlink("/nonexistent/gannet", s.path().join("src/broken")).unwrap();
         let d = s.dir("dest");
-        e.start(Request::Copy { sources: vec![s.path().join("src")], dest: d.clone() });
+        e.start(Request::Copy {
+            sources: vec![s.path().join("src")],
+            dest: d.clone(),
+        });
         let done = finish(&rx, vec![]);
         assert!(done.errors.is_empty(), "{:?}", done.errors);
         assert_eq!(fs::read(d.join("src/x/y/deep")).unwrap(), b"deep");
         assert_eq!(fs::read(d.join("src/empty")).unwrap(), b"");
         assert!(d.join("src/emptydir").is_dir());
-        assert_eq!(fs::read_link(d.join("src/link")).unwrap(), Path::new("x/y/deep"));
-        assert_eq!(fs::read_link(d.join("src/broken")).unwrap(), Path::new("/nonexistent/gannet"));
+        assert_eq!(
+            fs::read_link(d.join("src/link")).unwrap(),
+            Path::new("x/y/deep")
+        );
+        assert_eq!(
+            fs::read_link(d.join("src/broken")).unwrap(),
+            Path::new("/nonexistent/gannet")
+        );
         no_partials(&d);
     }
 
@@ -2851,7 +3591,10 @@ mod tests {
         s.file("src/f", b"x");
         fs::set_permissions(&src, fs::Permissions::from_mode(0o555)).unwrap();
         let d = s.dir("dest");
-        e.start(Request::Copy { sources: vec![src.clone()], dest: d.clone() });
+        e.start(Request::Copy {
+            sources: vec![src.clone()],
+            dest: d.clone(),
+        });
         let done = finish(&rx, vec![]);
         fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(done.errors.is_empty());
@@ -2865,10 +3608,16 @@ mod tests {
         let s = Scratch::new();
         let (e, rx) = engine(&s);
         let f = s.file("doc.txt", b"1");
-        e.start(Request::Copy { sources: vec![f.clone()], dest: s.path().to_path_buf() });
+        e.start(Request::Copy {
+            sources: vec![f.clone()],
+            dest: s.path().to_path_buf(),
+        });
         finish(&rx, vec![]);
         assert!(s.path().join("doc (copy).txt").exists());
-        e.start(Request::Copy { sources: vec![f], dest: s.path().to_path_buf() });
+        e.start(Request::Copy {
+            sources: vec![f],
+            dest: s.path().to_path_buf(),
+        });
         finish(&rx, vec![]);
         assert!(s.path().join("doc (copy 2).txt").exists());
     }
@@ -2878,7 +3627,10 @@ mod tests {
         let s = Scratch::new();
         let (e, rx) = engine(&s);
         let f = s.file("doc.txt", b"1");
-        e.start(Request::Move { sources: vec![f.clone()], dest: s.path().to_path_buf() });
+        e.start(Request::Move {
+            sources: vec![f.clone()],
+            dest: s.path().to_path_buf(),
+        });
         let done = finish(&rx, vec![]);
         assert!(done.errors.is_empty());
         assert_eq!(fs::read(&f).unwrap(), b"1");
@@ -2891,7 +3643,16 @@ mod tests {
         let (e, rx) = engine(&s);
         let d = s.dir("top");
         let inner = s.dir("top/inner");
-        for req in [Request::Copy { sources: vec![d.clone()], dest: inner.clone() }, Request::Move { sources: vec![d.clone()], dest: inner.clone() }] {
+        for req in [
+            Request::Copy {
+                sources: vec![d.clone()],
+                dest: inner.clone(),
+            },
+            Request::Move {
+                sources: vec![d.clone()],
+                dest: inner.clone(),
+            },
+        ] {
             e.start(req);
             let done = finish(&rx, vec![]);
             assert_eq!(done.errors.len(), 1);
@@ -2909,7 +3670,10 @@ mod tests {
         let s = Scratch::new();
         let (e, rx) = engine(&s);
         let (src, dst) = conflict_setup(&s);
-        e.start(Request::Copy { sources: vec![src], dest: dst.parent().unwrap().into() });
+        e.start(Request::Copy {
+            sources: vec![src],
+            dest: dst.parent().unwrap().into(),
+        });
         finish(&rx, vec![answer(Choice::Replace)]);
         assert_eq!(fs::read(&dst).unwrap(), b"new");
         no_partials(dst.parent().unwrap());
@@ -2920,7 +3684,10 @@ mod tests {
         let s = Scratch::new();
         let (e, rx) = engine(&s);
         let (src, dst) = conflict_setup(&s);
-        e.start(Request::Copy { sources: vec![src], dest: dst.parent().unwrap().into() });
+        e.start(Request::Copy {
+            sources: vec![src],
+            dest: dst.parent().unwrap().into(),
+        });
         finish(&rx, vec![answer(Choice::Skip)]);
         assert_eq!(fs::read(&dst).unwrap(), b"old");
     }
@@ -2930,10 +3697,16 @@ mod tests {
         let s = Scratch::new();
         let (e, rx) = engine(&s);
         let (src, dst) = conflict_setup(&s);
-        e.start(Request::Copy { sources: vec![src], dest: dst.parent().unwrap().into() });
+        e.start(Request::Copy {
+            sources: vec![src],
+            dest: dst.parent().unwrap().into(),
+        });
         finish(&rx, vec![answer(Choice::KeepBoth)]);
         assert_eq!(fs::read(&dst).unwrap(), b"old");
-        assert_eq!(fs::read(s.path().join("dest/a (copy).txt")).unwrap(), b"new");
+        assert_eq!(
+            fs::read(s.path().join("dest/a (copy).txt")).unwrap(),
+            b"new"
+        );
     }
 
     #[test]
@@ -2942,7 +3715,10 @@ mod tests {
         let (e, rx) = engine(&s);
         let (src, dst) = conflict_setup(&s);
         let other = s.file("src/z.txt", b"z");
-        e.start(Request::Copy { sources: vec![src, other], dest: dst.parent().unwrap().into() });
+        e.start(Request::Copy {
+            sources: vec![src, other],
+            dest: dst.parent().unwrap().into(),
+        });
         let done = finish(&rx, vec![answer(Choice::Cancel)]);
         assert!(done.outcome.cancelled);
         assert_eq!(fs::read(&dst).unwrap(), b"old");
@@ -2958,7 +3734,10 @@ mod tests {
             sources.push(s.file(&format!("src/{n}"), b"new"));
             s.file(&format!("dest/{n}"), b"old");
         }
-        e.start(Request::Copy { sources, dest: s.path().join("dest") });
+        e.start(Request::Copy {
+            sources,
+            dest: s.path().join("dest"),
+        });
         finish(&rx, vec![all(Choice::Replace)]);
         for n in ["a", "b", "c"] {
             assert_eq!(fs::read(s.path().join("dest").join(n)).unwrap(), b"new");
@@ -2973,7 +3752,10 @@ mod tests {
         s.file("src/d/both", b"new");
         s.file("dest/d/only-dest", b"d");
         s.file("dest/d/both", b"old");
-        e.start(Request::Copy { sources: vec![s.path().join("src/d")], dest: s.path().join("dest") });
+        e.start(Request::Copy {
+            sources: vec![s.path().join("src/d")],
+            dest: s.path().join("dest"),
+        });
         finish(&rx, vec![answer(Choice::Replace), answer(Choice::Skip)]);
         assert_eq!(fs::read(s.path().join("dest/d/only-dest")).unwrap(), b"d");
         assert_eq!(fs::read(s.path().join("dest/d/only-src")).unwrap(), b"s");
@@ -2986,7 +3768,10 @@ mod tests {
         let (e, rx) = engine(&s);
         s.file("src/x/inner", b"i");
         let target = s.file("dest/x", b"file");
-        e.start(Request::Copy { sources: vec![s.path().join("src/x")], dest: s.path().join("dest") });
+        e.start(Request::Copy {
+            sources: vec![s.path().join("src/x")],
+            dest: s.path().join("dest"),
+        });
         // A stray Replace (which the UI doesn't offer) must act as Skip.
         finish(&rx, vec![answer(Choice::Replace)]);
         assert_eq!(fs::read(&target).unwrap(), b"file");
@@ -3001,7 +3786,10 @@ mod tests {
         s.file("dest/a", b"old");
         let f2 = s.file("src/b", b"new");
         s.file("dest/b/inner", b"keep");
-        e.start(Request::Copy { sources: vec![f1, f2], dest: s.path().join("dest") });
+        e.start(Request::Copy {
+            sources: vec![f1, f2],
+            dest: s.path().join("dest"),
+        });
         finish(&rx, vec![all(Choice::Replace), answer(Choice::Skip)]);
         assert_eq!(fs::read(s.path().join("dest/b/inner")).unwrap(), b"keep");
     }
@@ -3013,11 +3801,20 @@ mod tests {
         let bad = s.file("src/bad", b"x");
         let good = s.file("src/good", b"y");
         fs::set_permissions(&bad, fs::Permissions::from_mode(0o000)).unwrap();
-        e.start(Request::Copy { sources: vec![bad.clone(), good], dest: s.dir("dest") });
+        e.start(Request::Copy {
+            sources: vec![bad.clone(), good],
+            dest: s.dir("dest"),
+        });
         let done = finish(&rx, vec![]);
         fs::set_permissions(&bad, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(done.errors.len(), 1, "{:?}", done.errors);
-        assert_eq!(done.errors[0], (bad.clone(), "You don't have permission to read it".to_string()));
+        assert_eq!(
+            done.errors[0],
+            (
+                bad.clone(),
+                "You don't have permission to read it".to_string()
+            )
+        );
         assert!(s.path().join("dest/good").exists());
         assert!(!s.path().join("dest/bad").exists());
         no_partials(&s.path().join("dest"));
@@ -3030,7 +3827,10 @@ mod tests {
         let f = s.file("a", b"x");
         let d = s.dir("ro");
         fs::set_permissions(&d, fs::Permissions::from_mode(0o500)).unwrap();
-        e.start(Request::Copy { sources: vec![f.clone()], dest: d.clone() });
+        e.start(Request::Copy {
+            sources: vec![f.clone()],
+            dest: d.clone(),
+        });
         let done = finish(&rx, vec![]);
         fs::set_permissions(&d, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(done.errors.len(), 1);
@@ -3046,7 +3846,10 @@ mod tests {
         let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
         // SAFETY: the path is a valid C string; mkfifo reads it and returns.
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
-        e.start(Request::Copy { sources: vec![fifo], dest: s.dir("dest") });
+        e.start(Request::Copy {
+            sources: vec![fifo],
+            dest: s.dir("dest"),
+        });
         let done = finish(&rx, vec![]);
         assert_eq!(done.errors.len(), 1);
     }
@@ -3059,7 +3862,10 @@ mod tests {
         let f = s.path().join("big");
         File::create(&f).unwrap().set_len(1 << 33).unwrap();
         let d = s.dir("dest");
-        let job = e.start(Request::Copy { sources: vec![f], dest: d.clone() });
+        let job = e.start(Request::Copy {
+            sources: vec![f],
+            dest: d.clone(),
+        });
         job.cancel();
         let done = finish(&rx, vec![]);
         assert!(done.outcome.cancelled);
@@ -3074,7 +3880,10 @@ mod tests {
         let f = s.file("src/a", b"1");
         s.file("src/d/inner", b"2");
         let d = s.dir("dest");
-        e.start(Request::Move { sources: vec![f.clone(), s.path().join("src/d")], dest: d.clone() });
+        e.start(Request::Move {
+            sources: vec![f.clone(), s.path().join("src/d")],
+            dest: d.clone(),
+        });
         let done = finish(&rx, vec![]);
         assert!(done.errors.is_empty());
         assert!(!f.exists());
@@ -3096,7 +3905,10 @@ mod tests {
         s.file("src/d/sub/deep", b"3");
         symlink("inner", s.path().join("src/d/lnk")).unwrap();
         let d = s.dir("dest");
-        e.start(Request::Move { sources: vec![s.path().join("src/d")], dest: d.clone() });
+        e.start(Request::Move {
+            sources: vec![s.path().join("src/d")],
+            dest: d.clone(),
+        });
         let done = finish(&rx, vec![]);
         assert!(done.errors.is_empty(), "{:?}", done.errors);
         assert!(!s.path().join("src/d").exists());
@@ -3112,11 +3924,19 @@ mod tests {
         s.file("src/d/sub/deep", b"3");
         s.file("src/d/top", b"4");
         let d = s.dir("dest");
-        e.start(Request::Move { sources: vec![s.path().join("src/d")], dest: d.clone() });
+        e.start(Request::Move {
+            sources: vec![s.path().join("src/d")],
+            dest: d.clone(),
+        });
         let done = finish(&rx, vec![]);
         assert_eq!(done.outcome.created, vec![d.join("d")]);
-        let Some(Undo(steps)) = &done.outcome.undo else { panic!("no undo") };
-        assert!(matches!(&steps[..], [Step::Moved { from, to }] if *from == s.path().join("src/d") && to.path == d.join("d")), "{steps:?}");
+        let Some(Undo(steps)) = &done.outcome.undo else {
+            panic!("no undo")
+        };
+        assert!(
+            matches!(&steps[..], [Step::Moved { from, to }] if *from == s.path().join("src/d") && to.path == d.join("d")),
+            "{steps:?}"
+        );
         e.start(Request::Undo(done.outcome.undo.unwrap()));
         let undone = finish(&rx, vec![]);
         assert!(undone.errors.is_empty(), "{:?}", undone.errors);
@@ -3129,9 +3949,15 @@ mod tests {
         let s = Scratch::new();
         let (e, rx) = engine(&s);
         let (src, dst) = conflict_setup(&s);
-        e.start(Request::Move { sources: vec![src.clone()], dest: dst.parent().unwrap().into() });
+        e.start(Request::Move {
+            sources: vec![src.clone()],
+            dest: dst.parent().unwrap().into(),
+        });
         let done = finish(&rx, vec![answer(Choice::KeepBoth)]);
-        assert_eq!(done.outcome.created, vec![s.path().join("dest/a (copy).txt")]);
+        assert_eq!(
+            done.outcome.created,
+            vec![s.path().join("dest/a (copy).txt")]
+        );
         e.start(Request::Undo(done.outcome.undo.unwrap()));
         finish(&rx, vec![]);
         assert_eq!(fs::read(&src).unwrap(), b"new");
@@ -3147,14 +3973,24 @@ mod tests {
         s.file("src/d/good", b"y");
         fs::set_permissions(&bad, fs::Permissions::from_mode(0o000)).unwrap();
         let d = s.dir("dest");
-        e.start(Request::Move { sources: vec![s.path().join("src/d")], dest: d.clone() });
+        e.start(Request::Move {
+            sources: vec![s.path().join("src/d")],
+            dest: d.clone(),
+        });
         let done = finish(&rx, vec![]);
         fs::set_permissions(&bad, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(done.errors.len(), 1, "{:?}", done.errors);
-        assert_eq!(fs::read(&bad).unwrap(), b"x", "source that failed must stay");
+        assert_eq!(
+            fs::read(&bad).unwrap(),
+            b"x",
+            "source that failed must stay"
+        );
         assert!(!s.path().join("src/d/good").exists());
         assert_eq!(fs::read(d.join("d/good")).unwrap(), b"y");
-        assert_eq!(done.outcome.undo, None, "a partial move can't be undone as a whole");
+        assert_eq!(
+            done.outcome.undo, None,
+            "a partial move can't be undone as a whole"
+        );
     }
 
     #[test]
@@ -3162,7 +3998,10 @@ mod tests {
         let s = Scratch::new();
         let (e, rx) = engine(&s);
         let (src, dst) = conflict_setup(&s);
-        e.start(Request::Move { sources: vec![src.clone()], dest: dst.parent().unwrap().into() });
+        e.start(Request::Move {
+            sources: vec![src.clone()],
+            dest: dst.parent().unwrap().into(),
+        });
         finish(&rx, vec![answer(Choice::Replace)]);
         assert!(!src.exists());
         assert_eq!(fs::read(&dst).unwrap(), b"new");
@@ -3175,7 +4014,9 @@ mod tests {
         let keep = s.file("keep/precious", b"p");
         s.file("gone/sub/x", b"x");
         symlink(s.path().join("keep"), s.path().join("gone/link")).unwrap();
-        e.start(Request::Delete { paths: vec![s.path().join("gone")] });
+        e.start(Request::Delete {
+            paths: vec![s.path().join("gone")],
+        });
         let done = finish(&rx, vec![]);
         assert!(done.errors.is_empty());
         assert!(!s.path().join("gone").exists());
@@ -3189,7 +4030,9 @@ mod tests {
         let keep = s.file("keep/precious", b"p");
         let link = s.path().join("lnk");
         symlink(s.path().join("keep"), &link).unwrap();
-        e.start(Request::Delete { paths: vec![link.clone()] });
+        e.start(Request::Delete {
+            paths: vec![link.clone()],
+        });
         finish(&rx, vec![]);
         assert!(fs::symlink_metadata(&link).is_err());
         assert!(keep.exists());
@@ -3201,7 +4044,9 @@ mod tests {
         let (e, rx) = engine(&s);
         let f = s.file("work/a", b"1");
         let t = trash::trash(&e.trash, &f).unwrap();
-        e.start(Request::Delete { paths: vec![t.file.clone()] });
+        e.start(Request::Delete {
+            paths: vec![t.file.clone()],
+        });
         finish(&rx, vec![]);
         assert!(!t.file.exists());
         assert!(!t.info.exists(), "the info file must not be orphaned");
@@ -3213,7 +4058,9 @@ mod tests {
         let (e, rx) = engine(&s);
         let a = s.file("work/a", b"1");
         let b = s.file("work/b", b"2");
-        e.start(Request::Trash { paths: vec![a.clone(), b.clone()] });
+        e.start(Request::Trash {
+            paths: vec![a.clone(), b.clone()],
+        });
         let done = finish(&rx, vec![]);
         assert!(!a.exists() && !b.exists());
         assert!(s.path().join("data/Trash/files/a").exists());
@@ -3229,7 +4076,9 @@ mod tests {
         let s = Scratch::new();
         let (e, rx) = engine(&s);
         let good = s.file("work/good", b"1");
-        e.start(Request::Trash { paths: vec![s.path().join("work/missing"), good.clone()] });
+        e.start(Request::Trash {
+            paths: vec![s.path().join("work/missing"), good.clone()],
+        });
         let done = finish(&rx, vec![]);
         assert_eq!(done.errors.len(), 1);
         assert!(!good.exists());
@@ -3249,7 +4098,11 @@ mod tests {
             (true, true, Some(true), true, Link),
             (true, true, None, false, Link),
         ] {
-            assert_eq!(drop_verb(ctrl, shift, same, can_delete), want, "{ctrl} {shift} {same:?} {can_delete}");
+            assert_eq!(
+                drop_verb(ctrl, shift, same, can_delete),
+                want,
+                "{ctrl} {shift} {same:?} {can_delete}"
+            );
         }
     }
 
@@ -3259,10 +4112,16 @@ mod tests {
         let (e, rx) = engine(&s);
         let here = s.file("work/here", b"1");
         let other = s.file("other/x", b"2");
-        e.start(Request::Move { sources: vec![here.clone(), other], dest: s.path().join("work") });
+        e.start(Request::Move {
+            sources: vec![here.clone(), other],
+            dest: s.path().join("work"),
+        });
         let done = finish(&rx, vec![]);
         assert!(done.errors.is_empty(), "{:?}", done.errors);
-        assert_eq!(done.outcome.skipped, 1, "so a drop isn't reported as having all arrived");
+        assert_eq!(
+            done.outcome.skipped, 1,
+            "so a drop isn't reported as having all arrived"
+        );
         assert_eq!(fs::read(&here).unwrap(), b"1");
         assert!(s.path().join("work/x").exists());
     }
@@ -3274,15 +4133,26 @@ mod tests {
         let f = s.file("src/a", b"1");
         let inner = s.file("src/d/inner", b"2");
         let d = s.dir("dest");
-        e.start(Request::Link { sources: vec![f.clone(), s.path().join("src/d")], dest: d.clone() });
+        e.start(Request::Link {
+            sources: vec![f.clone(), s.path().join("src/d")],
+            dest: d.clone(),
+        });
         let done = finish(&rx, vec![]);
         assert!(done.errors.is_empty(), "{:?}", done.errors);
-        assert_eq!(fs::read_link(d.join("a")).unwrap(), fs::canonicalize(&f).unwrap());
+        assert_eq!(
+            fs::read_link(d.join("a")).unwrap(),
+            fs::canonicalize(&f).unwrap()
+        );
         assert_eq!(fs::read(d.join("d/inner")).unwrap(), b"2");
         assert!(f.exists() && inner.exists());
         assert_eq!(done.outcome.created, vec![d.join("a"), d.join("d")]);
-        let Some(Undo(steps)) = &done.outcome.undo else { panic!("no undo") };
-        assert!(matches!(&steps[..], [Step::Made(_), Step::Made(_)]), "{steps:?}");
+        let Some(Undo(steps)) = &done.outcome.undo else {
+            panic!("no undo")
+        };
+        assert!(
+            matches!(&steps[..], [Step::Made(_), Step::Made(_)]),
+            "{steps:?}"
+        );
     }
 
     #[test]
@@ -3292,11 +4162,22 @@ mod tests {
         let f = s.file("src/a", b"new");
         let kept = s.file("dest/a", b"old");
         let d = s.path().join("dest");
-        e.start(Request::Link { sources: vec![f.clone()], dest: d.clone() });
+        e.start(Request::Link {
+            sources: vec![f.clone()],
+            dest: d.clone(),
+        });
         finish(&rx, vec![answer(Choice::Replace)]);
         assert_eq!(fs::read(&kept).unwrap(), b"old");
-        assert!(!fs::symlink_metadata(&kept).unwrap().file_type().is_symlink());
-        e.start(Request::Link { sources: vec![f.clone()], dest: d.clone() });
+        assert!(
+            !fs::symlink_metadata(&kept)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        e.start(Request::Link {
+            sources: vec![f.clone()],
+            dest: d.clone(),
+        });
         let done = finish(&rx, vec![answer(Choice::KeepBoth)]);
         assert_eq!(fs::read(&kept).unwrap(), b"old");
         assert_eq!(done.outcome.created.len(), 1);
@@ -3311,9 +4192,15 @@ mod tests {
         let lnk = s.path().join("lnk");
         symlink(&real, &lnk).unwrap();
         let d = s.dir("dest");
-        e.start(Request::Link { sources: vec![lnk.clone()], dest: d.clone() });
+        e.start(Request::Link {
+            sources: vec![lnk.clone()],
+            dest: d.clone(),
+        });
         finish(&rx, vec![]);
-        assert_eq!(fs::read_link(d.join("lnk")).unwrap(), fs::canonicalize(s.path()).unwrap().join("lnk"));
+        assert_eq!(
+            fs::read_link(d.join("lnk")).unwrap(),
+            fs::canonicalize(s.path()).unwrap().join("lnk")
+        );
     }
 
     #[test]
@@ -3326,7 +4213,12 @@ mod tests {
             counted.fetch_add(1, Ordering::Relaxed);
             None
         });
-        let paths = vec![s.file("work/a", b"1"), s.file("work/b", b"2"), s.file("work/c", b"3"), s.file("other/d", b"4")];
+        let paths = vec![
+            s.file("work/a", b"1"),
+            s.file("work/b", b"2"),
+            s.file("work/c", b"3"),
+            s.file("other/d", b"4"),
+        ];
         e.start(Request::Trash { paths });
         let done = finish(&rx, vec![]);
         assert!(done.errors.is_empty(), "{:?}", done.errors);
@@ -3340,13 +4232,24 @@ mod tests {
         e.force_sync_error = true;
         let a = s.file("work/a", b"1");
         let b = s.file("work/b", b"2");
-        e.start(Request::Trash { paths: vec![a.clone(), b.clone()] });
+        e.start(Request::Trash {
+            paths: vec![a.clone(), b.clone()],
+        });
         let done = finish(&rx, vec![]);
         assert_eq!(done.errors.len(), 1, "{:?}", done.errors);
-        assert!(done.errors[0].1.contains("may not be saved"), "{:?}", done.errors);
+        assert!(
+            done.errors[0].1.contains("may not be saved"),
+            "{:?}",
+            done.errors
+        );
         assert!(!a.exists() && !b.exists());
-        assert!(s.path().join("data/Trash/files/a").exists() && s.path().join("data/Trash/info/a.trashinfo").exists());
-        e.start(Request::Undo(done.outcome.undo.expect("the batch can still be undone")));
+        assert!(
+            s.path().join("data/Trash/files/a").exists()
+                && s.path().join("data/Trash/info/a.trashinfo").exists()
+        );
+        e.start(Request::Undo(
+            done.outcome.undo.expect("the batch can still be undone"),
+        ));
         finish(&rx, vec![]);
         assert_eq!(fs::read(&a).unwrap(), b"1");
     }
@@ -3381,7 +4284,10 @@ mod tests {
         let s = Scratch::new();
         let src = s.file("src", &patterned(9 * 1024 * 1024));
         let output = File::create(s.path().join("out")).unwrap();
-        assert_eq!(sendfile_rest(&File::open(&src).unwrap(), &output, |_| false).unwrap(), Sent::Cancelled);
+        assert_eq!(
+            sendfile_rest(&File::open(&src).unwrap(), &output, |_| false).unwrap(),
+            Sent::Cancelled
+        );
     }
 
     #[test]
@@ -3389,7 +4295,10 @@ mod tests {
         let s = Scratch::new();
         let src = s.file("src", b"");
         let output = File::create(s.path().join("out")).unwrap();
-        assert_eq!(sendfile_rest(&File::open(&src).unwrap(), &output, |_| true).unwrap(), Sent::Unsupported(0));
+        assert_eq!(
+            sendfile_rest(&File::open(&src).unwrap(), &output, |_| true).unwrap(),
+            Sent::Unsupported(0)
+        );
     }
 
     #[test]
@@ -3404,11 +4313,21 @@ mod tests {
         fs::create_dir_all(&d).unwrap();
         for no_sendfile in [false, true] {
             e.force_no_sendfile = no_sendfile;
-            e.start(Request::Copy { sources: vec![f.clone(), empty.clone()], dest: d.clone() });
+            e.start(Request::Copy {
+                sources: vec![f.clone(), empty.clone()],
+                dest: d.clone(),
+            });
             let done = finish(&rx, vec![]);
             assert!(done.errors.is_empty(), "{:?}", done.errors);
-            assert_eq!(fs::read(d.join("big")).unwrap(), data, "no_sendfile={no_sendfile}");
-            assert_eq!(fs::metadata(d.join("big")).unwrap().permissions().mode() & 0o777, 0o640);
+            assert_eq!(
+                fs::read(d.join("big")).unwrap(),
+                data,
+                "no_sendfile={no_sendfile}"
+            );
+            assert_eq!(
+                fs::metadata(d.join("big")).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
             assert_eq!(fs::read(d.join("empty")).unwrap(), b"");
             no_partials(&d);
             fs::remove_file(d.join("big")).unwrap();
@@ -3422,7 +4341,10 @@ mod tests {
         let s = Scratch::new();
         let (e, rx) = engine(&s);
         let d = s.dir("dest");
-        e.start(Request::Copy { sources: vec!["/proc/version".into()], dest: d.clone() });
+        e.start(Request::Copy {
+            sources: vec!["/proc/version".into()],
+            dest: d.clone(),
+        });
         let done = finish(&rx, vec![]);
         assert!(done.errors.is_empty(), "{:?}", done.errors);
         let copied = fs::read(d.join("version")).unwrap();
@@ -3436,11 +4358,17 @@ mod tests {
         let (e, rx) = engine(&s);
         let a = s.file("a", b"1");
         let b = s.file("b", b"2");
-        e.start(Request::Rename { from: a.clone(), to_name: "b".into() });
+        e.start(Request::Rename {
+            from: a.clone(),
+            to_name: "b".into(),
+        });
         let done = finish(&rx, vec![]);
         assert_eq!(done.errors.len(), 1);
         assert_eq!(fs::read(&b).unwrap(), b"2");
-        e.start(Request::Rename { from: a.clone(), to_name: "c".into() });
+        e.start(Request::Rename {
+            from: a.clone(),
+            to_name: "c".into(),
+        });
         let done = finish(&rx, vec![]);
         assert_eq!(fs::read(s.path().join("c")).unwrap(), b"1");
         e.start(Request::Undo(done.outcome.undo.unwrap()));
@@ -3454,7 +4382,10 @@ mod tests {
         let (e, rx) = engine(&s);
         let a = s.file("a", b"1");
         for bad in ["", ".", "..", "x/y", &"n".repeat(256)] {
-            e.start(Request::Rename { from: a.clone(), to_name: bad.into() });
+            e.start(Request::Rename {
+                from: a.clone(),
+                to_name: bad.into(),
+            });
             let done = finish(&rx, vec![]);
             assert_eq!(done.errors.len(), 1, "{bad}");
             assert!(a.exists());
@@ -3465,14 +4396,23 @@ mod tests {
     fn new_folder_and_its_failures() {
         let s = Scratch::new();
         let (e, rx) = engine(&s);
-        e.start(Request::NewFolder { parent: s.path().into(), name: "n".into() });
+        e.start(Request::NewFolder {
+            parent: s.path().into(),
+            name: "n".into(),
+        });
         let done = finish(&rx, vec![]);
         assert!(done.errors.is_empty());
         assert!(s.path().join("n").is_dir());
         assert_eq!(done.outcome.created, vec![s.path().join("n")]);
-        e.start(Request::NewFolder { parent: s.path().into(), name: "n".into() });
+        e.start(Request::NewFolder {
+            parent: s.path().into(),
+            name: "n".into(),
+        });
         assert_eq!(finish(&rx, vec![]).errors.len(), 1);
-        e.start(Request::NewFolder { parent: s.path().into(), name: "../escape".into() });
+        e.start(Request::NewFolder {
+            parent: s.path().into(),
+            name: "../escape".into(),
+        });
         assert_eq!(finish(&rx, vec![]).errors.len(), 1);
         assert!(!s.path().parent().unwrap().join("escape").exists());
     }
@@ -3485,7 +4425,10 @@ mod tests {
         e.force_sync_error = true;
         let f = s.file("src/a", b"only copy");
         let d = s.dir("dest");
-        e.start(Request::Move { sources: vec![f.clone()], dest: d.clone() });
+        e.start(Request::Move {
+            sources: vec![f.clone()],
+            dest: d.clone(),
+        });
         let done = finish(&rx, vec![]);
         assert_eq!(done.errors.len(), 1, "{:?}", done.errors);
         assert_eq!(fs::read(&f).unwrap(), b"only copy");
@@ -3504,7 +4447,9 @@ mod tests {
         let precious = tree.join("mnt/precious");
         fs::write(&precious, b"on another disk").unwrap();
         fs::write(tree.join("ordinary"), b"x").unwrap();
-        e.start(Request::Delete { paths: vec![tree.to_path_buf()] });
+        e.start(Request::Delete {
+            paths: vec![tree.to_path_buf()],
+        });
         let done = finish(&rx, vec![]);
         assert_eq!(fs::read(&precious).unwrap(), b"on another disk");
         fs::remove_file(&precious).unwrap();
@@ -3519,7 +4464,10 @@ mod tests {
         let (e, rx) = engine(&s);
         s.file("src/d/f", b"incoming");
         s.file("dest/d/f", b"precious");
-        e.start(Request::Copy { sources: vec![s.path().join("src/d")], dest: s.path().join("dest") });
+        e.start(Request::Copy {
+            sources: vec![s.path().join("src/d")],
+            dest: s.path().join("dest"),
+        });
         finish(&rx, vec![all(Choice::Replace), answer(Choice::Skip)]);
         assert_eq!(fs::read(s.path().join("dest/d/f")).unwrap(), b"precious");
     }
@@ -3530,7 +4478,10 @@ mod tests {
         let (e, rx) = engine(&s);
         s.file("src/d/new", b"n");
         s.file("dest/d/preexisting", b"p");
-        e.start(Request::Move { sources: vec![s.path().join("src/d")], dest: s.path().join("dest") });
+        e.start(Request::Move {
+            sources: vec![s.path().join("src/d")],
+            dest: s.path().join("dest"),
+        });
         let done = finish(&rx, vec![answer(Choice::Replace)]);
         assert_eq!(done.outcome.undo, None);
         assert_eq!(fs::read(s.path().join("dest/d/preexisting")).unwrap(), b"p");
@@ -3546,7 +4497,9 @@ mod tests {
         symlink(s.path().join("real"), &link).unwrap();
         let mut slashed = link.clone().into_os_string();
         slashed.push("/");
-        e.start(Request::Delete { paths: vec![PathBuf::from(slashed)] });
+        e.start(Request::Delete {
+            paths: vec![PathBuf::from(slashed)],
+        });
         let done = finish(&rx, vec![]);
         assert!(done.errors.is_empty(), "{:?}", done.errors);
         assert_eq!(fs::read(&kept).unwrap(), b"k");
@@ -3560,9 +4513,15 @@ mod tests {
         let f = s.file("a", b"x");
         fs::set_permissions(&f, fs::Permissions::from_mode(0o6755)).unwrap();
         let d = s.dir("dest");
-        e.start(Request::Copy { sources: vec![f], dest: d.clone() });
+        e.start(Request::Copy {
+            sources: vec![f],
+            dest: d.clone(),
+        });
         finish(&rx, vec![]);
-        assert_eq!(fs::metadata(d.join("a")).unwrap().permissions().mode() & 0o7777, 0o755);
+        assert_eq!(
+            fs::metadata(d.join("a")).unwrap().permissions().mode() & 0o7777,
+            0o755
+        );
     }
 
     #[test]
@@ -3572,15 +4531,33 @@ mod tests {
         let f = s.file("a", b"x");
         let c = std::ffi::CString::new(f.as_os_str().as_bytes()).unwrap();
         // SAFETY: valid C strings and a valid buffer of the given length.
-        let set = unsafe { libc::setxattr(c.as_ptr(), c"user.gannet".as_ptr(), b"v".as_ptr().cast(), 1, 0) };
+        let set = unsafe {
+            libc::setxattr(
+                c.as_ptr(),
+                c"user.gannet".as_ptr(),
+                b"v".as_ptr().cast(),
+                1,
+                0,
+            )
+        };
         assert_eq!(set, 0, "the sandbox's filesystem must support user xattrs");
         let d = s.dir("dest");
-        e.start(Request::Copy { sources: vec![f], dest: d.clone() });
+        e.start(Request::Copy {
+            sources: vec![f],
+            dest: d.clone(),
+        });
         finish(&rx, vec![]);
         let c = std::ffi::CString::new(d.join("a").as_os_str().as_bytes()).unwrap();
         let mut buf = [0u8; 8];
         // SAFETY: as above.
-        let got = unsafe { libc::getxattr(c.as_ptr(), c"user.gannet".as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+        let got = unsafe {
+            libc::getxattr(
+                c.as_ptr(),
+                c"user.gannet".as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        };
         assert_eq!(got, 1);
         assert_eq!(buf[0], b'v');
     }
@@ -3590,7 +4567,10 @@ mod tests {
         let s = Scratch::new();
         let (e, rx) = engine(&s);
         let (src, dst) = conflict_setup(&s);
-        let job = e.start(Request::Copy { sources: vec![src], dest: dst.parent().unwrap().into() });
+        let job = e.start(Request::Copy {
+            sources: vec![src],
+            dest: dst.parent().unwrap().into(),
+        });
         let mut held = None;
         loop {
             match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
@@ -3615,7 +4595,10 @@ mod tests {
         let a = s.file("src/a", b"x");
         let d = s.dir("dest");
         fs::hard_link(&a, d.join("a")).unwrap();
-        e.start(Request::Move { sources: vec![a.clone()], dest: d.clone() });
+        e.start(Request::Move {
+            sources: vec![a.clone()],
+            dest: d.clone(),
+        });
         let done = finish(&rx, vec![answer(Choice::Replace)]);
         assert!(done.errors.is_empty());
         assert!(!a.exists());
@@ -3636,7 +4619,10 @@ mod tests {
         let src = s.dir("src");
         fs::set_permissions(&src, fs::Permissions::from_mode(0o000)).unwrap();
         let d = s.dir("dest");
-        e.start(Request::Copy { sources: vec![src.clone()], dest: d.clone() });
+        e.start(Request::Copy {
+            sources: vec![src.clone()],
+            dest: d.clone(),
+        });
         let done = finish(&rx, vec![]);
         fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(done.errors.len(), 1);
@@ -3649,7 +4635,10 @@ mod tests {
         let (mut e, rx) = engine(&s);
         e.force_exdev = true;
         s.file("src/a/b/c/f", &[0; 1000]);
-        let job = e.start(Request::Move { sources: vec![s.path().join("src/a")], dest: s.dir("dest") });
+        let job = e.start(Request::Move {
+            sources: vec![s.path().join("src/a")],
+            dest: s.dir("dest"),
+        });
         finish(&rx, vec![]);
         assert_eq!(job.progress.total_bytes.load(Ordering::Relaxed), 1000);
         assert_eq!(job.progress.done_bytes.load(Ordering::Relaxed), 1000);
@@ -3661,12 +4650,19 @@ mod tests {
         let (e, rx) = engine(&s);
         let f = s.file("src/a", b"1");
         let d = s.dir("dest");
-        e.start(Request::Move { sources: vec![f.clone()], dest: d.clone() });
+        e.start(Request::Move {
+            sources: vec![f.clone()],
+            dest: d.clone(),
+        });
         let done = finish(&rx, vec![]);
         fs::write(&f, b"took its place").unwrap();
         e.start(Request::Undo(done.outcome.undo.unwrap()));
         let undone = finish(&rx, vec![answer(Choice::Skip)]);
-        assert!(undone.outcome.created.is_empty(), "{:?}", undone.outcome.created);
+        assert!(
+            undone.outcome.created.is_empty(),
+            "{:?}",
+            undone.outcome.created
+        );
         assert_eq!(fs::read(&f).unwrap(), b"took its place");
         assert_eq!(fs::read(d.join("a")).unwrap(), b"1");
     }
@@ -3678,18 +4674,27 @@ mod tests {
         let name = format!("a{}", "é".repeat(127));
         let f = s.file(&name, b"");
         let n = unique_copy_name(&f);
-        assert!(n.file_name().unwrap().to_str().is_some(), "still valid UTF-8");
+        assert!(
+            n.file_name().unwrap().to_str().is_some(),
+            "still valid UTF-8"
+        );
     }
 
     #[test]
     fn copy_names_keep_extensions_except_folders_and_dotfiles() {
         let s = Scratch::new();
         let f = s.file("archive.tar.gz", b"");
-        assert_eq!(unique_copy_name(&f).file_name().unwrap(), "archive.tar (copy).gz");
+        assert_eq!(
+            unique_copy_name(&f).file_name().unwrap(),
+            "archive.tar (copy).gz"
+        );
         let d = s.dir("v1.2");
         assert_eq!(unique_copy_name(&d).file_name().unwrap(), "v1.2 (copy)");
         let dot = s.file(".bashrc", b"");
-        assert_eq!(unique_copy_name(&dot).file_name().unwrap(), ".bashrc (copy)");
+        assert_eq!(
+            unique_copy_name(&dot).file_name().unwrap(),
+            ".bashrc (copy)"
+        );
         let long = s.file(&"n".repeat(255), b"");
         assert!(unique_copy_name(&long).file_name().unwrap().len() <= 255);
     }
@@ -3700,7 +4705,10 @@ mod tests {
         let (e, rx) = engine(&s);
         s.file("src/a", &[0; 1000]);
         s.file("src/b", &[0; 2000]);
-        let job = e.start(Request::Copy { sources: vec![s.path().join("src")], dest: s.dir("dest") });
+        let job = e.start(Request::Copy {
+            sources: vec![s.path().join("src")],
+            dest: s.dir("dest"),
+        });
         finish(&rx, vec![]);
         assert_eq!(job.progress.total_bytes.load(Ordering::Relaxed), 3000);
         assert_eq!(job.progress.done_bytes.load(Ordering::Relaxed), 3000);
@@ -3716,15 +4724,25 @@ mod tests {
         let b = trash::trash(&e.trash, &s.file("work/gone/b", b"b")).unwrap();
         fs::remove_dir(s.path().join("work/gone")).unwrap();
         fs::write(s.path().join("work/a"), b"new a").unwrap();
-        e.start(Request::Restore { items: vec![a.clone(), b.clone()] });
+        e.start(Request::Restore {
+            items: vec![a.clone(), b.clone()],
+        });
         let d = finish(&rx, Vec::new());
         assert_eq!(d.errors.len(), 1);
-        assert!(d.errors[0].1.contains("stayed in the Trash"), "{}", d.errors[0].1);
+        assert!(
+            d.errors[0].1.contains("stayed in the Trash"),
+            "{}",
+            d.errors[0].1
+        );
         assert_eq!(fs::read(s.path().join("work/a")).unwrap(), b"new a");
         assert!(a.file.exists() && a.info.exists());
         assert_eq!(fs::read(&b.original).unwrap(), b"b");
         assert!(!b.file.exists() && !b.info.exists());
-        assert!(d.outcome.touched.contains(&b.file.parent().unwrap().to_path_buf()));
+        assert!(
+            d.outcome
+                .touched
+                .contains(&b.file.parent().unwrap().to_path_buf())
+        );
     }
 
     /// Undoes or redoes `u`, failing the test if it asks about a conflict.
@@ -3739,7 +4757,13 @@ mod tests {
 
     /// The contents of each file at the top of the Trash, sorted.
     fn trash_contents(s: &Scratch) -> Vec<Vec<u8>> {
-        let mut v: Vec<Vec<u8>> = fs::read_dir(s.path().join("data/Trash/files")).map(|rd| rd.flatten().filter_map(|e| fs::read(e.path()).ok()).collect()).unwrap_or_default();
+        let mut v: Vec<Vec<u8>> = fs::read_dir(s.path().join("data/Trash/files"))
+            .map(|rd| {
+                rd.flatten()
+                    .filter_map(|e| fs::read(e.path()).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
         v.sort();
         v
     }
@@ -3749,17 +4773,31 @@ mod tests {
         let s = Scratch::new();
         let (e, rx) = engine(&s);
         let (src, dst) = conflict_setup(&s);
-        e.start(Request::Copy { sources: vec![src.clone()], dest: dst.parent().unwrap().into() });
+        e.start(Request::Copy {
+            sources: vec![src.clone()],
+            dest: dst.parent().unwrap().into(),
+        });
         let done = finish(&rx, vec![answer(Choice::Replace)]);
         assert!(done.errors.is_empty(), "{:?}", done.errors);
         assert_eq!(fs::read(&dst).unwrap(), b"new");
         assert_eq!(in_trash(&s, "a.txt").as_deref(), Some(&b"old"[..]));
         let info = fs::read_to_string(s.path().join("data/Trash/info/a.txt.trashinfo")).unwrap();
-        assert!(info.contains("dest/a.txt"), "the Trash knows where it came from: {info}");
+        assert!(
+            info.contains("dest/a.txt"),
+            "the Trash knows where it came from: {info}"
+        );
         let undone = reverse(&e, &rx, done.outcome.undo);
         assert!(undone.errors.is_empty(), "{:?}", undone.errors);
-        assert_eq!(fs::read(&dst).unwrap(), b"old", "undo brings the replaced file back");
-        assert_eq!(trash_contents(&s), [b"new"], "and the copy goes to the Trash");
+        assert_eq!(
+            fs::read(&dst).unwrap(),
+            b"old",
+            "undo brings the replaced file back"
+        );
+        assert_eq!(
+            trash_contents(&s),
+            [b"new"],
+            "and the copy goes to the Trash"
+        );
         assert_eq!(undone.outcome.reversed, Some((2, 2)));
         let redone = reverse(&e, &rx, undone.outcome.undo);
         assert!(redone.errors.is_empty(), "{:?}", redone.errors);
@@ -3775,12 +4813,19 @@ mod tests {
             let (mut e, rx) = engine(&s);
             e.force_exdev = exdev;
             let (src, dst) = conflict_setup(&s);
-            e.start(Request::Move { sources: vec![src.clone()], dest: dst.parent().unwrap().into() });
+            e.start(Request::Move {
+                sources: vec![src.clone()],
+                dest: dst.parent().unwrap().into(),
+            });
             let done = finish(&rx, vec![answer(Choice::Replace)]);
             assert!(done.errors.is_empty(), "{:?}", done.errors);
             assert!(!src.exists());
             assert_eq!(fs::read(&dst).unwrap(), b"new");
-            assert_eq!(in_trash(&s, "a.txt").as_deref(), Some(&b"old"[..]), "across disks: {exdev}");
+            assert_eq!(
+                in_trash(&s, "a.txt").as_deref(),
+                Some(&b"old"[..]),
+                "across disks: {exdev}"
+            );
             no_partials(dst.parent().unwrap());
             let undone = reverse(&e, &rx, done.outcome.undo);
             assert!(undone.errors.is_empty(), "{:?}", undone.errors);
@@ -3797,7 +4842,10 @@ mod tests {
         s.file("src/d/f", b"incoming");
         s.file("src/d/g", b"g");
         s.file("dest/d/f", b"was here");
-        e.start(Request::Copy { sources: vec![s.path().join("src/d")], dest: s.path().join("dest") });
+        e.start(Request::Copy {
+            sources: vec![s.path().join("src/d")],
+            dest: s.path().join("dest"),
+        });
         let done = finish(&rx, vec![answer(Choice::Replace), answer(Choice::Replace)]);
         assert!(done.errors.is_empty(), "{:?}", done.errors);
         assert_eq!(fs::read(s.path().join("dest/d/f")).unwrap(), b"incoming");
@@ -3816,11 +4864,25 @@ mod tests {
             // No Trash folder can be made in here.
             fs::set_permissions(s.dir("data"), fs::Permissions::from_mode(0o500)).unwrap();
             let dest = dst.parent().unwrap().to_path_buf();
-            e.start(if mode == "copy" { Request::Copy { sources: vec![src.clone()], dest } } else { Request::Move { sources: vec![src.clone()], dest } });
+            e.start(if mode == "copy" {
+                Request::Copy {
+                    sources: vec![src.clone()],
+                    dest,
+                }
+            } else {
+                Request::Move {
+                    sources: vec![src.clone()],
+                    dest,
+                }
+            });
             let done = finish(&rx, vec![answer(Choice::Replace)]);
             fs::set_permissions(s.path().join("data"), fs::Permissions::from_mode(0o700)).unwrap();
             assert_eq!(done.errors.len(), 1, "{mode}: {:?}", done.errors);
-            assert!(done.errors[0].1.contains("couldn't go to the Trash"), "{:?}", done.errors);
+            assert!(
+                done.errors[0].1.contains("couldn't go to the Trash"),
+                "{:?}",
+                done.errors
+            );
             assert_eq!(fs::read(&dst).unwrap(), b"old", "{mode}: never overwritten");
             assert_eq!(fs::read(&src).unwrap(), b"new", "{mode}");
             assert_eq!(done.outcome.undo, None);
@@ -3835,12 +4897,19 @@ mod tests {
         let f = s.file("src/a", b"1");
         s.file("src/d/inner", b"2");
         let d = s.dir("dest");
-        e.start(Request::Copy { sources: vec![f.clone(), s.path().join("src/d")], dest: d.clone() });
+        e.start(Request::Copy {
+            sources: vec![f.clone(), s.path().join("src/d")],
+            dest: d.clone(),
+        });
         let done = finish(&rx, vec![]);
         let undone = reverse(&e, &rx, done.outcome.undo);
         assert!(undone.errors.is_empty(), "{:?}", undone.errors);
         assert_eq!(fs::read_dir(&d).unwrap().count(), 0);
-        assert_eq!(in_trash(&s, "a").as_deref(), Some(&b"1"[..]), "copies go to the Trash, never deleted");
+        assert_eq!(
+            in_trash(&s, "a").as_deref(),
+            Some(&b"1"[..]),
+            "copies go to the Trash, never deleted"
+        );
         assert_eq!(in_trash(&s, "d/inner").as_deref(), Some(&b"2"[..]));
         assert!(f.exists(), "the originals stay");
         let redone = reverse(&e, &rx, undone.outcome.undo);
@@ -3857,12 +4926,18 @@ mod tests {
         let s = Scratch::new();
         let (e, rx) = engine(&s);
         let f = s.path().join("new");
-        e.start(Request::NewFolder { parent: s.path().to_path_buf(), name: "new".into() });
+        e.start(Request::NewFolder {
+            parent: s.path().to_path_buf(),
+            name: "new".into(),
+        });
         let done = finish(&rx, vec![]);
         let undone = reverse(&e, &rx, done.outcome.undo);
         assert!(undone.errors.is_empty(), "{:?}", undone.errors);
         assert!(!f.exists());
-        assert!(!s.path().join("data/Trash/files/new").exists(), "an empty folder is just removed");
+        assert!(
+            !s.path().join("data/Trash/files/new").exists(),
+            "an empty folder is just removed"
+        );
         let redone = reverse(&e, &rx, undone.outcome.undo);
         assert!(f.is_dir());
         fs::write(f.join("put in later"), b"x").unwrap();
@@ -3871,7 +4946,11 @@ mod tests {
         assert!(!f.exists());
         assert_eq!(in_trash(&s, "new/put in later").as_deref(), Some(&b"x"[..]));
         let redone = reverse(&e, &rx, undone.outcome.undo);
-        assert_eq!(fs::read(f.join("put in later")).unwrap(), b"x", "redo brings it back with what's in it");
+        assert_eq!(
+            fs::read(f.join("put in later")).unwrap(),
+            b"x",
+            "redo brings it back with what's in it"
+        );
         assert!(redone.errors.is_empty());
     }
 
@@ -3881,7 +4960,19 @@ mod tests {
         let (e, rx) = engine(&s);
         let a = s.file("a", b"1");
         let d = s.dir("dest");
-        let requests = [Request::Rename { from: a.clone(), to_name: "b".into() }, Request::Move { sources: vec![a.clone()], dest: d.clone() }, Request::Trash { paths: vec![a.clone()] }];
+        let requests = [
+            Request::Rename {
+                from: a.clone(),
+                to_name: "b".into(),
+            },
+            Request::Move {
+                sources: vec![a.clone()],
+                dest: d.clone(),
+            },
+            Request::Trash {
+                paths: vec![a.clone()],
+            },
+        ];
         for r in requests {
             let what = format!("{r:?}");
             e.start(r);
@@ -3900,14 +4991,28 @@ mod tests {
 
     #[test]
     fn an_item_is_the_same_only_if_every_part_both_sides_know_matches() {
-        let id = Identity { dev: 1, ino: 2, born: Some((3, 4)), generation: Some(5) };
+        let id = Identity {
+            dev: 1,
+            ino: 2,
+            born: Some((3, 4)),
+            generation: Some(5),
+        };
         assert!(id.same_item(&id));
         // A part one side doesn't know isn't compared.
-        assert!(id.same_item(&Identity { generation: None, ..id }));
+        assert!(id.same_item(&Identity {
+            generation: None,
+            ..id
+        }));
         assert!(Identity { born: None, ..id }.same_item(&id));
         // A part both know must match: ext4 reuses inode numbers, and its clock is coarse.
-        assert!(!id.same_item(&Identity { generation: Some(6), ..id }));
-        assert!(!id.same_item(&Identity { born: Some((3, 5)), ..id }));
+        assert!(!id.same_item(&Identity {
+            generation: Some(6),
+            ..id
+        }));
+        assert!(!id.same_item(&Identity {
+            born: Some((3, 5)),
+            ..id
+        }));
         assert!(!id.same_item(&Identity { ino: 9, ..id }));
         assert!(!id.same_item(&Identity { dev: 9, ..id }));
     }
@@ -3918,10 +5023,16 @@ mod tests {
         let (e, rx) = engine(&s);
         let a = s.file("a", b"1");
         let c = s.path().join("c");
-        e.start(Request::Rename { from: a.clone(), to_name: "c".into() });
+        e.start(Request::Rename {
+            from: a.clone(),
+            to_name: "c".into(),
+        });
         let renamed = finish(&rx, vec![]);
         let d = s.dir("dest");
-        e.start(Request::Copy { sources: vec![s.file("src/x", b"copied")], dest: d.clone() });
+        e.start(Request::Copy {
+            sources: vec![s.file("src/x", b"copied")],
+            dest: d.clone(),
+        });
         let copied = finish(&rx, vec![]);
         // Both are replaced by other items with the same names.
         fs::remove_file(&c).unwrap();
@@ -3931,14 +5042,29 @@ mod tests {
         for done in [renamed, copied] {
             let undone = reverse(&e, &rx, done.outcome.undo);
             assert_eq!(undone.errors.len(), 1, "{:?}", undone.errors);
-            assert!(undone.errors[0].1.contains("Something else has this name now"), "{:?}", undone.errors);
+            assert!(
+                undone.errors[0]
+                    .1
+                    .contains("Something else has this name now"),
+                "{:?}",
+                undone.errors
+            );
             assert_eq!(undone.outcome.reversed, Some((0, 1)));
-            assert_eq!(undone.outcome.undo, None, "nothing was undone, so there's nothing to redo");
+            assert_eq!(
+                undone.outcome.undo, None,
+                "nothing was undone, so there's nothing to redo"
+            );
         }
         assert_eq!(fs::read(&c).unwrap(), b"someone else's");
         assert_eq!(fs::read(d.join("x")).unwrap(), b"someone else's");
         assert!(!a.exists());
-        assert!(!s.path().join("data/Trash/files").exists() || fs::read_dir(s.path().join("data/Trash/files")).unwrap().count() == 0);
+        assert!(
+            !s.path().join("data/Trash/files").exists()
+                || fs::read_dir(s.path().join("data/Trash/files"))
+                    .unwrap()
+                    .count()
+                    == 0
+        );
     }
 
     #[test]
@@ -3947,18 +5073,28 @@ mod tests {
         let (e, rx) = engine(&s);
         let a = s.file("work/a", b"1");
         let b = s.file("work/b", b"2");
-        e.start(Request::Trash { paths: vec![a.clone(), b.clone()] });
+        e.start(Request::Trash {
+            paths: vec![a.clone(), b.clone()],
+        });
         let done = finish(&rx, vec![]);
         // Something new takes b's name, so b stays in the Trash.
         fs::write(&b, b"new b").unwrap();
         e.start(Request::Undo(done.outcome.undo.unwrap()));
         let undone = finish(&rx, vec![]);
         assert_eq!(undone.errors.len(), 1, "{:?}", undone.errors);
-        assert!(undone.errors[0].1.contains("stayed in the Trash"), "{:?}", undone.errors);
+        assert!(
+            undone.errors[0].1.contains("stayed in the Trash"),
+            "{:?}",
+            undone.errors
+        );
         assert_eq!(undone.outcome.reversed, Some((1, 2)));
         assert_eq!(fs::read(&a).unwrap(), b"1");
         assert_eq!(fs::read(&b).unwrap(), b"new b");
-        assert_eq!(in_trash(&s, "b").as_deref(), Some(&b"2"[..]), "still in the Trash, where it can be found");
+        assert_eq!(
+            in_trash(&s, "b").as_deref(),
+            Some(&b"2"[..]),
+            "still in the Trash, where it can be found"
+        );
         let redone = reverse(&e, &rx, undone.outcome.undo);
         assert!(redone.errors.is_empty(), "{:?}", redone.errors);
         assert!(!a.exists(), "redo redoes only what undo undid");
@@ -3967,7 +5103,17 @@ mod tests {
 
     /// Packs `names` (relative to `dir`) with bsdtar, its format chosen by `archive`'s ending.
     fn pack(dir: &Path, archive: &Path, names: &[&str]) {
-        let ok = std::process::Command::new("bsdtar").env("LC_ALL", "C.UTF-8").arg("-a").arg("-cf").arg(archive).arg("-C").arg(dir).args(names).status().unwrap().success();
+        let ok = std::process::Command::new("bsdtar")
+            .env("LC_ALL", "C.UTF-8")
+            .arg("-a")
+            .arg("-cf")
+            .arg(archive)
+            .arg("-C")
+            .arg(dir)
+            .args(names)
+            .status()
+            .unwrap()
+            .success();
         assert!(ok, "bsdtar couldn't make {archive:?}");
     }
 
@@ -4001,7 +5147,13 @@ mod tests {
         let size = if link.is_some() { 0 } else { size };
         h[124..135].copy_from_slice(format!("{size:011o}").as_bytes());
         h[136..147].copy_from_slice(b"00000000000");
-        h[156] = if link.is_some() { b'2' } else if name.ends_with('/') { b'5' } else { b'0' };
+        h[156] = if link.is_some() {
+            b'2'
+        } else if name.ends_with('/') {
+            b'5'
+        } else {
+            b'0'
+        };
         if let Some(l) = link {
             h[157..157 + l.len()].copy_from_slice(l.as_bytes());
         }
@@ -4014,7 +5166,11 @@ mod tests {
     }
 
     fn names_in(dir: &Path) -> Vec<String> {
-        let mut v: Vec<String> = fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        let mut v: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
         v.sort();
         v
     }
@@ -4028,7 +5184,9 @@ mod tests {
         let work = s.dir("work");
         let zip = work.join("photos.zip");
         pack(&s.path().join("src"), &zip, &["a.txt", "sub"]);
-        e.start(Request::Extract { archives: vec![zip.clone()] });
+        e.start(Request::Extract {
+            archives: vec![zip.clone()],
+        });
         let done = finish(&rx, vec![]);
         assert!(done.errors.is_empty(), "{:?}", done.errors);
         let folder = work.join("photos");
@@ -4042,7 +5200,10 @@ mod tests {
         e.start(Request::Undo(done.outcome.undo.unwrap()));
         let undone = finish(&rx, vec![]);
         assert!(!folder.exists());
-        assert!(s.path().join("data/Trash/files/photos/a.txt").exists(), "undo moves it to the Trash");
+        assert!(
+            s.path().join("data/Trash/files/photos/a.txt").exists(),
+            "undo moves it to the Trash"
+        );
         e.start(Request::Redo(undone.outcome.undo.unwrap()));
         finish(&rx, vec![]);
         assert_eq!(fs::read(folder.join("sub/b.txt")).unwrap(), b"two");
@@ -4057,13 +5218,27 @@ mod tests {
         let work = s.dir("work");
         for name in ["names.zip", "names.tar.gz"] {
             let archive = work.join(name);
-            pack(&s.path().join("src"), &archive, &["日本語 café.txt", "Fotos ñ"]);
-            e.start(Request::Extract { archives: vec![archive] });
+            pack(
+                &s.path().join("src"),
+                &archive,
+                &["日本語 café.txt", "Fotos ñ"],
+            );
+            e.start(Request::Extract {
+                archives: vec![archive],
+            });
             let done = finish(&rx, vec![]);
             assert!(done.errors.is_empty(), "{name}: {:?}", done.errors);
             let folder = work.join("names");
-            assert_eq!(fs::read(folder.join("日本語 café.txt")).unwrap(), b"one", "{name}");
-            assert_eq!(fs::read(folder.join("Fotos ñ/ü.txt")).unwrap(), b"two", "{name}");
+            assert_eq!(
+                fs::read(folder.join("日本語 café.txt")).unwrap(),
+                b"one",
+                "{name}"
+            );
+            assert_eq!(
+                fs::read(folder.join("Fotos ñ/ü.txt")).unwrap(),
+                b"two",
+                "{name}"
+            );
             fs::remove_dir_all(&folder).unwrap();
         }
     }
@@ -4077,18 +5252,25 @@ mod tests {
         let tgz = work.join("project-1.0.tar.gz");
         pack(&s.path().join("src"), &tgz, &["project"]);
         for _ in 0..2 {
-            e.start(Request::Extract { archives: vec![tgz.clone()] });
+            e.start(Request::Extract {
+                archives: vec![tgz.clone()],
+            });
             let done = finish(&rx, vec![]);
             assert!(done.errors.is_empty(), "{:?}", done.errors);
         }
-        assert_eq!(names_in(&work), ["project", "project (2)", "project-1.0.tar.gz"]);
+        assert_eq!(
+            names_in(&work),
+            ["project", "project (2)", "project-1.0.tar.gz"]
+        );
         assert_eq!(fs::read(work.join("project (2)/readme")).unwrap(), b"r");
 
         // Loose files get a folder named after the archive, numbered the same way.
         let zip = work.join("loose.zip");
         pack(&s.path().join("src/project"), &zip, &["readme"]);
         s.dir("work/loose");
-        e.start(Request::Extract { archives: vec![zip] });
+        e.start(Request::Extract {
+            archives: vec![zip],
+        });
         let done = finish(&rx, vec![]);
         assert_eq!(done.outcome.created, vec![work.join("loose (2)")]);
         assert!(work.join("loose (2)/readme").exists());
@@ -4100,10 +5282,18 @@ mod tests {
         let (e, rx) = engine(&s);
         let work = s.dir("work");
         let evil = work.join("evil.tar");
-        crafted_tar(&evil, &[("ok.txt", b"ok", None), ("../escaped.txt", b"bad", None)]);
+        crafted_tar(
+            &evil,
+            &[("ok.txt", b"ok", None), ("../escaped.txt", b"bad", None)],
+        );
         let links = work.join("links.tar");
-        crafted_tar(&links, &[("ln", b"", Some("../..")), ("ln/through.txt", b"bad", None)]);
-        e.start(Request::Extract { archives: vec![evil, links] });
+        crafted_tar(
+            &links,
+            &[("ln", b"", Some("../..")), ("ln/through.txt", b"bad", None)],
+        );
+        e.start(Request::Extract {
+            archives: vec![evil, links],
+        });
         let done = finish(&rx, vec![]);
         // Told once for both.
         assert_eq!(done.errors, [(PathBuf::new(), "2 files: It holds items that would land outside its folder, so nothing was extracted".to_string())]);
@@ -4119,25 +5309,42 @@ mod tests {
         let (e, rx) = engine(&s);
         let work = s.dir("work");
         let up = work.join("up.tar");
-        crafted_tar(&up, &[("ok.txt", b"ok", None), ("ln", b"", Some("../../secret"))]);
+        crafted_tar(
+            &up,
+            &[("ok.txt", b"ok", None), ("ln", b"", Some("../../secret"))],
+        );
         let absolute = work.join("absolute.tar");
         crafted_tar(&absolute, &[("ln", b"", Some("/etc"))]);
         // A link to `.` makes `x/..` the folder above, though it reads as the folder itself.
         let dot = work.join("dot.tar");
         crafted_tar(&dot, &[("x", b"", Some(".")), ("y", b"", Some("x/.."))]);
-        e.start(Request::Extract { archives: vec![up, absolute, dot] });
+        e.start(Request::Extract {
+            archives: vec![up, absolute, dot],
+        });
         let done = finish(&rx, vec![]);
         assert_eq!(done.errors, [(PathBuf::new(), "3 files: It holds items that would land outside its folder, so nothing was extracted".to_string())]);
         assert!(done.outcome.created.is_empty() && done.outcome.undo.is_none());
         assert_eq!(names_in(&work), ["absolute.tar", "dot.tar", "up.tar"]);
 
         let fine = work.join("fine.tar");
-        crafted_tar(&fine, &[("b", b"bee", None), ("a/ln", b"", Some("../b")), ("a/here", b"", Some("."))]);
-        e.start(Request::Extract { archives: vec![fine] });
+        crafted_tar(
+            &fine,
+            &[
+                ("b", b"bee", None),
+                ("a/ln", b"", Some("../b")),
+                ("a/here", b"", Some(".")),
+            ],
+        );
+        e.start(Request::Extract {
+            archives: vec![fine],
+        });
         let done = finish(&rx, vec![]);
         assert!(done.errors.is_empty(), "{:?}", done.errors);
         assert_eq!(fs::read(work.join("fine/a/ln")).unwrap(), b"bee");
-        assert_eq!(fs::read_link(work.join("fine/a/here")).unwrap(), Path::new("."));
+        assert_eq!(
+            fs::read_link(work.join("fine/a/here")).unwrap(),
+            Path::new(".")
+        );
     }
 
     #[test]
@@ -4148,17 +5355,33 @@ mod tests {
         // Each holds one folder, which is put in place on its own, so `..` from inside it is
         // the folder the archive is in.
         let up = work.join("up.tar");
-        crafted_tar(&up, &[("proj/a.txt", b"a", None), ("proj/docs", b"", Some(".."))]);
+        crafted_tar(
+            &up,
+            &[("proj/a.txt", b"a", None), ("proj/docs", b"", Some(".."))],
+        );
         let sib = work.join("sib.tar");
-        crafted_tar(&sib, &[("proj/a.txt", b"a", None), ("proj/sib", b"", Some("../sib"))]);
-        e.start(Request::Extract { archives: vec![up, sib] });
+        crafted_tar(
+            &sib,
+            &[
+                ("proj/a.txt", b"a", None),
+                ("proj/sib", b"", Some("../sib")),
+            ],
+        );
+        e.start(Request::Extract {
+            archives: vec![up, sib],
+        });
         let done = finish(&rx, vec![]);
         assert_eq!(done.errors, [(PathBuf::new(), "2 files: It holds items that would land outside its folder, so nothing was extracted".to_string())]);
         assert_eq!(names_in(&work), ["sib.tar", "up.tar"]);
 
         let fine = work.join("fine.tar");
-        crafted_tar(&fine, &[("proj/b", b"bee", None), ("proj/a", b"", Some("b"))]);
-        e.start(Request::Extract { archives: vec![fine] });
+        crafted_tar(
+            &fine,
+            &[("proj/b", b"bee", None), ("proj/a", b"", Some("b"))],
+        );
+        e.start(Request::Extract {
+            archives: vec![fine],
+        });
         let done = finish(&rx, vec![]);
         assert!(done.errors.is_empty(), "{:?}", done.errors);
         assert_eq!(fs::read(work.join("proj/a")).unwrap(), b"bee");
@@ -4172,14 +5395,27 @@ mod tests {
         // l0 -> l1/l1, l1 -> l2/l2 … l30 -> . doubles the hops at each level. The kernel gives up
         // after 40 in all and can't open l0 either, so it's refused, and it must not take long.
         let names: Vec<String> = (0..=30).map(|i| format!("l{i}")).collect();
-        let targets: Vec<String> = (0..30).map(|i| format!("l{0}/l{0}", i + 1)).chain([".".to_string()]).collect();
-        let entries: Vec<_> = names.iter().zip(&targets).map(|(n, t)| (n.as_str(), &b""[..], Some(t.as_str()))).collect();
+        let targets: Vec<String> = (0..30)
+            .map(|i| format!("l{0}/l{0}", i + 1))
+            .chain([".".to_string()])
+            .collect();
+        let entries: Vec<_> = names
+            .iter()
+            .zip(&targets)
+            .map(|(n, t)| (n.as_str(), &b""[..], Some(t.as_str())))
+            .collect();
         let chain = work.join("chain.tar");
         crafted_tar(&chain, &entries);
         let started = Instant::now();
-        e.start(Request::Extract { archives: vec![chain] });
+        e.start(Request::Extract {
+            archives: vec![chain],
+        });
         let done = finish(&rx, vec![]);
-        assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
         assert_eq!(done.errors.len(), 1, "{:?}", done.errors);
         assert_eq!(names_in(&work), ["chain.tar"]);
     }
@@ -4190,12 +5426,24 @@ mod tests {
         let (e, rx) = engine(&s);
         let work = s.dir("work");
         let tar = work.join("backup.tar");
-        crafted_tar_with_modes(&tar, &[("notes.txt", b"n", None, 0o644), ("private/", b"", None, 0o300), ("private/key.txt", b"k", None, 0o600)]);
-        e.start(Request::Extract { archives: vec![tar] });
+        crafted_tar_with_modes(
+            &tar,
+            &[
+                ("notes.txt", b"n", None, 0o644),
+                ("private/", b"", None, 0o300),
+                ("private/key.txt", b"k", None, 0o600),
+            ],
+        );
+        e.start(Request::Extract {
+            archives: vec![tar],
+        });
         let done = finish(&rx, vec![]);
         assert!(done.errors.is_empty(), "{:?}", done.errors);
         let private = work.join("backup/private");
-        assert_eq!(fs::symlink_metadata(&private).unwrap().permissions().mode() & 0o7777, 0o300);
+        assert_eq!(
+            fs::symlink_metadata(&private).unwrap().permissions().mode() & 0o7777,
+            0o300
+        );
         fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(fs::read(private.join("key.txt")).unwrap(), b"k");
     }
@@ -4206,15 +5454,28 @@ mod tests {
         let (e, rx) = engine(&s);
         let work = s.dir("work");
         let tar = work.join("release.tar");
-        crafted_tar_with_modes(&tar, &[("proj/", b"", None, 0o555), ("proj/sub/", b"", None, 0o555), ("proj/readme.txt", b"r", None, 0o644)]);
-        e.start(Request::Extract { archives: vec![tar] });
+        crafted_tar_with_modes(
+            &tar,
+            &[
+                ("proj/", b"", None, 0o555),
+                ("proj/sub/", b"", None, 0o555),
+                ("proj/readme.txt", b"r", None, 0o644),
+            ],
+        );
+        e.start(Request::Extract {
+            archives: vec![tar],
+        });
         let done = finish(&rx, vec![]);
         assert!(done.errors.is_empty(), "{:?}", done.errors);
         let proj = work.join("proj");
         let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o7777;
         // The top folder keeps write for its owner, or it couldn't be moved to the Trash again.
         assert_eq!(mode(&proj), 0o755);
-        assert_eq!(mode(&proj.join("sub")), 0o555, "folders inside keep the archive's modes");
+        assert_eq!(
+            mode(&proj.join("sub")),
+            0o555,
+            "folders inside keep the archive's modes"
+        );
         assert_eq!(fs::read(proj.join("readme.txt")).unwrap(), b"r");
         e.start(Request::Undo(done.outcome.undo.unwrap()));
         let undone = finish(&rx, vec![]);
@@ -4247,7 +5508,15 @@ mod tests {
         let truncated = s.file("work/truncated.zip", &bytes[..bytes.len() / 2]);
         let locked = work.join("locked.zip");
         let ok = std::process::Command::new("bsdtar")
-            .args(["--format", "zip", "--options", "zip:encryption=zipcrypt", "--passphrase", "secret", "-cf"])
+            .args([
+                "--format",
+                "zip",
+                "--options",
+                "zip:encryption=zipcrypt",
+                "--passphrase",
+                "secret",
+                "-cf",
+            ])
             .arg(&locked)
             .arg("-C")
             .arg(s.path().join("src"))
@@ -4256,15 +5525,23 @@ mod tests {
             .unwrap()
             .success();
         assert!(ok);
-        e.start(Request::Extract { archives: vec![garbage, truncated, locked] });
+        e.start(Request::Extract {
+            archives: vec![garbage, truncated, locked],
+        });
         let done = finish(&rx, vec![]);
         let messages: Vec<&str> = done.errors.iter().map(|(_, m)| m.as_str()).collect();
         // The two damaged ones are told together.
         assert_eq!(messages.len(), 2, "{messages:?}");
-        assert!(messages[0].starts_with("2 files: ") && messages[0].contains("damaged"), "{messages:?}");
+        assert!(
+            messages[0].starts_with("2 files: ") && messages[0].contains("damaged"),
+            "{messages:?}"
+        );
         assert!(messages[1].contains("password"), "{messages:?}");
         assert!(done.outcome.created.is_empty());
-        assert_eq!(names_in(&work), ["broken.zip", "locked.zip", "truncated.zip"]);
+        assert_eq!(
+            names_in(&work),
+            ["broken.zip", "locked.zip", "truncated.zip"]
+        );
     }
 
     #[test]
@@ -4273,7 +5550,9 @@ mod tests {
         let (mut e, rx) = engine(&s);
         e.extractor = s.path().join("no-such-bsdtar").into_os_string();
         let zip = s.file("work/a.zip", b"PK");
-        e.start(Request::Extract { archives: vec![zip] });
+        e.start(Request::Extract {
+            archives: vec![zip],
+        });
         let done = finish(&rx, vec![]);
         assert!(done.errors[0].1.contains("libarchive"), "{:?}", done.errors);
         assert_eq!(names_in(&s.path().join("work")), ["a.zip"]);
@@ -4295,12 +5574,21 @@ mod tests {
     }
 
     /// As `writing_tool`, but asked to list the archive it says `big` is `listed` bytes.
-    fn writing_tool_listing(s: &Scratch, pieces: u32, pause: &str, listed: Option<u64>) -> OsString {
+    fn writing_tool_listing(
+        s: &Scratch,
+        pieces: u32,
+        pause: &str,
+        listed: Option<u64>,
+    ) -> OsString {
         let list = match listed {
-            Some(n) => format!("cat >/dev/null; echo '-rw-r--r--  0 0      0     {n} Dec 10 22:15 big'; exit 0"),
+            Some(n) => format!(
+                "cat >/dev/null; echo '-rw-r--r--  0 0      0     {n} Dec 10 22:15 big'; exit 0"
+            ),
             None => "exit 1".into(),
         };
-        let script = format!("#!/bin/sh\nif [ \"$1\" = -t ]; then {list}; fi\nwhile [ \"$1\" != -C ]; do shift; done\ncat >/dev/null\ni=0\nwhile [ $i -lt {pieces} ]; do printf '%065536d' 0 >> \"$2/big\"; i=$((i+1)); sleep {pause}; done\n");
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = -t ]; then {list}; fi\nwhile [ \"$1\" != -C ]; do shift; done\ncat >/dev/null\ni=0\nwhile [ $i -lt {pieces} ]; do printf '%065536d' 0 >> \"$2/big\"; i=$((i+1)); sleep {pause}; done\n"
+        );
         let tool = s.file("bin/bsdtar", script.as_bytes());
         fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
         tool.into_os_string()
@@ -4308,14 +5596,34 @@ mod tests {
 
     /// The size of the file `big` the stand-in is writing, wherever it is under `dir`.
     fn big_written(dir: &Path) -> u64 {
-        fs::read_dir(dir).unwrap().flatten().map(|d| d.path()).map(|p| if p.is_dir() { big_written(&p) } else if p.ends_with("big") { fs::metadata(&p).map_or(0, |m| m.len()) } else { 0 }).sum()
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|d| d.path())
+            .map(|p| {
+                if p.is_dir() {
+                    big_written(&p)
+                } else if p.ends_with("big") {
+                    fs::metadata(&p).map_or(0, |m| m.len())
+                } else {
+                    0
+                }
+            })
+            .sum()
     }
 
     /// A tar.zst of one file of `bytes` zeros, made without ever holding it: a zip bomb.
     fn bomb(path: &Path, bytes: u64) {
-        let mut zstd = std::process::Command::new("zstd").args(["-q", "-1", "-c"]).stdin(std::process::Stdio::piped()).stdout(fs::File::create(path).unwrap()).spawn().unwrap();
+        let mut zstd = std::process::Command::new("zstd")
+            .args(["-q", "-1", "-c"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(fs::File::create(path).unwrap())
+            .spawn()
+            .unwrap();
         let mut input = zstd.stdin.take().unwrap();
-        input.write_all(&tar_header("zeros", bytes, None, 0o644)).unwrap();
+        input
+            .write_all(&tar_header("zeros", bytes, None, 0o644))
+            .unwrap();
         let zeros = vec![0; 1 << 20];
         let mut left = bytes.div_ceil(512) * 512 + 1024;
         while left > 0 {
@@ -4329,10 +5637,17 @@ mod tests {
 
     /// Waits for the job, answering the question about unpacking far more with `keep_going`, and
     /// calling `asked` first. Fails on a clash. Gives back the job's end, and how often it asked.
-    fn finish_asked(rx: &Receiver<Event>, mut asked: impl FnMut(&Expands), keep_going: bool) -> (Done, usize) {
+    fn finish_asked(
+        rx: &Receiver<Event>,
+        mut asked: impl FnMut(&Expands),
+        keep_going: bool,
+    ) -> (Done, usize) {
         let (mut errors, mut times) = (Vec::new(), 0);
         loop {
-            match rx.recv_timeout(Duration::from_secs(20)).expect("job should finish") {
+            match rx
+                .recv_timeout(Duration::from_secs(20))
+                .expect("job should finish")
+            {
                 Event::Progress(_) => {}
                 Event::Error { path, message, .. } => errors.push((path, message)),
                 Event::Conflict(c) => panic!("unexpected conflict on {:?}", c.target),
@@ -4353,7 +5668,9 @@ mod tests {
         e.extractor = writing_tool(&s, 64, "0.01");
         let work = s.dir("work");
         let zip = s.file("work/bomb.zip", b"PK");
-        e.start(Request::Extract { archives: vec![zip.clone()] });
+        e.start(Request::Extract {
+            archives: vec![zip.clone()],
+        });
         let (done, asked) = finish_asked(
             &rx,
             |q| {
@@ -4362,14 +5679,22 @@ mod tests {
                 // Paused while it asks: nothing more is written.
                 let before = big_written(&work);
                 std::thread::sleep(Duration::from_millis(300));
-                assert_eq!(big_written(&work), before, "bsdtar kept writing while it asked");
+                assert_eq!(
+                    big_written(&work),
+                    before,
+                    "bsdtar kept writing while it asked"
+                );
             },
             true,
         );
         assert_eq!(asked, 1, "asks once");
         assert!(done.errors.is_empty(), "{:?}", done.errors);
         assert!(!done.outcome.cancelled);
-        assert_eq!(fs::metadata(work.join("bomb/big")).unwrap().len(), 64 << 16, "kept going to the end");
+        assert_eq!(
+            fs::metadata(work.join("bomb/big")).unwrap().len(),
+            64 << 16,
+            "kept going to the end"
+        );
     }
 
     #[test]
@@ -4379,12 +5704,18 @@ mod tests {
         e.extractor = writing_tool(&s, 64, "0.01");
         let work = s.dir("work");
         let (one, two) = (s.file("work/one.zip", b"PK"), s.file("work/two.zip", b"PK"));
-        e.start(Request::Extract { archives: vec![one, two] });
+        e.start(Request::Extract {
+            archives: vec![one, two],
+        });
         let (done, asked) = finish_asked(&rx, |_| {}, true);
         assert_eq!(asked, 1, "asks once for the whole job");
         assert!(done.errors.is_empty(), "{:?}", done.errors);
         for name in ["one", "two"] {
-            assert_eq!(fs::metadata(work.join(name).join("big")).unwrap().len(), 64 << 16, "{name} unpacked in full");
+            assert_eq!(
+                fs::metadata(work.join(name).join("big")).unwrap().len(),
+                64 << 16,
+                "{name} unpacked in full"
+            );
         }
     }
 
@@ -4396,11 +5727,17 @@ mod tests {
         let tar = work.join("bomb.tar.zst");
         bomb(&tar, 2 << 30);
         assert!(fs::metadata(&tar).unwrap().len() < 1 << 20);
-        e.start(Request::Extract { archives: vec![tar] });
+        e.start(Request::Extract {
+            archives: vec![tar],
+        });
         let (done, asked) = finish_asked(&rx, |_| {}, false);
         assert_eq!(asked, 1);
         assert!(done.outcome.cancelled, "Stop is Cancel");
-        assert!(done.errors.is_empty(), "nothing to report: {:?}", done.errors);
+        assert!(
+            done.errors.is_empty(),
+            "nothing to report: {:?}",
+            done.errors
+        );
         assert_eq!(names_in(&work), ["bomb.tar.zst"]);
     }
 
@@ -4411,10 +5748,15 @@ mod tests {
         let work = s.dir("work");
         let tar = work.join("bomb.tar.zst");
         bomb(&tar, 2 << 30);
-        let job = e.start(Request::Extract { archives: vec![tar] });
+        let job = e.start(Request::Extract {
+            archives: vec![tar],
+        });
         let mut errors = Vec::new();
         let outcome = loop {
-            match rx.recv_timeout(Duration::from_secs(20)).expect("job should finish") {
+            match rx
+                .recv_timeout(Duration::from_secs(20))
+                .expect("job should finish")
+            {
                 // Never answered: the job's Cancel ends it, with bsdtar still paused.
                 Event::Expands(q) => {
                     job.cancel();
@@ -4437,7 +5779,9 @@ mod tests {
         let (mut e, rx) = engine_asking_early(&s);
         e.extractor = writing_tool(&s, 64, "0.002");
         let big = s.file("work/big.zip", &vec![b'x'; 1 << 20]);
-        e.start(Request::Extract { archives: vec![big] });
+        e.start(Request::Extract {
+            archives: vec![big],
+        });
         let done = finish(&rx, vec![]);
         assert!(done.errors.is_empty(), "{:?}", done.errors);
         // From 2 bytes, but less than it waits for.
@@ -4445,10 +5789,15 @@ mod tests {
         e.extract_limits.ask_after = 16 << 20;
         e.extractor = writing_tool(&s, 64, "0.002");
         let small = s.file("work/small.zip", b"PK");
-        e.start(Request::Extract { archives: vec![small] });
+        e.start(Request::Extract {
+            archives: vec![small],
+        });
         let done = finish(&rx, vec![]);
         assert!(done.errors.is_empty(), "{:?}", done.errors);
-        assert_eq!(fs::metadata(s.path().join("work/small/big")).unwrap().len(), 64 << 16);
+        assert_eq!(
+            fs::metadata(s.path().join("work/small/big")).unwrap().len(),
+            64 << 16
+        );
     }
 
     /// What's free on the disk `dir` is on.
@@ -4466,10 +5815,19 @@ mod tests {
         let (mut e, rx) = engine(&s);
         e.extract_limits.keep_free = u64::MAX / 4;
         e.extractor = writing_tool(&s, 16, "0");
-        e.start(Request::Extract { archives: vec![zip.clone()] });
+        e.start(Request::Extract {
+            archives: vec![zip.clone()],
+        });
         let done = finish(&rx, vec![]);
         assert_eq!(done.errors.len(), 1, "{:?}", done.errors);
-        assert!(done.errors[0].1.starts_with("Extracting keeps ") && done.errors[0].1.ends_with(" free on this disk, and there's less than that, so nothing was extracted"), "{:?}", done.errors);
+        assert!(
+            done.errors[0].1.starts_with("Extracting keeps ")
+                && done.errors[0].1.ends_with(
+                    " free on this disk, and there's less than that, so nothing was extracted"
+                ),
+            "{:?}",
+            done.errors
+        );
         assert_eq!(names_in(&work), ["a.zip"]);
         // Room to start, but not for all it writes. Zeros on a disk that compresses, as btrfs
         // can, take little room, and btrfs counts them only later, so it's the 1 GiB bsdtar
@@ -4478,10 +5836,21 @@ mod tests {
         e.extract_limits.keep_free = free_space(&work) - (32 << 20);
         e.extract_limits.keep_free_percent = 0;
         e.extractor = writing_tool(&s, 16384, "0");
-        e.start(Request::Extract { archives: vec![zip] });
+        e.start(Request::Extract {
+            archives: vec![zip],
+        });
         let done = finish(&rx, vec![]);
         assert_eq!(done.errors.len(), 1, "{:?}", done.errors);
-        assert!(done.errors[0].1.starts_with("Stopped: unpacking would leave less than ") && done.errors[0].1.ends_with(" free on this disk, so nothing was extracted"), "{:?}", done.errors);
+        assert!(
+            done.errors[0]
+                .1
+                .starts_with("Stopped: unpacking would leave less than ")
+                && done.errors[0]
+                    .1
+                    .ends_with(" free on this disk, so nothing was extracted"),
+            "{:?}",
+            done.errors
+        );
         assert!(!done.outcome.cancelled);
         assert_eq!(names_in(&work), ["a.zip"]);
     }
@@ -4491,16 +5860,29 @@ mod tests {
         let s = Scratch::new();
         let work = s.dir("work");
         // 200 bytes, made with a 512 MiB dictionary, which xz needs to unpack it.
-        let tar = s.file("work/dict.tar.xz", include_bytes!("../tests/data/needs-512-mib.tar.xz"));
+        let tar = s.file(
+            "work/dict.tar.xz",
+            include_bytes!("../tests/data/needs-512-mib.tar.xz"),
+        );
         let (mut e, rx) = engine(&s);
         e.extract_limits.memory = 128 << 20;
-        e.start(Request::Extract { archives: vec![tar.clone()] });
+        e.start(Request::Extract {
+            archives: vec![tar.clone()],
+        });
         let done = finish(&rx, vec![]);
-        assert_eq!(done.errors.iter().map(|(_, m)| m.as_str()).collect::<Vec<_>>(), ["Unpacking it needs more than 134 MB of memory, so nothing was extracted"]);
+        assert_eq!(
+            done.errors
+                .iter()
+                .map(|(_, m)| m.as_str())
+                .collect::<Vec<_>>(),
+            ["Unpacking it needs more than 134 MB of memory, so nothing was extracted"]
+        );
         assert_eq!(names_in(&work), ["dict.tar.xz"]);
         // Within the 2 GiB it has by default.
         let (e, rx) = engine(&s);
-        e.start(Request::Extract { archives: vec![tar] });
+        e.start(Request::Extract {
+            archives: vec![tar],
+        });
         let done = finish(&rx, vec![]);
         assert!(done.errors.is_empty(), "{:?}", done.errors);
         assert_eq!(fs::read(work.join("dict/h.txt")).unwrap(), b"hello\n");
@@ -4513,29 +5895,52 @@ mod tests {
         s.file("src/a.txt", b"one");
         let work = s.dir("work");
         let kinds = ["zip", "tar.gz", "tar.xz", "tar.zst", "7z", "tar.bz2"];
-        let archives: Vec<PathBuf> = kinds.iter().map(|k| work.join(format!("k-{}.{k}", k.replace('.', "-")))).collect();
+        let archives: Vec<PathBuf> = kinds
+            .iter()
+            .map(|k| work.join(format!("k-{}.{k}", k.replace('.', "-"))))
+            .collect();
         for a in &archives {
             pack(&s.path().join("src"), a, &["a.txt"]);
         }
-        e.start(Request::Extract { archives: archives.clone() });
+        e.start(Request::Extract {
+            archives: archives.clone(),
+        });
         let done = finish(&rx, vec![]);
         assert!(done.errors.is_empty(), "{:?}", done.errors);
         for k in kinds {
-            assert_eq!(fs::read(work.join(format!("k-{}/a.txt", k.replace('.', "-")))).unwrap(), b"one", "{k}");
+            assert_eq!(
+                fs::read(work.join(format!("k-{}/a.txt", k.replace('.', "-")))).unwrap(),
+                b"one",
+                "{k}"
+            );
         }
     }
 
     /// What a zip holds, by name, sorted.
     fn zip_names(zip: &Path) -> Vec<String> {
-        let out = std::process::Command::new("bsdtar").env("LC_ALL", "C.UTF-8").arg("-tf").arg(zip).output().unwrap();
+        let out = std::process::Command::new("bsdtar")
+            .env("LC_ALL", "C.UTF-8")
+            .arg("-tf")
+            .arg(zip)
+            .output()
+            .unwrap();
         assert!(out.status.success(), "{zip:?} isn't a zip bsdtar reads");
-        let mut v: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect();
+        let mut v: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect();
         v.sort();
         v
     }
 
     fn zip_file(zip: &Path, name: &str) -> Vec<u8> {
-        let out = std::process::Command::new("bsdtar").env("LC_ALL", "C.UTF-8").arg("-xOf").arg(zip).arg(name).output().unwrap();
+        let out = std::process::Command::new("bsdtar")
+            .env("LC_ALL", "C.UTF-8")
+            .arg("-xOf")
+            .arg(zip)
+            .arg(name)
+            .output()
+            .unwrap();
         assert!(out.status.success());
         out.stdout
     }
@@ -4545,7 +5950,9 @@ mod tests {
         let s = Scratch::new();
         let (e, rx) = engine(&s);
         let report = s.file("work/report.pdf", b"%PDF one");
-        e.start(Request::Compress { items: vec![report.clone()] });
+        e.start(Request::Compress {
+            items: vec![report.clone()],
+        });
         let done = finish(&rx, vec![]);
         assert!(done.errors.is_empty(), "{:?}", done.errors);
         let work = s.path().join("work");
@@ -4560,7 +5967,10 @@ mod tests {
         e.start(Request::Undo(done.outcome.undo.unwrap()));
         let undone = finish(&rx, vec![]);
         assert!(!zip.exists());
-        assert!(s.path().join("data/Trash/files/report.zip").exists(), "undo moves it to the Trash");
+        assert!(
+            s.path().join("data/Trash/files/report.zip").exists(),
+            "undo moves it to the Trash"
+        );
         e.start(Request::Redo(undone.outcome.undo.unwrap()));
         finish(&rx, vec![]);
         assert_eq!(zip_names(&zip), ["report.pdf"]);
@@ -4574,16 +5984,43 @@ mod tests {
         s.file("work/photos.v2/sub/b.jpg", b"b");
         symlink("a.jpg", s.path().join("work/photos.v2/link")).unwrap();
         symlink("./a.jpg", s.path().join("work/photos.v2/dotlink")).unwrap();
-        e.start(Request::Compress { items: vec![s.path().join("work/photos.v2")] });
+        e.start(Request::Compress {
+            items: vec![s.path().join("work/photos.v2")],
+        });
         let done = finish(&rx, vec![]);
         assert!(done.errors.is_empty(), "{:?}", done.errors);
         let zip = s.path().join("work/photos.v2.zip");
-        assert_eq!(zip_names(&zip), ["photos.v2/", "photos.v2/a.jpg", "photos.v2/dotlink", "photos.v2/link", "photos.v2/sub/", "photos.v2/sub/b.jpg"]);
+        assert_eq!(
+            zip_names(&zip),
+            [
+                "photos.v2/",
+                "photos.v2/a.jpg",
+                "photos.v2/dotlink",
+                "photos.v2/link",
+                "photos.v2/sub/",
+                "photos.v2/sub/b.jpg"
+            ]
+        );
         // Links go in as links, with their targets as they were.
         let out = s.dir("out");
-        assert!(std::process::Command::new("bsdtar").arg("-xf").arg(&zip).arg("-C").arg(&out).status().unwrap().success());
-        assert_eq!(fs::read_link(out.join("photos.v2/link")).unwrap(), Path::new("a.jpg"));
-        assert_eq!(fs::read_link(out.join("photos.v2/dotlink")).unwrap(), Path::new("./a.jpg"));
+        assert!(
+            std::process::Command::new("bsdtar")
+                .arg("-xf")
+                .arg(&zip)
+                .arg("-C")
+                .arg(&out)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(
+            fs::read_link(out.join("photos.v2/link")).unwrap(),
+            Path::new("a.jpg")
+        );
+        assert_eq!(
+            fs::read_link(out.join("photos.v2/dotlink")).unwrap(),
+            Path::new("./a.jpg")
+        );
     }
 
     #[test]
@@ -4595,11 +6032,17 @@ mod tests {
         let home = s.dir("home");
         s.file("home/b.txt", b"b");
         symlink(s.path().join("data/docs"), home.join("Documents")).unwrap();
-        e.start(Request::Compress { items: vec![home.join("Documents/a.txt"), home.join("b.txt")] });
+        e.start(Request::Compress {
+            items: vec![home.join("Documents/a.txt"), home.join("b.txt")],
+        });
         let done = finish(&rx, vec![]);
         assert!(done.errors.is_empty(), "{:?}", done.errors);
         let zip = done.outcome.created.first().expect("a zip").clone();
-        assert_eq!(zip_names(&zip), ["data/docs/a.txt", "home/b.txt"], "where they really are, from where they meet");
+        assert_eq!(
+            zip_names(&zip),
+            ["data/docs/a.txt", "home/b.txt"],
+            "where they really are, from where they meet"
+        );
     }
 
     #[test]
@@ -4610,13 +6053,24 @@ mod tests {
         let b = s.file("proj/b.txt", b"b");
         // An absolute link, which the jail couldn't follow, as it sees the folder at another path.
         symlink(s.path().join("proj/docs"), s.path().join("proj/Documents")).unwrap();
-        e.start(Request::Compress { items: vec![s.path().join("proj/Documents/a.txt"), b] });
+        e.start(Request::Compress {
+            items: vec![s.path().join("proj/Documents/a.txt"), b],
+        });
         let done = finish(&rx, vec![]);
         assert!(done.errors.is_empty(), "{:?}", done.errors);
         assert_eq!(done.outcome.created, vec![s.path().join("proj/proj.zip")]);
-        assert_eq!(zip_names(&s.path().join("proj/proj.zip")), ["b.txt", "docs/a.txt"]);
+        assert_eq!(
+            zip_names(&s.path().join("proj/proj.zip")),
+            ["b.txt", "docs/a.txt"]
+        );
         // The same file two ways goes in once.
-        e.start(Request::Compress { items: vec![s.path().join("proj/Documents/a.txt"), s.path().join("proj/docs/a.txt"), s.path().join("proj/b.txt")] });
+        e.start(Request::Compress {
+            items: vec![
+                s.path().join("proj/Documents/a.txt"),
+                s.path().join("proj/docs/a.txt"),
+                s.path().join("proj/b.txt"),
+            ],
+        });
         let done = finish(&rx, vec![]);
         assert!(done.errors.is_empty(), "{:?}", done.errors);
         assert_eq!(zip_names(&done.outcome.created[0]), ["b.txt", "docs/a.txt"]);
@@ -4628,15 +6082,25 @@ mod tests {
         let (e, rx) = engine(&s);
         s.file("real/docs/a.txt", b"a");
         symlink(s.path().join("real/docs"), s.path().join("Documents")).unwrap();
-        e.start(Request::Compress { items: vec![s.path().join("Documents/a.txt")] });
+        e.start(Request::Compress {
+            items: vec![s.path().join("Documents/a.txt")],
+        });
         let done = finish(&rx, vec![]);
         assert!(done.errors.is_empty(), "{:?}", done.errors);
         let zip = s.path().join("Documents/a.zip");
-        assert_eq!(done.outcome.created, vec![zip.clone()], "where it was reached, so the window on it selects it");
+        assert_eq!(
+            done.outcome.created,
+            vec![zip.clone()],
+            "where it was reached, so the window on it selects it"
+        );
         assert!(done.outcome.touched.contains(&s.path().join("Documents")));
         assert_eq!(zip_names(&zip), ["a.txt"]);
         // Written to stdout, bsdtar would pad the zip out to 10 KiB.
-        assert!(fs::metadata(&zip).unwrap().len() < 1024, "{} bytes", fs::metadata(&zip).unwrap().len());
+        assert!(
+            fs::metadata(&zip).unwrap().len() < 1024,
+            "{} bytes",
+            fs::metadata(&zip).unwrap().len()
+        );
     }
 
     #[test]
@@ -4650,8 +6114,15 @@ mod tests {
         e.start(Request::Compress { items: vec![open] });
         finish(&rx, vec![]);
         let mode = |p: &str| fs::metadata(s.path().join(p)).unwrap().permissions().mode() & 0o777;
-        assert_ne!(mode("work/open.zip") & 0o044, 0, "readable as a new file is: {:o}", mode("work/open.zip"));
-        e.start(Request::Compress { items: vec![s.path().join("work/inner")] });
+        assert_ne!(
+            mode("work/open.zip") & 0o044,
+            0,
+            "readable as a new file is: {:o}",
+            mode("work/open.zip")
+        );
+        e.start(Request::Compress {
+            items: vec![s.path().join("work/inner")],
+        });
         finish(&rx, vec![]);
         assert_eq!(mode("work/inner.zip"), 0o600, "a private file inside");
         // Items from different folders, as search results give, one behind a folder other users
@@ -4661,17 +6132,35 @@ mod tests {
         for f in [&a, &b] {
             fs::set_permissions(f, fs::Permissions::from_mode(0o644)).unwrap();
         }
-        fs::set_permissions(s.path().join("proj/shut"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(
+            s.path().join("proj/shut"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
         e.start(Request::Compress { items: vec![a, b] });
         finish(&rx, vec![]);
-        assert_eq!(mode("proj/proj.zip"), 0o600, "a folder on the way is private");
+        assert_eq!(
+            mode("proj/proj.zip"),
+            0o600,
+            "a folder on the way is private"
+        );
         // A folder others can list but not enter keeps its files from them too.
         let c = s.file("listed/inner/c.txt", b"c");
         fs::set_permissions(&c, fs::Permissions::from_mode(0o644)).unwrap();
-        fs::set_permissions(s.path().join("listed/inner"), fs::Permissions::from_mode(0o744)).unwrap();
-        e.start(Request::Compress { items: vec![s.path().join("listed/inner")] });
+        fs::set_permissions(
+            s.path().join("listed/inner"),
+            fs::Permissions::from_mode(0o744),
+        )
+        .unwrap();
+        e.start(Request::Compress {
+            items: vec![s.path().join("listed/inner")],
+        });
         finish(&rx, vec![]);
-        assert_eq!(mode("listed/inner.zip"), 0o600, "a folder others can't enter");
+        assert_eq!(
+            mode("listed/inner.zip"),
+            0o600,
+            "a folder others can't enter"
+        );
     }
 
     #[test]
@@ -4683,14 +6172,19 @@ mod tests {
         s.file("Downloads/c.txt", b"not chosen");
         s.file("Downloads/Downloads.zip", b"already here");
         for expected in ["Downloads (2).zip", "Downloads (3).zip"] {
-            e.start(Request::Compress { items: vec![a.clone(), b.clone()] });
+            e.start(Request::Compress {
+                items: vec![a.clone(), b.clone()],
+            });
             let done = finish(&rx, vec![]);
             assert!(done.errors.is_empty(), "{:?}", done.errors);
             let zip = s.path().join("Downloads").join(expected);
             assert_eq!(done.outcome.created, vec![zip.clone()]);
             assert_eq!(zip_names(&zip), ["a.txt", "b.txt"]);
         }
-        assert_eq!(fs::read(s.path().join("Downloads/Downloads.zip")).unwrap(), b"already here");
+        assert_eq!(
+            fs::read(s.path().join("Downloads/Downloads.zip")).unwrap(),
+            b"already here"
+        );
     }
 
     #[test]
@@ -4698,7 +6192,10 @@ mod tests {
         let s = Scratch::new();
         let (e, rx) = engine(&s);
         let names = ["-C", "@list", "--help", "Ünïcödé ✓", "new\nline"];
-        let mut items: Vec<PathBuf> = names.iter().map(|n| s.file(&format!("work/{n}"), n.as_bytes())).collect();
+        let mut items: Vec<PathBuf> = names
+            .iter()
+            .map(|n| s.file(&format!("work/{n}"), n.as_bytes()))
+            .collect();
         // Zip names separate folders with `/`, and bsdtar writes a `\` as one too, as Windows
         // would read it. bsdtar still prints it escaped, which progress has to undo.
         items.push(s.file("work/back\\slash", b"b"));
@@ -4707,7 +6204,17 @@ mod tests {
         assert!(done.errors.is_empty(), "{:?}", done.errors);
         let zip = s.path().join("work/work.zip");
         let out = s.dir("out");
-        assert!(std::process::Command::new("bsdtar").env("LC_ALL", "C.UTF-8").arg("-xf").arg(&zip).arg("-C").arg(&out).status().unwrap().success());
+        assert!(
+            std::process::Command::new("bsdtar")
+                .env("LC_ALL", "C.UTF-8")
+                .arg("-xf")
+                .arg(&zip)
+                .arg("-C")
+                .arg(&out)
+                .status()
+                .unwrap()
+                .success()
+        );
         let mut want: Vec<String> = names.iter().map(|n| n.to_string()).collect();
         want.push("back".into());
         want.sort();
@@ -4718,8 +6225,14 @@ mod tests {
         assert_eq!(fs::read(out.join("back/slash")).unwrap(), b"b");
         // Every entry was counted, and its bytes, those with escaped names too.
         let p = &job.progress;
-        assert_eq!(p.done_items.load(Ordering::Relaxed), p.total_items.load(Ordering::Relaxed));
-        assert_eq!(p.done_bytes.load(Ordering::Relaxed), p.total_bytes.load(Ordering::Relaxed));
+        assert_eq!(
+            p.done_items.load(Ordering::Relaxed),
+            p.total_items.load(Ordering::Relaxed)
+        );
+        assert_eq!(
+            p.done_bytes.load(Ordering::Relaxed),
+            p.total_bytes.load(Ordering::Relaxed)
+        );
         assert!(p.total_bytes.load(Ordering::Relaxed) > 0);
     }
 
@@ -4731,12 +6244,17 @@ mod tests {
         let y = s.file("proj/b/deep/y.txt", b"y");
         let b = s.path().join("proj/b");
         // y is inside b, so it goes in once, as part of b.
-        e.start(Request::Compress { items: vec![x, y, b] });
+        e.start(Request::Compress {
+            items: vec![x, y, b],
+        });
         let done = finish(&rx, vec![]);
         assert!(done.errors.is_empty(), "{:?}", done.errors);
         let zip = s.path().join("proj/proj.zip");
         assert_eq!(done.outcome.created, vec![zip.clone()]);
-        assert_eq!(zip_names(&zip), ["a/x.txt", "b/", "b/deep/", "b/deep/y.txt"]);
+        assert_eq!(
+            zip_names(&zip),
+            ["a/x.txt", "b/", "b/deep/", "b/deep/y.txt"]
+        );
     }
 
     #[test]
@@ -4746,11 +6264,16 @@ mod tests {
         let fine = s.file("work/fine.txt", b"fine");
         let locked = s.file("work/locked.txt", b"secret");
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-        e.start(Request::Compress { items: vec![fine, locked.clone()] });
+        e.start(Request::Compress {
+            items: vec![fine, locked.clone()],
+        });
         let done = finish(&rx, vec![]);
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(done.errors.len(), 1, "{:?}", done.errors);
-        assert_eq!(done.errors[0].1, "Gannet couldn't read “locked.txt”, so nothing was compressed");
+        assert_eq!(
+            done.errors[0].1,
+            "Gannet couldn't read “locked.txt”, so nothing was compressed"
+        );
         assert!(done.outcome.created.is_empty() && done.outcome.undo.is_none());
         assert_eq!(names_in(&s.path().join("work")), ["fine.txt", "locked.txt"]);
     }
@@ -4766,8 +6289,18 @@ mod tests {
         let done = finish(&rx, vec![]);
         fs::set_permissions(&shut, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(done.errors.len(), 1, "{:?}", done.errors);
-        assert_eq!(done.errors[0].0, PathBuf::new(), "about the folder, not an item");
-        assert!(done.errors[0].1.starts_with("Gannet couldn't make the ZIP in “shut”: "), "{:?}", done.errors);
+        assert_eq!(
+            done.errors[0].0,
+            PathBuf::new(),
+            "about the folder, not an item"
+        );
+        assert!(
+            done.errors[0]
+                .1
+                .starts_with("Gannet couldn't make the ZIP in “shut”: "),
+            "{:?}",
+            done.errors
+        );
         assert_eq!(names_in(&shut), ["a.txt"]);
     }
 
@@ -4779,7 +6312,10 @@ mod tests {
         let a = s.file("work/a.txt", b"a");
         e.start(Request::Compress { items: vec![a] });
         let done = finish(&rx, vec![]);
-        assert_eq!(done.errors[0].1, "Compressing needs bsdtar, from the libarchive package, which isn't installed");
+        assert_eq!(
+            done.errors[0].1,
+            "Compressing needs bsdtar, from the libarchive package, which isn't installed"
+        );
         assert_eq!(names_in(&s.path().join("work")), ["a.txt"]);
     }
 
@@ -4795,8 +6331,16 @@ mod tests {
         let job = e.start(Request::Compress { items: vec![a] });
         let work = s.path().join("work");
         let started = Instant::now();
-        while !fs::read_dir(&work).unwrap().flatten().any(|d| d.file_name().to_string_lossy().starts_with(".gannet-partial") && d.metadata().is_ok_and(|m| m.len() > 0)) {
-            assert!(started.elapsed() < Duration::from_secs(10), "the stand-in never started");
+        while !fs::read_dir(&work).unwrap().flatten().any(|d| {
+            d.file_name()
+                .to_string_lossy()
+                .starts_with(".gannet-partial")
+                && d.metadata().is_ok_and(|m| m.len() > 0)
+        }) {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "the stand-in never started"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
         job.cancel();
@@ -4809,21 +6353,60 @@ mod tests {
     #[test]
     fn a_zip_is_named_after_what_it_holds() {
         let s = Scratch::new();
-        let place = |items: &[&str]| zip_place(&items.iter().map(|i| s.path().join(i)).collect::<Vec<_>>()).map(|p| (p.folder.strip_prefix(s.path()).unwrap().to_path_buf(), String::from_utf8(p.stem).unwrap(), p.names));
+        let place = |items: &[&str]| {
+            zip_place(&items.iter().map(|i| s.path().join(i)).collect::<Vec<_>>()).map(|p| {
+                (
+                    p.folder.strip_prefix(s.path()).unwrap().to_path_buf(),
+                    String::from_utf8(p.stem).unwrap(),
+                    p.names,
+                )
+            })
+        };
         s.dir("d/folder.name");
         s.file("d/archive.tar.gz", b"");
-        assert_eq!(place(&["d/report.pdf"]), Some(("d".into(), "report".into(), vec!["report.pdf".into()])));
-        assert_eq!(place(&["d/folder.name"]), Some(("d".into(), "folder.name".into(), vec!["folder.name".into()])));
-        assert_eq!(place(&["d/archive.tar.gz"]), Some(("d".into(), "archive.tar".into(), vec!["archive.tar.gz".into()])));
-        assert_eq!(place(&["d/.bashrc"]), Some(("d".into(), ".bashrc".into(), vec![".bashrc".into()])));
-        assert_eq!(place(&["d/a", "d/b", "d/a"]), Some(("d".into(), "d".into(), vec!["a".into(), "b".into()])));
-        assert_eq!(place(&["d/x/1", "d/y/z/2"]), Some(("d".into(), "d".into(), vec!["x/1".into(), "y/z/2".into()])));
-        assert_eq!(place(&["d/x", "d/x/inside"]), Some(("d".into(), "x".into(), vec!["x".into()])));
+        assert_eq!(
+            place(&["d/report.pdf"]),
+            Some(("d".into(), "report".into(), vec!["report.pdf".into()]))
+        );
+        assert_eq!(
+            place(&["d/folder.name"]),
+            Some(("d".into(), "folder.name".into(), vec!["folder.name".into()]))
+        );
+        assert_eq!(
+            place(&["d/archive.tar.gz"]),
+            Some((
+                "d".into(),
+                "archive.tar".into(),
+                vec!["archive.tar.gz".into()]
+            ))
+        );
+        assert_eq!(
+            place(&["d/.bashrc"]),
+            Some(("d".into(), ".bashrc".into(), vec![".bashrc".into()]))
+        );
+        assert_eq!(
+            place(&["d/a", "d/b", "d/a"]),
+            Some(("d".into(), "d".into(), vec!["a".into(), "b".into()]))
+        );
+        assert_eq!(
+            place(&["d/x/1", "d/y/z/2"]),
+            Some(("d".into(), "d".into(), vec!["x/1".into(), "y/z/2".into()]))
+        );
+        assert_eq!(
+            place(&["d/x", "d/x/inside"]),
+            Some(("d".into(), "x".into(), vec!["x".into()]))
+        );
         // `a b` sorts after `a/in`, so the item inside `a` is still the one dropped.
-        assert_eq!(place(&["d/a b", "d/a/in", "d/a"]), Some(("d".into(), "d".into(), vec!["a".into(), "a b".into()])));
+        assert_eq!(
+            place(&["d/a b", "d/a/in", "d/a"]),
+            Some(("d".into(), "d".into(), vec!["a".into(), "a b".into()]))
+        );
         assert_eq!(place(&[]), None);
         assert_eq!(zip_place(&[PathBuf::from("/")]), None);
-        assert_eq!(zip_place(&[PathBuf::from("/a"), PathBuf::from("/b")]).map(|p| p.stem), Some(b"Archive".to_vec()));
+        assert_eq!(
+            zip_place(&[PathBuf::from("/a"), PathBuf::from("/b")]).map(|p| p.stem),
+            Some(b"Archive".to_vec())
+        );
     }
 
     #[test]
@@ -4835,11 +6418,20 @@ mod tests {
         fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
         e.extractor = tool.into_os_string();
         let zip = s.file("work/big.zip", b"PK");
-        let job = e.start(Request::Extract { archives: vec![zip] });
+        let job = e.start(Request::Extract {
+            archives: vec![zip],
+        });
         let work = s.path().join("work");
         let started = Instant::now();
-        while !fs::read_dir(&work).unwrap().flatten().any(|d| d.path().join("half/file").exists()) {
-            assert!(started.elapsed() < Duration::from_secs(10), "the stand-in never started");
+        while !fs::read_dir(&work)
+            .unwrap()
+            .flatten()
+            .any(|d| d.path().join("half/file").exists())
+        {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "the stand-in never started"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
         job.cancel();
@@ -4851,11 +6443,24 @@ mod tests {
 
     /// Each file in `dir` as name=contents, sorted.
     fn contents_in(dir: &Path) -> Vec<String> {
-        names_in(dir).into_iter().map(|n| format!("{n}={}", fs::read_to_string(dir.join(&n)).unwrap_or_else(|_| "/".into()))).collect()
+        names_in(dir)
+            .into_iter()
+            .map(|n| {
+                format!(
+                    "{n}={}",
+                    fs::read_to_string(dir.join(&n)).unwrap_or_else(|_| "/".into())
+                )
+            })
+            .collect()
     }
 
     fn renames(dir: &Path, pairs: &[(&str, &str)]) -> Request {
-        Request::RenameMany { renames: pairs.iter().map(|(from, to)| (dir.join(from), OsString::from(to))).collect() }
+        Request::RenameMany {
+            renames: pairs
+                .iter()
+                .map(|(from, to)| (dir.join(from), OsString::from(to)))
+                .collect(),
+        }
     }
 
     #[test]
@@ -4870,20 +6475,70 @@ mod tests {
         let before = contents_in(&w);
         // a and b swap, c, d and e go round a loop, f moves along a chain onto g's name as g
         // leaves it, a folder is renamed, and `same` keeps its name.
-        e.start(renames(&w, &[("a", "b"), ("b", "a"), ("c", "d"), ("d", "e"), ("e", "c"), ("f", "g"), ("g", "h"), ("folder", "dir"), ("same", "same")]));
+        e.start(renames(
+            &w,
+            &[
+                ("a", "b"),
+                ("b", "a"),
+                ("c", "d"),
+                ("d", "e"),
+                ("e", "c"),
+                ("f", "g"),
+                ("g", "h"),
+                ("folder", "dir"),
+                ("same", "same"),
+            ],
+        ));
         let done = finish(&rx, vec![]);
         assert!(done.errors.is_empty(), "{:?}", done.errors);
-        assert_eq!(contents_in(&w), ["a=b", "b=a", "c=e", "d=c", "dir=/", "e=d", "g=f", "h=g", "same=same", "x=x"]);
-        let mut created: Vec<_> = done.outcome.created.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(
+            contents_in(&w),
+            [
+                "a=b",
+                "b=a",
+                "c=e",
+                "d=c",
+                "dir=/",
+                "e=d",
+                "g=f",
+                "h=g",
+                "same=same",
+                "x=x"
+            ]
+        );
+        let mut created: Vec<_> = done
+            .outcome
+            .created
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
         created.sort();
-        assert_eq!(created, ["a", "b", "c", "d", "dir", "e", "g", "h"], "each renamed item, for selecting");
+        assert_eq!(
+            created,
+            ["a", "b", "c", "d", "dir", "e", "g", "h"],
+            "each renamed item, for selecting"
+        );
         assert!(done.outcome.touched.contains(&w));
         let undone = reverse(&e, &rx, done.outcome.undo);
         assert!(undone.errors.is_empty(), "{:?}", undone.errors);
         assert_eq!(contents_in(&w), before, "one undo puts every name back");
         let redone = reverse(&e, &rx, undone.outcome.undo);
         assert!(redone.errors.is_empty(), "{:?}", redone.errors);
-        assert_eq!(contents_in(&w), ["a=b", "b=a", "c=e", "d=c", "dir=/", "e=d", "g=f", "h=g", "same=same", "x=x"]);
+        assert_eq!(
+            contents_in(&w),
+            [
+                "a=b",
+                "b=a",
+                "c=e",
+                "d=c",
+                "dir=/",
+                "e=d",
+                "g=f",
+                "h=g",
+                "same=same",
+                "x=x"
+            ]
+        );
     }
 
     #[test]
@@ -4916,8 +6571,14 @@ mod tests {
         fs::hard_link(w.join("c"), w.join("c-link")).unwrap();
         let before = contents_in(&w);
         let cases: [(&[(&str, &str)], &str); 6] = [
-            (&[("a", "x"), ("b", "taken")], "Something already has this name"),
-            (&[("c", "c-link"), ("b", "x")], "Something already has this name"),
+            (
+                &[("a", "x"), ("b", "taken")],
+                "Something already has this name",
+            ),
+            (
+                &[("c", "c-link"), ("b", "x")],
+                "Something already has this name",
+            ),
             (&[("a", "x"), ("b", "x")], "Two items would get this name"),
             // b keeps its name, so a can't have it.
             (&[("a", "b"), ("b", "b")], "Two items would get this name"),
@@ -4928,7 +6589,11 @@ mod tests {
             e.start(renames(&w, pairs));
             let done = finish(&rx, vec![]);
             assert_eq!(done.errors.len(), 1, "{pairs:?}: {:?}", done.errors);
-            assert!(done.errors[0].1.contains(why) && done.errors[0].1.contains("nothing was renamed"), "{pairs:?}: {:?}", done.errors);
+            assert!(
+                done.errors[0].1.contains(why) && done.errors[0].1.contains("nothing was renamed"),
+                "{pairs:?}: {:?}",
+                done.errors
+            );
             assert_eq!(done.outcome.undo, None);
             assert_eq!(contents_in(&w), before, "{pairs:?}");
         }
@@ -4948,14 +6613,33 @@ mod tests {
             fs::write(two.join(n), n).unwrap();
         }
         fs::set_permissions(&two, fs::Permissions::from_mode(0o555)).unwrap();
-        let pairs = [(&one, "a", "x"), (&one, "b", "c"), (&one, "c", "b"), (&two, "c", "d"), (&two, "d", "c")];
-        e.start(Request::RenameMany { renames: pairs.iter().map(|(d, from, to)| (d.join(from), OsString::from(to))).collect() });
+        let pairs = [
+            (&one, "a", "x"),
+            (&one, "b", "c"),
+            (&one, "c", "b"),
+            (&two, "c", "d"),
+            (&two, "d", "c"),
+        ];
+        e.start(Request::RenameMany {
+            renames: pairs
+                .iter()
+                .map(|(d, from, to)| (d.join(from), OsString::from(to)))
+                .collect(),
+        });
         let done = finish(&rx, vec![]);
         fs::set_permissions(&two, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(done.errors.len(), 1, "{:?}", done.errors);
         assert_eq!(done.errors[0].0, two.join("c"));
-        assert!(done.errors[0].1.ends_with(", so nothing was renamed"), "{:?}", done.errors);
-        assert_eq!(contents_in(&one), ["a=a", "b=b", "c=c"], "the rename and the swap were put back");
+        assert!(
+            done.errors[0].1.ends_with(", so nothing was renamed"),
+            "{:?}",
+            done.errors
+        );
+        assert_eq!(
+            contents_in(&one),
+            ["a=a", "b=b", "c=c"],
+            "the rename and the swap were put back"
+        );
         assert_eq!(contents_in(&two), ["c=c", "d=d"]);
         assert_eq!(done.outcome.undo, None, "nothing is left to undo");
         assert!(done.outcome.created.is_empty());
@@ -4975,22 +6659,57 @@ mod tests {
         let w = Side::Write(&folder);
         for full in [Errno::NOSPC, Errno::DQUOT] {
             let said = one(full, w);
-            assert!(said.starts_with("There isn't enough space in “Backups”, which has ") && said.ends_with(" free"), "{said}");
+            assert!(
+                said.starts_with("There isn't enough space in “Backups”, which has ")
+                    && said.ends_with(" free"),
+                "{said}"
+            );
         }
-        assert_eq!(one(Errno::ACCESS, w), "You don't have permission to change “Backups”");
-        assert_eq!(one(Errno::PERM, w), "You don't have permission to change “Backups”");
-        assert_eq!(one(Errno::ACCESS, Side::Read), "You don't have permission to read it");
-        assert_eq!(many(Errno::PERM, Side::Read), "You don't have permission to read them");
+        assert_eq!(
+            one(Errno::ACCESS, w),
+            "You don't have permission to change “Backups”"
+        );
+        assert_eq!(
+            one(Errno::PERM, w),
+            "You don't have permission to change “Backups”"
+        );
+        assert_eq!(
+            one(Errno::ACCESS, Side::Read),
+            "You don't have permission to read it"
+        );
+        assert_eq!(
+            many(Errno::PERM, Side::Read),
+            "You don't have permission to read them"
+        );
         assert_eq!(one(Errno::ROFS, w), "“Backups” is on a read-only drive");
-        assert_eq!(one(Errno::NAMETOOLONG, w), "The name is too long for “Backups”");
-        assert_eq!(many(Errno::NAMETOOLONG, w), "The names are too long for “Backups”");
-        assert_eq!(one(Errno::IO, w), "The drive couldn't read or write it. It may be failing or have been unplugged");
-        assert_eq!(many(Errno::IO, Side::Read), "The drive couldn't read or write them. It may be failing or have been unplugged");
+        assert_eq!(
+            one(Errno::NAMETOOLONG, w),
+            "The name is too long for “Backups”"
+        );
+        assert_eq!(
+            many(Errno::NAMETOOLONG, w),
+            "The names are too long for “Backups”"
+        );
+        assert_eq!(
+            one(Errno::IO, w),
+            "The drive couldn't read or write it. It may be failing or have been unplugged"
+        );
+        assert_eq!(
+            many(Errno::IO, Side::Read),
+            "The drive couldn't read or write them. It may be failing or have been unplugged"
+        );
         assert_eq!(one(Errno::NOENT, Side::Read), "It's no longer there");
         assert_eq!(many(Errno::NOENT, Side::Read), "They're no longer there");
-        assert_eq!(one(Errno::NOENT, w), "“Backups” is no longer there", "the folder being written in went");
+        assert_eq!(
+            one(Errno::NOENT, w),
+            "“Backups” is no longer there",
+            "the folder being written in went"
+        );
         // Changing an item where it is names its folder.
-        assert_eq!(one(Errno::ACCESS, Side::Change), "You don't have permission to change “Backups”");
+        assert_eq!(
+            one(Errno::ACCESS, Side::Change),
+            "You don't have permission to change “Backups”"
+        );
         assert_eq!(one(Errno::NOENT, Side::Change), "It's no longer there");
         // Anything else keeps the system's words.
         assert_eq!(one(Errno::BUSY, w), "Device or resource busy");
@@ -4999,7 +6718,14 @@ mod tests {
     fn told_of(failures: &[(&str, Reason)]) -> Vec<Told> {
         let mut f = Failures::default();
         for (path, r) in failures {
-            f.add(Path::new(path), Reason { key: r.key.clone(), one: r.one.clone(), many: r.many.clone() });
+            f.add(
+                Path::new(path),
+                Reason {
+                    key: r.key.clone(),
+                    one: r.one.clone(),
+                    many: r.many.clone(),
+                },
+            );
         }
         f.told()
     }
@@ -5011,18 +6737,55 @@ mod tests {
     #[test]
     fn one_failure_keeps_its_name_and_repeats_are_counted() {
         let one = told_of(&[("/x/a.txt", because("/x/a.txt", Errno::ACCESS, Side::Read))]);
-        assert_eq!(one, [Told { path: "/x/a.txt".into(), message: "You don't have permission to read it".into(), paths: vec!["/x/a.txt".into()], count: 1 }]);
+        assert_eq!(
+            one,
+            [Told {
+                path: "/x/a.txt".into(),
+                message: "You don't have permission to read it".into(),
+                paths: vec!["/x/a.txt".into()],
+                count: 1
+            }]
+        );
         let names: Vec<String> = (0..12).map(|i| format!("/x/{i}.txt")).collect();
-        let mut many: Vec<(&str, Reason)> = names.iter().map(|n| (n.as_str(), because(n, Errno::ACCESS, Side::Read))).collect();
-        many.insert(3, ("/x/gone.txt", because("/x/gone.txt", Errno::NOENT, Side::Read)));
+        let mut many: Vec<(&str, Reason)> = names
+            .iter()
+            .map(|n| (n.as_str(), because(n, Errno::ACCESS, Side::Read)))
+            .collect();
+        many.insert(
+            3,
+            (
+                "/x/gone.txt",
+                because("/x/gone.txt", Errno::NOENT, Side::Read),
+            ),
+        );
         let told = told_of(&many);
         assert_eq!(told.len(), 2, "a group is told where its first failure was");
-        assert_eq!((told[0].path.as_os_str(), told[0].message.as_str(), told[0].count), ("".as_ref(), "12 files: You don't have permission to read them", 12));
+        assert_eq!(
+            (
+                told[0].path.as_os_str(),
+                told[0].message.as_str(),
+                told[0].count
+            ),
+            (
+                "".as_ref(),
+                "12 files: You don't have permission to read them",
+                12
+            )
+        );
         // Only the first few names are kept, however many failed.
-        assert_eq!(told[0].paths, names[..NAMED].iter().map(PathBuf::from).collect::<Vec<_>>());
-        assert_eq!((told[1].path.as_os_str(), told[1].message.as_str()), ("/x/gone.txt".as_ref(), "It's no longer there"));
+        assert_eq!(
+            told[0].paths,
+            names[..NAMED].iter().map(PathBuf::from).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            (told[1].path.as_os_str(), told[1].message.as_str()),
+            ("/x/gone.txt".as_ref(), "It's no longer there")
+        );
         let same = Reason::same("Special files like sockets and devices aren't copied".into());
-        assert_eq!(told_of(&[("/x/0", Reason::same(same.one.clone())), ("/x/1", same)])[0].message, "2 files: Special files like sockets and devices aren't copied");
+        assert_eq!(
+            told_of(&[("/x/0", Reason::same(same.one.clone())), ("/x/1", same)])[0].message,
+            "2 files: Special files like sockets and devices aren't copied"
+        );
         assert_eq!(thousands(20000), "20,000");
         assert_eq!(thousands(999), "999");
         assert_eq!(thousands(1_234_567), "1,234,567");
@@ -5046,7 +6809,11 @@ mod tests {
         let ra = reason(&errno(Errno::NOSPC), &a.join("f"), Side::Write(&a));
         let rb = reason(&errno(Errno::NOSPC), &b.join("f"), Side::Write(&b));
         assert_ne!(ra.key, rb.key);
-        assert!(ra.one.starts_with("There isn't enough space in “Backups”"), "{}", ra.one);
+        assert!(
+            ra.one.starts_with("There isn't enough space in “Backups”"),
+            "{}",
+            ra.one
+        );
     }
 
     #[test]
@@ -5069,12 +6836,25 @@ mod tests {
             fs::set_permissions(&f, fs::Permissions::from_mode(0o000)).unwrap();
         }
         s.file("src/fine", b"y");
-        e.start(Request::Copy { sources: vec![s.path().join("src")], dest: s.dir("dest") });
+        e.start(Request::Copy {
+            sources: vec![s.path().join("src")],
+            dest: s.dir("dest"),
+        });
         let done = finish(&rx, vec![]);
         for i in 0..5 {
-            fs::set_permissions(s.path().join(format!("src/locked{i}")), fs::Permissions::from_mode(0o600)).unwrap();
+            fs::set_permissions(
+                s.path().join(format!("src/locked{i}")),
+                fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
         }
-        assert_eq!(done.errors, [(PathBuf::new(), "5 files: You don't have permission to read them".to_string())]);
+        assert_eq!(
+            done.errors,
+            [(
+                PathBuf::new(),
+                "5 files: You don't have permission to read them".to_string()
+            )]
+        );
         assert_eq!(done.outcome.errors, 5);
         assert!(s.path().join("dest/src/fine").exists());
     }
@@ -5094,7 +6874,11 @@ mod tests {
     }
 
     fn contents(dir: &Path) -> Vec<String> {
-        let mut names: Vec<String> = fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
         names.sort();
         names
     }
@@ -5105,12 +6889,19 @@ mod tests {
         let (e, rx) = engine(&s);
         megabytes(&s, "Big Folder", 6);
         let disk = small_disk("refuse");
-        e.start(Request::Copy { sources: vec![s.path().join("Big Folder")], dest: disk.clone() });
+        e.start(Request::Copy {
+            sources: vec![s.path().join("Big Folder")],
+            dest: disk.clone(),
+        });
         let done = finish(&rx, vec![]);
         assert_eq!(done.errors.len(), 1, "{:?}", done.errors);
         let (path, said) = &done.errors[0];
         assert_eq!(path, Path::new(""));
-        assert!(said.starts_with("“Big Folder” needs 6.3 MB, but “refuse” only has ") && said.ends_with(" free"), "{said}");
+        assert!(
+            said.starts_with("“Big Folder” needs 6.3 MB, but “refuse” only has ")
+                && said.ends_with(" free"),
+            "{said}"
+        );
         assert!(contents(&disk).is_empty(), "nothing was started");
         assert_eq!(done.outcome.undo, None);
     }
@@ -5135,20 +6926,34 @@ mod tests {
         let said = |keep: u64, zip: &str| {
             let (e, rx) = engine_keeping(&s, keep);
             let started = Instant::now();
-            e.start(Request::Extract { archives: vec![disk.join(zip)] });
+            e.start(Request::Extract {
+                archives: vec![disk.join(zip)],
+            });
             let done = finish(&rx, vec![]);
-            assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "took {:?}",
+                started.elapsed()
+            );
             done.errors
         };
         let errors = said(0, "zeros.zip");
         assert_eq!(errors.len(), 1, "{errors:?}");
         let (path, said_) = &errors[0];
         assert_eq!(path, Path::new(""));
-        assert!(said_.starts_with("Extracting “zeros.zip” needs 8.4 MB, but “unzip” only has ") && said_.ends_with(" free"), "{said_}");
+        assert!(
+            said_.starts_with("Extracting “zeros.zip” needs 8.4 MB, but “unzip” only has ")
+                && said_.ends_with(" free"),
+            "{said_}"
+        );
         // It would fit, but not with what's kept free, so that's said too.
         let errors = said(1 << 20, "three.zip");
         assert!(errors.len() == 1 && errors[0].1.starts_with("Extracting “three.zip” needs 3.1 MB plus 1.0 MB kept free, but “unzip” only has "), "{errors:?}");
-        assert_eq!(contents(&disk), ["one.zip", "three.zip", "zeros.zip"], "nothing was started");
+        assert_eq!(
+            contents(&disk),
+            ["one.zip", "three.zip", "zeros.zip"],
+            "nothing was started"
+        );
         // One that fits extracts as ever.
         assert!(said(1 << 20, "one.zip").is_empty());
         assert_eq!(fs::metadata(disk.join("one/one")).unwrap().len(), 1 << 20);
@@ -5163,10 +6968,18 @@ mod tests {
         e.extractor = writing_tool_listing(&s, 128, "0.01", Some(1024));
         let zip = disk.join("small.zip");
         fs::write(&zip, b"PK").unwrap();
-        e.start(Request::Extract { archives: vec![zip] });
+        e.start(Request::Extract {
+            archives: vec![zip],
+        });
         let done = finish(&rx, vec![]);
         assert_eq!(done.errors.len(), 1, "{:?}", done.errors);
-        assert!(done.errors[0].1.starts_with("Stopped: unpacking would leave less than 1.0 MB free"), "{:?}", done.errors);
+        assert!(
+            done.errors[0]
+                .1
+                .starts_with("Stopped: unpacking would leave less than 1.0 MB free"),
+            "{:?}",
+            done.errors
+        );
         assert_eq!(contents(&disk), ["small.zip"]);
     }
 
@@ -5177,13 +6990,19 @@ mod tests {
         e.skip_space_check = true;
         megabytes(&s, "Big Folder/inner", 6);
         let disk = small_disk("fill");
-        let job = e.start(Request::Copy { sources: vec![s.path().join("Big Folder")], dest: disk.clone() });
+        let job = e.start(Request::Copy {
+            sources: vec![s.path().join("Big Folder")],
+            dest: disk.clone(),
+        });
         let done = finish(&rx, vec![]);
         assert_eq!(done.errors, [(PathBuf::new(), "Couldn't copy “Big Folder”: there isn't enough space in “fill”. Nothing was copied".to_string())]);
         assert!(contents(&disk).is_empty(), "{:?}", contents(&disk));
         assert_eq!(done.outcome.undo, None);
         assert!(done.outcome.created.is_empty());
-        assert!(job.progress.done_bytes.load(Ordering::Relaxed) > 0, "it did start");
+        assert!(
+            job.progress.done_bytes.load(Ordering::Relaxed) > 0,
+            "it did start"
+        );
     }
 
     #[test]
@@ -5203,16 +7022,30 @@ mod tests {
         megabytes(&s, "data", 3);
         megabytes(&s, "data/kept", 1);
         megabytes(&s, "data/new folder", 2);
-        e.start(Request::Copy { sources: vec![s.path().join("data")], dest: disk.clone() });
+        e.start(Request::Copy {
+            sources: vec![s.path().join("data")],
+            dest: disk.clone(),
+        });
         // Replace merges the folders, and applies to the files as well. Which clashes come up
         // before the disk fills depends on the order the folder lists its names in, so every
         // one is answered, however many there are.
         let done = finish_replacing(&rx);
-        assert_eq!(done.errors, [(PathBuf::new(), "Couldn't copy “data”: there isn't enough space in “merge”. Nothing was copied".to_string())]);
+        assert_eq!(
+            done.errors,
+            [(
+                PathBuf::new(),
+                "Couldn't copy “data”: there isn't enough space in “merge”. Nothing was copied"
+                    .to_string()
+            )]
+        );
         assert_eq!(contents(&disk.join("data")), ["a.bin", "kept", "old.txt"]);
         assert_eq!(contents(&disk.join("data/kept")), ["inside"]);
         assert_eq!(fs::read(disk.join("data/old.txt")).unwrap(), b"was here");
-        assert_eq!(fs::read(disk.join("data/a.bin")).unwrap(), b"old a", "what a Replace sent to the Trash is back");
+        assert_eq!(
+            fs::read(disk.join("data/a.bin")).unwrap(),
+            b"old a",
+            "what a Replace sent to the Trash is back"
+        );
         no_partials(&disk);
     }
 
@@ -5226,13 +7059,27 @@ mod tests {
         s.file("src/notes.txt", b"small");
         let before = contents(&s.path().join("src/Life"));
         let disk = small_disk("move");
-        e.start(Request::Move { sources: vec![s.path().join("src/notes.txt"), s.path().join("src/Life")], dest: disk.clone() });
+        e.start(Request::Move {
+            sources: vec![s.path().join("src/notes.txt"), s.path().join("src/Life")],
+            dest: disk.clone(),
+        });
         let done = finish(&rx, vec![]);
-        assert_eq!(done.errors, [(PathBuf::new(), "Couldn't move 2 items: there isn't enough space in “move”. Nothing was moved".to_string())]);
+        assert_eq!(
+            done.errors,
+            [(
+                PathBuf::new(),
+                "Couldn't move 2 items: there isn't enough space in “move”. Nothing was moved"
+                    .to_string()
+            )]
+        );
         assert!(contents(&disk).is_empty(), "{:?}", contents(&disk));
         assert_eq!(contents(&s.path().join("src/Life")), before);
         assert_eq!(contents(&s.path().join("src/Life/maps")).len(), 3);
-        assert_eq!(fs::read(s.path().join("src/notes.txt")).unwrap(), b"small", "moved first, and still kept");
+        assert_eq!(
+            fs::read(s.path().join("src/notes.txt")).unwrap(),
+            b"small",
+            "moved first, and still kept"
+        );
         assert_eq!(done.outcome.undo, None);
     }
 
@@ -5245,11 +7092,26 @@ mod tests {
         e.slow_copy = Some(Duration::from_millis(500));
         let f = s.file("src/d/a", &patterned(CHUNK_FOR_TESTS));
         let d = s.dir("dest");
-        e.start(Request::Move { sources: vec![s.path().join("src/d")], dest: d.clone() });
+        e.start(Request::Move {
+            sources: vec![s.path().join("src/d")],
+            dest: d.clone(),
+        });
         std::thread::sleep(Duration::from_millis(150));
-        fs::OpenOptions::new().append(true).open(&f).unwrap().write_all(b"more").unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&f)
+            .unwrap()
+            .write_all(b"more")
+            .unwrap();
         let done = finish(&rx, vec![]);
-        assert_eq!(done.errors, [(f.clone(), "This changed while it was being moved, so the original was kept as well".to_string())]);
+        assert_eq!(
+            done.errors,
+            [(
+                f.clone(),
+                "This changed while it was being moved, so the original was kept as well"
+                    .to_string()
+            )]
+        );
         assert_eq!(fs::read(&f).unwrap().len(), CHUNK_FOR_TESTS + 4);
         assert_eq!(done.outcome.undo, None);
     }
@@ -5262,7 +7124,10 @@ mod tests {
         let disk = small_disk("named");
         fs::create_dir(disk.join("Big Folder")).unwrap();
         fs::write(disk.join("Big Folder/mine.txt"), b"mine").unwrap();
-        e.start(Request::Copy { sources: vec![s.path().join("Big Folder")], dest: disk.clone() });
+        e.start(Request::Copy {
+            sources: vec![s.path().join("Big Folder")],
+            dest: disk.clone(),
+        });
         // Merged, so the check can't tell what it will take, and the copy starts.
         let done = finish(&rx, vec![answer(Choice::Replace)]);
         assert_eq!(done.errors, [(PathBuf::new(), "Couldn't copy “Big Folder”: there isn't enough space in “named”. Nothing was copied".to_string())]);
@@ -5277,7 +7142,10 @@ mod tests {
         let f = s.path().join("sparse.img");
         File::create(&f).unwrap().set_len(8 << 20).unwrap();
         let disk = small_disk("sparse");
-        e.start(Request::Copy { sources: vec![f], dest: disk.clone() });
+        e.start(Request::Copy {
+            sources: vec![f],
+            dest: disk.clone(),
+        });
         let done = finish(&rx, vec![]);
         assert_eq!(done.errors, [(PathBuf::new(), "Couldn't copy “sparse.img”: there isn't enough space in “sparse”. Nothing was copied".to_string())]);
         assert!(contents(&disk).is_empty());
@@ -5296,9 +7164,19 @@ mod tests {
         }
         let other = disk.join("other");
         fs::create_dir(&other).unwrap();
-        e.start(Request::Copy { sources: vec![disk.join("src")], dest: other.clone() });
+        e.start(Request::Copy {
+            sources: vec![disk.join("src")],
+            dest: other.clone(),
+        });
         let done = finish(&rx, vec![]);
-        assert_eq!(done.errors, [(PathBuf::new(), "Couldn't copy “src”: there isn't enough space in “other”. Nothing was copied".to_string())]);
+        assert_eq!(
+            done.errors,
+            [(
+                PathBuf::new(),
+                "Couldn't copy “src”: there isn't enough space in “other”. Nothing was copied"
+                    .to_string()
+            )]
+        );
         assert!(contents(&other).is_empty());
         assert_eq!(contents(&disk.join("src")).len(), 3);
     }
@@ -5313,12 +7191,17 @@ mod tests {
         let dest = disk.join("dest");
         fs::create_dir(&dest).unwrap();
         megabytes(&s, "Big", 6);
-        e.start(Request::Move { sources: vec![disk.join("here.txt"), s.path().join("Big")], dest: dest.clone() });
+        e.start(Request::Move {
+            sources: vec![disk.join("here.txt"), s.path().join("Big")],
+            dest: dest.clone(),
+        });
         let done = finish(&rx, vec![]);
         assert_eq!(done.errors, [(PathBuf::new(), "Couldn't move 2 items: there isn't enough space in “dest”. 1 on the same drive was moved, and the rest were left where they were".to_string())]);
         assert_eq!(contents(&dest), ["here.txt"]);
         assert_eq!(contents(&s.path().join("Big")).len(), 6);
-        let Some(Undo(steps)) = &done.outcome.undo else { panic!("the rename can be undone") };
+        let Some(Undo(steps)) = &done.outcome.undo else {
+            panic!("the rename can be undone")
+        };
         assert!(matches!(&steps[..], [Step::Moved { .. }]), "{steps:?}");
     }
 
@@ -5333,24 +7216,43 @@ mod tests {
             .map(|i| {
                 let f = s.path().join(format!("src/f{i:02}"));
                 fs::create_dir_all(f.parent().unwrap()).unwrap();
-                File::create(&f).unwrap().set_len(CHUNK_FOR_TESTS as u64).unwrap();
+                File::create(&f)
+                    .unwrap()
+                    .set_len(CHUNK_FOR_TESTS as u64)
+                    .unwrap();
                 f
             })
             .collect();
         let d = s.dir("dest");
-        let job = e.start(Request::Move { sources: sources.clone(), dest: d.clone() });
+        let job = e.start(Request::Move {
+            sources: sources.clone(),
+            dest: d.clone(),
+        });
         let started = Instant::now();
         while job.progress.done_items.load(Ordering::Relaxed) < 30 {
-            assert!(started.elapsed() < Duration::from_secs(20), "the move never got to 30");
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "the move never got to 30"
+            );
             std::thread::sleep(Duration::from_millis(1));
         }
         job.cancel();
         let done = finish(&rx, vec![]);
         assert!(done.outcome.cancelled);
         assert!(done.errors.is_empty(), "{:?}", done.errors);
-        assert_eq!(done.outcome.stopped.as_deref(), Some("Stopped moving 50 items. Nothing was moved"));
-        assert!(sources.iter().all(|f| f.exists()), "every original is there");
-        assert!(contents(&d).is_empty(), "no copy is left: {:?}", contents(&d));
+        assert_eq!(
+            done.outcome.stopped.as_deref(),
+            Some("Stopped moving 50 items. Nothing was moved")
+        );
+        assert!(
+            sources.iter().all(|f| f.exists()),
+            "every original is there"
+        );
+        assert!(
+            contents(&d).is_empty(),
+            "no copy is left: {:?}",
+            contents(&d)
+        );
         assert_eq!(done.outcome.undo, None);
     }
 
@@ -5362,47 +7264,136 @@ mod tests {
         e.slow_copy = Some(Duration::from_millis(500));
         let f = s.file("src/d/a", &patterned(CHUNK_FOR_TESTS));
         let d = s.dir("dest");
-        e.start(Request::Move { sources: vec![s.path().join("src/d")], dest: d.clone() });
+        e.start(Request::Move {
+            sources: vec![s.path().join("src/d")],
+            dest: d.clone(),
+        });
         std::thread::sleep(Duration::from_millis(150));
         // Its folder can't be searched any more, so whether it's still the file copied can't be told.
         fs::set_permissions(s.path().join("src/d"), fs::Permissions::from_mode(0o600)).unwrap();
         let done = finish(&rx, vec![]);
         fs::set_permissions(s.path().join("src/d"), fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(done.errors, [(f.clone(), "You don't have permission to read it".to_string())]);
+        assert_eq!(
+            done.errors,
+            [(
+                f.clone(),
+                "You don't have permission to read it".to_string()
+            )]
+        );
         assert_eq!(fs::read(&f).unwrap().len(), CHUNK_FOR_TESTS);
-        assert_eq!(done.outcome.undo, None, "not moved, as the original is still there");
+        assert_eq!(
+            done.outcome.undo, None,
+            "not moved, as the original is still there"
+        );
     }
 
     #[test]
     fn a_file_on_a_share_is_known_by_its_size_and_times_not_its_inode() {
         let reference = 1_000_000;
-        let was = Seen { ino: 10, len: 5, mtime: (900_000, 7), ctime: (900_000, 9) };
+        let was = Seen {
+            ino: 10,
+            len: 5,
+            mtime: (900_000, 7),
+            ctime: (900_000, 9),
+        };
         let same = |now: Seen, care| was.unchanged(&now, care, reference);
         let renumbered = Seen { ino: 99, ..was };
-        assert!(!same(renumbered, Care::Strict), "on a local disk a new inode is another file");
+        assert!(
+            !same(renumbered, Care::Strict),
+            "on a local disk a new inode is another file"
+        );
         assert!(!same(renumbered, Care::Coarse));
-        assert!(same(renumbered, Care::Loose), "on a share the number can change by itself");
-        assert!(!same(Seen { len: 6, ..renumbered }, Care::Loose));
-        assert!(!same(Seen { mtime: (900_001, 7), ..was }, Care::Loose));
+        assert!(
+            same(renumbered, Care::Loose),
+            "on a share the number can change by itself"
+        );
+        assert!(!same(
+            Seen {
+                len: 6,
+                ..renumbered
+            },
+            Care::Loose
+        ));
+        assert!(!same(
+            Seen {
+                mtime: (900_001, 7),
+                ..was
+            },
+            Care::Loose
+        ));
         // A rewrite of the same size that kept the time shows in the change time.
-        assert!(!same(Seen { ctime: (900_050, 0), ..renumbered }, Care::Loose));
-        assert!(!same(Seen { ctime: (900_050, 0), ..was }, Care::Coarse));
-        assert!(same(Seen { ctime: (900_050, 0), ..was }, Care::Strict), "fine times need no change time");
+        assert!(!same(
+            Seen {
+                ctime: (900_050, 0),
+                ..renumbered
+            },
+            Care::Loose
+        ));
+        assert!(!same(
+            Seen {
+                ctime: (900_050, 0),
+                ..was
+            },
+            Care::Coarse
+        ));
+        assert!(
+            same(
+                Seen {
+                    ctime: (900_050, 0),
+                    ..was
+                },
+                Care::Strict
+            ),
+            "fine times need no change time"
+        );
         // Where the filesystem doesn't keep a change time, it isn't compared.
-        assert!(Seen { ctime: (0, 0), ..was }.unchanged(&Seen { ctime: (5, 0), ..renumbered }, Care::Loose, reference));
+        assert!(
+            Seen {
+                ctime: (0, 0),
+                ..was
+            }
+            .unchanged(
+                &Seen {
+                    ctime: (5, 0),
+                    ..renumbered
+                },
+                Care::Loose,
+                reference
+            )
+        );
     }
 
     #[test]
     fn a_file_with_a_time_near_the_copy_is_kept_where_times_are_coarse_or_from_a_server() {
         let reference = 1_000_000;
         // Within 10 s either side of the reference, or after it, as a server running ahead stamps.
-        for t in [reference - 10, reference - 3, reference, reference + 3, reference + 10, reference + 3600] {
-            let w = Seen { ino: 1, len: 5, mtime: (t, 0), ctime: (t, 0) };
+        for t in [
+            reference - 10,
+            reference - 3,
+            reference,
+            reference + 3,
+            reference + 10,
+            reference + 3600,
+        ] {
+            let w = Seen {
+                ino: 1,
+                len: 5,
+                mtime: (t, 0),
+                ctime: (t, 0),
+            };
             assert!(!w.unchanged(&w, Care::Loose, reference), "{t}");
             assert!(!w.unchanged(&w, Care::Coarse, reference), "{t}");
-            assert!(w.unchanged(&w, Care::Strict, reference), "a disk with fine times needs no window: {t}");
+            assert!(
+                w.unchanged(&w, Care::Strict, reference),
+                "a disk with fine times needs no window: {t}"
+            );
         }
-        let old = Seen { ino: 1, len: 5, mtime: (reference - 11, 0), ctime: (reference - 11, 0) };
+        let old = Seen {
+            ino: 1,
+            len: 5,
+            mtime: (reference - 11, 0),
+            ctime: (reference - 11, 0),
+        };
         assert!(old.unchanged(&old, Care::Loose, reference));
         assert!(old.unchanged(&old, Care::Coarse, reference));
     }
@@ -5410,18 +7401,35 @@ mod tests {
     #[test]
     fn the_reference_is_the_look_before_the_copy_or_the_job_start_if_earlier() {
         let t = |secs| std::time::UNIX_EPOCH + Duration::from_secs(secs);
-        assert_eq!(reference_time(t(1_000_100), t(1_000_000)), 1_000_000, "the job started first");
-        assert_eq!(reference_time(t(999_000), t(1_000_000)), 999_000, "the clock went back since the start");
+        assert_eq!(
+            reference_time(t(1_000_100), t(1_000_000)),
+            1_000_000,
+            "the job started first"
+        );
+        assert_eq!(
+            reference_time(t(999_000), t(1_000_000)),
+            999_000,
+            "the clock went back since the start"
+        );
         // A file changed just after its look, but stamped before the copy ended, is still kept.
         let looked: i64 = 1_000_100;
         let r = reference_time(t(looked as u64), t(1_000_090));
-        let w = Seen { ino: 1, len: 5, mtime: (looked + 1, 0), ctime: (looked + 1, 0) };
+        let w = Seen {
+            ino: 1,
+            len: 5,
+            mtime: (looked + 1, 0),
+            ctime: (looked + 1, 0),
+        };
         assert!(!w.unchanged(&w, Care::Loose, r));
     }
 
     #[test]
     fn only_shares_that_renumber_inodes_are_loose() {
-        let m = |point: &str, fs_type: &str| crate::mounts::Mount { point: point.into(), fs_type: fs_type.into(), source: String::new() };
+        let m = |point: &str, fs_type: &str| crate::mounts::Mount {
+            point: point.into(),
+            fs_type: fs_type.into(),
+            source: String::new(),
+        };
         let all = [
             m("/", "ext4"),
             m("/mnt/nas", "cifs"),
@@ -5434,13 +7442,31 @@ mod tests {
             m("/mnt/exfat", "fuse.exfat"),
             m("/home/me/vault", "fuse.gocryptfs"),
         ];
-        for loose in ["/mnt/nas/a", "/mnt/smb/a", "/srv/d", "/home/me/remote/b", "/run/user/1000/gvfs/x", "/mnt/vm/y"] {
+        for loose in [
+            "/mnt/nas/a",
+            "/mnt/smb/a",
+            "/srv/d",
+            "/home/me/remote/b",
+            "/run/user/1000/gvfs/x",
+            "/mnt/vm/y",
+        ] {
             assert_eq!(care_in(&all, Path::new(loose)), Care::Loose, "{loose}");
         }
-        for stable in ["/home/me/e", "/run/media/me/USB/c", "/mnt/exfat/f", "/home/me/vault/g"] {
+        for stable in [
+            "/home/me/e",
+            "/run/media/me/USB/c",
+            "/mnt/exfat/f",
+            "/home/me/vault/g",
+        ] {
             assert_eq!(care_in(&all, Path::new(stable)), Care::Strict, "{stable}");
         }
-        let coarse = [m("/", "ext4"), m("/a", "vfat"), m("/b", "exfat"), m("/c", "msdos"), m("/d", "ext3")];
+        let coarse = [
+            m("/", "ext4"),
+            m("/a", "vfat"),
+            m("/b", "exfat"),
+            m("/c", "msdos"),
+            m("/d", "ext3"),
+        ];
         for c in ["/a/x", "/b/x", "/c/x", "/d/x"] {
             assert_eq!(care_in(&coarse, Path::new(c)), Care::Coarse, "{c}");
         }
@@ -5456,16 +7482,36 @@ mod tests {
         s.file("src/e", b"new e");
         s.file("dest/d/sub/old", b"old");
         s.file("dest/e", b"old e");
-        e.start(Request::Move { sources: vec![s.path().join("src/d"), s.path().join("src/e")], dest: s.path().join("dest") });
-        let done = finish(&rx, vec![answer(Choice::Replace), answer(Choice::Replace), answer(Choice::Cancel)]);
+        e.start(Request::Move {
+            sources: vec![s.path().join("src/d"), s.path().join("src/e")],
+            dest: s.path().join("dest"),
+        });
+        let done = finish(
+            &rx,
+            vec![
+                answer(Choice::Replace),
+                answer(Choice::Replace),
+                answer(Choice::Cancel),
+            ],
+        );
         assert!(done.outcome.cancelled);
-        assert_eq!(done.outcome.stopped, None, "something was moved, so it isn't \"Nothing was moved\"");
+        assert_eq!(
+            done.outcome.stopped, None,
+            "something was moved, so it isn't \"Nothing was moved\""
+        );
         assert_eq!(fs::read(s.path().join("dest/d/sub/b")).unwrap(), b"b");
         assert_eq!(fs::read(s.path().join("dest/d/sub/old")).unwrap(), b"old");
-        assert!(!s.path().join("src/d").exists(), "the folders it emptied went");
+        assert!(
+            !s.path().join("src/d").exists(),
+            "the folders it emptied went"
+        );
         assert_eq!(fs::read(s.path().join("src/e")).unwrap(), b"new e");
         assert_eq!(fs::read(s.path().join("dest/e")).unwrap(), b"old e");
-        assert_eq!(done.outcome.created, [s.path().join("dest/d")], "the folder merged into is selected");
+        assert_eq!(
+            done.outcome.created,
+            [s.path().join("dest/d")],
+            "the folder merged into is selected"
+        );
     }
 
     #[test]
@@ -5477,12 +7523,24 @@ mod tests {
         fs::write(tree.join("a.bin"), patterned(1 << 20)).unwrap();
         fs::write(tree.join("mnt/big.bin"), patterned(5 << 20)).unwrap();
         let dest = small_disk("nestdest");
-        e.start(Request::Move { sources: vec![tree.to_path_buf()], dest: dest.clone() });
+        e.start(Request::Move {
+            sources: vec![tree.to_path_buf()],
+            dest: dest.clone(),
+        });
         let done = finish(&rx, vec![]);
         // Counting the 5 MiB on the other disk would refuse it; that disk stays where it is.
-        assert_eq!(done.errors, [(tree.join("mnt"), "This is a mount point, so it was left where it is".to_string())]);
+        assert_eq!(
+            done.errors,
+            [(
+                tree.join("mnt"),
+                "This is a mount point, so it was left where it is".to_string()
+            )]
+        );
         assert_eq!(fs::read(dest.join("tree/a.bin")).unwrap().len(), 1 << 20);
-        assert_eq!(fs::metadata(tree.join("mnt/big.bin")).unwrap().len(), 5 << 20);
+        assert_eq!(
+            fs::metadata(tree.join("mnt/big.bin")).unwrap().len(),
+            5 << 20
+        );
     }
 
     const CHUNK_FOR_TESTS: usize = 8 * 1024 * 1024 + 1;

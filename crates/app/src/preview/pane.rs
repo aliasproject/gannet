@@ -14,7 +14,11 @@ use gannet_core::pane_state::{self, PaneState};
 use gannet_core::tokens::{motion, size, spacing};
 use xkbcommon::xkb::keysyms as k;
 
-use super::{CLICK_TIME, Content, Found, Frame, Helper, ImageBuf, Job, MOVE_SETTLE, Preview, Video, Waited, answer, clock, display_name, fallback_description, folder_contents, image_scale, place, worth_reading_ahead};
+use super::{
+    CLICK_TIME, Content, Found, Frame, Helper, ImageBuf, Job, MOVE_SETTLE, Preview, Video, Waited,
+    answer, clock, display_name, fallback_description, folder_contents, image_scale, place,
+    worth_reading_ahead,
+};
 use crate::app::{App, HAIRLINE, Hit, TARGET};
 use crate::canvas::{Canvas, Rect};
 use crate::decode;
@@ -81,7 +85,14 @@ impl Preview {
             Content::Pdf(pdf) => pdf.drawing = None,
             _ => {}
         }
-        (self.job, self.before, self.start_at, self.refit_at, self.loading_at, self.frame_at) = (None, None, None, None, None, None);
+        (
+            self.job,
+            self.before,
+            self.start_at,
+            self.refit_at,
+            self.loading_at,
+            self.frame_at,
+        ) = (None, None, None, None, None, None);
         (self.text_sel, self.caret, self.soft) = (None, None, None);
         Some(Box::new(self))
     }
@@ -111,13 +122,25 @@ impl App {
     /// How wide the pane can be in `beside`, the width it shares with the list: nothing when
     /// there isn't room for both.
     fn pane_fits(&self, beside: i32) -> i32 {
-        let (least, most) = (self.px(size::PANE_MIN_WIDTH), beside - self.px(size::PANE_LIST_MIN));
-        if !self.can_have_pane() || most < least { 0 } else { self.px(self.pane.state.width.unwrap_or(size::PANE_WIDTH.into())).clamp(least, most) }
+        let (least, most) = (
+            self.px(size::PANE_MIN_WIDTH),
+            beside - self.px(size::PANE_LIST_MIN),
+        );
+        if !self.can_have_pane() || most < least {
+            0
+        } else {
+            self.px(self.pane.state.width.unwrap_or(size::PANE_WIDTH.into()))
+                .clamp(least, most)
+        }
     }
 
     /// How much of `beside` the pane takes: nothing while it's off.
     pub(crate) fn pane_width(&self, beside: i32) -> i32 {
-        if self.pane.state.shown { self.pane_fits(beside) } else { 0 }
+        if self.pane.state.shown {
+            self.pane_fits(beside)
+        } else {
+            0
+        }
     }
 
     /// Whether the window has room for it.
@@ -132,7 +155,8 @@ impl App {
     /// The toolbar's button for it, at the right.
     pub fn pane_button(&self) -> Option<Rect> {
         let b = self.px(TARGET);
-        self.can_have_pane().then(|| Rect::new(self.w - b - self.px(spacing::SPACE_8), 0, b, b))
+        self.can_have_pane()
+            .then(|| Rect::new(self.w - b - self.px(spacing::SPACE_8), 0, b, b))
     }
 
     /// Where the toolbar's path and filter box stop.
@@ -144,13 +168,19 @@ impl App {
     pub(crate) fn pane_grip(&self) -> Option<Rect> {
         let r = self.layout().pane;
         // The list's scroll bar is right beside it.
-        let left = if self.scrollbar_visible(crate::app::Pane::List) { 0 } else { self.px(size::PANE_GRIP_LEFT) };
+        let left = if self.scrollbar_visible(crate::app::Pane::List) {
+            0
+        } else {
+            self.px(size::PANE_GRIP_LEFT)
+        };
         let w = self.px(size::PANE_GRIP) - self.px(size::PANE_GRIP_LEFT);
         (!r.is_empty()).then(|| Rect::new(r.x - left, r.y, w + left, r.h))
     }
 
     fn pane_details_h(&self) -> i32 {
-        let h = self.px(spacing::SPACE_10) * 2 + self.px(size::DIALOG_LINE).max(self.px(size::PANE_ROW)) + self.px(size::PANE_ROW) * DETAILS;
+        let h = self.px(spacing::SPACE_10) * 2
+            + self.px(size::DIALOG_LINE).max(self.px(size::PANE_ROW))
+            + self.px(size::PANE_ROW) * DETAILS;
         // A very short pane is better spent on the picture.
         if self.layout().pane.h < h * 2 { 0 } else { h }
     }
@@ -159,19 +189,36 @@ impl App {
     /// picture, so those read ahead fit.
     pub(super) fn pane_area(&self, content: Option<&Content>) -> Rect {
         let r = self.layout().pane;
-        let all = Rect::new(r.x + HAIRLINE, r.y, (r.w - HAIRLINE).max(0), (r.h - self.pane_details_h()).max(0));
+        let all = Rect::new(
+            r.x + HAIRLINE,
+            r.y,
+            (r.w - HAIRLINE).max(0),
+            (r.h - self.pane_details_h()).max(0),
+        );
         let pad = self.px(spacing::SPACE_16);
-        let foot = if matches!(content, Some(Content::Still { .. } | Content::Video(_))) { self.foot_h() } else { pad };
+        let foot = if matches!(content, Some(Content::Still { .. } | Content::Video(_))) {
+            self.foot_h()
+        } else {
+            pad
+        };
         match content {
             // These have margins of their own.
             Some(Content::Doc { .. } | Content::Pdf(_)) => all,
-            _ => Rect::new(all.x + pad, all.y + pad, (all.w - pad * 2).max(0), (all.h - pad - foot).max(0)),
+            _ => Rect::new(
+                all.x + pad,
+                all.y + pad,
+                (all.w - pad * 2).max(0),
+                (all.h - pad - foot).max(0),
+            ),
         }
     }
 
     pub(super) fn pane_frame(&self, content: Option<&Content>) -> Frame {
         let (r, edge) = (self.layout().pane, self.px(spacing::SPACE_6));
-        Frame { rect: Rect::new(r.x + edge, r.y, (r.w - edge * 2).max(0), r.h), area: self.pane_area(content) }
+        Frame {
+            rect: Rect::new(r.x + edge, r.y, (r.w - edge * 2).max(0), r.h),
+            area: self.pane_area(content),
+        }
     }
 
     // ---- Showing and following ----
@@ -190,7 +237,12 @@ impl App {
     }
 
     fn save_pane(&self) {
-        if let Some(Err(e)) = self.pane.file.as_ref().map(|f| pane_state::write(f, self.pane.state)) {
+        if let Some(Err(e)) = self
+            .pane
+            .file
+            .as_ref()
+            .map(|f| pane_state::write(f, self.pane.state))
+        {
             eprintln!("gannet: couldn't remember the preview pane: {e}");
         }
     }
@@ -208,7 +260,11 @@ impl App {
         if self.sel_count != 1 {
             return None;
         }
-        [Some(self.cursor), self.pane.row].into_iter().flatten().find(|&row| on(row)).or_else(|| (0..self.rows.len()).find(|&row| on(row)))
+        [Some(self.cursor), self.pane.row]
+            .into_iter()
+            .flatten()
+            .find(|&row| on(row))
+            .or_else(|| (0..self.rows.len()).find(|&row| on(row)))
     }
 
     /// Shows what's selected now, if that's changed. Called after everything that happens.
@@ -234,7 +290,9 @@ impl App {
         let listing = self.listing.as_ref().map_or(0, |l| Arc::as_ptr(l) as usize);
         let subject = match row.and_then(|_| self.shown_path()) {
             Some(path) => Subject::File(path),
-            None if self.sel_count > 0 => Subject::Several(self.selection_epoch, self.sel_count, listing),
+            None if self.sel_count > 0 => {
+                Subject::Several(self.selection_epoch, self.sel_count, listing)
+            }
             None => Subject::Here(self.dir.clone()),
         };
         if self.pane.subject.as_ref() == Some(&subject) {
@@ -264,7 +322,9 @@ impl App {
     /// The same file as before, which may have been written to since.
     fn pane_same(&mut self) {
         let stat = self.shown_stat();
-        let Some(p) = self.preview.as_mut() else { return };
+        let Some(p) = self.preview.as_mut() else {
+            return;
+        };
         if matches!(p.content, Content::Here | Content::Several(_)) {
             return;
         }
@@ -286,7 +346,9 @@ impl App {
 
     /// Drops everything the pane holds: it's gone, or its file's drive is going.
     pub(crate) fn pane_let_go(&mut self) {
-        if self.viewer || (self.preview.is_none() && self.pane.subject.is_none() && self.pane.focus.is_none()) {
+        if self.viewer
+            || (self.preview.is_none() && self.pane.subject.is_none() && self.pane.focus.is_none())
+        {
             return;
         }
         self.preview = None;
@@ -309,10 +371,12 @@ impl App {
             return;
         }
         let (kinds, hub) = (self.kinds.clone(), self.hub.clone());
-        let _ = std::thread::Builder::new().name("gannet-kinds".into()).spawn(move || {
-            kinds.db();
-            hub.send(crate::app::Msg::KindsRead);
-        });
+        let _ = std::thread::Builder::new()
+            .name("gannet-kinds".into())
+            .spawn(move || {
+                kinds.db();
+                hub.send(crate::app::Msg::KindsRead);
+            });
     }
 
     /// The types are known, so they can be said.
@@ -333,9 +397,19 @@ impl App {
     /// Several files: a stack of the first few pictures among them.
     fn pane_several(&mut self) {
         self.pane_show(self.dir.clone(), Content::Several(Vec::new()));
-        let Some(l) = self.listing.clone() else { return };
+        let Some(l) = self.listing.clone() else {
+            return;
+        };
         let wanted = |id: &u32| l.kind(*id) == Kind::File && worth_reading_ahead(l.name(*id));
-        let files: Vec<PathBuf> = self.selected_ids().into_iter().take(TYPES_MAX).filter(wanted).take(STACK).map(|id| l.path(id)).filter(|p| !self.over_network(p)).collect();
+        let files: Vec<PathBuf> = self
+            .selected_ids()
+            .into_iter()
+            .take(TYPES_MAX)
+            .filter(wanted)
+            .take(STACK)
+            .map(|id| l.path(id))
+            .filter(|p| !self.over_network(p))
+            .collect();
         if files.is_empty() {
             return;
         }
@@ -346,8 +420,14 @@ impl App {
                 return None;
             }
             for path in &files {
-                let Some(file) = super::reopen(path) else { continue };
-                let Ok(mut helper) = Helper::spawn(file, Some(&format!("{}{w},{h}", decode::AHEAD_ARG))) else { continue };
+                let Some(file) = super::reopen(path) else {
+                    continue;
+                };
+                let Ok(mut helper) =
+                    Helper::spawn(file, Some(&format!("{}{w},{h}", decode::AHEAD_ARG)))
+                else {
+                    continue;
+                };
                 match helper.wait(cancel, super::DECODE_LIMIT) {
                     Waited::Cancelled => return None,
                     Waited::Exited(status) => {
@@ -377,7 +457,8 @@ impl App {
     /// Moves the line so the pane is `w` logical pixels wide, as near as there's room for.
     pub(crate) fn set_pane_width(&mut self, w: Option<f64>) {
         let beside = self.w - self.layout().sidebar.w;
-        let most = ((beside - self.px(size::PANE_LIST_MIN)) as f64 / self.scale).max(size::PANE_MIN_WIDTH.into());
+        let most = ((beside - self.px(size::PANE_LIST_MIN)) as f64 / self.scale)
+            .max(size::PANE_MIN_WIDTH.into());
         let w = w.map(|w| w.clamp(size::PANE_MIN_WIDTH.into(), most));
         if w != self.pane.state.width {
             self.pane.state.width = w;
@@ -389,7 +470,11 @@ impl App {
     pub(crate) fn pane_range(&self) -> (f64, f64, f64) {
         let l = self.layout();
         let logical = |px: i32| (px as f64 / self.scale).round();
-        (logical(l.pane.w), size::PANE_MIN_WIDTH.into(), logical(self.w - l.sidebar.w - self.px(size::PANE_LIST_MIN)))
+        (
+            logical(l.pane.w),
+            size::PANE_MIN_WIDTH.into(),
+            logical(self.w - l.sidebar.w - self.px(size::PANE_LIST_MIN)),
+        )
     }
 
     pub(crate) fn pane_set_by_reader(&mut self, w: f64) {
@@ -401,7 +486,12 @@ impl App {
 
     pub(crate) fn pane_line_pressed(&mut self, x: i32) {
         let now = Instant::now();
-        if self.pane.pressed.take().is_some_and(|t| now.duration_since(t) < CLICK_TIME) {
+        if self
+            .pane
+            .pressed
+            .take()
+            .is_some_and(|t| now.duration_since(t) < CLICK_TIME)
+        {
             self.set_pane_width(None);
             return self.save_pane();
         }
@@ -412,7 +502,9 @@ impl App {
 
     /// Whether the pointer is busy moving the line.
     pub(crate) fn pane_dragged(&mut self, x: i32) -> bool {
-        let Some(grab) = self.pane.drag else { return false };
+        let Some(grab) = self.pane.drag else {
+            return false;
+        };
         let w = self.w - (x - grab);
         if w != self.layout().pane.w {
             // Not the first half of a double click any more.
@@ -428,8 +520,13 @@ impl App {
             self.save_pane();
             // A video's still was made for the size the pane was.
             let area = self.fit_area();
-            if let Some(p) = self.preview.as_ref().filter(|p| !p.plays && p.job.is_none())
-                && let Content::Still { image: Some(image), .. } = &p.content
+            if let Some(p) = self
+                .preview
+                .as_ref()
+                .filter(|p| !p.plays && p.job.is_none())
+                && let Content::Still {
+                    image: Some(image), ..
+                } = &p.content
                 && (image.w as i32) < area.0
                 && (image.h as i32) < area.1
             {
@@ -443,7 +540,12 @@ impl App {
 
     /// Whether what's showing can be played or scrolled, and so take the keyboard.
     fn pane_body_takes_keys(&self) -> bool {
-        self.preview.as_ref().is_some_and(|p| matches!(p.content, Content::Still { .. } | Content::Video(_) | Content::Doc { .. } | Content::Pdf(_)))
+        self.preview.as_ref().is_some_and(|p| {
+            matches!(
+                p.content,
+                Content::Still { .. } | Content::Video(_) | Content::Doc { .. } | Content::Pdf(_)
+            )
+        })
     }
 
     pub(crate) fn focus_pane(&mut self, to: Stop) {
@@ -469,10 +571,16 @@ impl App {
     pub(crate) fn pane_key(&mut self, sym: u32, utf8: &str, m: Mods) {
         let Some(stop) = self.pane.focus else { return };
         let repeat = self.key_is_repeat;
-        if stop == Stop::Body && !m.alt && !m.logo && (self.preview_caret_key(sym, m) || (m.ctrl && !m.shift && self.preview_text_key(sym))) {
+        if stop == Stop::Body
+            && !m.alt
+            && !m.logo
+            && (self.preview_caret_key(sym, m)
+                || (m.ctrl && !m.shift && self.preview_text_key(sym)))
+        {
             return;
         }
-        if m.ctrl || m.alt || m.logo || matches!(sym, k::KEY_F5 | k::KEY_Tab | k::KEY_ISO_Left_Tab) {
+        if m.ctrl || m.alt || m.logo || matches!(sym, k::KEY_F5 | k::KEY_Tab | k::KEY_ISO_Left_Tab)
+        {
             self.leave_pane();
             return self.list_or_chooser_key(sym, utf8, m);
         }
@@ -490,7 +598,9 @@ impl App {
                 self.save_pane();
             }
             (Stop::Line, _) => {}
-            (Stop::Body, k::KEY_space | k::KEY_Return | k::KEY_KP_Enter | k::KEY_p | k::KEY_P) if self.tip_button(crate::tooltip::Spot::Play).is_some() => {
+            (Stop::Body, k::KEY_space | k::KEY_Return | k::KEY_KP_Enter | k::KEY_p | k::KEY_P)
+                if self.tip_button(crate::tooltip::Spot::Play).is_some() =>
+            {
                 if !repeat {
                     self.toggle_pause();
                 }
@@ -509,7 +619,13 @@ impl App {
     pub(super) fn pane_play(&mut self) {
         self.preview_gen += 1;
         let generation = self.preview_gen;
-        let Some(p) = self.preview.as_mut().filter(|p| matches!(p.content, Content::Still { .. }) && !p.plays) else { return };
+        let Some(p) = self
+            .preview
+            .as_mut()
+            .filter(|p| matches!(p.content, Content::Still { .. }) && !p.plays)
+        else {
+            return;
+        };
         p.generation = generation;
         p.plays = true;
         self.preview_start_job();
@@ -522,7 +638,9 @@ impl App {
         match self.preview.as_ref().map(|p| &p.content) {
             Some(Content::Video(_)) => self.video_click(x, y),
             Some(Content::Still { .. }) => {
-                let on_play = self.tip_button(crate::tooltip::Spot::Play).is_some_and(|b| b.rect.contains(x, y));
+                let on_play = self
+                    .tip_button(crate::tooltip::Spot::Play)
+                    .is_some_and(|b| b.rect.contains(x, y));
                 if on_play || self.preview_geometry().area.contains(x, y) {
                     self.pane_play();
                 }
@@ -538,7 +656,10 @@ impl App {
     /// What a file is, as the types' database calls it, once that's been read.
     fn kind_of(&self, p: &Preview) -> String {
         match &p.content {
-            Content::Info(i) | Content::Still { info: i, .. } | Content::Doc { info: i, .. } | Content::Video(Video { sound: Some(i), .. }) => return i.description.clone(),
+            Content::Info(i)
+            | Content::Still { info: i, .. }
+            | Content::Doc { info: i, .. }
+            | Content::Video(Video { sound: Some(i), .. }) => return i.description.clone(),
             Content::Pdf(pdf) => return pdf.info.description.clone(),
             _ => {}
         }
@@ -555,36 +676,70 @@ impl App {
         }
         let db = self.kinds.ready()?;
         let mime = db.guess(l.name(id), None);
-        Some(db.describe(mime, self.kinds.lang.as_deref()).unwrap_or_else(|| fallback_description(mime)))
+        Some(
+            db.describe(mime, self.kinds.lang.as_deref())
+                .unwrap_or_else(|| fallback_description(mime)),
+        )
     }
 
     /// The name under the picture, and the lines of details.
     pub(crate) fn pane_text(&self) -> (String, Vec<(&'static str, String)>) {
-        let Some(p) = &self.preview else { return Default::default() };
+        let Some(p) = &self.preview else {
+            return Default::default();
+        };
         let (name, mut rows) = match &p.content {
-            Content::Several(_) => (format!("{} selected", format::count(self.sel_count, "item", "items")), self.several_details()),
+            Content::Several(_) => (
+                format!(
+                    "{} selected",
+                    format::count(self.sel_count, "item", "items")
+                ),
+                self.several_details(),
+            ),
             Content::Here => {
                 let count = format::count(self.rows.len(), "item", "items");
                 // A search, Recent and the Trash aren't folders.
-                let place = self.search_query().is_some() || self.is_recent_view() || self.listing.as_ref().is_some_and(|l| l.is_trash());
-                (self.crumb_label(&self.dir), if place { vec![("Shows", count)] } else { vec![("Type", "Folder".into()), ("Holds", count)] })
+                let place = self.search_query().is_some()
+                    || self.is_recent_view()
+                    || self.listing.as_ref().is_some_and(|l| l.is_trash());
+                (
+                    self.crumb_label(&self.dir),
+                    if place {
+                        vec![("Shows", count)]
+                    } else {
+                        vec![("Type", "Folder".into()), ("Holds", count)]
+                    },
+                )
             }
             content => {
                 let mut rows = vec![("Type", self.kind_of(p))];
                 let stat = p.seen;
-                let folder = matches!(content, Content::Info(i) if i.mime == gannet_core::mime::FOLDER) || rows[0].1 == "Folder";
+                let folder = matches!(content, Content::Info(i) if i.mime == gannet_core::mime::FOLDER)
+                    || rows[0].1 == "Folder";
                 match content {
-                    Content::Info(i) if folder && i.folder.is_some() => rows.push(("Holds", folder_contents(i.folder).replace("  ·  ", ", "))),
+                    Content::Info(i) if folder && i.folder.is_some() => {
+                        rows.push(("Holds", folder_contents(i.folder).replace("  ·  ", ", ")))
+                    }
                     _ if folder => {}
-                    _ => rows.extend(p.size.or(stat.map(|s| s.0)).map(|b| ("Size", format::size(b)))),
+                    _ => rows.extend(
+                        p.size
+                            .or(stat.map(|s| s.0))
+                            .map(|b| ("Size", format::size(b))),
+                    ),
                 }
                 match content {
-                    Content::Image { image, thumbnail: false } => rows.push(("Dimensions", format!("{} × {}", image.full.0, image.full.1))),
+                    Content::Image {
+                        image,
+                        thumbnail: false,
+                    } => rows.push(("Dimensions", format!("{} × {}", image.full.0, image.full.1))),
                     Content::Pdf(pdf) => rows.push(("Pages", pdf.pages.len().to_string())),
-                    Content::Video(v) if v.state.duration > 0.0 => rows.push(("Length", clock(v.state.duration))),
+                    Content::Video(v) if v.state.duration > 0.0 => {
+                        rows.push(("Length", clock(v.state.duration)))
+                    }
                     _ => {}
                 }
-                rows.extend(stat.map(|s| ("Modified", format::date(s.1, gannet_core::time::now()))));
+                rows.extend(
+                    stat.map(|s| ("Modified", format::date(s.1, gannet_core::time::now()))),
+                );
                 (display_name(&p.path), rows)
             }
         };
@@ -594,7 +749,13 @@ impl App {
 
     /// The size and types of the files selected, as far as they're known.
     fn several_details(&self) -> Vec<(&'static str, String)> {
-        let Some(l) = self.listing.as_ref().filter(|_| self.sel_count <= TYPES_MAX) else { return Vec::new() };
+        let Some(l) = self
+            .listing
+            .as_ref()
+            .filter(|_| self.sel_count <= TYPES_MAX)
+        else {
+            return Vec::new();
+        };
         let (mut bytes, mut known) = (0u64, true);
         let mut kinds: Vec<(String, usize)> = Vec::new();
         for id in self.selected_ids() {
@@ -604,7 +765,9 @@ impl App {
                     _ => known = false,
                 }
             }
-            let Some(kind) = self.row_kind(l, id) else { continue };
+            let Some(kind) = self.row_kind(l, id) else {
+                continue;
+            };
             match kinds.iter_mut().find(|(k, _)| *k == kind) {
                 Some((_, n)) => *n += 1,
                 None => kinds.push((kind, 1)),
@@ -620,10 +783,22 @@ impl App {
         let shown = if kinds.len() > 3 { 2 } else { 3 };
         let rest = kinds.len().saturating_sub(shown);
         for (i, (kind, n)) in kinds.into_iter().take(shown).enumerate() {
-            rows.push((if i > 0 { "" } else if one { "Type" } else { "Types" }, if one { kind } else { format!("{n} × {kind}") }));
+            rows.push((
+                if i > 0 {
+                    ""
+                } else if one {
+                    "Type"
+                } else {
+                    "Types"
+                },
+                if one { kind } else { format!("{n} × {kind}") },
+            ));
         }
         if rest > 0 {
-            rows.push(("", format!("and {}", format::count(rest, "other", "others"))));
+            rows.push((
+                "",
+                format!("and {}", format::count(rest, "other", "others")),
+            ));
         }
         rows
     }
@@ -637,27 +812,55 @@ impl App {
         let room = self.pane_has_room();
         let shows = self.pane.state.shown && room;
         if shows || (room && self.hover == Hit::PaneButton) {
-            let inset = self.px(if self.large_targets { spacing::SPACE_2 } else { spacing::SPACE_6 });
-            c.rrect(Rect::new(b.x, b.y + inset, b.w, b.h - 2 * inset), self.px(gannet_core::tokens::radius::CONTROL), if shows && self.hover == Hit::PaneButton { co.button_hover() } else { co.hover });
+            let inset = self.px(if self.large_targets {
+                spacing::SPACE_2
+            } else {
+                spacing::SPACE_6
+            });
+            c.rrect(
+                Rect::new(b.x, b.y + inset, b.w, b.h - 2 * inset),
+                self.px(gannet_core::tokens::radius::CONTROL),
+                if shows && self.hover == Hit::PaneButton {
+                    co.button_hover()
+                } else {
+                    co.hover
+                },
+            );
         }
         let icon = self.px(size::ICON);
-        self.icons.draw(c, if shows { Icon::PaneShown } else { Icon::Pane }, b.x + (b.w - icon) / 2, b.y + (b.h - icon) / 2, icon, if room { co.foreground } else { co.border });
+        self.icons.draw(
+            c,
+            if shows { Icon::PaneShown } else { Icon::Pane },
+            b.x + (b.w - icon) / 2,
+            b.y + (b.h - icon) / 2,
+            icon,
+            if room { co.foreground } else { co.border },
+        );
     }
 
     pub(crate) fn paint_pane(&mut self, c: &mut Canvas) {
         let r = self.layout().pane;
         let co = self.colors;
         c.fill(r.intersect(c.clip()), co.base);
-        let Some(mut p) = self.preview.take() else { return self.paint_pane_line(c, r) };
+        let Some(mut p) = self.preview.take() else {
+            return self.paint_pane_line(c, r);
+        };
         self.paint_shown(c, &mut p);
         self.preview = Some(p);
         let h = self.pane_details_h();
         if h > 0 {
-            self.paint_pane_details(c, Rect::new(r.x + HAIRLINE, r.bottom() - h, r.w - HAIRLINE, h));
+            self.paint_pane_details(
+                c,
+                Rect::new(r.x + HAIRLINE, r.bottom() - h, r.w - HAIRLINE, h),
+            );
         }
         if self.pane.focus == Some(Stop::Body) {
             let w = self.px(size::FOCUS_OUTLINE);
-            c.frame(Rect::new(r.x + HAIRLINE, r.y, r.w - HAIRLINE, r.h - h), w, co.accent_mark);
+            c.frame(
+                Rect::new(r.x + HAIRLINE, r.y, r.w - HAIRLINE, r.h - h),
+                w,
+                co.accent_mark,
+            );
         }
         self.paint_pane_line(c, r);
     }
@@ -665,8 +868,14 @@ impl App {
     /// The line down the pane's left edge, thicker while it's pointed at, dragged or has the
     /// keyboard.
     fn paint_pane_line(&mut self, c: &mut Canvas, r: Rect) {
-        let on = self.pane.focus == Some(Stop::Line) || self.pane.drag.is_some() || self.hover == Hit::PaneLine;
-        let (w, color) = if on { (self.px(size::SELECTION_BAR), self.colors.accent_mark) } else { (HAIRLINE, self.colors.border) };
+        let on = self.pane.focus == Some(Stop::Line)
+            || self.pane.drag.is_some()
+            || self.hover == Hit::PaneLine;
+        let (w, color) = if on {
+            (self.px(size::SELECTION_BAR), self.colors.accent_mark)
+        } else {
+            (HAIRLINE, self.colors.border)
+        };
         c.fill(Rect::new(r.x, r.y, w, r.h), color);
     }
 
@@ -674,18 +883,29 @@ impl App {
         let co = self.colors;
         c.fill(Rect::new(r.x, r.y, r.w, HAIRLINE), co.border);
         let (name, rows) = self.pane_text();
-        let (x, max) = (r.x + self.px(spacing::SPACE_16), r.w - self.px(spacing::SPACE_16) * 2);
+        let (x, max) = (
+            r.x + self.px(spacing::SPACE_16),
+            r.w - self.px(spacing::SPACE_16) * 2,
+        );
         let line = self.px(size::PANE_ROW);
         let name_h = self.px(size::DIALOG_LINE).max(line);
         let mut y = r.y + self.px(spacing::SPACE_10);
         let by = self.baseline(y, name_h);
-        self.text.draw_fitted(c, &name, x as f32, by, max as f32, co.foreground);
+        self.text
+            .draw_fitted(c, &name, x as f32, by, max as f32, co.foreground);
         y += name_h;
         let label = self.px(size::PANE_LABEL);
         for (what, value) in &rows {
             let by = self.baseline(y, line);
             self.text.draw_str(c, what, x as f32, by, co.muted);
-            self.text.draw_fitted(c, value, (x + label) as f32, by, (max - label).max(0) as f32, co.foreground);
+            self.text.draw_fitted(
+                c,
+                value,
+                (x + label) as f32,
+                by,
+                (max - label).max(0) as f32,
+                co.foreground,
+            );
             y += line;
         }
     }
@@ -705,16 +925,43 @@ impl App {
         }
         let co = self.colors;
         match &p.content {
-            Content::Message(text) => self.pane_icon(c, area, icons::icon_for_name(super::file_name(&p.path)), false, Some(text)),
+            Content::Message(text) => self.pane_icon(
+                c,
+                area,
+                icons::icon_for_name(super::file_name(&p.path)),
+                false,
+                Some(text),
+            ),
             Content::Info(info) => match info.thumbnail.clone() {
                 // A small one isn't blown up into a blur.
                 Some(image) => Self::pane_picture(c, area, &image, 2.0 * self.scale),
-                None => self.pane_icon(c, area, info.icon, info.mime == gannet_core::mime::FOLDER, None),
+                None => self.pane_icon(
+                    c,
+                    area,
+                    info.icon,
+                    info.mime == gannet_core::mime::FOLDER,
+                    None,
+                ),
             },
             Content::Here => self.pane_icon(c, area, Icon::Folder, true, None),
             Content::Several(stack) if stack.is_empty() => {
-                let all_folders = self.listing.as_ref().is_some_and(|l| self.selected_ids().iter().take(TYPES_MAX).all(|&id| l.kind(id).is_dirlike()));
-                self.pane_icon(c, area, if all_folders { Icon::Folder } else { Icon::File }, all_folders, None);
+                let all_folders = self.listing.as_ref().is_some_and(|l| {
+                    self.selected_ids()
+                        .iter()
+                        .take(TYPES_MAX)
+                        .all(|&id| l.kind(id).is_dirlike())
+                });
+                self.pane_icon(
+                    c,
+                    area,
+                    if all_folders {
+                        Icon::Folder
+                    } else {
+                        Icon::File
+                    },
+                    all_folders,
+                    None,
+                );
             }
             Content::Several(stack) => self.pane_stack(c, area, &stack.clone()),
             Content::Still { image, info } => {
@@ -726,9 +973,22 @@ impl App {
                 let frame = self.pane_frame(Some(&p.content));
                 let controls = self.video_controls(frame);
                 let s = self.px(size::ICON);
-                self.icons.draw(c, Icon::Play, controls.play.x + (controls.play.w - s) / 2, controls.play.y + (controls.play.h - s) / 2, s, co.foreground);
+                self.icons.draw(
+                    c,
+                    Icon::Play,
+                    controls.play.x + (controls.play.w - s) / 2,
+                    controls.play.y + (controls.play.h - s) / 2,
+                    s,
+                    co.foreground,
+                );
                 let by = self.baseline(area.bottom(), self.foot_h());
-                self.text.draw_str(c, if p.plays { "Starting…" } else { "Play" }, controls.time_x as f32, by, co.muted);
+                self.text.draw_str(
+                    c,
+                    if p.plays { "Starting…" } else { "Play" },
+                    controls.time_x as f32,
+                    by,
+                    co.muted,
+                );
             }
             Content::Video(v) => {
                 let (state, sound) = (v.state, v.sound.as_ref().map(|i| i.icon));
@@ -749,21 +1009,43 @@ impl App {
     fn pane_picture(c: &mut Canvas, area: Rect, image: &ImageBuf, most: f64) {
         let (scale, fit) = image_scale((area.w, area.h), image.w, image.h, true, None);
         let dest = place(area, image.w, image.h, scale.min(most), fit, (0.0, 0.0)).dest;
-        App::with_clip(c, area, |c| c.image(image.pixels(), image.w as i32, image.h as i32, dest));
+        App::with_clip(c, area, |c| {
+            c.image(image.pixels(), image.w as i32, image.h as i32, dest)
+        });
     }
 
     /// An icon in the middle, with words under it if there are any.
-    fn pane_icon(&mut self, c: &mut Canvas, area: Rect, icon: Icon, folder: bool, words: Option<&str>) {
+    fn pane_icon(
+        &mut self,
+        c: &mut Canvas,
+        area: Rect,
+        icon: Icon,
+        folder: bool,
+        words: Option<&str>,
+    ) {
         let co = self.colors;
         let grid = self.px(size::ICON).max(1);
         // A whole multiple of the icons' grid, so it's sharp.
         let side = (self.px(size::PANE_ICON).min(area.w).min(area.h) / grid).max(1) * grid;
         let line = self.px(size::PANE_ROW);
-        let lines = words.map(|w| wrapped(w, area.w as f32, |s| self.text.measure(s))).unwrap_or_default();
-        let gap = if lines.is_empty() { 0 } else { self.px(spacing::SPACE_12) };
+        let lines = words
+            .map(|w| wrapped(w, area.w as f32, |s| self.text.measure(s)))
+            .unwrap_or_default();
+        let gap = if lines.is_empty() {
+            0
+        } else {
+            self.px(spacing::SPACE_12)
+        };
         let mut y = area.y + (area.h - side - gap - line * lines.len() as i32).max(0) / 2;
         Self::with_clip(c, area, |c| {
-            self.icons.draw(c, icon, area.x + (area.w - side) / 2, y, side, if folder { co.accent_mark } else { co.muted });
+            self.icons.draw(
+                c,
+                icon,
+                area.x + (area.w - side) / 2,
+                y,
+                side,
+                if folder { co.accent_mark } else { co.muted },
+            );
             y += side + gap;
             for l in &lines {
                 let x = area.x as f32 + (area.w as f32 - self.text.measure(l)) / 2.0;
@@ -784,8 +1066,16 @@ impl App {
             for (i, image) in stack.iter().enumerate() {
                 let at = |step: i32| step * (2 * i as i32 - n) / 2;
                 let (iw, ih) = ((image.w as i32).min(w), (image.h as i32).min(h));
-                let r = Rect::new(area.x + (area.w - iw) / 2 + at(step_x), area.y + (area.h - ih) / 2 + at(step_y), iw, ih);
-                c.fill(Rect::new(r.x - edge, r.y - edge, r.w + edge * 2, r.h + edge * 2), base);
+                let r = Rect::new(
+                    area.x + (area.w - iw) / 2 + at(step_x),
+                    area.y + (area.h - ih) / 2 + at(step_y),
+                    iw,
+                    ih,
+                );
+                c.fill(
+                    Rect::new(r.x - edge, r.y - edge, r.w + edge * 2, r.h + edge * 2),
+                    base,
+                );
                 c.image(image.pixels(), image.w as i32, image.h as i32, r);
             }
         });
@@ -805,7 +1095,9 @@ impl App {
     /// Whether the last file's picture is standing in for one that isn't ready.
     #[cfg(feature = "bench")]
     pub fn pane_standing_in(&self) -> bool {
-        self.preview.as_ref().is_some_and(|p| matches!(p.content, Content::Waiting) && p.before.is_some())
+        self.preview
+            .as_ref()
+            .is_some_and(|p| matches!(p.content, Content::Waiting) && p.before.is_some())
     }
 }
 

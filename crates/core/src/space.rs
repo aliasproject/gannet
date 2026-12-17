@@ -23,12 +23,24 @@ fn quota_left(f: &File) -> Option<u64> {
     // SAFETY: an all-zero dqblk is valid; it's plain integers.
     let mut q: libc::dqblk = unsafe { std::mem::zeroed() };
     // SAFETY: the fd is open for the call, and q is a dqblk the kernel fills in.
-    let r = unsafe { libc::syscall(libc::SYS_quotactl_fd, f.as_raw_fd(), GET_USER_QUOTA, libc::getuid(), &mut q as *mut libc::dqblk) };
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_quotactl_fd,
+            f.as_raw_fd(),
+            GET_USER_QUOTA,
+            libc::getuid(),
+            &mut q as *mut libc::dqblk,
+        )
+    };
     if r != 0 || q.dqb_valid & libc::QIF_BLIMITS == 0 || q.dqb_bhardlimit == 0 {
         return None;
     }
     // The limit is in 1 KiB blocks and the use in bytes.
-    Some(q.dqb_bhardlimit.saturating_mul(1024).saturating_sub(q.dqb_curspace))
+    Some(
+        q.dqb_bhardlimit
+            .saturating_mul(1024)
+            .saturating_sub(q.dqb_curspace),
+    )
 }
 
 /// Whether `folder` is on, or inside, a network share, autofs or FUSE mount, where asking for
@@ -51,7 +63,11 @@ fn real_place(all: &[mounts::Mount], folder: &Path, look: &impl complete::Look) 
 }
 
 fn remote_in(all: &[mounts::Mount], folder: &Path) -> bool {
-    all.iter().any(|m| complete::avoided_fs(&m.fs_type) && m.point != Path::new("/") && folder.starts_with(&m.point))
+    all.iter().any(|m| {
+        complete::avoided_fs(&m.fs_type)
+            && m.point != Path::new("/")
+            && folder.starts_with(&m.point)
+    })
 }
 
 /// Whether a check for room in `folder` would give a clear answer: not on a share or FUSE
@@ -63,9 +79,15 @@ pub fn worth_checking(folder: &Path) -> bool {
 }
 
 fn worth_checking_in(all: &[mounts::Mount], folder: &Path, look: &impl complete::Look) -> bool {
-    let Some(real) = real_place(all, folder, look) else { return false };
+    let Some(real) = real_place(all, folder, look) else {
+        return false;
+    };
     let point = mounts::mount_point_of(all, &real);
-    let fs_type = all.iter().rev().find(|m| Some(&m.point) == point.as_ref()).map(|m| m.fs_type.as_str());
+    let fs_type = all
+        .iter()
+        .rev()
+        .find(|m| Some(&m.point) == point.as_ref())
+        .map(|m| m.fs_type.as_str());
     !matches!(fs_type, Some("btrfs" | "zfs" | "bcachefs"))
 }
 
@@ -76,7 +98,9 @@ mod tests {
     #[test]
     fn free_space_is_never_more_than_the_disk_has() {
         let s = crate::testutil::Scratch::new();
-        let disk = rustix::fs::statvfs(s.path()).map(|v| v.f_bavail * v.f_frsize).unwrap();
+        let disk = rustix::fs::statvfs(s.path())
+            .map(|v| v.f_bavail * v.f_frsize)
+            .unwrap();
         let free = free(s.path()).unwrap();
         assert!(free <= disk, "{free} > {disk}");
     }
@@ -94,36 +118,89 @@ mod tests {
 
     impl complete::Look for Fake {
         fn kind(&self, p: &Path) -> Option<complete::Kind> {
-            assert!(!self.1.iter().any(|s| p.starts_with(s)), "looked inside a share: {p:?}");
-            Some(if self.0.iter().any(|(l, _)| p == Path::new(l)) { complete::Kind::Link } else { complete::Kind::Folder })
+            assert!(
+                !self.1.iter().any(|s| p.starts_with(s)),
+                "looked inside a share: {p:?}"
+            );
+            Some(if self.0.iter().any(|(l, _)| p == Path::new(l)) {
+                complete::Kind::Link
+            } else {
+                complete::Kind::Folder
+            })
         }
         fn read_link(&self, p: &Path) -> Option<PathBuf> {
-            self.0.iter().find(|(l, _)| p == Path::new(l)).map(|(_, t)| PathBuf::from(t))
+            self.0
+                .iter()
+                .find(|(l, _)| p == Path::new(l))
+                .map(|(_, t)| PathBuf::from(t))
         }
-        fn entries(&self, _: &Path, _: &dyn Fn(&Path) -> bool) -> Option<Vec<(std::ffi::OsString, Option<complete::Kind>)>> {
+        fn entries(
+            &self,
+            _: &Path,
+            _: &dyn Fn(&Path) -> bool,
+        ) -> Option<Vec<(std::ffi::OsString, Option<complete::Kind>)>> {
             None
         }
     }
 
     #[test]
     fn a_link_to_a_share_counts_as_the_share() {
-        let m = |point: &str, fs_type: &str| mounts::Mount { point: point.into(), fs_type: fs_type.into(), source: String::new() };
-        let all = [m("/", "ext4"), m("/mnt/nas", "cifs"), m("/home", "btrfs"), m("/srv", "ext4")];
-        let look = Fake(vec![("/srv/nas", "/mnt/nas"), ("/srv/backups", "/mnt/nas/backups"), ("/srv/home", "/home/me")], &["/mnt/nas"]);
+        let m = |point: &str, fs_type: &str| mounts::Mount {
+            point: point.into(),
+            fs_type: fs_type.into(),
+            source: String::new(),
+        };
+        let all = [
+            m("/", "ext4"),
+            m("/mnt/nas", "cifs"),
+            m("/home", "btrfs"),
+            m("/srv", "ext4"),
+        ];
+        let look = Fake(
+            vec![
+                ("/srv/nas", "/mnt/nas"),
+                ("/srv/backups", "/mnt/nas/backups"),
+                ("/srv/home", "/home/me"),
+            ],
+            &["/mnt/nas"],
+        );
         assert!(real_place(&all, Path::new("/srv/nas/photos"), &look).is_none());
         assert!(!worth_checking_in(&all, Path::new("/srv/backups"), &look));
-        assert!(!worth_checking_in(&all, Path::new("/srv/home/x"), &look), "a link onto btrfs is btrfs");
+        assert!(
+            !worth_checking_in(&all, Path::new("/srv/home/x"), &look),
+            "a link onto btrfs is btrfs"
+        );
         assert!(worth_checking_in(&all, Path::new("/srv/data"), &look));
-        assert_eq!(real_place(&all, Path::new("/srv/data"), &look), Some(PathBuf::from("/srv/data")));
+        assert_eq!(
+            real_place(&all, Path::new("/srv/data"), &look),
+            Some(PathBuf::from("/srv/data"))
+        );
     }
 
     #[test]
     fn shares_and_fuse_are_never_asked_but_local_disks_are() {
-        let m = |point: &str, fs_type: &str| mounts::Mount { point: point.into(), fs_type: fs_type.into(), source: String::new() };
-        let all = [m("/", "fuse.fuse-overlayfs"), m("/mnt/nas", "cifs"), m("/mnt/nas/usb", "ext4"), m("/run/media/me/USB", "fuseblk"), m("/home/me/cloud", "fuse.rclone"), m("/net", "autofs")];
-        assert!(!remote_in(&all, Path::new("/home/me/Documents")), "/ is never a share");
+        let m = |point: &str, fs_type: &str| mounts::Mount {
+            point: point.into(),
+            fs_type: fs_type.into(),
+            source: String::new(),
+        };
+        let all = [
+            m("/", "fuse.fuse-overlayfs"),
+            m("/mnt/nas", "cifs"),
+            m("/mnt/nas/usb", "ext4"),
+            m("/run/media/me/USB", "fuseblk"),
+            m("/home/me/cloud", "fuse.rclone"),
+            m("/net", "autofs"),
+        ];
+        assert!(
+            !remote_in(&all, Path::new("/home/me/Documents")),
+            "/ is never a share"
+        );
         assert!(remote_in(&all, Path::new("/mnt/nas/photos")));
-        assert!(remote_in(&all, Path::new("/mnt/nas/usb")), "a mount inside a share counts as the share");
+        assert!(
+            remote_in(&all, Path::new("/mnt/nas/usb")),
+            "a mount inside a share counts as the share"
+        );
         assert!(!remote_in(&all, Path::new("/run/media/me/USB/x")));
         assert!(remote_in(&all, Path::new("/home/me/cloud")));
         assert!(remote_in(&all, Path::new("/net/host")));
@@ -131,8 +208,19 @@ mod tests {
 
     #[test]
     fn copy_on_write_disks_are_never_checked() {
-        let m = |point: &str, fs_type: &str| mounts::Mount { point: point.into(), fs_type: fs_type.into(), source: String::new() };
-        let all = [m("/", "ext4"), m("/home", "btrfs"), m("/tank", "zfs"), m("/pool", "bcachefs"), m("/tmp", "tmpfs"), m("/mnt/nas", "nfs4")];
+        let m = |point: &str, fs_type: &str| mounts::Mount {
+            point: point.into(),
+            fs_type: fs_type.into(),
+            source: String::new(),
+        };
+        let all = [
+            m("/", "ext4"),
+            m("/home", "btrfs"),
+            m("/tank", "zfs"),
+            m("/pool", "bcachefs"),
+            m("/tmp", "tmpfs"),
+            m("/mnt/nas", "nfs4"),
+        ];
         let ok = Fake(vec![], &[]);
         assert!(worth_checking_in(&all, Path::new("/srv"), &ok));
         assert!(worth_checking_in(&all, Path::new("/tmp/x"), &ok));

@@ -6,6 +6,7 @@
 //! hang only its own worker thread: nothing waits for one.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::mem::MaybeUninit;
@@ -14,7 +15,6 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{self, AtomicBool, AtomicI64, AtomicU64, AtomicUsize};
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
@@ -162,7 +162,8 @@ impl Listing {
     /// answering.
     pub fn held_dirs(&self) -> Vec<PathBuf> {
         use std::os::fd::AsRawFd;
-        let real = |f: &Arc<File>| std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())).ok();
+        let real =
+            |f: &Arc<File>| std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())).ok();
         let mut out = vec![self.dir.clone()];
         out.extend(self.fd.iter().filter_map(real));
         if let Some(t) = &self.trash {
@@ -191,7 +192,9 @@ impl Listing {
 
     pub fn path(&self, i: u32) -> PathBuf {
         match &self.trash {
-            Some(t) => t.roots[t.root_of[i as usize] as usize].files().join(&t.file_names[i as usize]),
+            Some(t) => t.roots[t.root_of[i as usize] as usize]
+                .files()
+                .join(&t.file_names[i as usize]),
             None => match self.paths() {
                 Some(paths) => paths[i as usize].clone(),
                 None => self.dir.join(self.os_name(i)),
@@ -251,7 +254,9 @@ impl Listing {
 
     /// Where a row of the Trash view came from, if its info file could be read.
     pub fn original(&self, i: u32) -> Option<&Path> {
-        self.trash.as_ref()?.info[i as usize].as_ref().map(|inf| inf.original.as_path())
+        self.trash.as_ref()?.info[i as usize]
+            .as_ref()
+            .map(|inf| inf.original.as_path())
     }
 
     /// What a row of the Trash view's info file says, if it could be read.
@@ -265,7 +270,11 @@ impl Listing {
         let info = t.info[i as usize].as_ref()?;
         let root = &t.roots[t.root_of[i as usize] as usize];
         let name = &t.file_names[i as usize];
-        Some(Trashed { original: info.original.clone(), file: root.files().join(name), info: trash::info_path(&root.root, name) })
+        Some(Trashed {
+            original: info.original.clone(),
+            file: root.files().join(name),
+            info: trash::info_path(&root.root, name),
+        })
     }
 
     pub fn kind(&self, i: u32) -> Kind {
@@ -281,7 +290,10 @@ impl Listing {
         match m.size.load(atomic::Ordering::Acquire) {
             SIZE_UNKNOWN => Stat::Unknown,
             SIZE_FAILED => Stat::Failed,
-            size => Stat::Known { size, mtime: m.mtime.load(atomic::Ordering::Relaxed) },
+            size => Stat::Known {
+                size,
+                mtime: m.mtime.load(atomic::Ordering::Relaxed),
+            },
         }
     }
 
@@ -298,7 +310,10 @@ impl Listing {
             std::thread::sleep(d);
         }
         let (fd, name) = match &self.trash {
-            Some(t) => (Some(&t.fds[t.root_of[i as usize] as usize]), t.file_names[i as usize].as_bytes()),
+            Some(t) => (
+                Some(&t.fds[t.root_of[i as usize] as usize]),
+                t.file_names[i as usize].as_bytes(),
+            ),
             None => (self.fd.as_ref(), self.name(i)),
         };
         let Some(fd) = fd else {
@@ -306,17 +321,42 @@ impl Listing {
             return;
         };
         // In the Trash, the date column is when the item was trashed.
-        let deleted = self.trash.as_ref().and_then(|t| t.info[i as usize].as_ref()).and_then(|inf| inf.deleted);
+        let deleted = self
+            .trash
+            .as_ref()
+            .and_then(|t| t.info[i as usize].as_ref())
+            .and_then(|inf| inf.deleted);
         let flags = AtFlags::SYMLINK_NOFOLLOW | AtFlags::NO_AUTOMOUNT;
-        let got = std::ffi::CString::new(name).ok().and_then(|n| statx(fd.as_fd(), n.as_c_str(), flags, StatxFlags::SIZE | StatxFlags::MTIME | StatxFlags::CTIME | StatxFlags::INO).ok());
+        let got = std::ffi::CString::new(name).ok().and_then(|n| {
+            statx(
+                fd.as_fd(),
+                n.as_c_str(),
+                flags,
+                StatxFlags::SIZE | StatxFlags::MTIME | StatxFlags::CTIME | StatxFlags::INO,
+            )
+            .ok()
+        });
         match got {
             Some(st) => {
                 // A folder's count taken from the last listing stands if the folder is as it was.
                 if self.kind(i) == Kind::Dir && self.trash.is_none() {
-                    self.check_seeded(i, Stamp { dev: libc::makedev(st.stx_dev_major, st.stx_dev_minor), ino: st.stx_ino, sec: st.stx_mtime.tv_sec, nsec: st.stx_mtime.tv_nsec, ctime_sec: st.stx_ctime.tv_sec, ctime_nsec: st.stx_ctime.tv_nsec });
+                    self.check_seeded(
+                        i,
+                        Stamp {
+                            dev: libc::makedev(st.stx_dev_major, st.stx_dev_minor),
+                            ino: st.stx_ino,
+                            sec: st.stx_mtime.tv_sec,
+                            nsec: st.stx_mtime.tv_nsec,
+                            ctime_sec: st.stx_ctime.tv_sec,
+                            ctime_nsec: st.stx_ctime.tv_nsec,
+                        },
+                    );
                 }
                 // Release pairs with the Acquire in stat(): a reader that sees the size sees the time.
-                m.mtime.store(deleted.unwrap_or(st.stx_mtime.tv_sec), atomic::Ordering::Relaxed);
+                m.mtime.store(
+                    deleted.unwrap_or(st.stx_mtime.tv_sec),
+                    atomic::Ordering::Relaxed,
+                );
                 m.size.store(st.stx_size, atomic::Ordering::Release);
             }
             None => m.size.store(SIZE_FAILED, atomic::Ordering::Relaxed),
@@ -338,7 +378,9 @@ impl Listing {
     /// Stats every entry on several threads. Stops early if `cancel` gets set.
     pub fn stat_all(&self, cancel: &AtomicBool) {
         let next = AtomicUsize::new(0);
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4);
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(4);
         std::thread::scope(|s| {
             for _ in 0..threads {
                 s.spawn(|| {
@@ -379,14 +421,25 @@ impl Listing {
 
     /// Whether a row is a folder still to count, or to count again.
     pub fn wants_count(&self, i: u32) -> bool {
-        self.kind(i).is_dirlike() && self.counts_folders() && self.counts.lock().is_ok_and(|c| c.get(&i).is_none_or(|c| c.stale))
+        self.kind(i).is_dirlike()
+            && self.counts_folders()
+            && self
+                .counts
+                .lock()
+                .is_ok_and(|c| c.get(&i).is_none_or(|c| c.stale))
     }
 
     /// Whether a row's count is right but its folder isn't watched, as when it was counted for
     /// a sort: on screen, it's worth watching. One whose watch failed waits until `freed`, from
     /// `Watches::freed`, says a watch has been let go of since.
     pub fn wants_watch(&self, i: u32, freed: u64) -> bool {
-        self.kind(i).is_dirlike() && self.counts_folders() && self.counts.lock().is_ok_and(|c| c.get(&i).is_some_and(|c| !c.stale && !c.watched && c.count.is_some() && c.watch_failed != Some(freed)))
+        self.kind(i).is_dirlike()
+            && self.counts_folders()
+            && self.counts.lock().is_ok_and(|c| {
+                c.get(&i).is_some_and(|c| {
+                    !c.stale && !c.watched && c.count.is_some() && c.watch_failed != Some(freed)
+                })
+            })
     }
 
     /// Where rows may be counted: nowhere on a network place. Where the folder really is comes
@@ -394,8 +447,16 @@ impl Listing {
     fn policy(&self) -> &counts::Policy {
         self.policy.get_or_init(|| {
             use std::os::fd::AsRawFd;
-            let real = self.fd.as_ref().filter(|_| self.counts_folders()).and_then(|f| std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())).ok());
-            let mounts = if real.is_some() { read_mounts() } else { Vec::new() };
+            let real = self
+                .fd
+                .as_ref()
+                .filter(|_| self.counts_folders())
+                .and_then(|f| std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())).ok());
+            let mounts = if real.is_some() {
+                read_mounts()
+            } else {
+                Vec::new()
+            };
             counts::Policy::new(real, mounts)
         })
     }
@@ -403,7 +464,10 @@ impl Listing {
     /// How old a folder's times must be for its stamp to be trusted.
     fn stamp_settle(&self) -> i64 {
         #[cfg(test)]
-        if TRUSTED_AT_ONCE.lock().is_ok_and(|d| d.iter().any(|d| self.dir.starts_with(d))) {
+        if TRUSTED_AT_ONCE
+            .lock()
+            .is_ok_and(|d| d.iter().any(|d| self.dir.starts_with(d)))
+        {
             return 0;
         }
         counts::STAMP_SETTLE_SECS
@@ -414,13 +478,25 @@ impl Listing {
     /// generation, before the folder is read. A folder only being watched, or with a count from
     /// the last listing (as a link to a folder's is, whose stat is the link's), is read again only
     /// if it changed since it was counted.
-    fn count_one(&self, i: u32, buf: &mut Vec<MaybeUninit<u8>>, watch: Option<(&Watches, u64)>) -> bool {
+    fn count_one(
+        &self,
+        i: u32,
+        buf: &mut Vec<MaybeUninit<u8>>,
+        watch: Option<(&Watches, u64)>,
+    ) -> bool {
         let to_count = self.wants_count(i);
         if !to_count && !watch.is_some_and(|(w, _)| self.wants_watch(i, w.freed())) {
             return false;
         }
-        let Some(fd) = self.fd.as_ref() else { return false };
-        let (dirty, known, seeded) = self.counts.lock().ok().and_then(|c| c.get(&i).map(|c| (c.dirty, c.stamp, c.seeded))).unwrap_or_default();
+        let Some(fd) = self.fd.as_ref() else {
+            return false;
+        };
+        let (dirty, known, seeded) = self
+            .counts
+            .lock()
+            .ok()
+            .and_then(|c| c.get(&i).map(|c| (c.dirty, c.stamp, c.seeded)))
+            .unwrap_or_default();
         let trust = !to_count || seeded;
         let name = self.name(i);
         let (mut watched, mut failed, mut stamp) = (false, None, None);
@@ -428,27 +504,35 @@ impl Listing {
             if buf.is_empty() {
                 buf.resize(READ_BUFFER, MaybeUninit::uninit());
             }
-            CString::new(name).map_err(|_| rustix::io::Errno::INVAL).and_then(|n| {
-                counts::count_in(fd.as_fd(), n.as_c_str(), buf, |f| {
-                    if let Some((w, generation)) = watch {
-                        match w.add(generation, f, i) {
-                            counts::Added::Watched => watched = true,
-                            counts::Added::Failed => failed = Some(w.freed()),
-                            counts::Added::Old => {}
+            CString::new(name)
+                .map_err(|_| rustix::io::Errno::INVAL)
+                .and_then(|n| {
+                    counts::count_in(fd.as_fd(), n.as_c_str(), buf, |f| {
+                        if let Some((w, generation)) = watch {
+                            match w.add(generation, f, i) {
+                                counts::Added::Watched => watched = true,
+                                counts::Added::Failed => failed = Some(w.freed()),
+                                counts::Added::Old => {}
+                            }
                         }
-                    }
-                    stamp = Stamp::of(f, self.stamp_settle());
-                    #[cfg(test)]
-                    DURING_COUNT.with(|h| if let Some(h) = h.borrow().as_ref() { h(self, i) });
-                    // Only watching, or counted for the last listing: the count stands if the
-                    // folder is as it was.
-                    !(trust && stamp.is_some() && stamp == known)
+                        stamp = Stamp::of(f, self.stamp_settle());
+                        #[cfg(test)]
+                        DURING_COUNT.with(|h| {
+                            if let Some(h) = h.borrow().as_ref() {
+                                h(self, i)
+                            }
+                        });
+                        // Only watching, or counted for the last listing: the count stands if the
+                        // folder is as it was.
+                        !(trust && stamp.is_some() && stamp == known)
+                    })
                 })
-            })
         } else {
             Err(rustix::io::Errno::PERM)
         };
-        let Ok(mut counts) = self.counts.lock() else { return true };
+        let Ok(mut counts) = self.counts.lock() else {
+            return true;
+        };
         let e = counts.entry(i).or_default();
         // Marked to count again while this was reading: the count may have missed that change.
         let missed = e.dirty != dirty;
@@ -474,7 +558,12 @@ impl Listing {
     }
 
     /// Counts the given rows that are folders still to count; true if any were.
-    pub fn count_entries(&self, ids: &[u32], buf: &mut Vec<MaybeUninit<u8>>, watch: Option<(&Watches, u64)>) -> bool {
+    pub fn count_entries(
+        &self,
+        ids: &[u32],
+        buf: &mut Vec<MaybeUninit<u8>>,
+        watch: Option<(&Watches, u64)>,
+    ) -> bool {
         let mut any = false;
         for &i in ids {
             any |= self.count_one(i, buf, watch);
@@ -489,9 +578,15 @@ impl Listing {
         if !self.counts_folders() {
             return;
         }
-        let dirs: Vec<u32> = (0..self.len() as u32).filter(|&i| self.wants_count(i)).collect();
+        let dirs: Vec<u32> = (0..self.len() as u32)
+            .filter(|&i| self.wants_count(i))
+            .collect();
         let next = AtomicUsize::new(0);
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4).min(dirs.len().div_ceil(64)).max(1);
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(4)
+            .min(dirs.len().div_ceil(64))
+            .max(1);
         std::thread::scope(|s| {
             for _ in 0..threads {
                 s.spawn(|| {
@@ -522,19 +617,34 @@ impl Listing {
             return;
         }
         let known: HashMap<&[u8], Counted> = match old.counts.lock() {
-            Ok(c) if !c.is_empty() => c.iter().filter(|(i, c)| (**i as usize) < old.len() && c.count.is_some()).map(|(&i, c)| (old.name(i), *c)).collect(),
+            Ok(c) if !c.is_empty() => c
+                .iter()
+                .filter(|(i, c)| (**i as usize) < old.len() && c.count.is_some())
+                .map(|(&i, c)| (old.name(i), *c))
+                .collect(),
             _ => return,
         };
         if known.is_empty() {
             return;
         }
-        let Ok(mut counts) = self.counts.lock() else { return };
+        let Ok(mut counts) = self.counts.lock() else {
+            return;
+        };
         for i in 0..self.len() as u32 {
             if self.kind(i).is_dirlike()
                 && let Some(c) = known.get(self.name(i))
             {
                 // One with no stamp it can trust is shown, and read again.
-                counts.insert(i, Counted { count: c.count, stale: true, seeded: c.stamp.is_some(), stamp: c.stamp, ..Counted::default() });
+                counts.insert(
+                    i,
+                    Counted {
+                        count: c.count,
+                        stale: true,
+                        seeded: c.stamp.is_some(),
+                        stamp: c.stamp,
+                        ..Counted::default()
+                    },
+                );
             }
         }
     }
@@ -562,7 +672,9 @@ impl Listing {
     /// Marks the rows given as to count again, or every row counted, keeping what they show
     /// until then. A row being counted right now is counted again after.
     pub fn recount(&self, ids: Option<&[u32]>) {
-        let Ok(mut counts) = self.counts.lock() else { return };
+        let Ok(mut counts) = self.counts.lock() else {
+            return;
+        };
         let mark = |c: &mut Counted| {
             c.stale = true;
             c.seeded = false;
@@ -594,7 +706,10 @@ impl Listing {
 }
 
 fn new_meta() -> Meta {
-    Meta { size: AtomicU64::new(SIZE_UNKNOWN), mtime: AtomicI64::new(0) }
+    Meta {
+        size: AtomicU64::new(SIZE_UNKNOWN),
+        mtime: AtomicI64::new(0),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -613,13 +728,19 @@ pub struct SortSpec {
 impl SortKey {
     /// The order a first click gives: names A to Z, but the newest and the biggest first.
     pub fn first_order(self) -> SortSpec {
-        SortSpec { key: self, descending: self != SortKey::Name }
+        SortSpec {
+            key: self,
+            descending: self != SortKey::Name,
+        }
     }
 }
 
 impl Default for SortSpec {
     fn default() -> Self {
-        Self { key: SortKey::Name, descending: false }
+        Self {
+            key: SortKey::Name,
+            descending: false,
+        }
     }
 }
 
@@ -627,7 +748,12 @@ impl Default for SortSpec {
 /// sorted by size go by how many items they hold, by the show-hidden setting.
 /// Sorting by size or time stats the whole folder first, and sorting by size counts every
 /// folder in it, so call this off the UI thread.
-pub fn sort_entries(l: &Listing, spec: SortSpec, show_hidden: bool, cancel: &AtomicBool) -> Vec<u32> {
+pub fn sort_entries(
+    l: &Listing,
+    spec: SortSpec,
+    show_hidden: bool,
+    cancel: &AtomicBool,
+) -> Vec<u32> {
     if spec.key != SortKey::Name {
         l.stat_all(cancel);
     }
@@ -644,14 +770,25 @@ fn sort_known(l: &Listing, spec: SortSpec, show_hidden: bool) -> Vec<u32> {
     let keys: Vec<i128> = match spec.key {
         SortKey::Name => Vec::new(),
         // A folder's is how many items it holds, and one not counted goes first.
-        SortKey::Size if l.counts_folders() => (0..l.len() as u32).map(|i| if l.kind(i).is_dirlike() { l.items(i, show_hidden).map_or(-1, i128::from) } else { size_of(l, i) as i128 }).collect(),
+        SortKey::Size if l.counts_folders() => (0..l.len() as u32)
+            .map(|i| {
+                if l.kind(i).is_dirlike() {
+                    l.items(i, show_hidden).map_or(-1, i128::from)
+                } else {
+                    size_of(l, i) as i128
+                }
+            })
+            .collect(),
         SortKey::Size => (0..l.len() as u32).map(|i| size_of(l, i) as i128).collect(),
         SortKey::Modified => (0..l.len() as u32).map(|i| time_of(l, i) as i128).collect(),
     };
     let mut v: Vec<u32> = (0..l.len() as u32).collect();
     par_sort_by(&mut v, |&a, &b| {
         // Recent is in order of use, folders among files.
-        let (da, db) = (l.kind(a).is_dirlike() && !l.is_recent(), l.kind(b).is_dirlike() && !l.is_recent());
+        let (da, db) = (
+            l.kind(a).is_dirlike() && !l.is_recent(),
+            l.kind(b).is_dirlike() && !l.is_recent(),
+        );
         db.cmp(&da).then_with(|| {
             let by_key = match spec.key {
                 SortKey::Name => natural_cmp(l.name(a), l.name(b)),
@@ -659,13 +796,22 @@ fn sort_known(l: &Listing, spec: SortSpec, show_hidden: bool) -> Vec<u32> {
                 SortKey::Size if da && !l.counts_folders() => Ordering::Equal,
                 _ => keys[a as usize].cmp(&keys[b as usize]),
             };
-            let by_key = if spec.descending { by_key.reverse() } else { by_key };
+            let by_key = if spec.descending {
+                by_key.reverse()
+            } else {
+                by_key
+            };
             // A search can find one name in many folders, which go in the order of their paths.
             let by_path = || match &l.search {
-                Some(s) => natural_cmp(s.paths[a as usize].as_os_str().as_bytes(), s.paths[b as usize].as_os_str().as_bytes()),
+                Some(s) => natural_cmp(
+                    s.paths[a as usize].as_os_str().as_bytes(),
+                    s.paths[b as usize].as_os_str().as_bytes(),
+                ),
                 None => Ordering::Equal,
             };
-            by_key.then_with(|| natural_cmp(l.name(a), l.name(b))).then_with(by_path)
+            by_key
+                .then_with(|| natural_cmp(l.name(a), l.name(b)))
+                .then_with(by_path)
         })
     });
     v
@@ -691,7 +837,10 @@ pub fn visible_rows(l: &Listing, sorted: &[u32], show_hidden: bool, filter: &str
     sorted
         .iter()
         .copied()
-        .filter(|&i| (show_hidden || !l.hidden(i)) && (needle.is_empty() || name_contains(l.name(i), &needle)))
+        .filter(|&i| {
+            (show_hidden || !l.hidden(i))
+                && (needle.is_empty() || name_contains(l.name(i), &needle))
+        })
         .collect()
 }
 
@@ -708,9 +857,14 @@ pub fn name_contains(name: &[u8], needle: &str) -> bool {
         let n = needle.as_bytes();
         // Only where the first letter matches, either way, is the rest compared.
         let (lower, upper) = (n[0], n[0].to_ascii_uppercase());
-        n.len() <= name.len() && name.windows(n.len()).any(|w| (w[0] == lower || w[0] == upper) && w.eq_ignore_ascii_case(n))
+        n.len() <= name.len()
+            && name
+                .windows(n.len())
+                .any(|w| (w[0] == lower || w[0] == upper) && w.eq_ignore_ascii_case(n))
     } else {
-        String::from_utf8_lossy(name).to_lowercase().contains(needle)
+        String::from_utf8_lossy(name)
+            .to_lowercase()
+            .contains(needle)
     }
 }
 
@@ -783,7 +937,12 @@ pub enum LoadEvent {
     Ready(Loaded),
     /// `gone` is the nearest folder up the path that's still there, when the folder itself
     /// isn't: nothing is at its path, or a file now is. Other failures leave it `None`.
-    Failed { generation: u64, dir: PathBuf, error: String, gone: Option<PathBuf> },
+    Failed {
+        generation: u64,
+        dir: PathBuf,
+        error: String,
+        gone: Option<PathBuf>,
+    },
 }
 
 pub struct LoadHandle {
@@ -806,72 +965,111 @@ type LoadSink = Arc<dyn Fn(LoadEvent) + Send + Sync>;
 /// Reads the folder on a new thread. `sink` runs on that thread, except if no thread
 /// can be started, when it runs here with the failure. A hung read leaves only that
 /// thread stuck; cancelling means its results get ignored.
-pub fn spawn_load(req: LoadRequest, sink: impl Fn(LoadEvent) + Send + Sync + 'static) -> LoadHandle {
+pub fn spawn_load(
+    req: LoadRequest,
+    sink: impl Fn(LoadEvent) + Send + Sync + 'static,
+) -> LoadHandle {
     spawn_load_watching(req, None, sink)
 }
 
 /// As `spawn_load`, also asking `watch` to watch the folder first, and waiting, briefly, until
 /// it does, so a change after the watch but before the read can't be missed. The watch's own
 /// thread makes the change, so one stuck on a dead mount holds up only that.
-pub fn spawn_load_watching(req: LoadRequest, watch: Option<Arc<Watch>>, sink: impl Fn(LoadEvent) + Send + Sync + 'static) -> LoadHandle {
+pub fn spawn_load_watching(
+    req: LoadRequest,
+    watch: Option<Arc<Watch>>,
+    sink: impl Fn(LoadEvent) + Send + Sync + 'static,
+) -> LoadHandle {
     let cancel = Arc::new(AtomicBool::new(false));
     let c = cancel.clone();
     let sink: LoadSink = Arc::new(sink);
     let (s2, r2) = (sink.clone(), req.clone());
-    let spawned = std::thread::Builder::new().name("gannet-list".into()).spawn(move || {
-        let (generation, dir) = (req.generation, req.dir.clone());
-        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match req.trash.clone() {
-            Some(spec) => load_trash(req, &spec, watch.as_ref(), &c, &s2),
-            None if req.recent => load_recent(req, watch.as_ref(), &c, &s2),
-            None if req.search.is_some() => load_search(req, watch.as_ref(), &c, &s2),
-            None => {
-                if let Some(w) = &watch {
-                    w.want(generation, Want::Folder(dir.clone()));
+    let spawned = std::thread::Builder::new()
+        .name("gannet-list".into())
+        .spawn(move || {
+            let (generation, dir) = (req.generation, req.dir.clone());
+            let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                match req.trash.clone() {
+                    Some(spec) => load_trash(req, &spec, watch.as_ref(), &c, &s2),
+                    None if req.recent => load_recent(req, watch.as_ref(), &c, &s2),
+                    None if req.search.is_some() => load_search(req, watch.as_ref(), &c, &s2),
+                    None => {
+                        if let Some(w) = &watch {
+                            w.want(generation, Want::Folder(dir.clone()));
+                        }
+                        load(req, watch.as_ref(), &c, &s2)
+                    }
                 }
-                load(req, watch.as_ref(), &c, &s2)
+            }));
+            if done.is_err() {
+                s2(LoadEvent::Failed {
+                    generation,
+                    dir,
+                    error: "Reading this folder failed unexpectedly".into(),
+                    gone: None,
+                });
             }
-        }));
-        if done.is_err() {
-            s2(LoadEvent::Failed { generation, dir, error: "Reading this folder failed unexpectedly".into(), gone: None });
-        }
-    });
+        });
     if let Err(e) = spawned {
-        sink(LoadEvent::Failed { generation: r2.generation, dir: r2.dir, error: describe(&e), gone: None });
+        sink(LoadEvent::Failed {
+            generation: r2.generation,
+            dir: r2.dir,
+            error: describe(&e),
+            gone: None,
+        });
     }
     LoadHandle { cancel }
 }
 
 fn open_dir(path: &std::path::Path) -> std::io::Result<File> {
     // O_DIRECTORY fails at once on anything else; opening a FIFO without it would hang.
-    OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK).open(path)
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK)
+        .open(path)
 }
 
 /// Whether an error opening a folder means it isn't there any more: nothing is at its path,
 /// something that isn't a folder is, at it or above it, or, on NFS, another computer deleted
 /// it (ESTALE). A mount that's gone (ENOTCONN, ENODEV) isn't: the folder may well be there.
 fn is_missing(e: &std::io::Error) -> bool {
-    matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR | libc::ESTALE))
+    matches!(
+        e.raw_os_error(),
+        Some(libc::ENOENT | libc::ENOTDIR | libc::ESTALE)
+    )
 }
 
 /// The nearest folder up from `dir` that's there.
 fn nearest_folder(dir: &Path) -> Option<PathBuf> {
-    dir.ancestors().skip(1).find(|a| a.is_dir()).map(Path::to_path_buf)
+    dir.ancestors()
+        .skip(1)
+        .find(|a| a.is_dir())
+        .map(Path::to_path_buf)
 }
 
 /// Opens the folder. When it isn't there, the watch moves to the nearest folder above it, for
 /// the way down appearing, so it coming back is noticed, and the folder is tried once more, as it could have come back
 /// before that watch was in place.
-fn open_or_watch_above(dir: &Path, generation: u64, watch: Option<&Arc<Watch>>) -> Result<File, (std::io::Error, Option<PathBuf>)> {
+fn open_or_watch_above(
+    dir: &Path,
+    generation: u64,
+    watch: Option<&Arc<Watch>>,
+) -> Result<File, (std::io::Error, Option<PathBuf>)> {
     let e = match open_dir(dir) {
         Ok(f) => return Ok(f),
         Err(e) if is_missing(&e) => e,
         Err(e) => return Err((e, None)),
     };
     let above = nearest_folder(dir);
-    let Some(w) = watch else { return Err((e, above)) };
+    let Some(w) = watch else {
+        return Err((e, above));
+    };
     // Only the next name down appearing there, or that folder going, counts.
     if let Some(up) = &above
-        && let Some(name) = dir.strip_prefix(up).ok().and_then(|rest| rest.iter().next())
+        && let Some(name) = dir
+            .strip_prefix(up)
+            .ok()
+            .and_then(|rest| rest.iter().next())
     {
         w.want(generation, Want::Awaiting(up.clone(), name.to_os_string()));
     }
@@ -889,13 +1087,39 @@ fn load(req: LoadRequest, watch: Option<&Arc<Watch>>, cancel: &Arc<AtomicBool>, 
     let file = match open_or_watch_above(&req.dir, req.generation, watch) {
         Ok(f) => Arc::new(f),
         Err((e, gone)) => {
-            sink(LoadEvent::Failed { generation: req.generation, dir: req.dir.clone(), error: describe(&e), gone });
+            sink(LoadEvent::Failed {
+                generation: req.generation,
+                dir: req.dir.clone(),
+                error: describe(&e),
+                gone,
+            });
             return;
         }
     };
-    let mut l = Listing { dir: req.dir.clone(), fd: Some(file.clone()), names: Vec::new(), slots: Vec::new(), meta: Vec::new(), complete: false, read_error: None, slow_stat: req.slow_stat, trash: None, recent: None, search: None, counts: Default::default(), policy: OnceLock::new() };
+    let mut l = Listing {
+        dir: req.dir.clone(),
+        fd: Some(file.clone()),
+        names: Vec::new(),
+        slots: Vec::new(),
+        meta: Vec::new(),
+        complete: false,
+        read_error: None,
+        slow_stat: req.slow_stat,
+        trash: None,
+        recent: None,
+        search: None,
+        counts: Default::default(),
+        policy: OnceLock::new(),
+    };
     // Small enough that a slow disk returns often, and big enough to be cheap on a fast one.
-    let mut buf: Vec<MaybeUninit<u8>> = vec![MaybeUninit::uninit(); if req.slow_read.is_some() { 4096 } else { READ_BUFFER }];
+    let mut buf: Vec<MaybeUninit<u8>> = vec![
+        MaybeUninit::uninit();
+        if req.slow_read.is_some() {
+            4096
+        } else {
+            READ_BUFFER
+        }
+    ];
     let mut iter = RawDir::new(file.as_fd(), &mut buf);
     let started = Instant::now();
     let mut next_publish = Duration::from_millis(50);
@@ -932,7 +1156,11 @@ fn load(req: LoadRequest, watch: Option<&Arc<Watch>>, cancel: &Arc<AtomicBool>, 
             }
             _ => Kind::Other,
         };
-        l.slots.push(Slot { off: l.names.len() as u32, len: b.len() as u16, kind });
+        l.slots.push(Slot {
+            off: l.names.len() as u32,
+            len: b.len() as u16,
+            kind,
+        });
         l.names.extend_from_slice(b);
         // The end of a buffer is where the next read, the slow part, would start.
         if iter.is_buffer_empty() {
@@ -974,7 +1202,11 @@ type TrashEntry = (OsString, Kind, Option<Info>);
 
 /// Reads one Trash folder whole. Trash folders are small next to the folders `load` is
 /// built for, so there's no partial publishing within one.
-fn read_trash_root(root: &Root, slow_read: Option<Duration>, cancel: &AtomicBool) -> std::io::Result<(Arc<File>, Vec<TrashEntry>)> {
+fn read_trash_root(
+    root: &Root,
+    slow_read: Option<Duration>,
+    cancel: &AtomicBool,
+) -> std::io::Result<(Arc<File>, Vec<TrashEntry>)> {
     let files = root.files();
     let file = Arc::new(open_dir(&files)?);
     let mut out = Vec::new();
@@ -985,12 +1217,15 @@ fn read_trash_root(root: &Root, slow_read: Option<Duration>, cancel: &AtomicBool
         let Ok(e) = e else { continue };
         let name = e.file_name();
         let kind = match e.file_type() {
-            Ok(ft) if ft.is_symlink() => CString::new(name.as_bytes()).map_or(Kind::Other, |n| resolved_kind(&file, &n)),
+            Ok(ft) if ft.is_symlink() => {
+                CString::new(name.as_bytes()).map_or(Kind::Other, |n| resolved_kind(&file, &n))
+            }
             Ok(ft) if ft.is_dir() => Kind::Dir,
             Ok(ft) if ft.is_file() => Kind::File,
             _ => Kind::Other,
         };
-        let info = read_small(&trash::info_path(&root.root, &name)).and_then(|b| trash::parse_info(&b, root.relative_to.as_deref()));
+        let info = read_small(&trash::info_path(&root.root, &name))
+            .and_then(|b| trash::parse_info(&b, root.relative_to.as_deref()));
         out.push((name, kind, info));
         if let Some(d) = slow_read {
             std::thread::sleep(d);
@@ -1004,7 +1239,11 @@ fn read_trash_root(root: &Root, slow_read: Option<Duration>, cancel: &AtomicBool
 fn read_small(path: &Path) -> Option<Vec<u8>> {
     use std::io::Read;
     const MAX: u64 = 64 * 1024;
-    let f = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW).open(path).ok()?;
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
     let m = f.metadata().ok()?;
     if !m.is_file() || m.len() > MAX {
         return None;
@@ -1014,14 +1253,28 @@ fn read_small(path: &Path) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-fn add_trash_root(l: &mut Listing, t: &mut TrashRows, root: Root, file: Arc<File>, entries: Vec<TrashEntry>) {
+fn add_trash_root(
+    l: &mut Listing,
+    t: &mut TrashRows,
+    root: Root,
+    file: Arc<File>,
+    entries: Vec<TrashEntry>,
+) {
     let ri = t.roots.len() as u16;
     for (name, kind, info) in entries {
-        let shown = info.as_ref().and_then(|i| i.original.file_name()).unwrap_or(&name).as_bytes();
+        let shown = info
+            .as_ref()
+            .and_then(|i| i.original.file_name())
+            .unwrap_or(&name)
+            .as_bytes();
         if shown.len() > u16::MAX as usize || l.names.len() + shown.len() > u32::MAX as usize {
             continue;
         }
-        l.slots.push(Slot { off: l.names.len() as u32, len: shown.len() as u16, kind });
+        l.slots.push(Slot {
+            off: l.names.len() as u32,
+            len: shown.len() as u16,
+            kind,
+        });
         l.names.extend_from_slice(shown);
         t.root_of.push(ri);
         t.file_names.push(name);
@@ -1034,16 +1287,45 @@ fn add_trash_root(l: &mut Listing, t: &mut TrashRows, root: Root, file: Arc<File
 /// Lists what's in every Trash folder, as one list. The home Trash is read first. Other
 /// disks are found and read on a thread of their own: a disk that stops answering can
 /// hang that thread, but the home Trash still shows.
-fn load_trash(req: LoadRequest, spec: &TrashSpec, watch: Option<&Arc<Watch>>, cancel: &Arc<AtomicBool>, sink: &LoadSink) {
+fn load_trash(
+    req: LoadRequest,
+    spec: &TrashSpec,
+    watch: Option<&Arc<Watch>>,
+    cancel: &Arc<AtomicBool>,
+    sink: &LoadSink,
+) {
     let stale = || cancel.load(atomic::Ordering::Relaxed);
-    let home = Root { root: spec.home_trash.clone(), relative_to: None };
+    let home = Root {
+        root: spec.home_trash.clone(),
+        relative_to: None,
+    };
     // Made now, so the first item trashed later is noticed by the watch.
     let _ = trash::ensure_dirs(&home.root);
     if let Some(w) = watch {
         w.want(req.generation, Want::Dirs(vec![home.files()]));
     }
-    let mut l = Listing { dir: req.dir.clone(), fd: None, names: Vec::new(), slots: Vec::new(), meta: Vec::new(), complete: false, read_error: None, slow_stat: req.slow_stat, trash: None, recent: None, search: None, counts: Default::default(), policy: OnceLock::new() };
-    let mut t = TrashRows { roots: Vec::new(), fds: Vec::new(), root_of: Vec::new(), file_names: Vec::new(), info: Vec::new() };
+    let mut l = Listing {
+        dir: req.dir.clone(),
+        fd: None,
+        names: Vec::new(),
+        slots: Vec::new(),
+        meta: Vec::new(),
+        complete: false,
+        read_error: None,
+        slow_stat: req.slow_stat,
+        trash: None,
+        recent: None,
+        search: None,
+        counts: Default::default(),
+        policy: OnceLock::new(),
+    };
+    let mut t = TrashRows {
+        roots: Vec::new(),
+        fds: Vec::new(),
+        root_of: Vec::new(),
+        file_names: Vec::new(),
+        info: Vec::new(),
+    };
     match read_trash_root(&home, req.slow_read, cancel) {
         Ok((file, entries)) => add_trash_root(&mut l, &mut t, home, file, entries),
         // Only the home Trash is always expected to be there.
@@ -1051,19 +1333,24 @@ fn load_trash(req: LoadRequest, spec: &TrashSpec, watch: Option<&Arc<Watch>>, ca
     }
     let (tx, rx) = mpsc::channel();
     let (spec2, cancel2, slow) = (spec.clone(), cancel.clone(), req.slow_read);
-    let spawned = std::thread::Builder::new().name("gannet-trash-disks".into()).spawn(move || {
-        let mounts = spec2.mounts.clone().unwrap_or_else(read_mounts);
-        let others: Vec<Root> = trash::roots(&spec2.home_trash, spec2.uid, &mounts).into_iter().skip(1).collect();
-        let _ = tx.send(DiskMsg::Watch(others.iter().map(Root::files).collect()));
-        for root in others {
-            if cancel2.load(atomic::Ordering::Relaxed) {
-                return;
+    let spawned = std::thread::Builder::new()
+        .name("gannet-trash-disks".into())
+        .spawn(move || {
+            let mounts = spec2.mounts.clone().unwrap_or_else(read_mounts);
+            let others: Vec<Root> = trash::roots(&spec2.home_trash, spec2.uid, &mounts)
+                .into_iter()
+                .skip(1)
+                .collect();
+            let _ = tx.send(DiskMsg::Watch(others.iter().map(Root::files).collect()));
+            for root in others {
+                if cancel2.load(atomic::Ordering::Relaxed) {
+                    return;
+                }
+                if let Ok((file, entries)) = read_trash_root(&root, slow, &cancel2) {
+                    let _ = tx.send(DiskMsg::Root(root, file, entries));
+                }
             }
-            if let Ok((file, entries)) = read_trash_root(&root, slow, &cancel2) {
-                let _ = tx.send(DiskMsg::Root(root, file, entries));
-            }
-        }
-    });
+        });
     if spawned.is_ok() {
         let started = Instant::now();
         // Rows on screen are behind what's been read: publish them at the next pause.
@@ -1081,11 +1368,17 @@ fn load_trash(req: LoadRequest, spec: &TrashSpec, watch: Option<&Arc<Watch>>, ca
                 }
                 break;
             }
-            let wait = if published { Duration::from_millis(100) } else { RESOLVE_HEAD_START.saturating_sub(waited) };
+            let wait = if published {
+                Duration::from_millis(100)
+            } else {
+                RESOLVE_HEAD_START.saturating_sub(waited)
+            };
             match rx.recv_timeout(wait.min(spec.disks_give_up - waited)) {
                 Ok(DiskMsg::Watch(dirs)) => {
                     if let Some(w) = watch {
-                        let all: Vec<PathBuf> = std::iter::once(spec.home_trash.join("files")).chain(dirs).collect();
+                        let all: Vec<PathBuf> = std::iter::once(spec.home_trash.join("files"))
+                            .chain(dirs)
+                            .collect();
                         w.want(req.generation, Want::Dirs(all));
                     }
                 }
@@ -1114,12 +1407,31 @@ fn load_trash(req: LoadRequest, spec: &TrashSpec, watch: Option<&Arc<Watch>>, ca
 
 /// Lists the recently used files that are still there, newest first by their dates of use.
 /// The list's folder is watched, as apps replace the list rather than write into it.
-fn load_recent(req: LoadRequest, watch: Option<&Arc<Watch>>, cancel: &Arc<AtomicBool>, sink: &LoadSink) {
+fn load_recent(
+    req: LoadRequest,
+    watch: Option<&Arc<Watch>>,
+    cancel: &Arc<AtomicBool>,
+    sink: &LoadSink,
+) {
     let stale = || cancel.load(atomic::Ordering::Relaxed);
     if let (Some(w), Some(parent)) = (watch, req.dir.parent()) {
         w.want(req.generation, Want::Dirs(vec![parent.to_path_buf()]));
     }
-    let mut l = Listing { dir: req.dir.clone(), fd: None, names: Vec::new(), slots: Vec::new(), meta: Vec::new(), complete: false, read_error: None, slow_stat: req.slow_stat, trash: None, recent: None, search: None, counts: Default::default(), policy: OnceLock::new() };
+    let mut l = Listing {
+        dir: req.dir.clone(),
+        fd: None,
+        names: Vec::new(),
+        slots: Vec::new(),
+        meta: Vec::new(),
+        complete: false,
+        read_error: None,
+        slow_stat: req.slow_stat,
+        trash: None,
+        recent: None,
+        search: None,
+        counts: Default::default(),
+        policy: OnceLock::new(),
+    };
     let found = match read_list(&req.dir) {
         Ok(bytes) => crate::recent::parse(&bytes),
         // No list yet just means nothing's been used.
@@ -1137,21 +1449,37 @@ fn load_recent(req: LoadRequest, watch: Option<&Arc<Watch>>, cancel: &Arc<Atomic
         if let Some(d) = req.slow_read {
             std::thread::sleep(d);
         }
-        let Some(name) = path.file_name().map(|n| n.as_bytes().to_vec()) else { continue };
+        let Some(name) = path.file_name().map(|n| n.as_bytes().to_vec()) else {
+            continue;
+        };
         if name.len() > u16::MAX as usize || l.names.len() + name.len() > u32::MAX as usize {
             continue;
         }
         let flags = AtFlags::SYMLINK_NOFOLLOW | AtFlags::NO_AUTOMOUNT;
-        let Ok(c) = CString::new(path.as_os_str().as_bytes()) else { continue };
-        let (kind, size) = match statx(rustix::fs::CWD, c.as_c_str(), flags, StatxFlags::TYPE | StatxFlags::SIZE) {
+        let Ok(c) = CString::new(path.as_os_str().as_bytes()) else {
+            continue;
+        };
+        let (kind, size) = match statx(
+            rustix::fs::CWD,
+            c.as_c_str(),
+            flags,
+            StatxFlags::TYPE | StatxFlags::SIZE,
+        ) {
             Ok(st) => {
                 let kind = match FileType::from_raw_mode(st.stx_mode as _) {
                     FileType::RegularFile => Kind::File,
                     FileType::Directory => Kind::Dir,
-                    FileType::Symlink => match statat(rustix::fs::CWD, c.as_c_str(), AtFlags::empty()) {
-                        Ok(t) if FileType::from_raw_mode(t.st_mode as _) == FileType::Directory => Kind::LinkDir,
-                        _ => Kind::Link,
-                    },
+                    FileType::Symlink => {
+                        match statat(rustix::fs::CWD, c.as_c_str(), AtFlags::empty()) {
+                            Ok(t)
+                                if FileType::from_raw_mode(t.st_mode as _)
+                                    == FileType::Directory =>
+                            {
+                                Kind::LinkDir
+                            }
+                            _ => Kind::Link,
+                        }
+                    }
                     _ => Kind::Other,
                 };
                 (kind, st.stx_size)
@@ -1160,9 +1488,16 @@ fn load_recent(req: LoadRequest, watch: Option<&Arc<Watch>>, cancel: &Arc<Atomic
             Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => continue,
             Err(_) => (Kind::Other, SIZE_FAILED),
         };
-        l.slots.push(Slot { off: l.names.len() as u32, len: name.len() as u16, kind });
+        l.slots.push(Slot {
+            off: l.names.len() as u32,
+            len: name.len() as u16,
+            kind,
+        });
         l.names.extend_from_slice(&name);
-        l.meta.push(Meta { size: AtomicU64::new(size), mtime: AtomicI64::new(used) });
+        l.meta.push(Meta {
+            size: AtomicU64::new(size),
+            mtime: AtomicI64::new(used),
+        });
         paths.push(path);
     }
     if stale() {
@@ -1180,7 +1515,12 @@ const SEARCH_SHOW_EVERY: Duration = Duration::from_millis(100);
 
 /// Searches `dir` and below, showing matches as they're found. Only `dir` is watched: a change
 /// in it runs the search again, as it would reload the folder.
-fn load_search(req: LoadRequest, watch: Option<&Arc<Watch>>, cancel: &Arc<AtomicBool>, sink: &LoadSink) {
+fn load_search(
+    req: LoadRequest,
+    watch: Option<&Arc<Watch>>,
+    cancel: &Arc<AtomicBool>,
+    sink: &LoadSink,
+) {
     let stale = || cancel.load(atomic::Ordering::Relaxed);
     if let Some(w) = watch {
         w.want(req.generation, Want::Dirs(vec![req.dir.clone()]));
@@ -1190,53 +1530,117 @@ fn load_search(req: LoadRequest, watch: Option<&Arc<Watch>>, cancel: &Arc<Atomic
     let started = Instant::now();
     let (mut found, mut shown, mut next_show) = (Vec::new(), 0, SEARCH_FIRST_SHOW);
     let skip = |p: &Path| match &req.search_skips_trash {
-        Some((home, uid)) => p == home || p.file_name().is_some_and(|n| n == ".Trash" || n.as_bytes() == format!(".Trash-{uid}").as_bytes()),
+        Some((home, uid)) => {
+            p == home
+                || p.file_name().is_some_and(|n| {
+                    n == ".Trash" || n.as_bytes() == format!(".Trash-{uid}").as_bytes()
+                })
+        }
         None => false,
     };
-    let result = crate::search::walk_skipping(&req.dir, &query, req.show_hidden, limit, &skip, &mut |step| {
-        match step {
-            crate::search::Step::Found(f) => {
-                found.push(f);
-                return !stale();
-            }
-            crate::search::Step::Tick if stale() => return false,
-            crate::search::Step::Tick => {
-                if let Some(d) = req.slow_read {
-                    std::thread::sleep(d);
+    let result = crate::search::walk_skipping(
+        &req.dir,
+        &query,
+        req.show_hidden,
+        limit,
+        &skip,
+        &mut |step| {
+            match step {
+                crate::search::Step::Found(f) => {
+                    found.push(f);
+                    return !stale();
                 }
-                if found.len() > shown && started.elapsed() >= next_show {
-                    shown = found.len();
-                    next_show = started.elapsed() + SEARCH_SHOW_EVERY;
-                    emit(Arc::new(search_listing(&req, &query, &found, None)), req.sort, &req, cancel, false, sink);
+                crate::search::Step::Tick if stale() => return false,
+                crate::search::Step::Tick => {
+                    if let Some(d) = req.slow_read {
+                        std::thread::sleep(d);
+                    }
+                    if found.len() > shown && started.elapsed() >= next_show {
+                        shown = found.len();
+                        next_show = started.elapsed() + SEARCH_SHOW_EVERY;
+                        emit(
+                            Arc::new(search_listing(&req, &query, &found, None)),
+                            req.sort,
+                            &req,
+                            cancel,
+                            false,
+                            sink,
+                        );
+                    }
                 }
             }
-        }
-        true
-    });
+            true
+        },
+    );
     match result {
-        Ok(Some(walked)) => emit(Arc::new(search_listing(&req, &query, &found, Some(walked))), req.sort, &req, cancel, true, sink),
+        Ok(Some(walked)) => emit(
+            Arc::new(search_listing(&req, &query, &found, Some(walked))),
+            req.sort,
+            &req,
+            cancel,
+            true,
+            sink,
+        ),
         Ok(None) => {}
-        Err(e) if !stale() => sink(LoadEvent::Failed { generation: req.generation, dir: req.dir.clone(), error: describe(&e), gone: None }),
+        Err(e) if !stale() => sink(LoadEvent::Failed {
+            generation: req.generation,
+            dir: req.dir.clone(),
+            error: describe(&e),
+            gone: None,
+        }),
         Err(_) => {}
     }
 }
 
 /// The results so far as a listing, complete once the walk is `done`.
-fn search_listing(req: &LoadRequest, query: &str, found: &[crate::search::Found], done: Option<crate::search::Walked>) -> Listing {
-    let mut l = Listing { dir: req.dir.clone(), fd: None, names: Vec::new(), slots: Vec::new(), meta: Vec::new(), complete: done.is_some(), read_error: None, slow_stat: None, trash: None, recent: None, search: None, counts: Default::default(), policy: OnceLock::new() };
+fn search_listing(
+    req: &LoadRequest,
+    query: &str,
+    found: &[crate::search::Found],
+    done: Option<crate::search::Walked>,
+) -> Listing {
+    let mut l = Listing {
+        dir: req.dir.clone(),
+        fd: None,
+        names: Vec::new(),
+        slots: Vec::new(),
+        meta: Vec::new(),
+        complete: done.is_some(),
+        read_error: None,
+        slow_stat: None,
+        trash: None,
+        recent: None,
+        search: None,
+        counts: Default::default(),
+        policy: OnceLock::new(),
+    };
     let mut paths = Vec::with_capacity(found.len());
     for f in found {
-        let Some(name) = f.path.file_name().map(|n| n.as_bytes()) else { continue };
+        let Some(name) = f.path.file_name().map(|n| n.as_bytes()) else {
+            continue;
+        };
         if name.len() > u16::MAX as usize || l.names.len() + name.len() > u32::MAX as usize {
             continue;
         }
-        l.slots.push(Slot { off: l.names.len() as u32, len: name.len() as u16, kind: f.kind });
+        l.slots.push(Slot {
+            off: l.names.len() as u32,
+            len: name.len() as u16,
+            kind: f.kind,
+        });
         l.names.extend_from_slice(name);
-        l.meta.push(Meta { size: AtomicU64::new(f.size.unwrap_or(SIZE_FAILED)), mtime: AtomicI64::new(f.mtime) });
+        l.meta.push(Meta {
+            size: AtomicU64::new(f.size.unwrap_or(SIZE_FAILED)),
+            mtime: AtomicI64::new(f.mtime),
+        });
         paths.push(f.path.clone());
     }
     let walked = done.unwrap_or_default();
-    l.search = Some(Arc::new(SearchRows { query: query.to_string(), paths, truncated: walked.truncated, unreadable: walked.unreadable }));
+    l.search = Some(Arc::new(SearchRows {
+        query: query.to_string(),
+        paths,
+        truncated: walked.truncated,
+        unreadable: walked.unreadable,
+    }));
     l
 }
 
@@ -1244,7 +1648,10 @@ fn search_listing(req: &LoadRequest, query: &str, found: &[crate::search::Found]
 fn read_list(path: &Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     const MAX: u64 = 64 * 1024 * 1024;
-    let f = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
     let m = f.metadata()?;
     if !m.is_file() {
         return Err(std::io::Error::other("it isn't a file"));
@@ -1262,7 +1669,13 @@ fn trash_snapshot(l: &Listing, t: &TrashRows) -> Listing {
 
 /// Works out what symlinks point at, on a thread of its own. If that stalls, the rows
 /// go out as they are in the meantime.
-fn resolve_kinds(l: &mut Listing, unresolved: Vec<u32>, req: &LoadRequest, cancel: &Arc<AtomicBool>, sink: &LoadSink) {
+fn resolve_kinds(
+    l: &mut Listing,
+    unresolved: Vec<u32>,
+    req: &LoadRequest,
+    cancel: &Arc<AtomicBool>,
+    sink: &LoadSink,
+) {
     if unresolved.is_empty() {
         return;
     }
@@ -1270,13 +1683,18 @@ fn resolve_kinds(l: &mut Listing, unresolved: Vec<u32>, req: &LoadRequest, cance
     let Some(fd) = l.fd.clone() else { return };
     let slow = req.slow_stat;
     let (tx, rx) = mpsc::channel();
-    let spawned = std::thread::Builder::new().name("gannet-links".into()).spawn(move || {
-        if let Some(d) = slow {
-            std::thread::sleep(d);
-        }
-        let kinds: Vec<Kind> = names.iter().map(|n| CString::new(n.as_slice()).map_or(Kind::Other, |n| resolved_kind(&fd, &n))).collect();
-        let _ = tx.send(kinds);
-    });
+    let spawned = std::thread::Builder::new()
+        .name("gannet-links".into())
+        .spawn(move || {
+            if let Some(d) = slow {
+                std::thread::sleep(d);
+            }
+            let kinds: Vec<Kind> = names
+                .iter()
+                .map(|n| CString::new(n.as_slice()).map_or(Kind::Other, |n| resolved_kind(&fd, &n)))
+                .collect();
+            let _ = tx.send(kinds);
+        });
     if spawned.is_err() {
         return;
     }
@@ -1296,12 +1714,16 @@ fn resolve_kinds(l: &mut Listing, unresolved: Vec<u32>, req: &LoadRequest, cance
 }
 
 fn resolved_kind(dir: &File, name: &CStr) -> Kind {
-    let Ok(st) = statat(dir.as_fd(), name, AtFlags::SYMLINK_NOFOLLOW) else { return Kind::Other };
+    let Ok(st) = statat(dir.as_fd(), name, AtFlags::SYMLINK_NOFOLLOW) else {
+        return Kind::Other;
+    };
     match FileType::from_raw_mode(st.st_mode as _) {
         FileType::RegularFile => Kind::File,
         FileType::Directory => Kind::Dir,
         FileType::Symlink => match statat(dir.as_fd(), name, AtFlags::empty()) {
-            Ok(t) if FileType::from_raw_mode(t.st_mode as _) == FileType::Directory => Kind::LinkDir,
+            Ok(t) if FileType::from_raw_mode(t.st_mode as _) == FileType::Directory => {
+                Kind::LinkDir
+            }
             _ => Kind::Link,
         },
         _ => Kind::Other,
@@ -1311,7 +1733,10 @@ fn resolved_kind(dir: &File, name: &CStr) -> Kind {
 /// Partial results are always in name order: a size or time order would mean statting
 /// everything read so far, again for each partial result, while the read waits.
 fn publish_partial(l: Listing, req: &LoadRequest, cancel: &Arc<AtomicBool>, sink: &LoadSink) {
-    let order = SortSpec { key: SortKey::Name, descending: false };
+    let order = SortSpec {
+        key: SortKey::Name,
+        descending: false,
+    };
     emit(Arc::new(l), order, req, cancel, false, sink);
 }
 
@@ -1319,13 +1744,15 @@ fn publish_final(l: Arc<Listing>, req: &LoadRequest, cancel: &Arc<AtomicBool>, s
     if req.sort.key != SortKey::Name {
         let (tx, rx) = mpsc::channel();
         let (l2, c2, sort) = (l.clone(), cancel.clone(), req.sort);
-        let spawned = std::thread::Builder::new().name("gannet-stat-all".into()).spawn(move || {
-            l2.stat_all(&c2);
-            if sort.key == SortKey::Size {
-                l2.count_all(&c2);
-            }
-            let _ = tx.send(());
-        });
+        let spawned = std::thread::Builder::new()
+            .name("gannet-stat-all".into())
+            .spawn(move || {
+                l2.stat_all(&c2);
+                if sort.key == SortKey::Size {
+                    l2.count_all(&c2);
+                }
+                let _ = tx.send(());
+            });
         if spawned.is_err() {
             l.stat_all(cancel);
             if sort.key == SortKey::Size {
@@ -1339,7 +1766,14 @@ fn publish_final(l: Arc<Listing>, req: &LoadRequest, cancel: &Arc<AtomicBool>, s
     emit(l, req.sort, req, cancel, true, sink);
 }
 
-fn emit(l: Arc<Listing>, order: SortSpec, req: &LoadRequest, cancel: &Arc<AtomicBool>, settled: bool, sink: &LoadSink) {
+fn emit(
+    l: Arc<Listing>,
+    order: SortSpec,
+    req: &LoadRequest,
+    cancel: &Arc<AtomicBool>,
+    settled: bool,
+    sink: &LoadSink,
+) {
     let sorted = sort_known(&l, order, req.show_hidden);
     let rows = visible_rows(&l, &sorted, req.show_hidden, &req.filter);
     let start = req.first_row.min(rows.len());
@@ -1348,7 +1782,14 @@ fn emit(l: Arc<Listing>, order: SortSpec, req: &LoadRequest, cancel: &Arc<Atomic
         head_start_stats(&l, rows[start..end].to_vec());
     }
     if !cancel.load(atomic::Ordering::Relaxed) {
-        sink(LoadEvent::Ready(Loaded { generation: req.generation, listing: l, sorted, rows, sort: req.sort, settled }));
+        sink(LoadEvent::Ready(Loaded {
+            generation: req.generation,
+            listing: l,
+            sorted,
+            rows,
+            sort: req.sort,
+            settled,
+        }));
     }
 }
 
@@ -1356,10 +1797,12 @@ fn emit(l: Arc<Listing>, order: SortSpec, req: &LoadRequest, cancel: &Arc<Atomic
 fn head_start_stats(l: &Arc<Listing>, ids: Vec<u32>) {
     let (tx, rx) = mpsc::channel();
     let l2 = l.clone();
-    let spawned = std::thread::Builder::new().name("gannet-stat-first".into()).spawn(move || {
-        l2.stat_entries(&ids);
-        let _ = tx.send(());
-    });
+    let spawned = std::thread::Builder::new()
+        .name("gannet-stat-first".into())
+        .spawn(move || {
+            l2.stat_entries(&ids);
+            let _ = tx.send(());
+        });
     if spawned.is_ok() {
         let _ = rx.recv_timeout(STAT_HEAD_START);
     }
@@ -1377,7 +1820,11 @@ pub fn size(bytes: u64) -> String {
         v /= 1000.0;
         u += 1;
     }
-    if v < 100.0 { format!("{v:.1} {}", UNITS[u]) } else { format!("{v:.0} {}", UNITS[u]) }
+    if v < 100.0 {
+        format!("{v:.1} {}", UNITS[u])
+    } else {
+        format!("{v:.0} {}", UNITS[u])
+    }
 }
 
 /// A short, readable reason, without the "(os error N)" suffix.
@@ -1403,7 +1850,11 @@ impl Stater {
 
     /// As `new`, also counting the items in each folder asked for, after its stat, and watching
     /// each with `watch`, for the listing of its generation.
-    pub fn counting(listing: Arc<Listing>, watch: Option<(Arc<Watches>, u64)>, on_progress: impl Fn() + Send + 'static) -> Option<Self> {
+    pub fn counting(
+        listing: Arc<Listing>,
+        watch: Option<(Arc<Watches>, u64)>,
+        on_progress: impl Fn() + Send + 'static,
+    ) -> Option<Self> {
         let (tx, rx) = mpsc::channel::<Vec<u32>>();
         std::thread::Builder::new()
             .name("gannet-stat".into())
@@ -1431,7 +1882,11 @@ impl Stater {
                                 }
                                 break 'chunks;
                             }
-                            any |= listing.count_one(i, &mut buf, watch.as_ref().map(|(w, g)| (&**w, *g)));
+                            any |= listing.count_one(
+                                i,
+                                &mut buf,
+                                watch.as_ref().map(|(w, g)| (&**w, *g)),
+                            );
                         }
                         if any {
                             on_progress();
@@ -1472,7 +1927,22 @@ mod tests {
     }
 
     fn request(dir: &Path) -> LoadRequest {
-        LoadRequest { dir: dir.into(), generation: 1, sort: SortSpec::default(), show_hidden: false, filter: String::new(), first_row: 0, row_count: 64, slow_read: None, slow_stat: None, trash: None, recent: false, search: None, search_skips_trash: None, prior: None }
+        LoadRequest {
+            dir: dir.into(),
+            generation: 1,
+            sort: SortSpec::default(),
+            show_hidden: false,
+            filter: String::new(),
+            first_row: 0,
+            row_count: 64,
+            slow_read: None,
+            slow_stat: None,
+            trash: None,
+            recent: false,
+            search: None,
+            search_skips_trash: None,
+            prior: None,
+        }
     }
 
     /// Runs a load to completion, returning every event in order.
@@ -1503,7 +1973,10 @@ mod tests {
     }
 
     fn row_names(l: &Loaded) -> Vec<String> {
-        l.rows.iter().map(|&i| String::from_utf8_lossy(l.listing.name(i)).into_owned()).collect()
+        l.rows
+            .iter()
+            .map(|&i| String::from_utf8_lossy(l.listing.name(i)).into_owned())
+            .collect()
     }
 
     #[test]
@@ -1513,7 +1986,10 @@ mod tests {
             s.file(n, b"");
         }
         s.dir("zdir");
-        assert_eq!(row_names(&last(run(request(s.path())))), ["zdir", "A", "b9", "b10"]);
+        assert_eq!(
+            row_names(&last(run(request(s.path())))),
+            ["zdir", "A", "b9", "b10"]
+        );
     }
 
     #[test]
@@ -1547,7 +2023,9 @@ mod tests {
     fn missing_folder_reports_a_failure_not_a_panic() {
         let s = Scratch::new();
         let events = run(request(&s.path().join("gone")));
-        assert!(matches!(&events[0], LoadEvent::Failed { error, .. } if error.contains("No such file")));
+        assert!(
+            matches!(&events[0], LoadEvent::Failed { error, .. } if error.contains("No such file"))
+        );
     }
 
     #[test]
@@ -1561,7 +2039,10 @@ mod tests {
             let _ = tx.send(e);
         });
         match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
-            LoadEvent::Failed { gone, error, .. } => assert_eq!((gone, error.contains("No such file")), (Some(s.path().join("a")), true)),
+            LoadEvent::Failed { gone, error, .. } => assert_eq!(
+                (gone, error.contains("No such file")),
+                (Some(s.path().join("a")), true)
+            ),
             LoadEvent::Ready(_) => panic!("listed a missing folder"),
         }
         w.drain();
@@ -1583,7 +2064,9 @@ mod tests {
         let got = run(request(&locked)).remove(0);
         fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         match got {
-            LoadEvent::Failed { gone, error, .. } => assert_eq!((gone, error.as_str()), (None, "Permission denied")),
+            LoadEvent::Failed { gone, error, .. } => {
+                assert_eq!((gone, error.as_str()), (None, "Permission denied"))
+            }
             LoadEvent::Ready(_) => panic!("listed a folder it can't read"),
         }
     }
@@ -1591,9 +2074,21 @@ mod tests {
     #[test]
     fn a_folder_deleted_on_another_nfs_client_is_gone_and_a_lost_mount_isnt() {
         let e = |n| std::io::Error::from_raw_os_error(n);
-        assert!(is_missing(&e(libc::ENOENT)) && is_missing(&e(libc::ENOTDIR)) && is_missing(&e(libc::ESTALE)));
-        assert!(!is_missing(&e(libc::ENOTCONN)) && !is_missing(&e(libc::ENODEV)) && !is_missing(&e(libc::EACCES)));
-        assert!(crate::mounts::inodes_may_change("fuseblk") && crate::mounts::inodes_may_change("fuse.sshfs") && !crate::mounts::inodes_may_change("ext4"));
+        assert!(
+            is_missing(&e(libc::ENOENT))
+                && is_missing(&e(libc::ENOTDIR))
+                && is_missing(&e(libc::ESTALE))
+        );
+        assert!(
+            !is_missing(&e(libc::ENOTCONN))
+                && !is_missing(&e(libc::ENODEV))
+                && !is_missing(&e(libc::EACCES))
+        );
+        assert!(
+            crate::mounts::inodes_may_change("fuseblk")
+                && crate::mounts::inodes_may_change("fuse.sshfs")
+                && !crate::mounts::inodes_may_change("ext4")
+        );
     }
 
     #[test]
@@ -1613,7 +2108,10 @@ mod tests {
         let mut r = request(s.path());
         r.row_count = 10;
         let l = last(run(r));
-        assert!(matches!(l.listing.stat(l.rows[0]), Stat::Known { size: 5, .. }));
+        assert!(matches!(
+            l.listing.stat(l.rows[0]),
+            Stat::Known { size: 5, .. }
+        ));
         assert_eq!(l.listing.stat(l.rows[100]), Stat::Unknown);
     }
 
@@ -1625,10 +2123,16 @@ mod tests {
         s.file("mid", &[0; 10]);
         s.dir("adir");
         let mut r = request(s.path());
-        r.sort = SortSpec { key: SortKey::Size, descending: true };
+        r.sort = SortSpec {
+            key: SortKey::Size,
+            descending: true,
+        };
         assert_eq!(row_names(&last(run(r))), ["adir", "big", "mid", "small"]);
         let mut r = request(s.path());
-        r.sort = SortSpec { key: SortKey::Modified, descending: false };
+        r.sort = SortSpec {
+            key: SortKey::Modified,
+            descending: false,
+        };
         assert_eq!(last(run(r)).rows.len(), 4);
     }
 
@@ -1665,8 +2169,14 @@ mod tests {
         let mut r = request(s.path());
         r.slow_read = Some(Duration::from_millis(10));
         let events = run(r);
-        assert!(events.len() >= 2, "expected partial results, got {} events", events.len());
-        let LoadEvent::Ready(first) = &events[0] else { panic!() };
+        assert!(
+            events.len() >= 2,
+            "expected partial results, got {} events",
+            events.len()
+        );
+        let LoadEvent::Ready(first) = &events[0] else {
+            panic!()
+        };
         assert!(!first.listing.complete);
         assert!(first.rows.len() < 3000);
         assert_eq!(last(events).rows.len(), 3000);
@@ -1705,7 +2215,10 @@ mod tests {
         .unwrap();
         st.request(vec![l.rows[50]]);
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(matches!(l.listing.stat(l.rows[50]), Stat::Known { size: 3, .. }));
+        assert!(matches!(
+            l.listing.stat(l.rows[50]),
+            Stat::Known { size: 3, .. }
+        ));
     }
 
     #[test]
@@ -1720,7 +2233,10 @@ mod tests {
         r.row_count = 0;
         let l = last(run(r));
         let id = |n: &str| l.listing.find(n.as_bytes()).unwrap();
-        assert!(l.listing.wants_count(id("two")) && !l.listing.wants_count(id("plain")), "only folders are counted");
+        assert!(
+            l.listing.wants_count(id("two")) && !l.listing.wants_count(id("plain")),
+            "only folders are counted"
+        );
         let (tx, rx) = mpsc::channel();
         let st = Stater::counting(l.listing.clone(), None, move || {
             let _ = tx.send(());
@@ -1728,8 +2244,18 @@ mod tests {
         .unwrap();
         st.request(vec![id("two"), id("plain")]);
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!((l.listing.items(id("two"), false), l.listing.items(id("two"), true)), (Some(2), Some(3)));
-        assert_eq!(l.listing.items(id("other"), false), None, "a folder not asked for isn't counted");
+        assert_eq!(
+            (
+                l.listing.items(id("two"), false),
+                l.listing.items(id("two"), true)
+            ),
+            (Some(2), Some(3))
+        );
+        assert_eq!(
+            l.listing.items(id("other"), false),
+            None,
+            "a folder not asked for isn't counted"
+        );
         assert_eq!(l.listing.items(id("plain"), false), None);
         // Marked to count again, it keeps its count until it is.
         l.listing.recount(Some(&[id("two")]));
@@ -1750,10 +2276,21 @@ mod tests {
         s.file("lots/.d", b"");
         s.file("file", b"x");
         let mut r = request(s.path());
-        r.sort = SortSpec { key: SortKey::Size, descending: true };
-        assert_eq!(row_names(&last(run(r.clone()))), ["many", "few", "lots", "file"], "by the items that show");
+        r.sort = SortSpec {
+            key: SortKey::Size,
+            descending: true,
+        };
+        assert_eq!(
+            row_names(&last(run(r.clone()))),
+            ["many", "few", "lots", "file"],
+            "by the items that show"
+        );
         r.show_hidden = true;
-        assert_eq!(row_names(&last(run(r))), ["lots", "many", "few", "file"], "hidden ones too, when they show");
+        assert_eq!(
+            row_names(&last(run(r))),
+            ["lots", "many", "few", "file"],
+            "hidden ones too, when they show"
+        );
     }
 
     fn loaded(dir: &Path, sort: SortSpec, prior: Option<Arc<Listing>>) -> Loaded {
@@ -1767,7 +2304,10 @@ mod tests {
     /// and its modified time goes back, always to the same time, so a folder changed and settled
     /// again looks unchanged by that.
     fn settle(dir: &Path) {
-        TRUSTED_AT_ONCE.lock().unwrap().push(dir.parent().unwrap().to_path_buf());
+        TRUSTED_AT_ONCE
+            .lock()
+            .unwrap()
+            .push(dir.parent().unwrap().to_path_buf());
         let t = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
         fs::File::open(dir).unwrap().set_modified(t).unwrap();
     }
@@ -1785,7 +2325,8 @@ mod tests {
         let i = l.find(b"sub").unwrap();
         // A change heard between the folder being opened and read: its watch is spent, so the
         // count mustn't be taken as the last word.
-        DURING_COUNT.with(|h| *h.borrow_mut() = Some(Box::new(|l: &Listing, i| l.recount(Some(&[i])))));
+        DURING_COUNT
+            .with(|h| *h.borrow_mut() = Some(Box::new(|l: &Listing, i| l.recount(Some(&[i])))));
         assert!(count_now(&l, "sub", None));
         DURING_COUNT.with(|h| *h.borrow_mut() = None);
         assert_eq!(l.items(i, false), Some(1));
@@ -1801,17 +2342,27 @@ mod tests {
         s.file("changed/a", b"");
         settle(&s.path().join("kept"));
         settle(&s.path().join("changed"));
-        let size = SortSpec { key: SortKey::Size, descending: true };
+        let size = SortSpec {
+            key: SortKey::Size,
+            descending: true,
+        };
         let l = loaded(s.path(), size, None).listing;
         let (kept, changed) = (l.find(b"kept").unwrap(), l.find(b"changed").unwrap());
-        assert!(!l.wants_count(kept) && l.wants_watch(kept, 0), "counted for the sort, not watched");
+        assert!(
+            !l.wants_count(kept) && l.wants_watch(kept, 0),
+            "counted for the sort, not watched"
+        );
         let w = Watches::new().unwrap();
         let g = w.begin();
         s.file("changed/b", b"");
         assert!(count_now(&l, "kept", Some((&w, g))) && count_now(&l, "changed", Some((&w, g))));
         assert_eq!(w.len(), 2, "both watched now");
         assert!(!l.wants_watch(kept, w.freed()) && !l.wants_count(kept));
-        assert_eq!((l.items(kept, false), l.items(changed, false)), (Some(1), Some(2)), "the one that changed since is read again");
+        assert_eq!(
+            (l.items(kept, false), l.items(changed, false)),
+            (Some(1), Some(2)),
+            "the one that changed since is read again"
+        );
         // A change now is heard.
         s.file("kept/b", b"");
         assert_eq!(w.drain(), [kept]);
@@ -1824,7 +2375,10 @@ mod tests {
         s.file("grew/a", b"");
         settle(&s.path().join("same"));
         settle(&s.path().join("grew"));
-        let size = SortSpec { key: SortKey::Size, descending: true };
+        let size = SortSpec {
+            key: SortKey::Size,
+            descending: true,
+        };
         let old = loaded(s.path(), size, None).listing;
         s.file("grew/b", b"");
         s.file("new/a", b"");
@@ -1837,15 +2391,32 @@ mod tests {
         // Which folders a count opens, on this thread.
         let read = Arc::new(Mutex::new(Vec::new()));
         let r2 = read.clone();
-        DURING_COUNT.with(|h| *h.borrow_mut() = Some(Box::new(move |l: &Listing, i| r2.lock().unwrap().push(String::from_utf8_lossy(l.name(i)).into_owned()))));
+        DURING_COUNT.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |l: &Listing, i| {
+                r2.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(l.name(i)).into_owned())
+            }))
+        });
         let mut buf = Vec::new();
         l.count_entries(&(0..l.len() as u32).collect::<Vec<_>>(), &mut buf, None);
         DURING_COUNT.with(|h| *h.borrow_mut() = None);
         let mut read = read.lock().unwrap().clone();
         read.sort();
-        assert_eq!(read, ["grew", "new"], "the unchanged folder isn't read again");
+        assert_eq!(
+            read,
+            ["grew", "new"],
+            "the unchanged folder isn't read again"
+        );
         let id = |n: &str| l.find(n.as_bytes()).unwrap();
-        assert_eq!((l.items(id("same"), false), l.items(id("grew"), false), l.items(id("new"), false)), (Some(1), Some(2), Some(1)));
+        assert_eq!(
+            (
+                l.items(id("same"), false),
+                l.items(id("grew"), false),
+                l.items(id("new"), false)
+            ),
+            (Some(1), Some(2), Some(1))
+        );
     }
 
     #[test]
@@ -1864,10 +2435,20 @@ mod tests {
         r.row_count = 0;
         let l = last(run(r)).listing;
         let id = |n: &str| l.find(n.as_bytes()).unwrap();
-        assert_eq!(l.items(id("grew"), false), Some(1), "shown from the last listing at once");
-        assert!(l.wants_count(id("same")) && l.wants_count(id("grew")), "until its stat says");
+        assert_eq!(
+            l.items(id("grew"), false),
+            Some(1),
+            "shown from the last listing at once"
+        );
+        assert!(
+            l.wants_count(id("same")) && l.wants_count(id("grew")),
+            "until its stat says"
+        );
         l.stat_entries(&[id("same"), id("grew")]);
-        assert!(!l.wants_count(id("same")), "the same folder, unchanged: its count stands");
+        assert!(
+            !l.wants_count(id("same")),
+            "the same folder, unchanged: its count stands"
+        );
         assert!(l.wants_count(id("grew")), "changed since: read again");
     }
 
@@ -1884,7 +2465,10 @@ mod tests {
         let l = last(run(r)).listing;
         assert_eq!(l.items(0, false), Some(1), "shown from the last listing");
         l.stat_entries(&[0]);
-        assert!(l.wants_count(0), "but its time was too new to trust, so it's read again");
+        assert!(
+            l.wants_count(0),
+            "but its time was too new to trust, so it's read again"
+        );
     }
 
     #[test]
@@ -1904,7 +2488,11 @@ mod tests {
         let mut buf = Vec::new();
         let reads = READS.with(|r| r.get());
         assert!(l.count_entries(&[0], &mut buf, None));
-        assert_eq!(READS.with(|r| r.get()), reads, "opened to check its target's stamp, not read");
+        assert_eq!(
+            READS.with(|r| r.get()),
+            reads,
+            "opened to check its target's stamp, not read"
+        );
         assert_eq!(l.items(0, false), Some(1));
         assert!(!l.wants_count(0));
         // A file added with the folder's modified time put back, as rsync -t would: its changed
@@ -1932,7 +2520,10 @@ mod tests {
         assert!(count_now(&l, "a", Some((&w, g))));
         w.fail_adds(false);
         let a = l.find(b"a").unwrap();
-        assert!(!l.wants_watch(a, w.freed()), "not tried again on every scroll");
+        assert!(
+            !l.wants_watch(a, w.freed()),
+            "not tried again on every scroll"
+        );
         // Another folder's watch goes, which frees a place.
         assert!(count_now(&l, "b", Some((&w, g))));
         fs::File::create(s.path().join("b/y")).unwrap();
@@ -1961,7 +2552,9 @@ mod tests {
         spawn_load(request(&fifo), move |e| {
             let _ = tx.send(e);
         });
-        let got = rx.recv_timeout(Duration::from_secs(3)).expect("opening a FIFO must not block");
+        let got = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("opening a FIFO must not block");
         assert!(matches!(got, LoadEvent::Failed { .. }));
     }
 
@@ -1978,18 +2571,30 @@ mod tests {
         spawn_load(r, move |e| {
             let _ = tx.send(e);
         });
-        let Ok(LoadEvent::Ready(first)) = rx.recv_timeout(Duration::from_secs(5)) else { panic!("no result") };
-        assert!(start.elapsed() < Duration::from_millis(1000), "rows took {:?}", start.elapsed());
+        let Ok(LoadEvent::Ready(first)) = rx.recv_timeout(Duration::from_secs(5)) else {
+            panic!("no result")
+        };
+        assert!(
+            start.elapsed() < Duration::from_millis(1000),
+            "rows took {:?}",
+            start.elapsed()
+        );
         assert!(!first.settled);
         assert_eq!(first.rows.len(), 3);
-        assert_eq!(first.listing.kind(first.listing.find(b"lnk").unwrap()), Kind::Link);
+        assert_eq!(
+            first.listing.kind(first.listing.find(b"lnk").unwrap()),
+            Kind::Link
+        );
         let last = loop {
             match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
                 LoadEvent::Ready(l) if l.settled => break l,
                 _ => {}
             }
         };
-        assert_eq!(last.listing.kind(last.listing.find(b"lnk").unwrap()), Kind::LinkDir);
+        assert_eq!(
+            last.listing.kind(last.listing.find(b"lnk").unwrap()),
+            Kind::LinkDir
+        );
     }
 
     #[test]
@@ -2003,8 +2608,14 @@ mod tests {
         spawn_load(r, move |e| {
             let _ = tx.send(e);
         });
-        let Ok(LoadEvent::Ready(first)) = rx.recv_timeout(Duration::from_secs(5)) else { panic!("no result") };
-        assert!(start.elapsed() < Duration::from_millis(1000), "rows took {:?}", start.elapsed());
+        let Ok(LoadEvent::Ready(first)) = rx.recv_timeout(Duration::from_secs(5)) else {
+            panic!("no result")
+        };
+        assert!(
+            start.elapsed() < Duration::from_millis(1000),
+            "rows took {:?}",
+            start.elapsed()
+        );
         assert_eq!(first.listing.stat(first.rows[0]), Stat::Unknown);
     }
 
@@ -2014,11 +2625,16 @@ mod tests {
         s.file("a", &[0; 1]);
         s.file("b", &[0; 9]);
         let mut r = request(s.path());
-        r.sort = SortSpec { key: SortKey::Size, descending: true };
+        r.sort = SortSpec {
+            key: SortKey::Size,
+            descending: true,
+        };
         r.row_count = 0;
         r.slow_stat = Some(Duration::from_millis(800));
         let events = run(r);
-        let LoadEvent::Ready(first) = &events[0] else { panic!() };
+        let LoadEvent::Ready(first) = &events[0] else {
+            panic!()
+        };
         assert!(!first.settled);
         assert_eq!(row_names(first), ["a", "b"]);
         assert_eq!(row_names(&last(events)), ["b", "a"]);
@@ -2031,13 +2647,23 @@ mod tests {
             s.file(&format!("f{i}"), b"");
         }
         let mut r = request(s.path());
-        r.sort = SortSpec { key: SortKey::Size, descending: false };
+        r.sort = SortSpec {
+            key: SortKey::Size,
+            descending: false,
+        };
         r.row_count = 0;
         r.slow_read = Some(Duration::from_millis(10));
         let events = run(r);
-        let LoadEvent::Ready(first) = &events[0] else { panic!() };
+        let LoadEvent::Ready(first) = &events[0] else {
+            panic!()
+        };
         assert!(!first.settled);
-        assert!(first.rows.iter().all(|&i| first.listing.stat(i) == Stat::Unknown));
+        assert!(
+            first
+                .rows
+                .iter()
+                .all(|&i| first.listing.stat(i) == Stat::Unknown)
+        );
     }
 
     #[test]
@@ -2050,7 +2676,11 @@ mod tests {
         let mut r = request(s.path());
         r.slow_read = Some(Duration::from_millis(10));
         let events = run(r);
-        assert!(events.len() >= 2, "expected partial results, got {}", events.len());
+        assert!(
+            events.len() >= 2,
+            "expected partial results, got {}",
+            events.len()
+        );
     }
 
     #[test]
@@ -2068,7 +2698,10 @@ mod tests {
             let pid = libc::fork();
             assert!(pid >= 0);
             if pid == 0 {
-                let lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+                let lim = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
                 libc::setrlimit(libc::RLIMIT_NPROC, &lim);
                 let (tx, rx) = mpsc::channel();
                 let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2081,7 +2714,10 @@ mod tests {
             }
             let mut status = 0;
             libc::waitpid(pid, &mut status, 0);
-            assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "status {status}");
+            assert!(
+                libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+                "status {status}"
+            );
         }
     }
 
@@ -2094,7 +2730,11 @@ mod tests {
         }
         let l = last(run(request(s.path())));
         assert_eq!(l.rows.len(), 20_000);
-        assert!(l.rows.windows(2).all(|w| natural_cmp(l.listing.name(w[0]), l.listing.name(w[1])) == Ordering::Less));
+        assert!(
+            l.rows
+                .windows(2)
+                .all(|w| natural_cmp(l.listing.name(w[0]), l.listing.name(w[1])) == Ordering::Less)
+        );
     }
 
     #[test]
@@ -2116,11 +2756,24 @@ mod tests {
         // An item with no info file still shows, under its own name, but can't be restored.
         fs::write(home.join("files/stray"), b"").unwrap();
         let mut req = request(&home.join("files"));
-        req.trash = Some(TrashSpec { home_trash: home.clone(), uid, disks_give_up: DISKS_GIVE_UP, mounts: Some(vec![crate::mounts::Mount { point: disk.clone(), fs_type: "ext4".into(), source: "/dev/sdz1".into() }]) });
+        req.trash = Some(TrashSpec {
+            home_trash: home.clone(),
+            uid,
+            disks_give_up: DISKS_GIVE_UP,
+            mounts: Some(vec![crate::mounts::Mount {
+                point: disk.clone(),
+                fs_type: "ext4".into(),
+                source: "/dev/sdz1".into(),
+            }]),
+        });
         let l = last(run(req));
         assert!(l.listing.is_trash());
         assert_eq!(row_names(&l), ["a.txt", "a.txt", "far.txt", "stray"]);
-        let by_path = |p: &Path| (0..l.listing.len() as u32).find(|&i| l.listing.path(i) == p).unwrap();
+        let by_path = |p: &Path| {
+            (0..l.listing.len() as u32)
+                .find(|&i| l.listing.path(i) == p)
+                .unwrap()
+        };
         for t in [&a1, &a2, &far] {
             let i = by_path(&t.file);
             assert_eq!(l.listing.trashed(i).as_ref(), Some(t));
@@ -2131,8 +2784,17 @@ mod tests {
         // Sizes come from the item where it is now, and the date from when it was trashed.
         let i = by_path(&far.file);
         l.listing.stat_entries(&[i]);
-        let deleted = trash::parse_info(&fs::read(&far.info).unwrap(), Some(&disk)).unwrap().deleted.unwrap();
-        assert_eq!(l.listing.stat(i), Stat::Known { size: 3, mtime: deleted });
+        let deleted = trash::parse_info(&fs::read(&far.info).unwrap(), Some(&disk))
+            .unwrap()
+            .deleted
+            .unwrap();
+        assert_eq!(
+            l.listing.stat(i),
+            Stat::Known {
+                size: 3,
+                mtime: deleted
+            }
+        );
         // The disk's Trash folder is held open too, which matters for unmounting it.
         let held = l.listing.held_dirs();
         assert!(held.iter().any(|d| d.starts_with(&disk)), "{held:?}");
@@ -2141,26 +2803,58 @@ mod tests {
     #[test]
     fn recent_lists_files_that_are_still_there_newest_first() {
         let s = Scratch::new();
-        let (old, new, dir) = (s.file("a/old.txt", b"1"), s.file("b/new.txt", b"22"), s.dir("c/folder"));
+        let (old, new, dir) = (
+            s.file("a/old.txt", b"1"),
+            s.file("b/new.txt", b"22"),
+            s.dir("c/folder"),
+        );
         let same_name = s.file("c/old.txt", b"333");
         let uri = |p: &Path| crate::uri::to_file_uri(p);
         let xbel = format!(
             "<xbel>\n<bookmark href=\"{}\" visited=\"2026-01-01T00:00:00Z\"/>\n<bookmark href=\"{}\" visited=\"2026-03-01T00:00:00Z\"/>\n<bookmark href=\"{}\" visited=\"2026-02-01T00:00:00Z\"/>\n<bookmark href=\"{}\" visited=\"2026-04-01T00:00:00Z\"/>\n<bookmark href=\"{}\" visited=\"2026-05-01T00:00:00Z\"/>\n</xbel>",
-            uri(&old), uri(&new), uri(&dir), uri(&s.path().join("gone.txt")), uri(&same_name)
+            uri(&old),
+            uri(&new),
+            uri(&dir),
+            uri(&s.path().join("gone.txt")),
+            uri(&same_name)
         );
         let list = s.file("data/recently-used.xbel", xbel.as_bytes());
         let mut req = request(&list);
         req.recent = true;
-        req.sort = SortSpec { key: SortKey::Modified, descending: true };
+        req.sort = SortSpec {
+            key: SortKey::Modified,
+            descending: true,
+        };
         let l = last(run(req));
         assert!(l.listing.is_recent() && l.listing.read_error.is_none());
-        assert_eq!(row_names(&l), ["old.txt", "new.txt", "folder", "old.txt"], "newest first, the missing one left out");
+        assert_eq!(
+            row_names(&l),
+            ["old.txt", "new.txt", "folder", "old.txt"],
+            "newest first, the missing one left out"
+        );
         let paths: Vec<_> = l.rows.iter().map(|&i| l.listing.path(i)).collect();
-        assert_eq!(paths, [same_name.clone(), new.clone(), dir.clone(), old.clone()]);
-        assert_eq!(l.listing.location(l.rows[0]), Some(s.path().join("c").as_path()));
+        assert_eq!(
+            paths,
+            [same_name.clone(), new.clone(), dir.clone(), old.clone()]
+        );
+        assert_eq!(
+            l.listing.location(l.rows[0]),
+            Some(s.path().join("c").as_path())
+        );
         assert!(l.listing.kind(l.rows[2]).is_dirlike());
-        assert_eq!(l.listing.stat(l.rows[1]), Stat::Known { size: 2, mtime: crate::recent::parse_utc("2026-03-01T00:00:00Z").unwrap() }, "the date is when it was used");
-        assert_ne!(l.listing.key(l.rows[0]), l.listing.key(l.rows[3]), "two files of one name stay apart");
+        assert_eq!(
+            l.listing.stat(l.rows[1]),
+            Stat::Known {
+                size: 2,
+                mtime: crate::recent::parse_utc("2026-03-01T00:00:00Z").unwrap()
+            },
+            "the date is when it was used"
+        );
+        assert_ne!(
+            l.listing.key(l.rows[0]),
+            l.listing.key(l.rows[3]),
+            "two files of one name stay apart"
+        );
         // No list yet is an empty Recent, not an error.
         let mut req = request(&s.path().join("data/none.xbel"));
         req.recent = true;
@@ -2176,8 +2870,14 @@ mod tests {
         symlink(&real, s.path().join("stick")).unwrap();
         let l = last(run(request(&s.path().join("stick"))));
         let held = l.listing.held_dirs();
-        assert!(held.contains(&s.path().join("stick")), "as it was named: {held:?}");
-        assert!(held.contains(&fs::canonicalize(&real).unwrap()), "and where it really is: {held:?}");
+        assert!(
+            held.contains(&s.path().join("stick")),
+            "as it was named: {held:?}"
+        );
+        assert!(
+            held.contains(&fs::canonicalize(&real).unwrap()),
+            "and where it really is: {held:?}"
+        );
     }
 
     #[test]
@@ -2185,14 +2885,23 @@ mod tests {
         let s = Scratch::new();
         let home = s.path().join("data/Trash");
         let mut req = request(&home.join("files"));
-        req.trash = Some(TrashSpec { home_trash: home.clone(), uid: 1000, disks_give_up: DISKS_GIVE_UP, mounts: Some(Vec::new()) });
+        req.trash = Some(TrashSpec {
+            home_trash: home.clone(),
+            uid: 1000,
+            disks_give_up: DISKS_GIVE_UP,
+            mounts: Some(Vec::new()),
+        });
         let l = last(run(req));
         assert!(l.listing.is_empty() && l.listing.read_error.is_none());
         assert!(home.join("info").is_dir());
     }
 
     fn disk_mount(point: &Path) -> crate::mounts::Mount {
-        crate::mounts::Mount { point: point.to_path_buf(), fs_type: "ext4".into(), source: "/dev/sdz1".into() }
+        crate::mounts::Mount {
+            point: point.to_path_buf(),
+            fs_type: "ext4".into(),
+            source: "/dev/sdz1".into(),
+        }
     }
 
     #[test]
@@ -2205,10 +2914,20 @@ mod tests {
         let mut req = request(&home.join("files"));
         // Each entry read waits this long, and only the other disk has one.
         req.slow_read = Some(Duration::from_millis(400));
-        req.trash = Some(TrashSpec { home_trash: home.clone(), uid, disks_give_up: DISKS_GIVE_UP, mounts: Some(vec![disk_mount(&disk)]) });
+        req.trash = Some(TrashSpec {
+            home_trash: home.clone(),
+            uid,
+            disks_give_up: DISKS_GIVE_UP,
+            mounts: Some(vec![disk_mount(&disk)]),
+        });
         let events = run(req);
-        let Some(LoadEvent::Ready(first)) = events.first() else { panic!("no rows") };
-        assert!(!first.settled && first.listing.is_empty() && first.listing.is_trash(), "the home Trash shows first");
+        let Some(LoadEvent::Ready(first)) = events.first() else {
+            panic!("no rows")
+        };
+        assert!(
+            !first.settled && first.listing.is_empty() && first.listing.is_trash(),
+            "the home Trash shows first"
+        );
         let l = last(events);
         assert_eq!(row_names(&l), ["far"]);
     }
@@ -2219,15 +2938,30 @@ mod tests {
         let home = s.path().join("data/Trash");
         s.file("data/Trash/files/x", b"");
         fs::create_dir_all(home.join("info")).unwrap();
-        rustix::fs::mknodat(rustix::fs::CWD, home.join("info/x.trashinfo"), rustix::fs::FileType::Fifo, rustix::fs::Mode::from_raw_mode(0o600), 0).unwrap();
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            home.join("info/x.trashinfo"),
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
         let mut req = request(&home.join("files"));
-        req.trash = Some(TrashSpec { home_trash: home.clone(), uid: 1000, disks_give_up: DISKS_GIVE_UP, mounts: Some(Vec::new()) });
+        req.trash = Some(TrashSpec {
+            home_trash: home.clone(),
+            uid: 1000,
+            disks_give_up: DISKS_GIVE_UP,
+            mounts: Some(Vec::new()),
+        });
         let (tx, rx) = mpsc::channel();
         spawn_load(req, move |e| {
             let _ = tx.send(e);
         });
         loop {
-            match rx.recv_timeout(Duration::from_secs(5)).expect("the load must finish") {
+            match rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the load must finish")
+            {
                 LoadEvent::Ready(l) if l.settled => {
                     assert_eq!(row_names(&l), ["x"]);
                     assert!(l.listing.trashed(l.rows[0]).is_none());
@@ -2248,7 +2982,12 @@ mod tests {
         trash::trash(&c, &s.file("work/a", b"1")).unwrap();
         trash::trash(&c, &s.file("work/a", b"2")).unwrap();
         let mut req = request(&home.join("files"));
-        req.trash = Some(TrashSpec { home_trash: home, uid: 1000, disks_give_up: DISKS_GIVE_UP, mounts: Some(Vec::new()) });
+        req.trash = Some(TrashSpec {
+            home_trash: home,
+            uid: 1000,
+            disks_give_up: DISKS_GIVE_UP,
+            mounts: Some(Vec::new()),
+        });
         let l = last(run(req));
         assert_eq!(row_names(&l), ["a", "a"]);
         assert_ne!(l.listing.key(0), l.listing.key(1));
@@ -2265,28 +3004,48 @@ mod tests {
         // Each entry read waits a minute, and only the other disk has one: it stands in
         // for a disk that's stopped answering.
         req.slow_read = Some(Duration::from_secs(60));
-        req.trash = Some(TrashSpec { home_trash: home.clone(), uid, disks_give_up: Duration::from_millis(300), mounts: Some(vec![disk_mount(&disk)]) });
+        req.trash = Some(TrashSpec {
+            home_trash: home.clone(),
+            uid,
+            disks_give_up: Duration::from_millis(300),
+            mounts: Some(vec![disk_mount(&disk)]),
+        });
         let (tx, rx) = mpsc::channel();
         spawn_load(req, move |e| {
             let _ = tx.send(e);
         });
         let started = Instant::now();
         loop {
-            match rx.recv_timeout(Duration::from_secs(10)).expect("the load must finish") {
+            match rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the load must finish")
+            {
                 LoadEvent::Ready(l) if l.settled => {
                     assert!(l.listing.is_empty());
-                    assert!(l.listing.read_error.as_deref().is_some_and(|e| e.contains("didn't answer")));
+                    assert!(
+                        l.listing
+                            .read_error
+                            .as_deref()
+                            .is_some_and(|e| e.contains("didn't answer"))
+                    );
                     break;
                 }
                 LoadEvent::Ready(_) => {}
                 LoadEvent::Failed { error, .. } => panic!("{error}"),
             }
         }
-        assert!(started.elapsed() < Duration::from_secs(10), "finished without the other disk");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "finished without the other disk"
+        );
     }
 
     fn search_request(dir: &Path, query: &str) -> LoadRequest {
-        LoadRequest { search: Some(query.into()), filter: query.into(), ..request(dir) }
+        LoadRequest {
+            search: Some(query.into()),
+            filter: query.into(),
+            ..request(dir)
+        }
     }
 
     #[test]
@@ -2300,23 +3059,58 @@ mod tests {
         assert!(l.listing.complete);
         assert_eq!(l.listing.search_query(), Some("match"));
         let paths: Vec<PathBuf> = l.rows.iter().map(|&i| l.listing.path(i)).collect();
-        assert_eq!(paths, [s.path().join("a-match-dir"), s.path().join("match-here"), s.path().join("sub/deeper/Match.txt")], "folders first, then by name");
+        assert_eq!(
+            paths,
+            [
+                s.path().join("a-match-dir"),
+                s.path().join("match-here"),
+                s.path().join("sub/deeper/Match.txt")
+            ],
+            "folders first, then by name"
+        );
         let deep = l.rows[2];
-        assert_eq!(l.listing.location(deep), Some(s.path().join("sub/deeper").as_path()));
-        assert_eq!(&*l.listing.key(deep), s.path().join("sub/deeper/Match.txt").as_os_str().as_bytes(), "two matches can share a name");
-        assert!(matches!(l.listing.stat(deep), Stat::Known { size: 3, .. }), "sizes are there from the start");
+        assert_eq!(
+            l.listing.location(deep),
+            Some(s.path().join("sub/deeper").as_path())
+        );
+        assert_eq!(
+            &*l.listing.key(deep),
+            s.path().join("sub/deeper/Match.txt").as_os_str().as_bytes(),
+            "two matches can share a name"
+        );
+        assert!(
+            matches!(l.listing.stat(deep), Stat::Known { size: 3, .. }),
+            "sizes are there from the start"
+        );
     }
 
     #[test]
     fn a_search_leaves_out_every_trash_folder() {
         let s = Scratch::new();
-        for p in ["data/Trash/files/hit", "data/Trash/info/hit.trashinfo", "disk/.Trash-1000/files/hit", "disk/.Trash/1000/files/hit", "keep/hit", "keep/.Trash-other/hit"] {
+        for p in [
+            "data/Trash/files/hit",
+            "data/Trash/info/hit.trashinfo",
+            "disk/.Trash-1000/files/hit",
+            "disk/.Trash/1000/files/hit",
+            "keep/hit",
+            "keep/.Trash-other/hit",
+        ] {
             s.file(p, b"");
         }
-        let req = LoadRequest { show_hidden: true, search_skips_trash: Some((s.path().join("data/Trash"), 1000)), ..search_request(s.path(), "hit") };
+        let req = LoadRequest {
+            show_hidden: true,
+            search_skips_trash: Some((s.path().join("data/Trash"), 1000)),
+            ..search_request(s.path(), "hit")
+        };
         let l = last(run(req));
         let paths: Vec<PathBuf> = l.rows.iter().map(|&i| l.listing.path(i)).collect();
-        assert_eq!(paths, [s.path().join("keep/.Trash-other/hit"), s.path().join("keep/hit")]);
+        assert_eq!(
+            paths,
+            [
+                s.path().join("keep/.Trash-other/hit"),
+                s.path().join("keep/hit")
+            ]
+        );
     }
 
     #[test]
@@ -2326,7 +3120,11 @@ mod tests {
             s.file(&format!("{d}/same"), b"");
         }
         let l = last(run(search_request(s.path(), "same")));
-        let folders: Vec<PathBuf> = l.rows.iter().map(|&i| l.listing.location(i).unwrap().to_path_buf()).collect();
+        let folders: Vec<PathBuf> = l
+            .rows
+            .iter()
+            .map(|&i| l.listing.location(i).unwrap().to_path_buf())
+            .collect();
         assert_eq!(folders, ["c", "d1", "d2", "d10"].map(|d| s.path().join(d)));
     }
 
@@ -2336,11 +3134,26 @@ mod tests {
         for i in 0..30 {
             s.file(&format!("d{i}/hit-{i}"), b"");
         }
-        let req = LoadRequest { slow_read: Some(Duration::from_millis(5)), ..search_request(s.path(), "hit") };
+        let req = LoadRequest {
+            slow_read: Some(Duration::from_millis(5)),
+            ..search_request(s.path(), "hit")
+        };
         let events = run(req);
-        let ready: Vec<&Loaded> = events.iter().filter_map(|e| if let LoadEvent::Ready(l) = e { Some(l) } else { None }).collect();
+        let ready: Vec<&Loaded> = events
+            .iter()
+            .filter_map(|e| {
+                if let LoadEvent::Ready(l) = e {
+                    Some(l)
+                } else {
+                    None
+                }
+            })
+            .collect();
         assert!(ready.len() >= 2, "only {} snapshots", ready.len());
-        assert!(!ready[0].settled && !ready[0].listing.complete && !ready[0].rows.is_empty(), "some before the end");
+        assert!(
+            !ready[0].settled && !ready[0].listing.complete && !ready[0].rows.is_empty(),
+            "some before the end"
+        );
         let end = ready.last().unwrap();
         assert!(end.settled && end.listing.complete);
         assert_eq!(end.rows.len(), 30);
@@ -2349,7 +3162,10 @@ mod tests {
     #[test]
     fn a_search_of_a_folder_that_isnt_there_fails_as_a_listing_would() {
         let s = Scratch::new();
-        match run(search_request(&s.path().join("gone"), "x")).pop().unwrap() {
+        match run(search_request(&s.path().join("gone"), "x"))
+            .pop()
+            .unwrap()
+        {
             LoadEvent::Failed { error, .. } => assert!(error.contains("No such file"), "{error}"),
             LoadEvent::Ready(_) => panic!("listed a missing folder"),
         }
@@ -2362,14 +3178,24 @@ mod tests {
             s.file(&format!("d{i}/hit"), b"");
         }
         let (tx, rx) = mpsc::channel();
-        let req = LoadRequest { slow_read: Some(Duration::from_millis(5)), ..search_request(s.path(), "hit") };
+        let req = LoadRequest {
+            slow_read: Some(Duration::from_millis(5)),
+            ..search_request(s.path(), "hit")
+        };
         let h = spawn_load(req, move |e| {
             let _ = tx.send(e);
         });
         h.cancel();
         let started = Instant::now();
         // The walk notices at its next folder, and the thread ends without a word.
-        assert!(matches!(rx.recv_timeout(Duration::from_secs(5)), Err(mpsc::RecvTimeoutError::Disconnected)));
-        assert!(started.elapsed() < Duration::from_millis(500), "took {:?}", started.elapsed());
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "took {:?}",
+            started.elapsed()
+        );
     }
 }

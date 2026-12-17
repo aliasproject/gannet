@@ -37,7 +37,9 @@ pub fn parse(text: &[u8]) -> Settings {
         if line.starts_with('[') {
             break;
         }
-        let Some((key, value)) = line.split_once('=') else { continue };
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
         if unquote_key(key.trim()) == Some("targets") {
             s.large_targets = string(value).is_some_and(|v| v.eq_ignore_ascii_case("large"));
         }
@@ -52,7 +54,11 @@ fn unquote_key(key: &str) -> Option<&str> {
             return inner.strip_suffix(q).filter(|k| !k.contains(q));
         }
     }
-    (!key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')).then_some(key)
+    (!key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+    .then_some(key)
 }
 
 /// A one-line string value, in double or single quotes, with only a comment after it.
@@ -122,14 +128,23 @@ mod tests {
         ] {
             assert!(!large(text), "{text:?}");
         }
-        assert!(!parse(&[0xff, 0xfe, b'=', 0x80]).large_targets, "bytes that aren't UTF-8");
+        assert!(
+            !parse(&[0xff, 0xfe, b'=', 0x80]).large_targets,
+            "bytes that aren't UTF-8"
+        );
     }
 
     #[test]
     fn only_a_top_level_key_counts() {
         assert!(!large("[look]\ntargets = \"large\""), "a table's key");
-        assert!(!large("[[windows]]\ntargets = \"large\""), "an array of tables' key");
-        assert!(large("targets = \"large\"\n[look]\ntargets = \"normal\""), "before the table");
+        assert!(
+            !large("[[windows]]\ntargets = \"large\""),
+            "an array of tables' key"
+        );
+        assert!(
+            large("targets = \"large\"\n[look]\ntargets = \"normal\""),
+            "before the table"
+        );
     }
 
     #[test]
@@ -142,7 +157,11 @@ mod tests {
     fn a_missing_or_unreadable_file_is_the_default() {
         let s = Scratch::new();
         assert_eq!(read(&s.path().join(FILE)), Settings::default());
-        assert_eq!(read(&s.dir("elsewhere/config.toml")), Settings::default(), "a folder where the file would be");
+        assert_eq!(
+            read(&s.dir("elsewhere/config.toml")),
+            Settings::default(),
+            "a folder where the file would be"
+        );
         let file = s.file(FILE, b"targets = \"large\"\n");
         assert!(read(&file).large_targets);
     }
@@ -162,7 +181,10 @@ mod tests {
         let temp = config.join("gannet/.config.toml.swp");
         std::fs::write(&temp, b"targets = \"normal\"\n").unwrap();
         std::fs::rename(&temp, &file).unwrap();
-        assert!(w.changed() && !read(&file).large_targets, "the file replaced");
+        assert!(
+            w.changed() && !read(&file).large_targets,
+            "the file replaced"
+        );
         std::fs::remove_file(&file).unwrap();
         assert!(w.changed() && !read(&file).large_targets, "the file gone");
         // Something else in the config folder doesn't count once Gannet's folder is there.

@@ -23,7 +23,11 @@ pub fn blend(a: Rgb, b: Rgb, t: f32) -> Rgb {
 pub fn luminance(c: Rgb) -> f32 {
     let lin = |shift: u32| {
         let v = ((c >> shift) & 255) as f32 / 255.0;
-        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
     };
     0.2126 * lin(16) + 0.7152 * lin(8) + 0.0722 * lin(0)
 }
@@ -35,7 +39,11 @@ pub fn contrast(a: Rgb, b: Rgb) -> f32 {
 }
 
 fn readable_on(bg: Rgb) -> Rgb {
-    if contrast(bg, 0xffffff) >= contrast(bg, 0x000000) { 0xffffff } else { 0x000000 }
+    if contrast(bg, 0xffffff) >= contrast(bg, 0x000000) {
+        0xffffff
+    } else {
+        0x000000
+    }
 }
 
 /// WCAG 2.2 AA: text needs 4.5:1 against what's behind it.
@@ -52,7 +60,10 @@ const SELECTION_STEP: f32 = 0.12;
 /// `end` if none does. A theme's own colors are kept where they're readable, and moved only
 /// as far as they need to be.
 fn toward(start: Rgb, end: Rgb, ok: impl Fn(Rgb) -> bool) -> Rgb {
-    (0..=20).map(|i| blend(start, end, i as f32 / 20.0)).find(|&c| ok(c)).unwrap_or(end)
+    (0..=20)
+        .map(|i| blend(start, end, i as f32 / 20.0))
+        .find(|&c| ok(c))
+        .unwrap_or(end)
 }
 
 /// True if `c` has at least `min` contrast against each of `bgs`.
@@ -140,14 +151,23 @@ pub fn parse_colors(text: &str) -> Option<Colors> {
     };
     let bg = get("background")?;
     let fg = get("foreground")?;
-    let accent = get("accent").or_else(|| get("color4")).or_else(|| get("blue")).unwrap_or_else(|| blend(fg, bg, 0.3));
-    let selection = get("selection_background").or_else(|| get("selection")).unwrap_or_else(|| blend(bg, accent, 0.35));
+    let accent = get("accent")
+        .or_else(|| get("color4"))
+        .or_else(|| get("blue"))
+        .unwrap_or_else(|| blend(fg, bg, 0.3));
+    let selection = get("selection_background")
+        .or_else(|| get("selection"))
+        .unwrap_or_else(|| blend(bg, accent, 0.35));
     // A selected row stands out from the window more than a hovered one does. A theme's own
     // selection can be fainter than that, so it moves toward the accent, then the text.
     let stands_out = |s: Rgb| contrast(s, bg) >= contrast(blend(bg, fg, SELECTION_STEP), bg);
     let selection = toward(toward(selection, accent, stands_out), fg, stands_out);
     // The theme's own, then its text color, then black or white.
-    let on_selection = [get("selection_foreground"), Some(fg)].into_iter().flatten().find(|&c| contrast(selection, c) >= TEXT_CONTRAST).unwrap_or_else(|| readable_on(selection));
+    let on_selection = [get("selection_foreground"), Some(fg)]
+        .into_iter()
+        .flatten()
+        .find(|&c| contrast(selection, c) >= TEXT_CONTRAST)
+        .unwrap_or_else(|| readable_on(selection));
     let mode = text.lines().find_map(|l| {
         let (k, v) = l.split_once('=')?;
         (k.trim() == "mode").then(|| v.trim().trim_matches('"').to_string())
@@ -160,18 +180,48 @@ pub fn parse_colors(text: &str) -> Option<Colors> {
     let (surface, hover) = (blend(bg, fg, 0.04), blend(bg, fg, HOVER_STEP));
     let border = blend(bg, fg, 0.16);
     // Red text sits on the bars, on buttons and on its own faint tint.
-    let danger = get("color1").or_else(|| get("red")).unwrap_or(if luminance(bg) < 0.4 { 0xe06c75 } else { 0xc0392b });
-    let danger = toward(danger, fg, |d| on_all(d, &[bg, surface, hover], TEXT_CONTRAST));
-    let muted = toward(blend(fg, bg, 0.40), fg, |m| on_all(m, &[bg, surface, hover], TEXT_CONTRAST));
-    let accent_mark = toward(accent, fg, |a| on_all(a, &[bg, surface, hover], GRAPHIC_CONTRAST));
-    let warning = get("color3").or_else(|| get("yellow")).unwrap_or(if luminance(bg) < 0.4 { 0xe5c07b } else { 0xb7791f });
+    let danger = get("color1")
+        .or_else(|| get("red"))
+        .unwrap_or(if luminance(bg) < 0.4 {
+            0xe06c75
+        } else {
+            0xc0392b
+        });
+    let danger = toward(danger, fg, |d| {
+        on_all(d, &[bg, surface, hover], TEXT_CONTRAST)
+    });
+    let muted = toward(blend(fg, bg, 0.40), fg, |m| {
+        on_all(m, &[bg, surface, hover], TEXT_CONTRAST)
+    });
+    let accent_mark = toward(accent, fg, |a| {
+        on_all(a, &[bg, surface, hover], GRAPHIC_CONTRAST)
+    });
+    let warning = get("color3")
+        .or_else(|| get("yellow"))
+        .unwrap_or(if luminance(bg) < 0.4 {
+            0xe5c07b
+        } else {
+            0xb7791f
+        });
     // Code is drawn on the window (a text file) and on a code block's background (Markdown).
     let code = |seed: Rgb| toward(seed, fg, |c| on_all(c, &[bg, surface], TEXT_CONTRAST));
     let dark_bg = luminance(bg) < 0.4;
     let syntax = Syntax {
-        comment: code(get("color8").or_else(|| get("bright_black")).unwrap_or_else(|| blend(fg, bg, 0.45))),
-        string: code(get("color2").or_else(|| get("green")).unwrap_or(if dark_bg { 0x98c379 } else { 0x3f8a3a })),
-        keyword: code(get("color5").or_else(|| get("magenta")).unwrap_or(if dark_bg { 0xc678dd } else { 0xa626a4 })),
+        comment: code(
+            get("color8")
+                .or_else(|| get("bright_black"))
+                .unwrap_or_else(|| blend(fg, bg, 0.45)),
+        ),
+        string: code(
+            get("color2")
+                .or_else(|| get("green"))
+                .unwrap_or(if dark_bg { 0x98c379 } else { 0x3f8a3a }),
+        ),
+        keyword: code(
+            get("color5")
+                .or_else(|| get("magenta"))
+                .unwrap_or(if dark_bg { 0xc678dd } else { 0xa626a4 }),
+        ),
         number: code(warning),
     };
     Some(Colors {
@@ -180,29 +230,47 @@ pub fn parse_colors(text: &str) -> Option<Colors> {
         surface,
         hover,
         border,
-        control_border: toward(border, fg, |b| on_all(b, &[bg, surface, hover], GRAPHIC_CONTRAST)),
+        control_border: toward(border, fg, |b| {
+            on_all(b, &[bg, surface, hover], GRAPHIC_CONTRAST)
+        }),
         foreground: fg,
         muted,
         accent,
         on_accent: readable_on(accent),
         accent_mark,
-        accent_hover: toward(blend(accent, fg, 0.12), accent, |h| contrast(h, readable_on(accent)) >= TEXT_CONTRAST),
+        accent_hover: toward(blend(accent, fg, 0.12), accent, |h| {
+            contrast(h, readable_on(accent)) >= TEXT_CONTRAST
+        }),
         link: toward(accent, fg, |a| on_all(a, &[bg, surface], TEXT_CONTRAST)),
         selection,
         on_selection,
-        on_selection_muted: toward(blend(on_selection, selection, 0.25), on_selection, |m| contrast(m, selection) >= TEXT_CONTRAST),
+        on_selection_muted: toward(blend(on_selection, selection, 0.25), on_selection, |m| {
+            contrast(m, selection) >= TEXT_CONTRAST
+        }),
         selection_mark: {
             let mut marks = [accent_mark, on_selection];
             marks.sort_by(|a, b| contrast(*b, selection).total_cmp(&contrast(*a, selection)));
             // 3:1 on the selection first; a light selection on a dark window can leave none with both.
-            marks.into_iter().find(|&m| contrast(m, selection) >= GRAPHIC_CONTRAST && on_all(m, &[bg, surface, hover], GRAPHIC_CONTRAST)).unwrap_or(marks[0])
+            marks
+                .into_iter()
+                .find(|&m| {
+                    contrast(m, selection) >= GRAPHIC_CONTRAST
+                        && on_all(m, &[bg, surface, hover], GRAPHIC_CONTRAST)
+                })
+                .unwrap_or(marks[0])
         },
         // A drop target's row keeps its text, quieter text and folder icon readable.
-        drop_target: toward(blend(accent, surface, 0.45), surface, |t| on_all(t, &[fg, muted], TEXT_CONTRAST) && contrast(t, accent_mark) >= GRAPHIC_CONTRAST),
+        drop_target: toward(blend(accent, surface, 0.45), surface, |t| {
+            on_all(t, &[fg, muted], TEXT_CONTRAST) && contrast(t, accent_mark) >= GRAPHIC_CONTRAST
+        }),
         danger,
         on_danger: readable_on(danger),
-        danger_tint: toward(blend(surface, danger, 0.16), surface, |t| on_all(t, &[fg, muted, danger], TEXT_CONTRAST)),
-        info_tint: toward(blend(surface, accent, 0.10), surface, |t| on_all(t, &[fg, muted], TEXT_CONTRAST)),
+        danger_tint: toward(blend(surface, danger, 0.16), surface, |t| {
+            on_all(t, &[fg, muted, danger], TEXT_CONTRAST)
+        }),
+        info_tint: toward(blend(surface, accent, 0.10), surface, |t| {
+            on_all(t, &[fg, muted], TEXT_CONTRAST)
+        }),
         warning,
         syntax,
     })
@@ -238,7 +306,10 @@ pub struct ThemePaths {
 
 impl ThemePaths {
     pub fn for_home(home: &Path, config_home: &Path) -> Self {
-        Self { state_home: home.join(".local/state"), config_home: config_home.to_path_buf() }
+        Self {
+            state_home: home.join(".local/state"),
+            config_home: config_home.to_path_buf(),
+        }
     }
 
     fn current(&self) -> PathBuf {
@@ -291,7 +362,12 @@ pub fn load(paths: &ThemePaths) -> (Colors, Source) {
 fn read_aliasos(paths: &ThemePaths) -> Option<Colors> {
     let mut colors = parse_colors(&std::fs::read_to_string(paths.colors_file()).ok()?)?;
     // aliasOS marks light themes with this file too.
-    if paths.current().join("theme/light.mode").symlink_metadata().is_ok() {
+    if paths
+        .current()
+        .join("theme/light.mode")
+        .symlink_metadata()
+        .is_ok()
+    {
         colors.dark = false;
     }
     Some(colors)
@@ -310,7 +386,9 @@ pub fn reload(paths: &ThemePaths) -> Option<Colors> {
 /// but means starting a process, so the app asks that after the first frame.
 fn gtk_settings_dark(config_home: &Path) -> Option<bool> {
     for file in ["gtk-4.0/settings.ini", "gtk-3.0/settings.ini"] {
-        let Ok(text) = std::fs::read_to_string(config_home.join(file)) else { continue };
+        let Ok(text) = std::fs::read_to_string(config_home.join(file)) else {
+            continue;
+        };
         let value = |key: &str| {
             text.lines().find_map(|l| {
                 let (k, v) = l.split_once('=')?;
@@ -331,7 +409,10 @@ fn gtk_settings_dark(config_home: &Path) -> Option<bool> {
 /// The answer from `gsettings`, if it's around. Blocks on a process, so call this off
 /// the UI thread.
 pub fn query_gsettings_dark() -> Option<bool> {
-    let out = std::process::Command::new("gsettings").args(["get", "org.gnome.desktop.interface", "color-scheme"]).output().ok()?;
+    let out = std::process::Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.interface", "color-scheme"])
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -356,7 +437,10 @@ pub struct ThemeWatch {
 
 impl ThemeWatch {
     pub fn new(paths: ThemePaths) -> rustix::io::Result<Self> {
-        let w = Self { watch: Watch::new()?, paths };
+        let w = Self {
+            watch: Watch::new()?,
+            paths,
+        };
         w.rearm();
         Ok(w)
     }
@@ -393,7 +477,10 @@ mod tests {
     const SAMPLE: &str = "# comment with = \"#000000\"\naccent = \"#5E92C6\"\nforeground = \"#C5CED6\"\nbackground = \"#0B111A\"\nselection_foreground = \"#E3EAF0\"\nselection_background = \"#1E3047\"\ncolor1 = \"#C25F54\"\ncolor3 = \"#D19A4E\"\n";
 
     fn paths(s: &Scratch) -> ThemePaths {
-        ThemePaths { state_home: s.path().join("state"), config_home: s.path().join("config") }
+        ThemePaths {
+            state_home: s.path().join("state"),
+            config_home: s.path().join("config"),
+        }
     }
 
     fn write_theme(s: &Scratch, text: &str) {
@@ -403,13 +490,30 @@ mod tests {
     /// A shipped theme's `colors.toml`, with only the keys read here, from design/tokens.json's
     /// `shipped-themes` table (aliasOS's themes/*/colors.toml).
     fn shipped_toml(row: &tokens::shipped_themes::Row) -> String {
-        let keys = [("background", row.background), ("foreground", row.foreground), ("accent", row.accent), ("selection_background", row.selection), ("selection_foreground", row.selection_foreground), ("color1", row.danger), ("color3", row.warning), ("color2", row.string), ("color5", row.keyword), ("color8", row.comment), ("mode", row.mode)];
-        keys.iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| format!("{k} = \"{v}\"\n")).collect()
+        let keys = [
+            ("background", row.background),
+            ("foreground", row.foreground),
+            ("accent", row.accent),
+            ("selection_background", row.selection),
+            ("selection_foreground", row.selection_foreground),
+            ("color1", row.danger),
+            ("color3", row.warning),
+            ("color2", row.string),
+            ("color5", row.keyword),
+            ("color8", row.comment),
+            ("mode", row.mode),
+        ];
+        keys.iter()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(k, v)| format!("{k} = \"{v}\"\n"))
+            .collect()
     }
 
     /// The themes aliasOS ships in `/usr/share/aliasos/themes`.
     fn aliasos_themes() -> impl Iterator<Item = (&'static str, String)> {
-        tokens::shipped_themes::ALL.iter().map(|row| (row.name, shipped_toml(row)))
+        tokens::shipped_themes::ALL
+            .iter()
+            .map(|row| (row.name, shipped_toml(row)))
     }
 
     /// Every pair of colors the window draws text or a control's outline with, against
@@ -417,38 +521,156 @@ mod tests {
     fn assert_aa(name: &str, c: &Colors, check_accent: bool) {
         let check = |what: &str, a: Rgb, b: Rgb, min: f32| {
             let r = contrast(a, b);
-            assert!(r >= min, "{name}: {what} is {r:.2}:1, under {min}:1 ({a:06x} on {b:06x})");
+            assert!(
+                r >= min,
+                "{name}: {what} is {r:.2}:1, under {min}:1 ({a:06x} on {b:06x})"
+            );
         };
         for (on, bg) in [("window", c.base), ("bars", c.surface), ("hover", c.hover)] {
-            check(&format!("text on the {on}"), c.foreground, bg, TEXT_CONTRAST);
-            check(&format!("quieter text on the {on}"), c.muted, bg, TEXT_CONTRAST);
-            check(&format!("red text on the {on}"), c.danger, bg, TEXT_CONTRAST);
-            check(&format!("a field's outline on the {on}"), c.control_border, bg, GRAPHIC_CONTRAST);
-            check(&format!("a focused field's outline on the {on}"), c.accent_mark, bg, GRAPHIC_CONTRAST);
+            check(
+                &format!("text on the {on}"),
+                c.foreground,
+                bg,
+                TEXT_CONTRAST,
+            );
+            check(
+                &format!("quieter text on the {on}"),
+                c.muted,
+                bg,
+                TEXT_CONTRAST,
+            );
+            check(
+                &format!("red text on the {on}"),
+                c.danger,
+                bg,
+                TEXT_CONTRAST,
+            );
+            check(
+                &format!("a field's outline on the {on}"),
+                c.control_border,
+                bg,
+                GRAPHIC_CONTRAST,
+            );
+            check(
+                &format!("a focused field's outline on the {on}"),
+                c.accent_mark,
+                bg,
+                GRAPHIC_CONTRAST,
+            );
         }
-        check("text on a hovered button", c.foreground, c.button_hover(), TEXT_CONTRAST);
+        check(
+            "text on a hovered button",
+            c.foreground,
+            c.button_hover(),
+            TEXT_CONTRAST,
+        );
         check("selected text", c.on_selection, c.selection, TEXT_CONTRAST);
-        check("quieter selected text", c.on_selection_muted, c.selection, TEXT_CONTRAST);
-        check("a selected row's bar and the keyboard's outline on it", c.selection_mark, c.selection, GRAPHIC_CONTRAST);
-        check("text on a drop target", c.foreground, c.drop_target, TEXT_CONTRAST);
-        check("quieter text on a drop target", c.muted, c.drop_target, TEXT_CONTRAST);
-        check("a folder's icon on a drop target", c.accent_mark, c.drop_target, GRAPHIC_CONTRAST);
-        check("a hovered eject button on the current place", c.on_accent, c.accent, GRAPHIC_CONTRAST);
-        check("a drive's eject icon on its hover highlight", c.muted, c.border, GRAPHIC_CONTRAST);
-        check("a default button's label", c.on_accent, c.accent, TEXT_CONTRAST);
-        check("a hovered default button's label", c.on_accent, c.accent_hover, TEXT_CONTRAST);
-        check("a focused Delete button's label", c.on_danger, c.danger, TEXT_CONTRAST);
-        check("an error notice", c.foreground, c.danger_tint, TEXT_CONTRAST);
-        check("a notice that only tells", c.foreground, c.info_tint, TEXT_CONTRAST);
-        check("a notice's close button", c.muted, c.info_tint, TEXT_CONTRAST);
+        check(
+            "quieter selected text",
+            c.on_selection_muted,
+            c.selection,
+            TEXT_CONTRAST,
+        );
+        check(
+            "a selected row's bar and the keyboard's outline on it",
+            c.selection_mark,
+            c.selection,
+            GRAPHIC_CONTRAST,
+        );
+        check(
+            "text on a drop target",
+            c.foreground,
+            c.drop_target,
+            TEXT_CONTRAST,
+        );
+        check(
+            "quieter text on a drop target",
+            c.muted,
+            c.drop_target,
+            TEXT_CONTRAST,
+        );
+        check(
+            "a folder's icon on a drop target",
+            c.accent_mark,
+            c.drop_target,
+            GRAPHIC_CONTRAST,
+        );
+        check(
+            "a hovered eject button on the current place",
+            c.on_accent,
+            c.accent,
+            GRAPHIC_CONTRAST,
+        );
+        check(
+            "a drive's eject icon on its hover highlight",
+            c.muted,
+            c.border,
+            GRAPHIC_CONTRAST,
+        );
+        check(
+            "a default button's label",
+            c.on_accent,
+            c.accent,
+            TEXT_CONTRAST,
+        );
+        check(
+            "a hovered default button's label",
+            c.on_accent,
+            c.accent_hover,
+            TEXT_CONTRAST,
+        );
+        check(
+            "a focused Delete button's label",
+            c.on_danger,
+            c.danger,
+            TEXT_CONTRAST,
+        );
+        check(
+            "an error notice",
+            c.foreground,
+            c.danger_tint,
+            TEXT_CONTRAST,
+        );
+        check(
+            "a notice that only tells",
+            c.foreground,
+            c.info_tint,
+            TEXT_CONTRAST,
+        );
+        check(
+            "a notice's close button",
+            c.muted,
+            c.info_tint,
+            TEXT_CONTRAST,
+        );
         check("a rename's problem", c.danger, c.danger_tint, TEXT_CONTRAST);
-        check("quieter text beside a rename's problem", c.muted, c.danger_tint, TEXT_CONTRAST);
+        check(
+            "quieter text beside a rename's problem",
+            c.muted,
+            c.danger_tint,
+            TEXT_CONTRAST,
+        );
         check("a link", c.link, c.base, TEXT_CONTRAST);
         check("a link on the bars", c.link, c.surface, TEXT_CONTRAST);
         let s = c.syntax;
-        for (what, colour) in [("a comment", s.comment), ("a string", s.string), ("a keyword", s.keyword), ("a number", s.number)] {
-            check(&format!("{what} in a text file"), colour, c.base, TEXT_CONTRAST);
-            check(&format!("{what} in a code block"), colour, c.surface, TEXT_CONTRAST);
+        for (what, colour) in [
+            ("a comment", s.comment),
+            ("a string", s.string),
+            ("a keyword", s.keyword),
+            ("a number", s.number),
+        ] {
+            check(
+                &format!("{what} in a text file"),
+                colour,
+                c.base,
+                TEXT_CONTRAST,
+            );
+            check(
+                &format!("{what} in a code block"),
+                colour,
+                c.surface,
+                TEXT_CONTRAST,
+            );
         }
         if check_accent {
             // The theme's own accent, kept as it is: the shipped themes' meet 3:1 unchanged.
@@ -470,13 +692,25 @@ mod tests {
     /// has one like that, it's moved until it stands out more, and the others stay as they are.
     #[test]
     fn a_selected_row_stands_out_more_than_a_hovered_one() {
-        for (name, text) in aliasos_themes().chain([("light", LIGHT.to_string()), ("dark", DARK.to_string())]) {
+        for (name, text) in
+            aliasos_themes().chain([("light", LIGHT.to_string()), ("dark", DARK.to_string())])
+        {
             let c = parse_colors(&text).unwrap();
             let (sel, hover) = (contrast(c.selection, c.base), contrast(c.hover, c.base));
-            assert!(sel > hover, "{name}: selected {sel:.2}:1, hovered {hover:.2}:1");
-            assert!(contrast(c.selection, c.surface) > contrast(c.hover, c.surface), "{name}: in the sidebar");
+            assert!(
+                sel > hover,
+                "{name}: selected {sel:.2}:1, hovered {hover:.2}:1"
+            );
+            assert!(
+                contrast(c.selection, c.surface) > contrast(c.hover, c.surface),
+                "{name}: in the sidebar"
+            );
             if !name.starts_with("aliasos") {
-                assert!(text.to_lowercase().contains(&format!("{:06x}", c.selection)), "{name}: kept as the theme has it");
+                assert!(
+                    text.to_lowercase()
+                        .contains(&format!("{:06x}", c.selection)),
+                    "{name}: kept as the theme has it"
+                );
             }
         }
     }
@@ -487,8 +721,15 @@ mod tests {
     #[should_panic(expected = "quieter text on the window is 4.4")]
     fn a_pair_under_aa_fails_the_check() {
         let mut c = builtin(true);
-        c.muted = (0..=255u32).map(|g| g * 0x010101).find(|&m| contrast(m, c.base) >= 4.4).unwrap();
-        assert!((4.4..TEXT_CONTRAST).contains(&contrast(c.muted, c.base)), "{:.2}", contrast(c.muted, c.base));
+        c.muted = (0..=255u32)
+            .map(|g| g * 0x010101)
+            .find(|&m| contrast(m, c.base) >= 4.4)
+            .unwrap();
+        assert!(
+            (4.4..TEXT_CONTRAST).contains(&contrast(c.muted, c.base)),
+            "{:.2}",
+            contrast(c.muted, c.base)
+        );
         assert_aa("a bad palette", &c, false);
     }
 
@@ -501,10 +742,71 @@ mod tests {
         macro_rules! check {
             ($name:expr, $c:expr, $m:ident) => {{
                 let c: Colors = $c;
-                let got = [c.base, c.surface, c.hover, c.border, c.control_border, c.foreground, c.muted, c.accent, c.on_accent, c.accent_mark, c.accent_hover, c.link, c.selection, c.on_selection, c.on_selection_muted, c.selection_mark, c.drop_target, c.danger, c.on_danger, c.danger_tint, c.info_tint, c.warning, c.button_hover(), c.syntax.comment, c.syntax.string, c.syntax.keyword, c.syntax.number];
+                let got = [
+                    c.base,
+                    c.surface,
+                    c.hover,
+                    c.border,
+                    c.control_border,
+                    c.foreground,
+                    c.muted,
+                    c.accent,
+                    c.on_accent,
+                    c.accent_mark,
+                    c.accent_hover,
+                    c.link,
+                    c.selection,
+                    c.on_selection,
+                    c.on_selection_muted,
+                    c.selection_mark,
+                    c.drop_target,
+                    c.danger,
+                    c.on_danger,
+                    c.danger_tint,
+                    c.info_tint,
+                    c.warning,
+                    c.button_hover(),
+                    c.syntax.comment,
+                    c.syntax.string,
+                    c.syntax.keyword,
+                    c.syntax.number,
+                ];
                 use crate::tokens::$m as t;
-                let want = [t::BASE, t::SURFACE, t::HOVER, t::BORDER, t::CONTROL_BORDER, t::FOREGROUND, t::MUTED, t::ACCENT, t::ON_ACCENT, t::ACCENT_MARK, t::ACCENT_HOVER, t::LINK, t::SELECTION, t::ON_SELECTION, t::ON_SELECTION_MUTED, t::SELECTION_MARK, t::DROP_TARGET, t::DANGER, t::ON_DANGER, t::DANGER_TINT, t::INFO_TINT, t::WARNING, t::BUTTON_HOVER, t::SYNTAX_COMMENT, t::SYNTAX_STRING, t::SYNTAX_KEYWORD, t::SYNTAX_NUMBER];
-                assert_eq!(got.map(|v| format!("{v:06x}")), want.map(|v| format!("{v:06x}")), "{}: design/tokens.json differs from what Gannet derives", $name);
+                let want = [
+                    t::BASE,
+                    t::SURFACE,
+                    t::HOVER,
+                    t::BORDER,
+                    t::CONTROL_BORDER,
+                    t::FOREGROUND,
+                    t::MUTED,
+                    t::ACCENT,
+                    t::ON_ACCENT,
+                    t::ACCENT_MARK,
+                    t::ACCENT_HOVER,
+                    t::LINK,
+                    t::SELECTION,
+                    t::ON_SELECTION,
+                    t::ON_SELECTION_MUTED,
+                    t::SELECTION_MARK,
+                    t::DROP_TARGET,
+                    t::DANGER,
+                    t::ON_DANGER,
+                    t::DANGER_TINT,
+                    t::INFO_TINT,
+                    t::WARNING,
+                    t::BUTTON_HOVER,
+                    t::SYNTAX_COMMENT,
+                    t::SYNTAX_STRING,
+                    t::SYNTAX_KEYWORD,
+                    t::SYNTAX_NUMBER,
+                ];
+                assert_eq!(
+                    got.map(|v| format!("{v:06x}")),
+                    want.map(|v| format!("{v:06x}")),
+                    "{}: design/tokens.json differs from what Gannet derives",
+                    $name
+                );
             }};
         }
         check!("built-in light", builtin(false), light);
@@ -521,7 +823,11 @@ mod tests {
             (&shipped::OSAKA_JADE, |n, c| check!(n, c, osaka_jade)),
             (&shipped::RETRO_82, |n, c| check!(n, c, retro_82)),
         ];
-        assert_eq!(themes.len(), shipped::ALL.len(), "every shipped theme needs its colours checked here");
+        assert_eq!(
+            themes.len(),
+            shipped::ALL.len(),
+            "every shipped theme needs its colours checked here"
+        );
         for (row, check) in themes {
             check(row.name, parse_colors(&shipped_toml(row)).unwrap());
         }
@@ -530,8 +836,14 @@ mod tests {
     /// Any theme with readable text gets readable everything else, whatever its other colors.
     #[test]
     fn any_readable_theme_meets_wcag_aa() {
-        let greys = [0x000000, 0x101010, 0x1b1d21, 0x2a2a2a, 0x8a8a8a, 0xb0b0b0, 0xe0e0e0, 0xfafafa, 0xffffff];
-        let hues = [0xff0000, 0xc0392b, 0xe5c07b, 0x2f6feb, 0x5ec4b6, 0x7f96a1, 0x333333, 0xcccccc, 0x000000, 0xffffff];
+        let greys = [
+            0x000000, 0x101010, 0x1b1d21, 0x2a2a2a, 0x8a8a8a, 0xb0b0b0, 0xe0e0e0, 0xfafafa,
+            0xffffff,
+        ];
+        let hues = [
+            0xff0000, 0xc0392b, 0xe5c07b, 0x2f6feb, 0x5ec4b6, 0x7f96a1, 0x333333, 0xcccccc,
+            0x000000, 0xffffff,
+        ];
         let mut checked = 0;
         for &bg in &greys {
             for &fg in &greys {
@@ -542,9 +854,13 @@ mod tests {
                 for &accent in &hues {
                     for &red in &hues {
                         for sel in [None, Some(blend(bg, accent, 0.2)), Some(accent)] {
-                            let mut t = format!("background = \"#{bg:06x}\"\nforeground = \"#{fg:06x}\"\naccent = \"#{accent:06x}\"\ncolor1 = \"#{red:06x}\"\n");
+                            let mut t = format!(
+                                "background = \"#{bg:06x}\"\nforeground = \"#{fg:06x}\"\naccent = \"#{accent:06x}\"\ncolor1 = \"#{red:06x}\"\n"
+                            );
                             if let Some(s) = sel {
-                                t += &format!("selection_background = \"#{s:06x}\"\nselection_foreground = \"#{fg:06x}\"\n");
+                                t += &format!(
+                                    "selection_background = \"#{s:06x}\"\nselection_foreground = \"#{fg:06x}\"\n"
+                                );
                             }
                             assert_aa(&t, &parse_colors(&t).unwrap(), false);
                             checked += 1;
@@ -562,9 +878,15 @@ mod tests {
     fn the_selections_mark_stands_out_from_the_window_where_it_can() {
         let t = "background = \"#ffffff\"\nforeground = \"#000000\"\naccent = \"#1e88e5\"\nselection_background = \"#203040\"\nselection_foreground = \"#ffffff\"\n";
         let c = parse_colors(t).unwrap();
-        assert!(contrast(c.on_selection, c.selection) > contrast(c.accent, c.selection), "white would win on the selection alone");
+        assert!(
+            contrast(c.on_selection, c.selection) > contrast(c.accent, c.selection),
+            "white would win on the selection alone"
+        );
         assert_eq!(c.selection_mark, c.accent);
-        assert!(contrast(c.selection_mark, c.selection) >= GRAPHIC_CONTRAST && contrast(c.selection_mark, c.base) >= GRAPHIC_CONTRAST);
+        assert!(
+            contrast(c.selection_mark, c.selection) >= GRAPHIC_CONTRAST
+                && contrast(c.selection_mark, c.base) >= GRAPHIC_CONTRAST
+        );
         // Where none can do both, the selection comes first.
         let c = parse_colors(&shipped_toml(&tokens::shipped_themes::OSAKA_JADE)).unwrap();
         assert!(contrast(c.selection_mark, c.selection) >= GRAPHIC_CONTRAST);
@@ -602,7 +924,15 @@ mod tests {
 
     #[test]
     fn malformed_themes_are_rejected_without_panicking() {
-        for bad in ["", "background = \"#xyz\"\nforeground = \"#000000\"", "background = \"#12345\"\nforeground = \"#000000\"", "background = #000000\nforeground = \"#000000\"", "background = \"#ééé\"\nforeground = \"#000000\"", "background = \"#000000", "=\n=\"\n\""] {
+        for bad in [
+            "",
+            "background = \"#xyz\"\nforeground = \"#000000\"",
+            "background = \"#12345\"\nforeground = \"#000000\"",
+            "background = #000000\nforeground = \"#000000\"",
+            "background = \"#ééé\"\nforeground = \"#000000\"",
+            "background = \"#000000",
+            "=\n=\"\n\"",
+        ] {
             assert!(parse_colors(bad).is_none(), "{bad:?}");
         }
     }
@@ -624,7 +954,10 @@ mod tests {
     fn aliasos_theme_wins_when_present() {
         let s = Scratch::new();
         write_theme(&s, SAMPLE);
-        s.file("config/gtk-4.0/settings.ini", b"[Settings]\ngtk-application-prefer-dark-theme=0\n");
+        s.file(
+            "config/gtk-4.0/settings.ini",
+            b"[Settings]\ngtk-application-prefer-dark-theme=0\n",
+        );
         let (c, src) = load(&paths(&s));
         assert_eq!(src, Source::AliasOs);
         assert_eq!(c.base, 0x0B111A);
@@ -642,15 +975,24 @@ mod tests {
     #[test]
     fn gtk_settings_pick_light_or_dark() {
         let s = Scratch::new();
-        s.file("config/gtk-4.0/settings.ini", b"[Settings]\ngtk-application-prefer-dark-theme=1\n");
+        s.file(
+            "config/gtk-4.0/settings.ini",
+            b"[Settings]\ngtk-application-prefer-dark-theme=1\n",
+        );
         let (c, src) = load(&paths(&s));
         assert_eq!(src, Source::Desktop);
         assert!(c.dark);
         let s = Scratch::new();
-        s.file("config/gtk-3.0/settings.ini", b"[Settings]\ngtk-theme-name=Adwaita-dark\n");
+        s.file(
+            "config/gtk-3.0/settings.ini",
+            b"[Settings]\ngtk-theme-name=Adwaita-dark\n",
+        );
         assert!(load(&paths(&s)).0.dark);
         let s = Scratch::new();
-        s.file("config/gtk-3.0/settings.ini", b"[Settings]\ngtk-icon-theme-name=Adwaita\n");
+        s.file(
+            "config/gtk-3.0/settings.ini",
+            b"[Settings]\ngtk-icon-theme-name=Adwaita\n",
+        );
         assert_eq!(load(&paths(&s)).1, Source::Default);
     }
 
@@ -754,12 +1096,21 @@ mod tests {
     #[test]
     fn the_dark_preference_wins_over_an_earlier_theme_name() {
         let s = Scratch::new();
-        s.file("config/gtk-4.0/settings.ini", b"[Settings]\ngtk-theme-name=Adwaita\ngtk-application-prefer-dark-theme=1\n");
+        s.file(
+            "config/gtk-4.0/settings.ini",
+            b"[Settings]\ngtk-theme-name=Adwaita\ngtk-application-prefer-dark-theme=1\n",
+        );
         assert!(load(&paths(&s)).0.dark);
         // A plain theme name says nothing, so the older settings file still gets a say.
         let s = Scratch::new();
-        s.file("config/gtk-4.0/settings.ini", b"[Settings]\ngtk-theme-name=Adwaita\n");
-        s.file("config/gtk-3.0/settings.ini", b"[Settings]\ngtk-application-prefer-dark-theme=1\n");
+        s.file(
+            "config/gtk-4.0/settings.ini",
+            b"[Settings]\ngtk-theme-name=Adwaita\n",
+        );
+        s.file(
+            "config/gtk-3.0/settings.ini",
+            b"[Settings]\ngtk-application-prefer-dark-theme=1\n",
+        );
         assert!(load(&paths(&s)).0.dark);
     }
 
@@ -778,7 +1129,10 @@ mod tests {
     #[test]
     fn the_aliasos_path_ignores_xdg_state_home() {
         let p = ThemePaths::for_home(Path::new("/h"), Path::new("/c"));
-        assert_eq!(p.colors_file(), Path::new("/h/.local/state/aliasos/current/theme/colors.toml"));
+        assert_eq!(
+            p.colors_file(),
+            Path::new("/h/.local/state/aliasos/current/theme/colors.toml")
+        );
     }
 
     #[test]
@@ -789,8 +1143,16 @@ mod tests {
     #[test]
     fn the_theme_can_say_light_or_dark_outright() {
         let mid = "background = \"#8a8a8a\"\nforeground = \"#000000\"\n";
-        assert!(!parse_colors(&format!("{mid}mode = \"light\"\n")).unwrap().dark);
-        assert!(parse_colors(&format!("{mid}mode = \"dark\"\n")).unwrap().dark);
+        assert!(
+            !parse_colors(&format!("{mid}mode = \"light\"\n"))
+                .unwrap()
+                .dark
+        );
+        assert!(
+            parse_colors(&format!("{mid}mode = \"dark\"\n"))
+                .unwrap()
+                .dark
+        );
         let s = Scratch::new();
         write_theme(&s, "background = \"#222222\"\nforeground = \"#eeeeee\"\n");
         s.file("state/aliasos/current/theme/light.mode", b"");

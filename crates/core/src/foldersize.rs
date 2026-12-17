@@ -28,7 +28,11 @@ const CHECK_EVERY: u32 = 256;
 
 /// Counts `dir`, telling `report` how far it's got now and then. Returns the whole tally, or `None`
 /// if `stop` said to stop.
-pub fn measure(dir: &Path, stop: &dyn Fn() -> bool, report: &mut dyn FnMut(Tally)) -> Option<Tally> {
+pub fn measure(
+    dir: &Path,
+    stop: &dyn Fn() -> bool,
+    report: &mut dyn FnMut(Tally),
+) -> Option<Tally> {
     let mut tally = Tally::default();
     // What's counted is the folder a link to one leads to, so its disk is the one to stay on.
     let Ok(top) = std::fs::metadata(dir) else {
@@ -111,7 +115,15 @@ mod tests {
         s.file("top/sub/deeper/c", &[0; 1000]);
         s.dir("top/empty");
         let t = count(&s.path().join("top"));
-        assert_eq!(t, Tally { items: 4, bytes: 1115, incomplete: false, done: true });
+        assert_eq!(
+            t,
+            Tally {
+                items: 4,
+                bytes: 1115,
+                incomplete: false,
+                done: true
+            }
+        );
     }
 
     #[test]
@@ -130,7 +142,8 @@ mod tests {
     fn a_link_to_a_folder_on_another_disk_is_counted_all_the_way_down() {
         let s = Scratch::new();
         // A tmpfs of its own in the test sandbox, so another disk from the scratch folder.
-        let other = Path::new("/run/gannet-tree/mnt").join(format!("foldersize-{}", std::process::id()));
+        let other =
+            Path::new("/run/gannet-tree/mnt").join(format!("foldersize-{}", std::process::id()));
         std::fs::create_dir_all(other.join("inner")).unwrap();
         std::fs::write(other.join("inner/b"), [0; 300]).unwrap();
         std::fs::write(other.join("a"), [0; 20]).unwrap();
@@ -147,9 +160,11 @@ mod tests {
         s.file("top/a", &[0; 10]);
         let locked = s.dir("top/locked");
         s.file("top/locked/secret", &[0; 99]);
-        std::fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+        std::fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o000))
+            .unwrap();
         let t = count(&s.path().join("top"));
-        std::fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
         // Root can read it anyway, and then it's all there.
         if t.bytes == 10 {
             assert!(t.incomplete);
@@ -166,7 +181,11 @@ mod tests {
             s.file(&format!("top/d{}/f{i}", i % 20), &[0; 3]);
         }
         let asked = AtomicBool::new(false);
-        let stopped = measure(&s.path().join("top"), &|| asked.swap(true, Ordering::Relaxed), &mut |_| {});
+        let stopped = measure(
+            &s.path().join("top"),
+            &|| asked.swap(true, Ordering::Relaxed),
+            &mut |_| {},
+        );
         assert!(stopped.is_none(), "it looked partway, not only at the end");
         let whole = count(&s.path().join("top"));
         assert_eq!((whole.items, whole.bytes), (20, 6000));

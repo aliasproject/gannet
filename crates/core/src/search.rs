@@ -53,21 +53,38 @@ pub struct Walked {
 /// each match and is asked now and then whether to go on, and returning false from either
 /// stops the walk; `None` means it was stopped.
 /// Fails only if `root` itself can't be read.
-pub fn walk(root: &Path, query: &str, show_hidden: bool, limit: usize, step: &mut dyn FnMut(Step) -> bool) -> std::io::Result<Option<Walked>> {
+pub fn walk(
+    root: &Path,
+    query: &str,
+    show_hidden: bool,
+    limit: usize,
+    step: &mut dyn FnMut(Step) -> bool,
+) -> std::io::Result<Option<Walked>> {
     walk_skipping(root, query, show_hidden, limit, &|_| false, step)
 }
 
 /// As `walk`, leaving out every folder `skip` says to: it isn't a match, and isn't read.
-pub fn walk_skipping(root: &Path, query: &str, show_hidden: bool, limit: usize, skip: &dyn Fn(&Path) -> bool, step: &mut dyn FnMut(Step) -> bool) -> std::io::Result<Option<Walked>> {
+pub fn walk_skipping(
+    root: &Path,
+    query: &str,
+    show_hidden: bool,
+    limit: usize,
+    skip: &dyn Fn(&Path) -> bool,
+    step: &mut dyn FnMut(Step) -> bool,
+) -> std::io::Result<Option<Walked>> {
     let needle = query.to_lowercase();
     // The top folder can be reached through a symlink, as the folder showing can be.
     let top = open_dir(root, true)?;
-    let mount = mount_of(&statx(top.as_fd(), c"", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID).map_err(std::io::Error::from)?);
+    let mount = mount_of(
+        &statx(top.as_fd(), c"", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
+            .map_err(std::io::Error::from)?,
+    );
     let mut walked = Walked::default();
     let mut buf: Vec<MaybeUninit<u8>> = vec![MaybeUninit::uninit(); READ_BUFFER];
     let mut found = 0usize;
     let mut since_tick = 0u32;
-    let mut queue: VecDeque<(PathBuf, Option<OwnedFd>)> = VecDeque::from([(root.to_path_buf(), Some(top))]);
+    let mut queue: VecDeque<(PathBuf, Option<OwnedFd>)> =
+        VecDeque::from([(root.to_path_buf(), Some(top))]);
     while let Some((dir, fd)) = queue.pop_front() {
         if !step(Step::Tick) {
             return Ok(None);
@@ -106,14 +123,27 @@ pub fn walk_skipping(root: &Path, query: &str, show_hidden: bool, limit: usize, 
             let mut ty = e.file_type();
             // Some filesystems don't say what an entry is, so it's asked, once, here.
             if ty == FileType::Unknown {
-                ty = statat(fd.as_fd(), name, AtFlags::SYMLINK_NOFOLLOW | AtFlags::NO_AUTOMOUNT).map_or(FileType::Unknown, |st| FileType::from_raw_mode(st.st_mode as _));
+                ty = statat(
+                    fd.as_fd(),
+                    name,
+                    AtFlags::SYMLINK_NOFOLLOW | AtFlags::NO_AUTOMOUNT,
+                )
+                .map_or(FileType::Unknown, |st| {
+                    FileType::from_raw_mode(st.st_mode as _)
+                });
             }
             if ty == FileType::Directory && skip(&dir.join(std::ffi::OsStr::from_bytes(b))) {
                 continue;
             }
             if name_contains(b, &needle) {
                 let at = dir.join(std::ffi::OsStr::from_bytes(b));
-                let st = statx(fd.as_fd(), name, AtFlags::SYMLINK_NOFOLLOW | AtFlags::NO_AUTOMOUNT, StatxFlags::TYPE | StatxFlags::SIZE | StatxFlags::MTIME).ok();
+                let st = statx(
+                    fd.as_fd(),
+                    name,
+                    AtFlags::SYMLINK_NOFOLLOW | AtFlags::NO_AUTOMOUNT,
+                    StatxFlags::TYPE | StatxFlags::SIZE | StatxFlags::MTIME,
+                )
+                .ok();
                 if let Some(st) = &st {
                     ty = FileType::from_raw_mode(st.stx_mode as _);
                 }
@@ -121,13 +151,20 @@ pub fn walk_skipping(root: &Path, query: &str, show_hidden: bool, limit: usize, 
                     FileType::RegularFile => Kind::File,
                     FileType::Directory => Kind::Dir,
                     FileType::Symlink => match statat(fd.as_fd(), name, AtFlags::empty()) {
-                        Ok(t) if FileType::from_raw_mode(t.st_mode as _) == FileType::Directory => Kind::LinkDir,
+                        Ok(t) if FileType::from_raw_mode(t.st_mode as _) == FileType::Directory => {
+                            Kind::LinkDir
+                        }
                         _ => Kind::Link,
                     },
                     _ => Kind::Other,
                 };
                 // Looking at a match can be slow, so a search that's been replaced stops here too.
-                if !step(Step::Found(Found { path: at, kind, size: st.as_ref().map(|s| s.stx_size), mtime: st.map_or(0, |s| s.stx_mtime.tv_sec) })) {
+                if !step(Step::Found(Found {
+                    path: at,
+                    kind,
+                    size: st.as_ref().map(|s| s.stx_size),
+                    mtime: st.map_or(0, |s| s.stx_mtime.tv_sec),
+                })) {
                     return Ok(None);
                 }
                 found += 1;
@@ -136,7 +173,8 @@ pub fn walk_skipping(root: &Path, query: &str, show_hidden: bool, limit: usize, 
                     return Ok(Some(walked));
                 }
             }
-            if matches!(ty, FileType::Directory | FileType::Unknown) && same_mount(&fd, name, mount) {
+            if matches!(ty, FileType::Directory | FileType::Unknown) && same_mount(&fd, name, mount)
+            {
                 queue.push_back((dir.join(std::ffi::OsStr::from_bytes(b)), None));
             }
         }
@@ -150,21 +188,37 @@ fn open_dir(path: &Path, follow: bool) -> std::io::Result<OwnedFd> {
     if !follow {
         flags |= OFlags::NOFOLLOW;
     }
-    let c = CString::new(path.as_os_str().as_bytes()).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let c = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
     Ok(rustix::fs::open(c.as_c_str(), flags, Mode::empty())?)
 }
 
 /// Which mount something is on. Kernels before 5.8 don't say, so the device stands in, which
 /// also tells another disk apart.
 fn mount_of(st: &Statx) -> (bool, u64) {
-    if st.stx_mask & StatxFlags::MNT_ID.bits() != 0 { (true, st.stx_mnt_id) } else { (false, (u64::from(st.stx_dev_major) << 32) | u64::from(st.stx_dev_minor)) }
+    if st.stx_mask & StatxFlags::MNT_ID.bits() != 0 {
+        (true, st.stx_mnt_id)
+    } else {
+        (
+            false,
+            (u64::from(st.stx_dev_major) << 32) | u64::from(st.stx_dev_minor),
+        )
+    }
 }
 
 /// Whether `name` in `dir` is a folder on the walk's own mount. A mount point is the root of
 /// another mount, and with no automount an automounted folder doesn't get mounted by asking.
 fn same_mount(dir: &OwnedFd, name: &CStr, mount: (bool, u64)) -> bool {
-    match statx(dir.as_fd(), name, AtFlags::SYMLINK_NOFOLLOW | AtFlags::NO_AUTOMOUNT, StatxFlags::TYPE | StatxFlags::MNT_ID) {
-        Ok(st) => FileType::from_raw_mode(st.stx_mode as _) == FileType::Directory && mount_of(&st) == mount,
+    match statx(
+        dir.as_fd(),
+        name,
+        AtFlags::SYMLINK_NOFOLLOW | AtFlags::NO_AUTOMOUNT,
+        StatxFlags::TYPE | StatxFlags::MNT_ID,
+    ) {
+        Ok(st) => {
+            FileType::from_raw_mode(st.stx_mode as _) == FileType::Directory
+                && mount_of(&st) == mount
+        }
         Err(_) => false,
     }
 }
@@ -180,7 +234,13 @@ mod tests {
         let mut out = Vec::new();
         let walked = walk(root, query, hidden, limit, &mut |s| {
             if let Step::Found(f) = s {
-                out.push(f.path.strip_prefix(root).unwrap().to_string_lossy().into_owned());
+                out.push(
+                    f.path
+                        .strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                );
             }
             true
         })
@@ -208,18 +268,30 @@ mod tests {
         let s = Scratch::new();
         s.file("dir/match.bin", &[0; 1234]);
         s.dir("dir/matchdir");
-        symlink(s.path().join("dir/matchdir"), s.path().join("dir/match-link")).unwrap();
+        symlink(
+            s.path().join("dir/matchdir"),
+            s.path().join("dir/match-link"),
+        )
+        .unwrap();
         let mut got = Vec::new();
         walk(s.path(), "match", false, LIMIT, &mut |st| {
             if let Step::Found(f) = st {
-                got.push((f.path.file_name().unwrap().to_string_lossy().into_owned(), f.kind, f.size, f.mtime > 0));
+                got.push((
+                    f.path.file_name().unwrap().to_string_lossy().into_owned(),
+                    f.kind,
+                    f.size,
+                    f.mtime > 0,
+                ));
             }
             true
         })
         .unwrap();
         got.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(got[0].1, Kind::LinkDir);
-        assert_eq!((got[1].1, got[1].2, got[1].3), (Kind::File, Some(1234), true));
+        assert_eq!(
+            (got[1].1, got[1].2, got[1].3),
+            (Kind::File, Some(1234), true)
+        );
         assert_eq!(got[2].1, Kind::Dir);
     }
 
@@ -242,7 +314,10 @@ mod tests {
         s.dir("top");
         symlink(s.path().join("elsewhere"), s.path().join("top/found-link")).unwrap();
         // The link's own name matches; what it leads to isn't read.
-        assert_eq!(search(&s.path().join("top"), "found", false, LIMIT).0, ["found-link"]);
+        assert_eq!(
+            search(&s.path().join("top"), "found", false, LIMIT).0,
+            ["found-link"]
+        );
     }
 
     #[test]
@@ -250,14 +325,18 @@ mod tests {
         let s = Scratch::new();
         s.file("real/in/here.txt", b"");
         symlink(s.path().join("real"), s.path().join("link")).unwrap();
-        assert_eq!(search(&s.path().join("link"), "here", false, LIMIT).0, ["in/here.txt"]);
+        assert_eq!(
+            search(&s.path().join("link"), "here", false, LIMIT).0,
+            ["in/here.txt"]
+        );
     }
 
     #[test]
     fn another_mount_inside_isnt_read() {
         // In the test sandbox /run/gannet-tree/mnt is a tmpfs of its own inside /run's.
         let base = Path::new("/run/gannet-tree").join(format!("search-{}", std::process::id()));
-        let other = Path::new("/run/gannet-tree/mnt").join(format!("search-{}", std::process::id()));
+        let other =
+            Path::new("/run/gannet-tree/mnt").join(format!("search-{}", std::process::id()));
         std::fs::create_dir_all(base.join("sub")).unwrap();
         std::fs::write(base.join("sub/needle-near"), b"").unwrap();
         std::fs::create_dir_all(&other).unwrap();
@@ -265,14 +344,23 @@ mod tests {
         let (found, _) = search(Path::new("/run/gannet-tree"), "needle", false, LIMIT);
         std::fs::remove_dir_all(&base).unwrap();
         std::fs::remove_dir_all(&other).unwrap();
-        assert!(found.iter().any(|f| f.ends_with("sub/needle-near")), "{found:?}");
-        assert!(!found.iter().any(|f| f.contains("needle-far")), "it went into the other mount: {found:?}");
+        assert!(
+            found.iter().any(|f| f.ends_with("sub/needle-near")),
+            "{found:?}"
+        );
+        assert!(
+            !found.iter().any(|f| f.contains("needle-far")),
+            "it went into the other mount: {found:?}"
+        );
         // From inside that mount, it's searched as any folder is.
         std::fs::create_dir_all(&other).unwrap();
         std::fs::write(other.join("needle-far"), b"").unwrap();
         let (inside, _) = search(Path::new("/run/gannet-tree/mnt"), "needle", false, LIMIT);
         std::fs::remove_dir_all(&other).unwrap();
-        assert!(inside.iter().any(|f| f.ends_with("needle-far")), "{inside:?}");
+        assert!(
+            inside.iter().any(|f| f.ends_with("needle-far")),
+            "{inside:?}"
+        );
     }
 
     #[test]
@@ -285,7 +373,11 @@ mod tests {
         assert_eq!(found.len(), 10);
         assert!(walked.truncated);
         let (all, walked) = search(s.path(), "hit", false, 30);
-        assert_eq!((all.len(), walked.truncated), (30, true), "the limit reached exactly is still the limit");
+        assert_eq!(
+            (all.len(), walked.truncated),
+            (30, true),
+            "the limit reached exactly is still the limit"
+        );
         let (all, walked) = search(s.path(), "hit", false, 31);
         assert_eq!((all.len(), walked.truncated), (30, false));
     }
@@ -333,9 +425,11 @@ mod tests {
         s.file("open/hit-1", b"");
         let locked = s.dir("locked");
         s.file("locked/hit-2", b"");
-        std::fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+        std::fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o000))
+            .unwrap();
         let (found, walked) = search(s.path(), "hit", false, LIMIT);
-        std::fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
         assert!(found.contains(&"open/hit-1".to_string()));
         // Root can read it anyway.
         if found.len() == 1 {

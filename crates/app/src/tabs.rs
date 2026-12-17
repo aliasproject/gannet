@@ -45,7 +45,14 @@ pub(crate) struct Parked {
 
 impl Parked {
     fn at(dir: PathBuf) -> Self {
-        Parked { stop: Some(Stop { dir, cursor_name: None, search: None }), ..Default::default() }
+        Parked {
+            stop: Some(Stop {
+                dir,
+                cursor_name: None,
+                search: None,
+            }),
+            ..Default::default()
+        }
     }
 }
 
@@ -84,7 +91,20 @@ pub(crate) struct Tabs {
 
 impl Default for Tabs {
     fn default() -> Self {
-        Tabs { all: vec![Tab { id: 0, parked: None }], at: 0, next_id: 1, closed: Vec::new(), scroll: 0, drag: None, menu: None, place: None, said: Default::default() }
+        Tabs {
+            all: vec![Tab {
+                id: 0,
+                parked: None,
+            }],
+            at: 0,
+            next_id: 1,
+            closed: Vec::new(),
+            scroll: 0,
+            drag: None,
+            menu: None,
+            place: None,
+            said: Default::default(),
+        }
     }
 }
 
@@ -106,7 +126,13 @@ impl Tabs {
     }
 
     fn add(&mut self, at: usize, p: Parked) {
-        self.all.insert(at, Tab { id: self.next_id, parked: Some(p) });
+        self.all.insert(
+            at,
+            Tab {
+                id: self.next_id,
+                parked: Some(p),
+            },
+        );
         self.next_id += 1;
         if at <= self.at {
             self.at += 1;
@@ -133,7 +159,12 @@ pub(crate) struct Strip {
 
 impl Strip {
     pub fn tab(&self, i: usize) -> Rect {
-        Rect::new(self.view.x + i as i32 * self.tab_w - self.scroll, self.view.y, self.tab_w, self.view.h)
+        Rect::new(
+            self.view.x + i as i32 * self.tab_w - self.scroll,
+            self.view.y,
+            self.tab_w,
+            self.view.h,
+        )
     }
 
     pub fn close(&self, i: usize) -> Rect {
@@ -154,7 +185,11 @@ impl App {
 
     /// The bar shows from the second tab.
     pub(crate) fn tab_bar_h(&self) -> i32 {
-        if self.tabs.len() > 1 { self.px(size::TAB_BAR) } else { 0 }
+        if self.tabs.len() > 1 {
+            self.px(size::TAB_BAR)
+        } else {
+            0
+        }
     }
 
     /// The bar's parts, while it shows.
@@ -169,46 +204,84 @@ impl App {
         let all = tab_w * n;
         if all <= room {
             let view = Rect::new(bar.x, bar.y, all, bar.h);
-            return Some(Strip { view, tab_w, scroll: 0, most: 0, arrows: None, new: Rect::new(view.right(), bar.y, button, bar.h), close_w: button });
+            return Some(Strip {
+                view,
+                tab_w,
+                scroll: 0,
+                most: 0,
+                arrows: None,
+                new: Rect::new(view.right(), bar.y, button, bar.h),
+                close_w: button,
+            });
         }
         let view = Rect::new(bar.x + button, bar.y, (room - 2 * button).max(0), bar.h);
         let most = all - view.w;
         let arrow = |x| Rect::new(x, bar.y, button, bar.h);
-        Some(Strip { view, tab_w, scroll: self.tabs.scroll.clamp(0, most), most, arrows: Some((arrow(bar.x), arrow(view.right()))), new: arrow(view.right() + button), close_w: button })
+        Some(Strip {
+            view,
+            tab_w,
+            scroll: self.tabs.scroll.clamp(0, most),
+            most,
+            arrows: Some((arrow(bar.x), arrow(view.right()))),
+            new: arrow(view.right() + button),
+            close_w: button,
+        })
     }
 
     pub(crate) fn tab_hit(&self, x: i32, y: i32) -> Hit {
-        let Some(s) = self.tab_strip() else { return Hit::None };
+        let Some(s) = self.tab_strip() else {
+            return Hit::None;
+        };
         if s.new.contains(x, y) {
             return Hit::NewTab;
         }
         if let Some((earlier, later)) = s.arrows {
             if earlier.contains(x, y) {
-                return if s.scroll > 0 { Hit::EarlierTabs } else { Hit::None };
+                return if s.scroll > 0 {
+                    Hit::EarlierTabs
+                } else {
+                    Hit::None
+                };
             }
             if later.contains(x, y) {
-                return if s.scroll < s.most { Hit::LaterTabs } else { Hit::None };
+                return if s.scroll < s.most {
+                    Hit::LaterTabs
+                } else {
+                    Hit::None
+                };
             }
         }
         let i = s.at(x);
         if !s.view.contains(x, y) || i >= self.tabs.len() {
             return Hit::None;
         }
-        if s.close(i).contains(x, y) { Hit::CloseTab(i) } else { Hit::Tab(i) }
+        if s.close(i).contains(x, y) {
+            Hit::CloseTab(i)
+        } else {
+            Hit::Tab(i)
+        }
     }
 
     /// The folder a tab is on.
     pub(crate) fn tab_dir(&self, i: usize) -> &Path {
-        self.tabs.all.get(i).and_then(|t| t.parked.as_ref()).and_then(|p| p.stop.as_ref()).map_or(&self.dir, |s| &s.dir)
+        self.tabs
+            .all
+            .get(i)
+            .and_then(|t| t.parked.as_ref())
+            .and_then(|p| p.stop.as_ref())
+            .map_or(&self.dir, |s| &s.dir)
     }
 
     /// What each tab says: its folder's name, and for two of one name, the folder each is in too.
     pub(crate) fn tab_labels(&self) -> Vec<String> {
-        let names: Vec<String> = (0..self.tabs.len()).map(|i| self.crumb_label(self.tab_dir(i))).collect();
+        let names: Vec<String> = (0..self.tabs.len())
+            .map(|i| self.crumb_label(self.tab_dir(i)))
+            .collect();
         (0..names.len())
             .map(|i| {
                 let dir = self.tab_dir(i);
-                let shared = (0..names.len()).any(|j| names[j] == names[i] && self.tab_dir(j) != dir);
+                let shared =
+                    (0..names.len()).any(|j| names[j] == names[i] && self.tab_dir(j) != dir);
                 match dir.parent().filter(|_| shared) {
                     Some(up) => format!("{} · {}", names[i], self.crumb_label(up)),
                     None => names[i].clone(),
@@ -224,29 +297,51 @@ impl App {
         // Its folder may not have been read yet since it came to the front. Then what it's
         // waiting to show is what's kept, unless rows have been selected since among the first
         // ones read.
-        let waiting = self.tab_view.take().filter(|v| v.epoch == self.selection_epoch);
+        let waiting = self
+            .tab_view
+            .take()
+            .filter(|v| v.epoch == self.selection_epoch);
         let mut stop = self.current_stop();
         let view = waiting.or_else(|| {
             let l = self.listing.clone()?;
             let key = |i: u32| l.key(i).into_owned();
             let anchor = self.rows.get(self.anchor).map(|&i| key(i));
-            Some(View { selected: self.selected_ids().into_iter().map(key).collect(), anchor, scroll: self.scroll / self.scale, epoch: 0 })
+            Some(View {
+                selected: self.selected_ids().into_iter().map(key).collect(),
+                anchor,
+                scroll: self.scroll / self.scale,
+                epoch: 0,
+            })
         });
         if stop.cursor_name.is_none() {
             stop.cursor_name = self.pending_cursor.clone();
         }
-        let filter = if stop.search.is_some() { String::new() } else { self.filter.clone() };
-        Parked { stop: Some(stop), history: std::mem::take(&mut self.history), filter, view }
+        let filter = if stop.search.is_some() {
+            String::new()
+        } else {
+            self.filter.clone()
+        };
+        Parked {
+            stop: Some(stop),
+            history: std::mem::take(&mut self.history),
+            filter,
+            view,
+        }
     }
 
     /// Shows the parked tab at `i`, which is in front from now on.
     fn unpark(&mut self, i: usize) {
         self.tabs.at = i;
-        let Some(p) = self.tabs.all[i].parked.take() else { return };
+        let Some(p) = self.tabs.all[i].parked.take() else {
+            return;
+        };
         let Some(stop) = p.stop else { return };
         self.history = p.history;
         self.selection_epoch += 1;
-        let view = p.view.map(|v| View { epoch: self.selection_epoch, ..v });
+        let view = p.view.map(|v| View {
+            epoch: self.selection_epoch,
+            ..v
+        });
         // One deleted while its tab was behind says so, as one gone back to does.
         let seen = self.seen_before(&stop.dir);
         self.show_stop(stop, p.filter, view);
@@ -285,7 +380,8 @@ impl App {
         if !self.has_tabs() {
             return;
         }
-        self.tabs.add(self.tabs.at + 1, Parked::at(self.dir.clone()));
+        self.tabs
+            .add(self.tabs.at + 1, Parked::at(self.dir.clone()));
         self.switch_tab(self.tabs.at + 1);
     }
 
@@ -295,7 +391,9 @@ impl App {
             return;
         }
         if dirs.len() > MANY {
-            self.notice(format!("Select {MANY} folders or fewer to open them in tabs"));
+            self.notice(format!(
+                "Select {MANY} folders or fewer to open them in tabs"
+            ));
             return self.invalidate_all();
         }
         self.tabs.said.1 = match dirs.as_slice() {
@@ -315,7 +413,13 @@ impl App {
     /// The rows that can open in tabs: the folders selected, or the one the cursor's on with
     /// nothing selected.
     pub(crate) fn rows_for_tabs(&self) -> Vec<u32> {
-        let Some(l) = self.listing.as_ref().filter(|l| self.has_tabs() && !l.is_trash()) else { return Vec::new() };
+        let Some(l) = self
+            .listing
+            .as_ref()
+            .filter(|l| self.has_tabs() && !l.is_trash())
+        else {
+            return Vec::new();
+        };
         let mut ids = self.selected_ids();
         if ids.is_empty() && self.cursor_shown {
             ids.extend(self.rows.get(self.cursor));
@@ -325,7 +429,9 @@ impl App {
     }
 
     pub(crate) fn open_rows_in_tabs(&mut self) {
-        let (rows, Some(l)) = (self.rows_for_tabs(), self.listing.clone()) else { return };
+        let (rows, Some(l)) = (self.rows_for_tabs(), self.listing.clone()) else {
+            return;
+        };
         self.open_in_tabs(rows.into_iter().map(|i| l.path(i)).collect());
     }
 
@@ -366,12 +472,18 @@ impl App {
 
     /// Ctrl+W: the tab, or the window with its last one.
     pub(crate) fn close_tab_or_window(&mut self) {
-        if self.tabs.len() > 1 { self.close_tab(self.tabs.at) } else { self.request_close() }
+        if self.tabs.len() > 1 {
+            self.close_tab(self.tabs.at)
+        } else {
+            self.request_close()
+        }
     }
 
     /// Opens the last tab closed again, where it was and in front.
     pub(crate) fn reopen_tab(&mut self) {
-        let Some((i, p)) = self.tabs.closed.pop() else { return };
+        let Some((i, p)) = self.tabs.closed.pop() else {
+            return;
+        };
         let i = i.min(self.tabs.len());
         self.tabs.add(i, p);
         self.switch_tab(i);
@@ -398,11 +510,19 @@ impl App {
     /// A drive or share has gone, or is about to: tabs behind that are on it go home, as the one
     /// in front does.
     pub(crate) fn tabs_leave(&mut self, mounts: &[PathBuf]) {
-        let Some(home) = self.standard_places.first().map(|p| p.path.clone()) else { return };
+        let Some(home) = self.standard_places.first().map(|p| p.path.clone()) else {
+            return;
+        };
         for p in self.tabs.all.iter_mut().filter_map(|t| t.parked.as_mut()) {
-            if let Some(stop) = p.stop.take_if(|s| mounts.iter().any(|m| s.dir.starts_with(m))) {
+            if let Some(stop) = p
+                .stop
+                .take_if(|s| mounts.iter().any(|m| s.dir.starts_with(m)))
+            {
                 p.history.visit(stop);
-                *p = Parked { history: std::mem::take(&mut p.history), ..Parked::at(home.clone()) };
+                *p = Parked {
+                    history: std::mem::take(&mut p.history),
+                    ..Parked::at(home.clone())
+                };
             }
         }
         self.invalidate(self.layout().tab_bar);
@@ -410,17 +530,29 @@ impl App {
 
     /// Puts back what was selected and in view in a tab, now that its folder's rows are there.
     pub(crate) fn restore_tab_view(&mut self) {
-        let Some(v) = self.tab_view.take().filter(|v| v.epoch == self.selection_epoch) else { return };
-        let Some(l) = self.listing.clone() else { return };
+        let Some(v) = self
+            .tab_view
+            .take()
+            .filter(|v| v.epoch == self.selection_epoch)
+        else {
+            return;
+        };
+        let Some(l) = self.listing.clone() else {
+            return;
+        };
         // The cursor's row was selected as it was found, which it may not have been.
         self.clear_selection();
         if !v.selected.is_empty() {
-            let ids: HashMap<std::borrow::Cow<[u8]>, u32> = self.rows.iter().map(|&i| (l.key(i), i)).collect();
+            let ids: HashMap<std::borrow::Cow<[u8]>, u32> =
+                self.rows.iter().map(|&i| (l.key(i), i)).collect();
             for &i in v.selected.iter().filter_map(|k| ids.get(k.as_slice())) {
                 self.set_selected(i, true);
             }
         }
-        if let Some(row) = v.anchor.and_then(|k| self.rows.iter().position(|&i| *l.key(i) == *k.as_slice())) {
+        if let Some(row) = v
+            .anchor
+            .and_then(|k| self.rows.iter().position(|&i| *l.key(i) == *k.as_slice()))
+        {
             self.anchor = row;
         }
         self.scroll = v.scroll * self.scale;
@@ -454,8 +586,15 @@ impl App {
     /// The wheel over the bar. Whether it was, with more tabs than fit.
     pub(crate) fn tab_wheel(&mut self, lines: f64, pixels: f64) -> bool {
         let (x, y) = self.pointer;
-        let Some(s) = self.tab_strip().filter(|s| s.most > 0 && self.layout().tab_bar.contains(x, y)) else { return false };
-        self.tab_scroll_to(s.scroll + (lines * s.tab_w as f64 / 2.0 + pixels * self.scale).round() as i32);
+        let Some(s) = self
+            .tab_strip()
+            .filter(|s| s.most > 0 && self.layout().tab_bar.contains(x, y))
+        else {
+            return false;
+        };
+        self.tab_scroll_to(
+            s.scroll + (lines * s.tab_w as f64 / 2.0 + pixels * self.scale).round() as i32,
+        );
         let h = self.hit(x, y);
         self.set_hover(h);
         true
@@ -463,18 +602,30 @@ impl App {
 
     pub(crate) fn press_tab(&mut self, i: usize, x: i32) {
         self.switch_tab(i);
-        self.tabs.drag = self.tabs.id(i).map(|id| Drag { id, from: x, active: false });
+        self.tabs.drag = self.tabs.id(i).map(|id| Drag {
+            id,
+            from: x,
+            active: false,
+        });
     }
 
     /// The pointer moved with a tab held. Whether one is being carried.
     pub(crate) fn tab_drag_moved(&mut self, x: i32) -> bool {
         let reach = self.px(crate::app::DRAG_START);
-        let Some(d) = self.tabs.drag.as_mut() else { return false };
+        let Some(d) = self.tabs.drag.as_mut() else {
+            return false;
+        };
         d.active |= (x - d.from).abs() >= reach;
         let (id, active) = (d.id, d.active);
-        let (Some(s), Some(from)) = (self.tab_strip(), self.tabs.find(id)) else { return false };
+        let (Some(s), Some(from)) = (self.tab_strip(), self.tabs.find(id)) else {
+            return false;
+        };
         if active {
-            self.move_tab(from, s.at(x.min(s.view.right() - 1).max(s.view.x)).min(self.tabs.len() - 1));
+            self.move_tab(
+                from,
+                s.at(x.min(s.view.right() - 1).max(s.view.x))
+                    .min(self.tabs.len() - 1),
+            );
         }
         active
     }
@@ -488,28 +639,48 @@ impl App {
 
     pub(crate) fn open_tab_menu(&mut self, i: usize, x: i32, y: i32) {
         let Some(id) = self.tabs.id(i) else { return };
-        let item = |label, keys, action, enabled| MenuItem { label, keys, action, enabled };
+        let item = |label, keys, action, enabled| MenuItem {
+            label,
+            keys,
+            action,
+            enabled,
+        };
         // Their keys are for the tab in front.
         let key = |k| if i == self.tabs.at { k } else { "" };
         let items = vec![
             item("New tab", "Ctrl+T", Action::NewTab, true),
-            item("Reopen closed tab", "Ctrl+Shift+T", Action::ReopenTab, !self.tabs.closed.is_empty()),
+            item(
+                "Reopen closed tab",
+                "Ctrl+Shift+T",
+                Action::ReopenTab,
+                !self.tabs.closed.is_empty(),
+            ),
             MenuItem::SEPARATOR,
             item("Move left", key("Ctrl+Shift+Left"), Action::TabLeft, i > 0),
-            item("Move right", key("Ctrl+Shift+Right"), Action::TabRight, i + 1 < self.tabs.len()),
+            item(
+                "Move right",
+                key("Ctrl+Shift+Right"),
+                Action::TabRight,
+                i + 1 < self.tabs.len(),
+            ),
             MenuItem::SEPARATOR,
             item("Close tab", key("Ctrl+W"), Action::CloseTab, true),
             item("Close other tabs", "", Action::CloseOtherTabs, true),
         ];
         self.tabs.menu = Some(id);
         let width = self.menu_fit(&items, size::MENU_WIDTH, false);
-        self.menu = Some(Menu { width, ..Menu::new(items, x, y) });
+        self.menu = Some(Menu {
+            width,
+            ..Menu::new(items, x, y)
+        });
         self.invalidate_all();
     }
 
     /// An item of a tab's menu.
     pub(crate) fn tab_action(&mut self, a: Action) {
-        let Some(i) = self.tabs.menu.take().and_then(|id| self.tabs.find(id)) else { return };
+        let Some(i) = self.tabs.menu.take().and_then(|id| self.tabs.find(id)) else {
+            return;
+        };
         match a {
             Action::TabLeft => self.move_tab(i, i.wrapping_sub(1)),
             Action::TabRight => self.move_tab(i, i + 1),
@@ -530,19 +701,34 @@ impl App {
     /// The folder a place in the sidebar can open in a tab: not a drive that isn't mounted, or
     /// the row for connecting.
     pub(crate) fn place_tab_folder(&self, i: usize) -> Option<PathBuf> {
-        let p = self.places.get(i).filter(|p| self.has_tabs() && p.kind != PlaceKind::Connect && !p.path.as_os_str().is_empty())?;
+        let p = self.places.get(i).filter(|p| {
+            self.has_tabs() && p.kind != PlaceKind::Connect && !p.path.as_os_str().is_empty()
+        })?;
         Some(self.place_folder(p))
     }
 
     /// Where files dropped on a tab go. With no `dragged`, they're from another window.
-    pub(crate) fn tab_drop(&self, i: usize, dragged: Option<&[PathBuf]>, can_trash: bool) -> Option<DropTarget> {
+    pub(crate) fn tab_drop(
+        &self,
+        i: usize,
+        dragged: Option<&[PathBuf]>,
+        can_trash: bool,
+    ) -> Option<DropTarget> {
         if i >= self.tabs.len() {
             return None;
         }
         let dir = self.tab_dir(i).to_path_buf();
-        let target = |trash| Some(DropTarget { hit: Hit::Tab(i), dest: dir.clone(), trash, pin: None });
+        let target = |trash| {
+            Some(DropTarget {
+                hit: Hit::Tab(i),
+                dest: dir.clone(),
+                trash,
+                pin: None,
+            })
+        };
         // They're there already, or it would be inside itself.
-        if dragged.is_some_and(|paths| dir == self.dir || paths.iter().any(|p| dir.starts_with(p))) {
+        if dragged.is_some_and(|paths| dir == self.dir || paths.iter().any(|p| dir.starts_with(p)))
+        {
             return None;
         }
         if dir == self.trash_dir {
@@ -560,7 +746,10 @@ impl App {
         let (co, bar) = (self.colors, self.layout().tab_bar);
         let (icon, small) = (self.px(size::ICON), self.px(size::ICON_SMALL));
         c.fill(bar, co.surface);
-        c.fill(Rect::new(bar.x, bar.bottom() - HAIRLINE, bar.w, HAIRLINE), co.border);
+        c.fill(
+            Rect::new(bar.x, bar.bottom() - HAIRLINE, bar.w, HAIRLINE),
+            co.border,
+        );
         let labels = self.tab_labels();
         Self::with_clip(c, s.view, |c| {
             for (i, label) in labels.iter().enumerate() {
@@ -571,12 +760,34 @@ impl App {
                 let (front, drop) = (i == self.tabs.at, self.is_drop_target(Hit::Tab(i)));
                 let hover = matches!(self.hover, Hit::Tab(h) | Hit::CloseTab(h) if h == i);
                 // The one in front runs into the list under it, with no line between them.
-                let body = Rect::new(r.x, r.y, r.w - HAIRLINE, r.h - if front { 0 } else { HAIRLINE });
-                c.fill(body, if drop { co.drop_target } else if front { co.base } else if hover { co.hover } else { co.surface });
-                c.fill(Rect::new(r.right() - HAIRLINE, r.y, HAIRLINE, r.h), co.border);
+                let body = Rect::new(
+                    r.x,
+                    r.y,
+                    r.w - HAIRLINE,
+                    r.h - if front { 0 } else { HAIRLINE },
+                );
+                c.fill(
+                    body,
+                    if drop {
+                        co.drop_target
+                    } else if front {
+                        co.base
+                    } else if hover {
+                        co.hover
+                    } else {
+                        co.surface
+                    },
+                );
+                c.fill(
+                    Rect::new(r.right() - HAIRLINE, r.y, HAIRLINE, r.h),
+                    co.border,
+                );
                 // A bar as well as its fill, so it isn't told by colour alone.
                 if front {
-                    c.fill(Rect::new(body.x, body.y, body.w, self.px(size::SELECTION_BAR)), co.accent_mark);
+                    c.fill(
+                        Rect::new(body.x, body.y, body.w, self.px(size::SELECTION_BAR)),
+                        co.accent_mark,
+                    );
                 }
                 if drop {
                     c.frame(body, self.px(size::FOCUS_OUTLINE).max(1), co.accent_mark);
@@ -584,21 +795,73 @@ impl App {
                 let x = r.x + self.px(spacing::SPACE_12);
                 let close = s.close(i);
                 let by = self.baseline(r.y, r.h);
-                self.text.draw_fitted(c, label, x as f32, by, (close.x - x) as f32, if front || hover || drop { co.foreground } else { co.muted });
+                self.text.draw_fitted(
+                    c,
+                    label,
+                    x as f32,
+                    by,
+                    (close.x - x) as f32,
+                    if front || hover || drop {
+                        co.foreground
+                    } else {
+                        co.muted
+                    },
+                );
                 if self.hover == Hit::CloseTab(i) {
                     let inset = self.px(spacing::SPACE_8);
-                    c.rrect(Rect::new(close.x + inset, close.y + inset, close.w - 2 * inset, close.h - 2 * inset), self.px(radius::CONTROL), co.border);
+                    c.rrect(
+                        Rect::new(
+                            close.x + inset,
+                            close.y + inset,
+                            close.w - 2 * inset,
+                            close.h - 2 * inset,
+                        ),
+                        self.px(radius::CONTROL),
+                        co.border,
+                    );
                 }
-                self.icons.draw(c, Icon::Close, close.x + (close.w - small) / 2, close.y + (close.h - small) / 2, small, if front || hover { co.foreground } else { co.muted });
+                self.icons.draw(
+                    c,
+                    Icon::Close,
+                    close.x + (close.w - small) / 2,
+                    close.y + (close.h - small) / 2,
+                    small,
+                    if front || hover {
+                        co.foreground
+                    } else {
+                        co.muted
+                    },
+                );
             }
         });
-        let arrows = s.arrows.map(|(a, b)| [(Hit::EarlierTabs, Icon::Back, a, s.scroll > 0), (Hit::LaterTabs, Icon::Forward, b, s.scroll < s.most)]);
-        for (hit, ic, r, on) in arrows.into_iter().flatten().chain([(Hit::NewTab, Icon::Connect, s.new, true)]) {
+        let arrows = s.arrows.map(|(a, b)| {
+            [
+                (Hit::EarlierTabs, Icon::Back, a, s.scroll > 0),
+                (Hit::LaterTabs, Icon::Forward, b, s.scroll < s.most),
+            ]
+        });
+        for (hit, ic, r, on) in
+            arrows
+                .into_iter()
+                .flatten()
+                .chain([(Hit::NewTab, Icon::Connect, s.new, true)])
+        {
             if on && self.hover == hit {
                 let inset = self.px(spacing::SPACE_6);
-                c.rrect(Rect::new(r.x, r.y + inset, r.w, r.h - 2 * inset), self.px(radius::CONTROL), co.hover);
+                c.rrect(
+                    Rect::new(r.x, r.y + inset, r.w, r.h - 2 * inset),
+                    self.px(radius::CONTROL),
+                    co.hover,
+                );
             }
-            self.icons.draw(c, ic, r.x + (r.w - icon) / 2, r.y + (r.h - icon) / 2, icon, if on { co.foreground } else { co.border });
+            self.icons.draw(
+                c,
+                ic,
+                r.x + (r.w - icon) / 2,
+                r.y + (r.h - icon) / 2,
+                icon,
+                if on { co.foreground } else { co.border },
+            );
         }
     }
 }

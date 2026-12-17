@@ -24,15 +24,24 @@ impl Composing {
         if text.is_empty() {
             return None;
         }
-        let at = |i: i32| usize::try_from(i).ok().filter(|&i| text.is_char_boundary(i)).unwrap_or(text.len());
-        let cursor = (begin >= 0 || end >= 0).then(|| (at(begin).min(at(end)), at(begin).max(at(end))));
+        let at = |i: i32| {
+            usize::try_from(i)
+                .ok()
+                .filter(|&i| text.is_char_boundary(i))
+                .unwrap_or(text.len())
+        };
+        let cursor =
+            (begin >= 0 || end >= 0).then(|| (at(begin).min(at(end)), at(begin).max(at(end))));
         Some(Self { text, cursor })
     }
 
     /// As it shows in a password's field: a dot for each character.
     pub fn dotted(&self) -> Self {
         let dot = |b: usize| self.text[..b].chars().count() * '•'.len_utf8();
-        Self { text: "•".repeat(self.text.chars().count()), cursor: self.cursor.map(|(a, b)| (dot(a), dot(b))) }
+        Self {
+            text: "•".repeat(self.text.chars().count()),
+            cursor: self.cursor.map(|(a, b)| (dot(a), dot(b))),
+        }
     }
 
     /// The field as it's drawn with this in it, in place of what's selected, and where this is
@@ -42,7 +51,15 @@ impl Composing {
         let text = format!("{}{}{}", &f.text[..a], self.text, &f.text[b..]);
         let end = a + self.text.len();
         let (from, to) = self.cursor.map_or((end, end), |(x, y)| (a + x, a + y));
-        (Field { text, caret: to, anchor: from, error: f.error.clone() }, (a, end))
+        (
+            Field {
+                text,
+                caret: to,
+                anchor: from,
+                error: f.error.clone(),
+            },
+            (a, end),
+        )
     }
 }
 
@@ -101,7 +118,11 @@ pub fn around(f: &Field) -> (&str, i32, i32) {
     while !f.text.is_char_boundary(to) {
         to -= 1;
     }
-    (&f.text[from..to], (f.caret - from) as i32, (f.anchor.clamp(from, to) - from) as i32)
+    (
+        &f.text[from..to],
+        (f.caret - from) as i32,
+        (f.anchor.clamp(from, to) - from) as i32,
+    )
 }
 
 /// What a key press comes to.
@@ -133,10 +154,14 @@ impl Compose {
                 return Fed::Key;
             }
             self.looked = true;
-            let table = locales().iter().find_map(|l| compose::Table::new_from_locale(ctx, l, compose::COMPILE_NO_FLAGS).ok());
+            let table = locales().iter().find_map(|l| {
+                compose::Table::new_from_locale(ctx, l, compose::COMPILE_NO_FLAGS).ok()
+            });
             self.state = table.map(|t| compose::State::new(&t, compose::STATE_NO_FLAGS));
         }
-        let Some(s) = &mut self.state else { return Fed::Key };
+        let Some(s) = &mut self.state else {
+            return Fed::Key;
+        };
         // Shift and the like, pressed on the way to a key, don't end a sequence.
         if s.feed(Keysym::new(sym)) == compose::FeedResult::Ignored {
             return Fed::Key;
@@ -145,7 +170,10 @@ impl Compose {
             compose::Status::Nothing => Fed::Key,
             compose::Status::Composing => Fed::Held,
             compose::Status::Composed => {
-                let made = Fed::Made(s.keysym().map_or(0, |k| k.raw()), s.utf8().unwrap_or_default());
+                let made = Fed::Made(
+                    s.keysym().map_or(0, |k| k.raw()),
+                    s.utf8().unwrap_or_default(),
+                );
                 s.reset();
                 made
             }
@@ -153,7 +181,11 @@ impl Compose {
             // Escape only ends it: whoever meant to drop an accent didn't mean to close the field.
             compose::Status::Cancelled => {
                 s.reset();
-                if sym == xkb::keysyms::KEY_Escape { Fed::Held } else { Fed::Key }
+                if sym == xkb::keysyms::KEY_Escape {
+                    Fed::Held
+                } else {
+                    Fed::Key
+                }
             }
         }
     }
@@ -175,9 +207,14 @@ fn starts(sym: u32) -> bool {
 /// The locales to try for a table: the person's, then one that has them all, as the plain C
 /// locale has none worth having.
 fn locales() -> Vec<OsString> {
-    let set = ["LC_ALL", "LC_CTYPE", "LANG"].iter().find_map(|v| std::env::var_os(v).filter(|v| !v.is_empty()));
+    let set = ["LC_ALL", "LC_CTYPE", "LANG"]
+        .iter()
+        .find_map(|v| std::env::var_os(v).filter(|v| !v.is_empty()));
     let usual = OsString::from("en_US.UTF-8");
-    set.filter(|l| l != "C" && l != "POSIX" && *l != usual).into_iter().chain([usual]).collect()
+    set.filter(|l| l != "C" && l != "POSIX" && *l != usual)
+        .into_iter()
+        .chain([usual])
+        .collect()
 }
 
 #[cfg(test)]
@@ -186,7 +223,12 @@ mod tests {
     use xkb::keysyms as k;
 
     fn field(text: &str, anchor: usize, caret: usize) -> Field {
-        Field { text: text.into(), caret, anchor, error: None }
+        Field {
+            text: text.into(),
+            caret,
+            anchor,
+            error: None,
+        }
     }
 
     #[test]
@@ -197,8 +239,13 @@ mod tests {
         assert_eq!((shown.text.as_str(), at), ("にほん.txt", (0, 9)));
         assert_eq!(shown.selection(), (3, 6), "the part being chosen");
         assert_eq!(f.text, "report.txt");
-        let (shown, at) = Composing::new("é".into(), 2, 2).unwrap().shown_in(&field("ab", 1, 1));
-        assert_eq!((shown.text.as_str(), at, shown.caret, shown.has_selection()), ("aéb", (1, 3), 3, false));
+        let (shown, at) = Composing::new("é".into(), 2, 2)
+            .unwrap()
+            .shown_in(&field("ab", 1, 1));
+        assert_eq!(
+            (shown.text.as_str(), at, shown.caret, shown.has_selection()),
+            ("aéb", (1, 3), 3, false)
+        );
     }
 
     #[test]
@@ -215,10 +262,17 @@ mod tests {
     #[test]
     fn a_step_deletes_then_commits() {
         let mut f = field("aé日b", 6, 6);
-        let step = |commit: &str, delete| Step { composing: None, commit: commit.into(), delete };
+        let step = |commit: &str, delete| Step {
+            composing: None,
+            commit: commit.into(),
+            delete,
+        };
         assert!(step("x", (3, 1)).apply(&mut f));
         assert_eq!((f.text.as_str(), f.caret), ("aéx", 4));
-        assert!(!step("", (0, 0)).apply(&mut f), "only composing changes no text");
+        assert!(
+            !step("", (0, 0)).apply(&mut f),
+            "only composing changes no text"
+        );
         // A count that ends inside a character leaves it, and one past the end stops there.
         let mut f = field("aé日b", 6, 6);
         assert!(step("", (1, 50)).apply(&mut f));
@@ -237,7 +291,11 @@ mod tests {
         assert_eq!(around(&f), ("short", 5, 0));
         let f = field(&"日".repeat(3000), 0, 4500);
         let (text, caret, anchor) = around(&f);
-        assert!(text.len() <= MOST_AROUND && text.chars().all(|c| c == '日'), "{}", text.len());
+        assert!(
+            text.len() <= MOST_AROUND && text.chars().all(|c| c == '日'),
+            "{}",
+            text.len()
+        );
         assert_eq!((f.caret - caret as usize) % 3, 0);
         assert_eq!(anchor, 0);
         let end = field(&"日".repeat(3000), 9000, 9000);
@@ -247,8 +305,21 @@ mod tests {
 
     fn with_table() -> (xkb::Context, Compose) {
         let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-        let t = compose::Table::new_from_buffer(&ctx, "<dead_acute> <e> : \"é\" eacute\n<Multi_key> <minus> <greater> : \"→\"\n", "C", compose::FORMAT_TEXT_V1, compose::COMPILE_NO_FLAGS).unwrap();
-        (ctx, Compose { state: Some(compose::State::new(&t, compose::STATE_NO_FLAGS)), looked: true })
+        let t = compose::Table::new_from_buffer(
+            &ctx,
+            "<dead_acute> <e> : \"é\" eacute\n<Multi_key> <minus> <greater> : \"→\"\n",
+            "C",
+            compose::FORMAT_TEXT_V1,
+            compose::COMPILE_NO_FLAGS,
+        )
+        .unwrap();
+        (
+            ctx,
+            Compose {
+                state: Some(compose::State::new(&t, compose::STATE_NO_FLAGS)),
+                looked: true,
+            },
+        )
     }
 
     #[test]
@@ -256,20 +327,39 @@ mod tests {
         let (ctx, mut c) = with_table();
         assert_eq!(c.feed(&ctx, k::KEY_a), Fed::Key);
         assert_eq!(c.feed(&ctx, k::KEY_dead_acute), Fed::Held);
-        assert_eq!(c.feed(&ctx, k::KEY_Shift_L), Fed::Key, "Shift on the way doesn't end it");
+        assert_eq!(
+            c.feed(&ctx, k::KEY_Shift_L),
+            Fed::Key,
+            "Shift on the way doesn't end it"
+        );
         assert_eq!(c.feed(&ctx, k::KEY_e), Fed::Made(k::KEY_eacute, "é".into()));
         assert_eq!(c.feed(&ctx, k::KEY_e), Fed::Key);
-        let arrow: Vec<Fed> = [k::KEY_Multi_key, k::KEY_minus, k::KEY_greater].into_iter().map(|s| c.feed(&ctx, s)).collect();
+        let arrow: Vec<Fed> = [k::KEY_Multi_key, k::KEY_minus, k::KEY_greater]
+            .into_iter()
+            .map(|s| c.feed(&ctx, s))
+            .collect();
         assert_eq!(arrow[..2], [Fed::Held, Fed::Held]);
-        assert!(matches!(&arrow[2], Fed::Made(_, t) if t == "→"), "{arrow:?}");
+        assert!(
+            matches!(&arrow[2], Fed::Made(_, t) if t == "→"),
+            "{arrow:?}"
+        );
     }
 
     #[test]
     fn a_sequence_that_makes_nothing_loses_no_key_but_escape() {
         let (ctx, mut c) = with_table();
-        assert_eq!((c.feed(&ctx, k::KEY_dead_acute), c.feed(&ctx, k::KEY_t)), (Fed::Held, Fed::Key));
-        assert_eq!((c.feed(&ctx, k::KEY_dead_acute), c.feed(&ctx, k::KEY_Return)), (Fed::Held, Fed::Key));
-        assert_eq!((c.feed(&ctx, k::KEY_dead_acute), c.feed(&ctx, k::KEY_Escape)), (Fed::Held, Fed::Held));
+        assert_eq!(
+            (c.feed(&ctx, k::KEY_dead_acute), c.feed(&ctx, k::KEY_t)),
+            (Fed::Held, Fed::Key)
+        );
+        assert_eq!(
+            (c.feed(&ctx, k::KEY_dead_acute), c.feed(&ctx, k::KEY_Return)),
+            (Fed::Held, Fed::Key)
+        );
+        assert_eq!(
+            (c.feed(&ctx, k::KEY_dead_acute), c.feed(&ctx, k::KEY_Escape)),
+            (Fed::Held, Fed::Held)
+        );
         assert_eq!(c.feed(&ctx, k::KEY_e), Fed::Key);
         assert_eq!(c.feed(&ctx, k::KEY_dead_acute), Fed::Held);
         c.reset();
@@ -286,6 +376,16 @@ mod tests {
         assert!(!c.looked);
         c.feed(&ctx, k::KEY_dead_acute);
         assert!(c.looked);
-        assert!([k::KEY_Multi_key, k::KEY_dead_grave, k::KEY_dead_greek, k::KEY_dead_lowline, k::KEY_dead_longsolidusoverlay].into_iter().all(starts));
+        assert!(
+            [
+                k::KEY_Multi_key,
+                k::KEY_dead_grave,
+                k::KEY_dead_greek,
+                k::KEY_dead_lowline,
+                k::KEY_dead_longsolidusoverlay
+            ]
+            .into_iter()
+            .all(starts)
+        );
     }
 }

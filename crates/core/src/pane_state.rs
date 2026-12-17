@@ -51,8 +51,11 @@ pub fn write(file: &Path, s: PaneState) -> std::io::Result<()> {
     let folder = file.parent().unwrap_or(Path::new("/"));
     std::fs::create_dir_all(folder)?;
     let temp = folder.join(format!(".pane.{}", std::process::id()));
-    let width = s.width.map_or_else(String::new, |w| format!("width = {}\n", w.round()));
-    let written = std::fs::File::create(&temp).and_then(|mut f| write!(f, "shown = {}\n{width}", if s.shown { "yes" } else { "no" }));
+    let width = s
+        .width
+        .map_or_else(String::new, |w| format!("width = {}\n", w.round()));
+    let written = std::fs::File::create(&temp)
+        .and_then(|mut f| write!(f, "shown = {}\n{width}", if s.shown { "yes" } else { "no" }));
     let done = written.and_then(|()| std::fs::rename(&temp, file));
     if done.is_err() {
         let _ = std::fs::remove_file(&temp);
@@ -70,18 +73,51 @@ mod tests {
         let s = Scratch::new();
         let file = s.path().join(FILE);
         assert_eq!(read(&file), PaneState::default(), "no file yet");
-        for state in [PaneState { shown: true, width: Some(380.0) }, PaneState { shown: false, width: Some(220.0) }, PaneState { shown: true, width: None }] {
+        for state in [
+            PaneState {
+                shown: true,
+                width: Some(380.0),
+            },
+            PaneState {
+                shown: false,
+                width: Some(220.0),
+            },
+            PaneState {
+                shown: true,
+                width: None,
+            },
+        ] {
             write(&file, state).unwrap();
             assert_eq!(read(&file), state);
         }
-        assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().count(), 1, "nothing left beside it");
+        assert_eq!(
+            std::fs::read_dir(file.parent().unwrap()).unwrap().count(),
+            1,
+            "nothing left beside it"
+        );
     }
 
     #[test]
     fn nonsense_is_the_default() {
-        for text in ["", "shown", "shown = maybe", "width = wide", "width = -5", "width = NaN", "width = inf", "width = 99999999", "\u{0}=\u{1}"] {
+        for text in [
+            "",
+            "shown",
+            "shown = maybe",
+            "width = wide",
+            "width = -5",
+            "width = NaN",
+            "width = inf",
+            "width = 99999999",
+            "\u{0}=\u{1}",
+        ] {
             assert_eq!(parse(text), PaneState::default(), "{text:?}");
         }
-        assert_eq!(parse("width = 300\nother = 1\n shown=yes "), PaneState { shown: true, width: Some(300.0) });
+        assert_eq!(
+            parse("width = 300\nother = 1\n shown=yes "),
+            PaneState {
+                shown: true,
+                width: Some(300.0)
+            }
+        );
     }
 }

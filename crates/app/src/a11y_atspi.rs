@@ -95,21 +95,39 @@ const CALL_QUEUE: usize = 4096;
 /// An object as AT-SPI names it: the connection, and the path there.
 type Ref = (String, OwnedObjectPath);
 /// An object as the Cache interface describes it, though nothing is ever cached here.
-type CacheItem = (Ref, Ref, Ref, i32, i32, Vec<String>, String, u32, String, Vec<u32>);
+type CacheItem = (
+    Ref,
+    Ref,
+    Ref,
+    i32,
+    i32,
+    Vec<String>,
+    String,
+    u32,
+    String,
+    Vec<u32>,
+);
 
 /// Serves the app on the accessibility bus at `address` until `shared` is disconnected, the
 /// connection closes or it can't start. Returns the server's number at once, or None if its
 /// thread couldn't start; the work is on threads of its own. `stopped` is called with that
 /// number once it has stopped, however it stopped.
-pub fn start(shared: Arc<Shared>, hub: Hub, address: String, stopped: impl FnOnce(u64) + Send + 'static) -> Option<u64> {
+pub fn start(
+    shared: Arc<Shared>,
+    hub: Hub,
+    address: String,
+    stopped: impl FnOnce(u64) + Send + 'static,
+) -> Option<u64> {
     let epoch = shared.next_epoch();
-    let spawned = std::thread::Builder::new().name("gannet-a11y".into()).spawn(move || {
-        if let Err(e) = run(&shared, epoch, hub, &address) {
-            eprintln!("gannet: accessibility: {e}");
-        }
-        shared.stopped(epoch);
-        stopped(epoch);
-    });
+    let spawned = std::thread::Builder::new()
+        .name("gannet-a11y".into())
+        .spawn(move || {
+            if let Err(e) = run(&shared, epoch, hub, &address) {
+                eprintln!("gannet: accessibility: {e}");
+            }
+            shared.stopped(epoch);
+            stopped(epoch);
+        });
     match spawned {
         Ok(_) => Some(epoch),
         Err(e) => {
@@ -131,19 +149,41 @@ impl Drop for Lost {
 
 fn run(shared: &Shared, epoch: u64, hub: Hub, address: &str) -> zbus::Result<()> {
     let bus = Bus::connect(address)?;
-    let me = bus.connection().unique_name().map(|n| n.to_string()).unwrap_or_default();
-    let ctx = Arc::new(Ctx { bus: bus.clone(), me, now: Mutex::default(), hub: hub.clone(), desktop: Mutex::new(null()), id: Mutex::new(0), served: Mutex::default(), incarnations: Mutex::default() });
+    let me = bus
+        .connection()
+        .unique_name()
+        .map(|n| n.to_string())
+        .unwrap_or_default();
+    let ctx = Arc::new(Ctx {
+        bus: bus.clone(),
+        me,
+        now: Mutex::default(),
+        hub: hub.clone(),
+        desktop: Mutex::new(null()),
+        id: Mutex::new(0),
+        served: Mutex::default(),
+        incarnations: Mutex::default(),
+    });
     let (tx, rx) = channel();
     let calls = MatchRule::builder().msg_type(Type::MethodCall).build()?;
     // The registry starting again forgets every app, so it's introduced again.
-    let registry = MatchRule::builder().msg_type(Type::Signal).sender("org.freedesktop.DBus").member("NameOwnerChanged").arg(0, REGISTRY).build()?;
+    let registry = MatchRule::builder()
+        .msg_type(Type::Signal)
+        .sender("org.freedesktop.DBus")
+        .member("NameOwnerChanged")
+        .arg(0, REGISTRY)
+        .build()?;
     let (ctx2, lost) = (ctx.clone(), Lost(tx.clone()));
     let _following = bus.follow_all(vec![calls, registry], Some(CALL_QUEUE), move |m| {
         // zbus hands over an error only as the connection closes.
         let Ok(m) = m else { return false };
         if m.message_type() == Type::MethodCall {
             ctx2.dispatch(&m);
-        } else if m.body().deserialize::<(String, String, String)>().is_ok_and(|(_, _, new)| !new.is_empty()) {
+        } else if m
+            .body()
+            .deserialize::<(String, String, String)>()
+            .is_ok_and(|(_, _, new)| !new.is_empty())
+        {
             let _ = lost.0.send(ToServer::Embed);
         }
         true
@@ -160,7 +200,9 @@ fn run(shared: &Shared, epoch: u64, hub: Hub, address: &str) -> zbus::Result<()>
             // Not introduced yet, so there's nothing to introduce again.
             Ok(ToServer::Embed) => {}
             Ok(ToServer::Stop) | Err(_) => return Ok(()),
-            Ok(ToServer::Lost) => return Err(zbus::Error::Failure("lost the accessibility bus".into())),
+            Ok(ToServer::Lost) => {
+                return Err(zbus::Error::Failure("lost the accessibility bus".into()));
+            }
         }
     };
     *ctx.now.lock().unwrap() = Some(old.clone());
@@ -170,7 +212,10 @@ fn run(shared: &Shared, epoch: u64, hub: Hub, address: &str) -> zbus::Result<()>
     // screen reader that's already running only turns to a new window when it's told, so
     // without this the preview, the Open and Save dialogs and Open With open in silence.
     if old.window_focused {
-        let before = Snapshot { window_focused: false, ..(*old).clone() };
+        let before = Snapshot {
+            window_focused: false,
+            ..(*old).clone()
+        };
         ctx.emit_changes(&before, &old);
     }
     for m in rx {
@@ -184,11 +229,15 @@ fn run(shared: &Shared, epoch: u64, hub: Hub, address: &str) -> zbus::Result<()>
             }
             ToServer::Embed => {
                 if let Err(e) = ctx.embed() {
-                    eprintln!("gannet: accessibility: the registry restarted, and joining it again failed: {e}");
+                    eprintln!(
+                        "gannet: accessibility: the registry restarted, and joining it again failed: {e}"
+                    );
                 }
             }
             ToServer::Stop => break,
-            ToServer::Lost => return Err(zbus::Error::Failure("lost the accessibility bus".into())),
+            ToServer::Lost => {
+                return Err(zbus::Error::Failure("lost the accessibility bus".into()));
+            }
         }
     }
     Ok(())
@@ -233,7 +282,10 @@ fn parse_row(rest: &str) -> Option<(u64, Vec<u8>)> {
     if hex.len() % 2 != 0 {
         return None;
     }
-    let name = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok()).collect::<Option<Vec<u8>>>()?;
+    let name = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+        .collect::<Option<Vec<u8>>>()?;
     Some((era.parse().ok()?, name))
 }
 
@@ -287,13 +339,18 @@ fn is_word(c: char) -> bool {
 fn segment(chars: &[char], at: usize, unit: Unit) -> (usize, usize) {
     let len = chars.len();
     if at >= len {
-        return if unit == Unit::Line { (0, len) } else { (len, len) };
+        return if unit == Unit::Line {
+            (0, len)
+        } else {
+            (len, len)
+        };
     }
     match unit {
         Unit::Char => (at, at + 1),
         Unit::Line => (0, len),
         Unit::Word => {
-            let starts = |i: usize| i < len && is_word(chars[i]) && (i == 0 || !is_word(chars[i - 1]));
+            let starts =
+                |i: usize| i < len && is_word(chars[i]) && (i == 0 || !is_word(chars[i - 1]));
             let a = (0..=at).rev().find(|&i| starts(i)).unwrap_or(0);
             let b = (at + 1..len).find(|&i| starts(i)).unwrap_or(len);
             (a, b)
@@ -304,7 +361,11 @@ fn segment(chars: &[char], at: usize, unit: Unit) -> (usize, usize) {
 /// The piece before the one around a character.
 fn before(chars: &[char], at: usize, unit: Unit) -> (usize, usize) {
     // Past the end, the last piece is the one before.
-    let start = if at >= chars.len() { chars.len() } else { segment(chars, at, unit).0 };
+    let start = if at >= chars.len() {
+        chars.len()
+    } else {
+        segment(chars, at, unit).0
+    };
     if unit == Unit::Line || start == 0 {
         return (0, 0);
     }
@@ -326,8 +387,18 @@ fn text_change(old: &str, new: &str) -> (usize, String, String) {
     let (o, n): (Vec<char>, Vec<char>) = (old.chars().collect(), new.chars().collect());
     let head = o.iter().zip(&n).take_while(|(a, b)| a == b).count();
     let room = o.len().min(n.len()) - head;
-    let tail = o.iter().rev().zip(n.iter().rev()).take(room).take_while(|(a, b)| a == b).count();
-    (head, o[head..o.len() - tail].iter().collect(), n[head..n.len() - tail].iter().collect())
+    let tail = o
+        .iter()
+        .rev()
+        .zip(n.iter().rev())
+        .take(room)
+        .take_while(|(a, b)| a == b)
+        .count();
+    (
+        head,
+        o[head..o.len() - tail].iter().collect(),
+        n[head..n.len() - tail].iter().collect(),
+    )
 }
 
 fn bits(on: &[u32]) -> Vec<u32> {
@@ -370,7 +441,13 @@ impl Ctx {
     }
 
     fn embed(&self) -> zbus::Result<()> {
-        let (desktop,): (Ref,) = self.bus.call(REGISTRY, ROOT, "org.a11y.atspi.Socket", "Embed", &((self.me.clone(), OwnedObjectPath::try_from(ROOT)?),))?;
+        let (desktop,): (Ref,) = self.bus.call(
+            REGISTRY,
+            ROOT,
+            "org.a11y.atspi.Socket",
+            "Embed",
+            &((self.me.clone(), OwnedObjectPath::try_from(ROOT)?),),
+        )?;
         *self.desktop.lock().unwrap() = desktop;
         Ok(())
     }
@@ -385,13 +462,28 @@ impl Ctx {
 
     /// The part a path names, if it's still that part.
     fn part<'a>(&self, rest: &str, snap: &'a Snapshot) -> Option<&'a Node> {
-        let (id, n) = rest.split_once('_').map_or(Some((rest, 0)), |(id, n)| Some((id, n.parse::<u32>().ok().filter(|&n| n > 0)?)))?;
+        let (id, n) = rest.split_once('_').map_or(Some((rest, 0)), |(id, n)| {
+            Some((id, n.parse::<u32>().ok().filter(|&n| n > 0)?))
+        })?;
         let id: u64 = id.parse().ok()?;
-        (self.incarnations.lock().unwrap().get(&id).copied().unwrap_or(0) == n).then(|| snap.get(id)).flatten()
+        (self
+            .incarnations
+            .lock()
+            .unwrap()
+            .get(&id)
+            .copied()
+            .unwrap_or(0)
+            == n)
+            .then(|| snap.get(id))
+            .flatten()
     }
 
     fn at(&self, path: &str) -> Ref {
-        (self.me.clone(), OwnedObjectPath::try_from(path).unwrap_or_else(|_| OwnedObjectPath::try_from(NULL).unwrap()))
+        (
+            self.me.clone(),
+            OwnedObjectPath::try_from(path)
+                .unwrap_or_else(|_| OwnedObjectPath::try_from(NULL).unwrap()),
+        )
     }
 
     fn fixed_ref(&self, id: u64) -> Ref {
@@ -406,7 +498,11 @@ impl Ctx {
         self.at(&cell_path(rows.era, col, &rows.key(entry)))
     }
 
-    fn reply<B: zbus::export::serde::Serialize + zbus::DynamicType>(&self, h: &Header<'_>, body: &B) {
+    fn reply<B: zbus::export::serde::Serialize + zbus::DynamicType>(
+        &self,
+        h: &Header<'_>,
+        body: &B,
+    ) {
         let _ = zbus::block_on(self.bus.connection().reply(h, body));
     }
 
@@ -414,23 +510,56 @@ impl Ctx {
         let _ = zbus::block_on(self.bus.connection().reply_error(h, name, &(text,)));
     }
 
-    fn signal<B: zbus::export::serde::Serialize + zbus::DynamicType>(&self, path: &str, iface: &str, member: &str, body: &B) {
-        let _ = zbus::block_on(self.bus.connection().emit_signal(None::<&str>, path, iface, member, body));
+    fn signal<B: zbus::export::serde::Serialize + zbus::DynamicType>(
+        &self,
+        path: &str,
+        iface: &str,
+        member: &str,
+        body: &B,
+    ) {
+        let _ = zbus::block_on(self.bus.connection().emit_signal(
+            None::<&str>,
+            path,
+            iface,
+            member,
+            body,
+        ));
     }
 
     /// An AT-SPI event: its kind and a number, and a value.
-    fn event(&self, path: &str, iface: &str, member: &str, (kind, d1): (&str, i32), data: Variant<'_>) {
+    fn event(
+        &self,
+        path: &str,
+        iface: &str,
+        member: &str,
+        (kind, d1): (&str, i32),
+        data: Variant<'_>,
+    ) {
         self.event2(path, iface, member, (kind, d1, 0), data);
     }
 
     /// An event with two numbers, as a text change says where and how long.
-    fn event2(&self, path: &str, iface: &str, member: &str, (kind, d1, d2): (&str, i32, i32), data: Variant<'_>) {
-        self.signal(path, iface, member, &(kind, d1, d2, data, HashMap::<&str, Variant<'_>>::new()));
+    fn event2(
+        &self,
+        path: &str,
+        iface: &str,
+        member: &str,
+        (kind, d1, d2): (&str, i32, i32),
+        data: Variant<'_>,
+    ) {
+        self.signal(
+            path,
+            iface,
+            member,
+            &(kind, d1, d2, data, HashMap::<&str, Variant<'_>>::new()),
+        );
     }
 
     fn dispatch(&self, m: &Message) {
         let h = m.header();
-        let (Some(path), Some(member)) = (h.path(), h.member()) else { return };
+        let (Some(path), Some(member)) = (h.path(), h.member()) else {
+            return;
+        };
         let iface = h.interface().map(|i| i.as_str()).unwrap_or("");
         let path = path.as_str();
         if path == CACHE {
@@ -438,13 +567,30 @@ impl Ctx {
             let none: Vec<CacheItem> = Vec::new();
             return self.reply(&h, &(none,));
         }
-        let Some(snap) = self.now.lock().unwrap().clone() else { return self.error(&h, UNKNOWN_OBJECT, "not ready") };
+        let Some(snap) = self.now.lock().unwrap().clone() else {
+            return self.error(&h, UNKNOWN_OBJECT, "not ready");
+        };
         let target = if path == ROOT {
             Target::Root
         } else if let Some(rest) = path.strip_prefix(PREFIX) {
             // A row's path, or a cell's, names a row of this folder visit that's still listed.
-            let row = |r: &str| parse_row(r).filter(|(era, _)| *era == snap.rows.era).and_then(|(_, key)| snap.rows.position_of(&key)).and_then(|at| Some((snap.rows.entry(at)?, at)));
-            let cell = rest.strip_prefix('c').and_then(|c| c.split_once('_')).and_then(|(col, r)| Some((col.parse::<usize>().ok().filter(|&c| c < snap.rows.columns.len())?, r)));
+            let row = |r: &str| {
+                parse_row(r)
+                    .filter(|(era, _)| *era == snap.rows.era)
+                    .and_then(|(_, key)| snap.rows.position_of(&key))
+                    .and_then(|at| Some((snap.rows.entry(at)?, at)))
+            };
+            let cell = rest
+                .strip_prefix('c')
+                .and_then(|c| c.split_once('_'))
+                .and_then(|(col, r)| {
+                    Some((
+                        col.parse::<usize>()
+                            .ok()
+                            .filter(|&c| c < snap.rows.columns.len())?,
+                        r,
+                    ))
+                });
             let found = match (cell, rest.strip_prefix('r')) {
                 (Some((col, r)), _) => row(r).map(|(e, at)| Target::Cell(e, at, col)),
                 (None, Some(r)) => row(r).map(|(e, at)| Target::Row(e, at)),
@@ -469,10 +615,23 @@ impl Ctx {
             (iface, member.as_str()),
             (ACTION, "DoAction")
                 | (COMPONENT, "GrabFocus" | "ScrollTo" | "ScrollToPoint")
-                | (SELECTION, "SelectChild" | "DeselectChild" | "DeselectSelectedChild" | "SelectAll" | "ClearSelection")
+                | (
+                    SELECTION,
+                    "SelectChild"
+                        | "DeselectChild"
+                        | "DeselectSelectedChild"
+                        | "SelectAll"
+                        | "ClearSelection"
+                )
                 | (TABLE, "AddRowSelection" | "RemoveRowSelection")
-                | (TEXT, "SetCaretOffset" | "AddSelection" | "SetSelection" | "RemoveSelection")
-                | (EDITABLE_TEXT, "SetTextContents" | "InsertText" | "CutText" | "DeleteText" | "PasteText")
+                | (
+                    TEXT,
+                    "SetCaretOffset" | "AddSelection" | "SetSelection" | "RemoveSelection"
+                )
+                | (
+                    EDITABLE_TEXT,
+                    "SetTextContents" | "InsertText" | "CutText" | "DeleteText" | "PasteText"
+                )
         );
         if behind && request {
             return self.reply(&h, &(false,));
@@ -500,15 +659,22 @@ impl Ctx {
         }
         match (iface, member.as_str()) {
             (PROPS, "Get") => {
-                let Ok((i, name)) = body.deserialize::<(String, String)>() else { return self.error(&h, "org.freedesktop.DBus.Error.InvalidArgs", "") };
-                match self.props(&target, &snap, &i).into_iter().find(|(n, _)| *n == name) {
+                let Ok((i, name)) = body.deserialize::<(String, String)>() else {
+                    return self.error(&h, "org.freedesktop.DBus.Error.InvalidArgs", "");
+                };
+                match self
+                    .props(&target, &snap, &i)
+                    .into_iter()
+                    .find(|(n, _)| *n == name)
+                {
                     Some((_, v)) => self.reply(&h, &(v,)),
                     None => self.error(&h, "org.freedesktop.DBus.Error.UnknownProperty", &name),
                 }
             }
             (PROPS, "GetAll") => {
                 let i: String = body.deserialize().unwrap_or_default();
-                let all: HashMap<&str, Variant<'_>> = self.props(&target, &snap, &i).into_iter().collect();
+                let all: HashMap<&str, Variant<'_>> =
+                    self.props(&target, &snap, &i).into_iter().collect();
                 self.reply(&h, &(all,));
             }
             (PROPS, "Set") => {
@@ -516,7 +682,8 @@ impl Ctx {
                     && name == "Id"
                 {
                     *self.id.lock().unwrap() = i32::try_from(&*v).unwrap_or(0);
-                } else if let Ok((i, name, v)) = body.deserialize::<(String, String, zbus::OwnedVariant)>()
+                } else if let Ok((i, name, v)) =
+                    body.deserialize::<(String, String, zbus::OwnedVariant)>()
                     && (i.as_str(), name.as_str()) == (VALUE, "CurrentValue")
                     && let Target::Fixed(n) = &target
                     && n.value.is_some()
@@ -554,9 +721,13 @@ impl Ctx {
     fn child(&self, target: &Target<'_>, snap: &Snapshot, i: usize) -> Option<Ref> {
         match target {
             Target::Root => (i == 0).then(|| self.fixed_ref(a11y::FRAME)),
-            Target::Fixed(n) if n.id == a11y::LIST => snap.rows.entry(i).map(|e| self.row_ref(&snap.rows, e)),
+            Target::Fixed(n) if n.id == a11y::LIST => {
+                snap.rows.entry(i).map(|e| self.row_ref(&snap.rows, e))
+            }
             Target::Fixed(n) => n.children.get(i).map(|&c| self.fixed_ref(c)),
-            Target::Row(e, _) => (i < snap.rows.columns.len()).then(|| self.cell_ref(&snap.rows, *e, i)),
+            Target::Row(e, _) => {
+                (i < snap.rows.columns.len()).then(|| self.cell_ref(&snap.rows, *e, i))
+            }
             Target::Cell(..) => None,
         }
     }
@@ -575,7 +746,10 @@ impl Ctx {
         match target {
             Target::Root => -1,
             Target::Fixed(n) if n.parent == 0 => 0,
-            Target::Fixed(n) => snap.get(n.parent).and_then(|p| p.children.iter().position(|&c| c == n.id)).map_or(-1, |i| i as i32),
+            Target::Fixed(n) => snap
+                .get(n.parent)
+                .and_then(|p| p.children.iter().position(|&c| c == n.id))
+                .map_or(-1, |i| i as i32),
             Target::Row(_, at) => *at as i32,
             Target::Cell(_, _, col) => *col as i32,
         }
@@ -586,7 +760,12 @@ impl Ctx {
             Target::Root => "Gannet".into(),
             Target::Fixed(n) => n.name.clone(),
             Target::Row(e, _) => snap.rows.name(*e),
-            Target::Cell(e, _, col) => snap.rows.columns.get(*col).map(|c| snap.rows.cell(*e, c.column, gannet_core::time::now())).unwrap_or_default(),
+            Target::Cell(e, _, col) => snap
+                .rows
+                .columns
+                .get(*col)
+                .map(|c| snap.rows.cell(*e, c.column, gannet_core::time::now()))
+                .unwrap_or_default(),
         }
     }
 
@@ -628,16 +807,46 @@ impl Ctx {
                     Role::ListItem | Role::Tab => on.extend([STATE_SELECTABLE, STATE_FOCUSABLE]),
                     Role::Menu => on.push(STATE_FOCUSABLE),
                     Role::PushButton | Role::ToggleButton => on.push(STATE_FOCUSABLE),
-                    Role::Separator if n.value.is_some() => on.extend([STATE_FOCUSABLE, STATE_VERTICAL]),
-                    Role::CheckBox | Role::RadioButton => on.extend([STATE_FOCUSABLE, STATE_CHECKABLE]),
-                    Role::Entry => on.extend([STATE_FOCUSABLE, STATE_EDITABLE, STATE_SINGLE_LINE, STATE_SELECTABLE_TEXT]),
-                    Role::PasswordText => on.extend([STATE_FOCUSABLE, STATE_EDITABLE, STATE_SINGLE_LINE]),
+                    Role::Separator if n.value.is_some() => {
+                        on.extend([STATE_FOCUSABLE, STATE_VERTICAL])
+                    }
+                    Role::CheckBox | Role::RadioButton => {
+                        on.extend([STATE_FOCUSABLE, STATE_CHECKABLE])
+                    }
+                    Role::Entry => on.extend([
+                        STATE_FOCUSABLE,
+                        STATE_EDITABLE,
+                        STATE_SINGLE_LINE,
+                        STATE_SELECTABLE_TEXT,
+                    ]),
+                    Role::PasswordText => {
+                        on.extend([STATE_FOCUSABLE, STATE_EDITABLE, STATE_SINGLE_LINE])
+                    }
                     Role::MenuItem => on.extend([STATE_SELECTABLE, STATE_FOCUSABLE]),
-                    Role::RadioMenuItem => on.extend([STATE_SELECTABLE, STATE_FOCUSABLE, STATE_CHECKABLE]),
+                    Role::RadioMenuItem => {
+                        on.extend([STATE_SELECTABLE, STATE_FOCUSABLE, STATE_CHECKABLE])
+                    }
                     Role::Document => on.extend([STATE_FOCUSABLE, STATE_READ_ONLY]),
-                    Role::Paragraph => on.extend([STATE_FOCUSABLE, STATE_READ_ONLY, STATE_SINGLE_LINE, STATE_SELECTABLE_TEXT]),
-                    Role::Table => on.extend([STATE_FOCUSABLE, STATE_MULTISELECTABLE, STATE_MANAGES_DESCENDANTS]),
-                    Role::ProgressBar if snap.news.jobs.iter().any(|j| a11y::JOB0 + j.id == n.id && j.percent.is_none()) => on.push(STATE_INDETERMINATE),
+                    Role::Paragraph => on.extend([
+                        STATE_FOCUSABLE,
+                        STATE_READ_ONLY,
+                        STATE_SINGLE_LINE,
+                        STATE_SELECTABLE_TEXT,
+                    ]),
+                    Role::Table => on.extend([
+                        STATE_FOCUSABLE,
+                        STATE_MULTISELECTABLE,
+                        STATE_MANAGES_DESCENDANTS,
+                    ]),
+                    Role::ProgressBar
+                        if snap
+                            .news
+                            .jobs
+                            .iter()
+                            .any(|j| a11y::JOB0 + j.id == n.id && j.percent.is_none()) =>
+                    {
+                        on.push(STATE_INDETERMINATE)
+                    }
                     Role::List => on.push(STATE_FOCUSABLE),
                     _ => {}
                 }
@@ -733,31 +942,51 @@ impl Ctx {
         }
     }
 
-    fn props(&self, target: &Target<'_>, snap: &Snapshot, iface: &str) -> Vec<(&'static str, Variant<'static>)> {
+    fn props(
+        &self,
+        target: &Target<'_>,
+        snap: &Snapshot,
+        iface: &str,
+    ) -> Vec<(&'static str, Variant<'static>)> {
         match (iface, target) {
             (ACCESSIBLE, _) => vec![
                 ("Name", Variant::from(self.name(target, snap))),
                 ("Description", Variant::from(self.description(target, snap))),
                 ("Parent", Variant::from(self.parent(target, snap))),
-                ("ChildCount", Variant::from(self.child_count(target, snap) as i32)),
+                (
+                    "ChildCount",
+                    Variant::from(self.child_count(target, snap) as i32),
+                ),
                 ("Locale", Variant::from(String::new())),
                 ("AccessibleId", Variant::from(String::new())),
                 ("HelpText", Variant::from(String::new())),
             ],
             (APPLICATION, Target::Root) => vec![
                 ("ToolkitName", Variant::from("Gannet".to_string())),
-                ("Version", Variant::from(env!("CARGO_PKG_VERSION").to_string())),
+                (
+                    "Version",
+                    Variant::from(env!("CARGO_PKG_VERSION").to_string()),
+                ),
                 ("AtspiVersion", Variant::from("2.1".to_string())),
                 ("Id", Variant::from(*self.id.lock().unwrap())),
             ],
-            (ACTION, _) if !self.actions_of(target).is_empty() => vec![("NActions", Variant::from(self.actions_of(target).len() as i32))],
-            (SELECTION, Target::Fixed(n)) if Self::selects(n) => vec![("NSelectedChildren", Variant::from(self.selected_children(n, snap).len() as i32))],
+            (ACTION, _) if !self.actions_of(target).is_empty() => vec![(
+                "NActions",
+                Variant::from(self.actions_of(target).len() as i32),
+            )],
+            (SELECTION, Target::Fixed(n)) if Self::selects(n) => vec![(
+                "NSelectedChildren",
+                Variant::from(self.selected_children(n, snap).len() as i32),
+            )],
             (TABLE, Target::Fixed(n)) if n.id == a11y::LIST => vec![
                 ("NRows", Variant::from(snap.rows.len() as i32)),
                 ("NColumns", Variant::from(snap.rows.columns.len() as i32)),
                 ("Caption", Variant::from(null())),
                 ("Summary", Variant::from(null())),
-                ("NSelectedRows", Variant::from(self.selected_children(n, snap).len() as i32)),
+                (
+                    "NSelectedRows",
+                    Variant::from(self.selected_children(n, snap).len() as i32),
+                ),
                 ("NSelectedColumns", Variant::from(0i32)),
             ],
             (TABLE_CELL, Target::Cell(_, at, col)) => vec![
@@ -772,30 +1001,63 @@ impl Ctx {
                     ("MinimumValue", Variant::from(0.0f64)),
                     ("MaximumValue", Variant::from(100.0f64)),
                     ("MinimumIncrement", Variant::from(1.0f64)),
-                    ("CurrentValue", Variant::from(job.and_then(|j| j.percent).map_or(0.0, f64::from))),
-                    ("Text", Variant::from(job.map(|j| j.progress.clone()).unwrap_or_default())),
+                    (
+                        "CurrentValue",
+                        Variant::from(job.and_then(|j| j.percent).map_or(0.0, f64::from)),
+                    ),
+                    (
+                        "Text",
+                        Variant::from(job.map(|j| j.progress.clone()).unwrap_or_default()),
+                    ),
                 ]
             }
-            (VALUE, Target::Fixed(Node { value: Some((now, min, max)), .. })) => vec![
+            (
+                VALUE,
+                Target::Fixed(Node {
+                    value: Some((now, min, max)),
+                    ..
+                }),
+            ) => vec![
                 ("MinimumValue", Variant::from(*min)),
                 ("MaximumValue", Variant::from(*max)),
                 ("MinimumIncrement", Variant::from(1.0f64)),
                 ("CurrentValue", Variant::from(*now)),
                 ("Text", Variant::from(format!("{now} pixels wide"))),
             ],
-            (TEXT, Target::Fixed(Node { field: Some(f), .. })) => vec![("CharacterCount", Variant::from(f.text.chars().count() as i32)), ("CaretOffset", Variant::from(f.chars_before(f.caret) as i32))],
+            (TEXT, Target::Fixed(Node { field: Some(f), .. })) => vec![
+                (
+                    "CharacterCount",
+                    Variant::from(f.text.chars().count() as i32),
+                ),
+                ("CaretOffset", Variant::from(f.chars_before(f.caret) as i32)),
+            ],
             _ => Vec::new(),
         }
     }
 
-    fn accessible(&self, h: &Header<'_>, m: &str, body: &Body, target: &Target<'_>, snap: &Snapshot) {
+    fn accessible(
+        &self,
+        h: &Header<'_>,
+        m: &str,
+        body: &Body,
+        target: &Target<'_>,
+        snap: &Snapshot,
+    ) {
         match m {
             "GetChildAtIndex" => {
                 let i: i32 = body.deserialize().unwrap_or(-1);
-                self.reply(h, &(usize::try_from(i).ok().and_then(|i| self.child(target, snap, i)).unwrap_or_else(null),))
+                self.reply(
+                    h,
+                    &(usize::try_from(i)
+                        .ok()
+                        .and_then(|i| self.child(target, snap, i))
+                        .unwrap_or_else(null),),
+                )
             }
             "GetChildren" => {
-                let kids: Vec<Ref> = (0..self.child_count(target, snap)).filter_map(|i| self.child(target, snap, i)).collect();
+                let kids: Vec<Ref> = (0..self.child_count(target, snap))
+                    .filter_map(|i| self.child(target, snap, i))
+                    .collect();
                 self.reply(h, &(kids,))
             }
             "GetIndexInParent" => self.reply(h, &(self.index_in_parent(target, snap),)),
@@ -821,12 +1083,16 @@ impl Ctx {
                 }
                 match target {
                     Target::Fixed(n) if n.id == a11y::LIST => v.push(TABLE),
-                    Target::Fixed(n) if n.role == Role::ProgressBar || n.value.is_some() => v.push(VALUE),
+                    Target::Fixed(n) if n.role == Role::ProgressBar || n.value.is_some() => {
+                        v.push(VALUE)
+                    }
                     _ => {}
                 }
                 match target {
                     // A document's line is read, not typed in.
-                    Target::Fixed(n) if n.field.is_some() && n.role == Role::Paragraph => v.push(TEXT),
+                    Target::Fixed(n) if n.field.is_some() && n.role == Role::Paragraph => {
+                        v.push(TEXT)
+                    }
                     Target::Fixed(n) if n.field.is_some() => v.extend([TEXT, EDITABLE_TEXT]),
                     _ => {}
                 }
@@ -836,8 +1102,17 @@ impl Ctx {
         }
     }
 
-    fn component(&self, h: &Header<'_>, m: &str, body: &Body, target: &Target<'_>, snap: &Snapshot) {
-        let Some(r) = self.rect(target, snap) else { return self.error(h, UNKNOWN_METHOD, m) };
+    fn component(
+        &self,
+        h: &Header<'_>,
+        m: &str,
+        body: &Body,
+        target: &Target<'_>,
+        snap: &Snapshot,
+    ) {
+        let Some(r) = self.rect(target, snap) else {
+            return self.error(h, UNKNOWN_METHOD, m);
+        };
         // Wayland never says where the window is, so every kind of coordinate is the window's.
         match m {
             "GetExtents" => self.reply(h, &((r.x, r.y, r.w, r.h),)),
@@ -914,7 +1189,11 @@ impl Ctx {
 
     /// A place's index among the sidebar's places, which leaves out its headings.
     fn place_index(n: &Node, snap: &Snapshot) -> Option<usize> {
-        let _ = snap.get(a11y::SIDEBAR)?.children.iter().position(|&c| c == n.id)?;
+        let _ = snap
+            .get(a11y::SIDEBAR)?
+            .children
+            .iter()
+            .position(|&c| c == n.id)?;
         usize::try_from(n.id.checked_sub(a11y::PLACE0)?).ok()
     }
 
@@ -926,34 +1205,64 @@ impl Ctx {
     }
 
     /// Asks the app to do something to a row, named by its folder and key.
-    fn tell_row(&self, snap: &Snapshot, entry: u32, act: impl FnOnce(Arc<std::path::PathBuf>, Vec<u8>) -> Act) -> bool {
-        self.hub.send(Msg::A11y(act(snap.dir.clone(), snap.rows.key(entry).into_owned())));
+    fn tell_row(
+        &self,
+        snap: &Snapshot,
+        entry: u32,
+        act: impl FnOnce(Arc<std::path::PathBuf>, Vec<u8>) -> Act,
+    ) -> bool {
+        self.hub.send(Msg::A11y(act(
+            snap.dir.clone(),
+            snap.rows.key(entry).into_owned(),
+        )));
         true
     }
 
     fn action(&self, h: &Header<'_>, m: &str, body: &Body, target: &Target<'_>, snap: &Snapshot) {
         let all = self.actions_of(target);
-        let Target::Fixed(n) = target else { return self.error(h, UNKNOWN_METHOD, m) };
+        let Target::Fixed(n) = target else {
+            return self.error(h, UNKNOWN_METHOD, m);
+        };
         if all.is_empty() {
             return self.error(h, UNKNOWN_METHOD, m);
         }
         if m == "GetActions" {
-            return self.reply(h, &(all.iter().map(|a| (a.name, a.description, a.keys)).collect::<Vec<_>>(),));
+            return self.reply(
+                h,
+                &(all
+                    .iter()
+                    .map(|a| (a.name, a.description, a.keys))
+                    .collect::<Vec<_>>(),),
+            );
         }
         // The rest are about one action, by its place among them. One that isn't there has
         // empty strings, as libatspi gives for an object without it.
         let i: i32 = body.deserialize().unwrap_or(-1);
-        let a = usize::try_from(i).ok().and_then(|i| all.get(i).copied()).unwrap_or(a11y::Action::new("", "", ""));
+        let a = usize::try_from(i)
+            .ok()
+            .and_then(|i| all.get(i).copied())
+            .unwrap_or(a11y::Action::new("", "", ""));
         match m {
             "GetName" => self.reply(h, &(a.name,)),
             // What it does, said in words, where there are some: Orca lists actions by it.
-            "GetLocalizedName" => self.reply(h, &(if a.description.is_empty() { a.name } else { a.description },)),
+            "GetLocalizedName" => self.reply(
+                h,
+                &(if a.description.is_empty() {
+                    a.name
+                } else {
+                    a.description
+                },),
+            ),
             "GetDescription" => self.reply(h, &(a.description,)),
             "GetKeyBinding" => self.reply(h, &(a.keys,)),
             "DoAction" => {
                 // A clash just asked takes no answer for a moment (`App::dialog_guarded`). Its
                 // buttons aren't shown as unavailable meanwhile, but a press is refused.
-                let guarded = n.parent == a11y::DIALOG && snap.modal.and_then(|m| m.asked).is_some_and(|t| t.elapsed() < crate::app::DIALOG_GUARD);
+                let guarded = n.parent == a11y::DIALOG
+                    && snap
+                        .modal
+                        .and_then(|m| m.asked)
+                        .is_some_and(|t| t.elapsed() < crate::app::DIALOG_GUARD);
                 let ok = (i == 0 || (i == 1 && n.more.is_some())) && n.enabled && !guarded;
                 // Answered before the press is handed over: a press can end the window (Open
                 // With's Open, a chooser's Open or Save), and the answer must go out before that.
@@ -961,17 +1270,28 @@ impl Ctx {
                 if ok {
                     let act = if i == 1 {
                         // Named for the place, so it can't open the menu of another in its place.
-                        Act::PlaceMenu(Self::place_index(n, snap).unwrap_or(usize::MAX), n.name.clone())
+                        Act::PlaceMenu(
+                            Self::place_index(n, snap).unwrap_or(usize::MAX),
+                            n.name.clone(),
+                        )
                     } else if Self::is_place(n) {
                         Act::OpenPlace(Self::place_index(n, snap).unwrap_or(usize::MAX))
-                    } else if matches!(n.role, Role::MenuItem | Role::RadioMenuItem) || Self::is_submenu(n) || (n.parent == a11y::DIALOG && n.role == Role::PushButton) {
+                    } else if matches!(n.role, Role::MenuItem | Role::RadioMenuItem)
+                        || Self::is_submenu(n)
+                        || (n.parent == a11y::DIALOG && n.role == Role::PushButton)
+                    {
                         // Named, so it can't press another menu's or dialog's in its place.
                         Act::Choose(n.id, n.name.clone())
                     } else if n.parent == a11y::PATH {
                         Act::OpenCrumb(snap.dir.clone(), (n.id - a11y::CRUMB0) as usize)
                     } else if (a11y::EJECT0..a11y::NOTICE0).contains(&n.id) {
                         // Named for the drive, so it can't eject another that took its place.
-                        Act::Eject((n.id - a11y::EJECT0) as usize, snap.get(n.parent).map(|p| p.name.clone()).unwrap_or_default())
+                        Act::Eject(
+                            (n.id - a11y::EJECT0) as usize,
+                            snap.get(n.parent)
+                                .map(|p| p.name.clone())
+                                .unwrap_or_default(),
+                        )
                     } else if (a11y::DISMISS0..a11y::DISMISS0 * 2).contains(&n.id) {
                         Act::Dismiss((n.id - a11y::DISMISS0) as usize, n.description.clone())
                     } else {
@@ -988,16 +1308,25 @@ impl Ctx {
     fn selected_children(&self, n: &Node, snap: &Snapshot) -> Vec<usize> {
         if n.id == a11y::LIST {
             let r = &snap.rows;
-            (0..r.len()).filter(|&at| r.entry(at).is_some_and(|e| r.is_selected(e))).collect()
+            (0..r.len())
+                .filter(|&at| r.entry(at).is_some_and(|e| r.is_selected(e)))
+                .collect()
         } else {
-            n.children.iter().enumerate().filter(|(_, c)| snap.get(**c).is_some_and(|c| c.selected)).map(|(i, _)| i).collect()
+            n.children
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| snap.get(**c).is_some_and(|c| c.selected))
+                .map(|(i, _)| i)
+                .collect()
         }
     }
 
     /// Whether a list picks among its children through Selection. The path bar's links and the
     /// rename dialog's names don't.
     fn selects(n: &Node) -> bool {
-        matches!(n.role, Role::List | Role::Table | Role::TabList) && n.id != a11y::PATH && n.id != a11y::RENAME_NAMES
+        matches!(n.role, Role::List | Role::Table | Role::TabList)
+            && n.id != a11y::PATH
+            && n.id != a11y::RENAME_NAMES
     }
 
     /// A column heading's sort order, as Orca reads it, the folder shown as the current part of
@@ -1007,7 +1336,17 @@ impl Ctx {
         match target {
             Target::Fixed(n) if n.role == Role::ColumnHeader => {
                 let (column, descending) = snap.rows.sort;
-                a.insert("sort", (if column.heading() != n.id { "none" } else if descending { "descending" } else { "ascending" }).into());
+                a.insert(
+                    "sort",
+                    (if column.heading() != n.id {
+                        "none"
+                    } else if descending {
+                        "descending"
+                    } else {
+                        "ascending"
+                    })
+                    .into(),
+                );
             }
             Target::Fixed(n) if n.role == Role::Link && n.selected => {
                 a.insert("current", "location".into());
@@ -1018,14 +1357,26 @@ impl Ctx {
             // How many places there are, and where each is among them, counting those scrolled
             // out of the sidebar: a screen reader would otherwise count only those showing.
             Target::Fixed(n) if n.id == a11y::SIDEBAR || Self::is_place(n) => {
-                let places: Vec<u64> = snap.get(a11y::SIDEBAR).map(|s| s.children.iter().copied().filter(|&c| snap.get(c).is_some_and(Self::is_place)).collect()).unwrap_or_default();
+                let places: Vec<u64> = snap
+                    .get(a11y::SIDEBAR)
+                    .map(|s| {
+                        s.children
+                            .iter()
+                            .copied()
+                            .filter(|&c| snap.get(c).is_some_and(Self::is_place))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 a.insert("setsize", places.len().to_string());
                 if let Some(i) = places.iter().position(|&c| c == n.id) {
                     a.insert("posinset", (i + 1).to_string());
                 }
             }
             Target::Fixed(n) if n.role == Role::Tab => {
-                let all = snap.get(a11y::TABS).map(|t| t.children.as_slice()).unwrap_or_default();
+                let all = snap
+                    .get(a11y::TABS)
+                    .map(|t| t.children.as_slice())
+                    .unwrap_or_default();
                 a.insert("setsize", all.len().to_string());
                 if let Some(i) = all.iter().position(|&c| c == n.id) {
                     a.insert("posinset", (i + 1).to_string());
@@ -1039,39 +1390,105 @@ impl Ctx {
     /// The file list as a table: a row for each file, and a column for each of the list's.
     /// A cell's index is its row's place times the number of columns, plus its column's.
     fn table(&self, h: &Header<'_>, m: &str, body: &Body, target: &Target<'_>, snap: &Snapshot) {
-        let Target::Fixed(n) = target else { return self.error(h, UNKNOWN_METHOD, m) };
+        let Target::Fixed(n) = target else {
+            return self.error(h, UNKNOWN_METHOD, m);
+        };
         if n.id != a11y::LIST {
             return self.error(h, UNKNOWN_METHOD, m);
         }
         let rows = &snap.rows;
         let cols = rows.columns.len();
         let cell = |(r, c): (i32, i32)| -> Option<(u32, usize, usize)> {
-            let (r, c) = (usize::try_from(r).ok()?, usize::try_from(c).ok().filter(|&c| c < cols)?);
+            let (r, c) = (
+                usize::try_from(r).ok()?,
+                usize::try_from(c).ok().filter(|&c| c < cols)?,
+            );
             Some((rows.entry(r)?, r, c))
         };
-        let at = |i: i32| usize::try_from(i).ok().filter(|_| cols > 0).and_then(|i| cell(((i / cols) as i32, (i % cols) as i32)));
+        let at = |i: i32| {
+            usize::try_from(i)
+                .ok()
+                .filter(|_| cols > 0)
+                .and_then(|i| cell(((i / cols) as i32, (i % cols) as i32)))
+        };
         let two = || body.deserialize::<(i32, i32)>().unwrap_or((-1, -1));
         let one = || body.deserialize::<i32>().unwrap_or(-1);
         match m {
-            "GetAccessibleAt" => self.reply(h, &(cell(two()).map_or_else(null, |(e, _, c)| self.cell_ref(rows, e, c)),)),
-            "GetIndexAt" => self.reply(h, &(cell(two()).map_or(-1, |(_, r, c)| (r * cols + c) as i32),)),
+            "GetAccessibleAt" => self.reply(
+                h,
+                &(cell(two()).map_or_else(null, |(e, _, c)| self.cell_ref(rows, e, c)),),
+            ),
+            "GetIndexAt" => self.reply(
+                h,
+                &(cell(two()).map_or(-1, |(_, r, c)| (r * cols + c) as i32),),
+            ),
             "GetRowAtIndex" => self.reply(h, &(at(one()).map_or(-1, |(_, r, _)| r as i32),)),
             "GetColumnAtIndex" => self.reply(h, &(at(one()).map_or(-1, |(_, _, c)| c as i32),)),
             "GetRowDescription" => self.reply(h, &("",)),
-            "GetColumnDescription" => self.reply(h, &(usize::try_from(one()).ok().and_then(|c| rows.columns.get(c)).map_or("", |c| c.name),)),
-            "GetRowExtentAt" | "GetColumnExtentAt" => self.reply(h, &(i32::from(cell(two()).is_some()),)),
+            "GetColumnDescription" => self.reply(
+                h,
+                &(usize::try_from(one())
+                    .ok()
+                    .and_then(|c| rows.columns.get(c))
+                    .map_or("", |c| c.name),),
+            ),
+            "GetRowExtentAt" | "GetColumnExtentAt" => {
+                self.reply(h, &(i32::from(cell(two()).is_some()),))
+            }
             "GetRowHeader" => self.reply(h, &(null(),)),
-            "GetColumnHeader" => self.reply(h, &(usize::try_from(one()).ok().and_then(|c| rows.columns.get(c)).map_or_else(null, |c| self.fixed_ref(c.column.heading())),)),
-            "GetSelectedRows" => self.reply(h, &(self.selected_children(n, snap).into_iter().map(|r| r as i32).collect::<Vec<i32>>(),)),
+            "GetColumnHeader" => self.reply(
+                h,
+                &(usize::try_from(one())
+                    .ok()
+                    .and_then(|c| rows.columns.get(c))
+                    .map_or_else(null, |c| self.fixed_ref(c.column.heading())),),
+            ),
+            "GetSelectedRows" => self.reply(
+                h,
+                &(self
+                    .selected_children(n, snap)
+                    .into_iter()
+                    .map(|r| r as i32)
+                    .collect::<Vec<i32>>(),),
+            ),
             "GetSelectedColumns" => self.reply(h, &(Vec::<i32>::new(),)),
-            "IsRowSelected" => self.reply(h, &(usize::try_from(one()).ok().and_then(|r| rows.entry(r)).is_some_and(|e| rows.is_selected(e)),)),
-            "IsSelected" => self.reply(h, &(cell(two()).is_some_and(|(e, ..)| rows.is_selected(e)),)),
-            "IsColumnSelected" | "AddColumnSelection" | "RemoveColumnSelection" => self.reply(h, &(false,)),
+            "IsRowSelected" => self.reply(
+                h,
+                &(usize::try_from(one())
+                    .ok()
+                    .and_then(|r| rows.entry(r))
+                    .is_some_and(|e| rows.is_selected(e)),),
+            ),
+            "IsSelected" => self.reply(
+                h,
+                &(cell(two()).is_some_and(|(e, ..)| rows.is_selected(e)),),
+            ),
+            "IsColumnSelected" | "AddColumnSelection" | "RemoveColumnSelection" => {
+                self.reply(h, &(false,))
+            }
             // As through Selection: adding a row leaves the rest of the selection as it is.
-            "AddRowSelection" => self.reply(h, &(usize::try_from(one()).ok().and_then(|r| rows.entry(r)).is_some_and(|e| self.tell_row(snap, e, |d, k| Act::SelectRow(d, k, true))),)),
-            "RemoveRowSelection" => self.reply(h, &(usize::try_from(one()).ok().and_then(|r| rows.entry(r)).is_some_and(|e| rows.is_selected(e) && self.tell_row(snap, e, |d, k| Act::SelectRow(d, k, false))),)),
+            "AddRowSelection" => self.reply(
+                h,
+                &(usize::try_from(one())
+                    .ok()
+                    .and_then(|r| rows.entry(r))
+                    .is_some_and(|e| self.tell_row(snap, e, |d, k| Act::SelectRow(d, k, true))),),
+            ),
+            "RemoveRowSelection" => self.reply(
+                h,
+                &(usize::try_from(one())
+                    .ok()
+                    .and_then(|r| rows.entry(r))
+                    .is_some_and(|e| {
+                        rows.is_selected(e)
+                            && self.tell_row(snap, e, |d, k| Act::SelectRow(d, k, false))
+                    }),),
+            ),
             "GetRowColumnExtentsAtIndex" => match at(one()) {
-                Some((e, r, c)) => self.reply(h, &(true, r as i32, c as i32, 1i32, 1i32, rows.is_selected(e))),
+                Some((e, r, c)) => self.reply(
+                    h,
+                    &(true, r as i32, c as i32, 1i32, 1i32, rows.is_selected(e)),
+                ),
                 None => self.reply(h, &(false, -1i32, -1i32, 0i32, 0i32, false)),
             },
             _ => self.error(h, UNKNOWN_METHOD, m),
@@ -1080,17 +1497,37 @@ impl Ctx {
 
     /// A row's cell, under its column's heading.
     fn table_cell(&self, h: &Header<'_>, m: &str, target: &Target<'_>, snap: &Snapshot) {
-        let Target::Cell(_, at, col) = target else { return self.error(h, UNKNOWN_METHOD, m) };
+        let Target::Cell(_, at, col) = target else {
+            return self.error(h, UNKNOWN_METHOD, m);
+        };
         match m {
             "GetRowColumnSpan" => self.reply(h, &(true, *at as i32, *col as i32, 1i32, 1i32)),
-            "GetColumnHeaderCells" => self.reply(h, &(snap.rows.columns.get(*col).map(|c| self.fixed_ref(c.column.heading())).into_iter().collect::<Vec<Ref>>(),)),
+            "GetColumnHeaderCells" => self.reply(
+                h,
+                &(snap
+                    .rows
+                    .columns
+                    .get(*col)
+                    .map(|c| self.fixed_ref(c.column.heading()))
+                    .into_iter()
+                    .collect::<Vec<Ref>>(),),
+            ),
             "GetRowHeaderCells" => self.reply(h, &(Vec::<Ref>::new(),)),
             _ => self.error(h, UNKNOWN_METHOD, m),
         }
     }
 
-    fn selection(&self, h: &Header<'_>, m: &str, body: &Body, target: &Target<'_>, snap: &Snapshot) {
-        let Target::Fixed(n) = target else { return self.error(h, UNKNOWN_METHOD, m) };
+    fn selection(
+        &self,
+        h: &Header<'_>,
+        m: &str,
+        body: &Body,
+        target: &Target<'_>,
+        snap: &Snapshot,
+    ) {
+        let Target::Fixed(n) = target else {
+            return self.error(h, UNKNOWN_METHOD, m);
+        };
         if !Self::selects(n) {
             return self.error(h, UNKNOWN_METHOD, m);
         }
@@ -1098,12 +1535,23 @@ impl Ctx {
         match m {
             "GetSelectedChild" => {
                 let at = i.and_then(|i| self.selected_children(n, snap).get(i).copied());
-                self.reply(h, &(at.and_then(|at| self.child(target, snap, at)).unwrap_or_else(null),))
+                self.reply(
+                    h,
+                    &(at.and_then(|at| self.child(target, snap, at))
+                        .unwrap_or_else(null),),
+                )
             }
             "IsChildSelected" => {
                 let on = match i {
-                    Some(at) if n.id == a11y::LIST => snap.rows.entry(at).is_some_and(|e| snap.rows.is_selected(e)),
-                    Some(at) => n.children.get(at).and_then(|&c| snap.get(c)).is_some_and(|c| c.selected),
+                    Some(at) if n.id == a11y::LIST => snap
+                        .rows
+                        .entry(at)
+                        .is_some_and(|e| snap.rows.is_selected(e)),
+                    Some(at) => n
+                        .children
+                        .get(at)
+                        .and_then(|&c| snap.get(c))
+                        .is_some_and(|c| c.selected),
                     None => false,
                 };
                 self.reply(h, &(on,))
@@ -1113,43 +1561,69 @@ impl Ctx {
                 // rest and the cursor as they are; selecting a place opens it, as clicking one
                 // does; and in the other lists, which pick one thing, it picks it.
                 let ok = match i {
-                    Some(at) if n.id == a11y::LIST => snap.rows.entry(at).is_some_and(|e| self.tell_row(snap, e, |d, k| Act::SelectRow(d, k, true))),
-                    Some(at) if n.id == a11y::SIDEBAR => n.children.get(at).and_then(|&c| snap.get(c)).filter(|c| Self::is_place(c)).and_then(|c| Self::place_index(c, snap)).is_some_and(|i| {
-                        self.hub.send(Msg::A11y(Act::OpenPlace(i)));
-                        true
-                    }),
+                    Some(at) if n.id == a11y::LIST => snap
+                        .rows
+                        .entry(at)
+                        .is_some_and(|e| self.tell_row(snap, e, |d, k| Act::SelectRow(d, k, true))),
+                    Some(at) if n.id == a11y::SIDEBAR => n
+                        .children
+                        .get(at)
+                        .and_then(|&c| snap.get(c))
+                        .filter(|c| Self::is_place(c))
+                        .and_then(|c| Self::place_index(c, snap))
+                        .is_some_and(|i| {
+                            self.hub.send(Msg::A11y(Act::OpenPlace(i)));
+                            true
+                        }),
                     Some(at) if n.id == a11y::TABS => n.children.get(at).is_some_and(|&c| {
                         self.hub.send(Msg::A11y(Act::Press(c)));
                         true
                     }),
-                    Some(at) => n.children.get(at).and_then(|&c| snap.get(c)).filter(|c| c.role == Role::ListItem && c.enabled).is_some_and(|c| {
-                        self.hub.send(Msg::A11y(Act::Focus(c.id)));
-                        true
-                    }),
+                    Some(at) => n
+                        .children
+                        .get(at)
+                        .and_then(|&c| snap.get(c))
+                        .filter(|c| c.role == Role::ListItem && c.enabled)
+                        .is_some_and(|c| {
+                            self.hub.send(Msg::A11y(Act::Focus(c.id)));
+                            true
+                        }),
                     _ => false,
                 };
                 self.reply(h, &(ok,))
             }
             "DeselectChild" | "DeselectSelectedChild" if n.id == a11y::LIST => {
                 // One counts among all the rows, the other among the selected ones.
-                let at = if m == "DeselectChild" { i } else { i.and_then(|i| self.selected_children(n, snap).get(i).copied()) };
-                let ok = at.and_then(|at| snap.rows.entry(at)).is_some_and(|e| snap.rows.is_selected(e) && self.tell_row(snap, e, |d, k| Act::SelectRow(d, k, false)));
+                let at = if m == "DeselectChild" {
+                    i
+                } else {
+                    i.and_then(|i| self.selected_children(n, snap).get(i).copied())
+                };
+                let ok = at.and_then(|at| snap.rows.entry(at)).is_some_and(|e| {
+                    snap.rows.is_selected(e)
+                        && self.tell_row(snap, e, |d, k| Act::SelectRow(d, k, false))
+                });
                 self.reply(h, &(ok,))
             }
-            "DeselectSelectedChild" | "DeselectChild" | "SelectAll" | "ClearSelection" => self.reply(h, &(false,)),
+            "DeselectSelectedChild" | "DeselectChild" | "SelectAll" | "ClearSelection" => {
+                self.reply(h, &(false,))
+            }
             _ => self.error(h, UNKNOWN_METHOD, m),
         }
     }
 
     /// Asks the app to change a field, through what typing in it does.
     fn edit_text(&self, n: &Node, snap: &Snapshot, op: TextEdit) -> bool {
-        self.hub.send(Msg::A11y(Act::EditText(n.id, snap.edit_gen, op)));
+        self.hub
+            .send(Msg::A11y(Act::EditText(n.id, snap.edit_gen, op)));
         true
     }
 
     /// A field's Text interface: reading it, and moving its caret and selection.
     fn text(&self, h: &Header<'_>, m: &str, body: &Body, target: &Target<'_>, snap: &Snapshot) {
-        let Target::Fixed(n @ Node { field: Some(f), .. }) = target else { return self.error(h, UNKNOWN_METHOD, m) };
+        let Target::Fixed(n @ Node { field: Some(f), .. }) = target else {
+            return self.error(h, UNKNOWN_METHOD, m);
+        };
         let chars: Vec<char> = f.text.chars().collect();
         let len = chars.len();
         let at = |i: i32| usize::try_from(i).unwrap_or(0).min(len);
@@ -1173,7 +1647,10 @@ impl Ctx {
                 let b = if b < 0 { len } else { at(b) };
                 self.reply(h, &(part(at(a).min(b), b),))
             }
-            "GetStringAtOffset" | "GetTextAtOffset" | "GetTextBeforeOffset" | "GetTextAfterOffset" => {
+            "GetStringAtOffset"
+            | "GetTextAtOffset"
+            | "GetTextBeforeOffset"
+            | "GetTextAfterOffset" => {
                 let (i, kind): (i32, u32) = body.deserialize().unwrap_or((0, 0));
                 // The newer call counts characters, words, sentences, lines and paragraphs;
                 // the older ones characters, then the starts and ends of each of the rest.
@@ -1193,7 +1670,13 @@ impl Ctx {
             }
             "GetCharacterAtOffset" => {
                 let i: i32 = body.deserialize().unwrap_or(-1);
-                self.reply(h, &(usize::try_from(i).ok().and_then(|i| chars.get(i)).map_or(0, |&c| c as i32),))
+                self.reply(
+                    h,
+                    &(usize::try_from(i)
+                        .ok()
+                        .and_then(|i| chars.get(i))
+                        .map_or(0, |&c| c as i32),),
+                )
             }
             "SetCaretOffset" => {
                 let i: i32 = body.deserialize().unwrap_or(0);
@@ -1202,12 +1685,20 @@ impl Ctx {
             "GetNSelections" => self.reply(h, &(f.has_selection() as i32,)),
             "GetSelection" => {
                 let i: i32 = body.deserialize().unwrap_or(-1);
-                self.reply(h, &(if i == 0 && f.has_selection() { (sa as i32, sb as i32) } else { (0, 0) }))
+                self.reply(
+                    h,
+                    &(if i == 0 && f.has_selection() {
+                        (sa as i32, sb as i32)
+                    } else {
+                        (0, 0)
+                    }),
+                )
             }
             "AddSelection" => {
                 // A field has one selection at most.
                 let (a, b): (i32, i32) = body.deserialize().unwrap_or((0, 0));
-                let ok = !f.has_selection() && self.edit_text(n, snap, TextEdit::Select(at(a), at(b)));
+                let ok =
+                    !f.has_selection() && self.edit_text(n, snap, TextEdit::Select(at(a), at(b)));
                 self.reply(h, &(ok,))
             }
             "SetSelection" => {
@@ -1217,7 +1708,8 @@ impl Ctx {
             }
             "RemoveSelection" => {
                 let i: i32 = body.deserialize().unwrap_or(-1);
-                let ok = i == 0 && f.has_selection() && self.edit_text(n, snap, TextEdit::Caret(caret));
+                let ok =
+                    i == 0 && f.has_selection() && self.edit_text(n, snap, TextEdit::Caret(caret));
                 self.reply(h, &(ok,))
             }
             "GetCharacterExtents" => {
@@ -1232,11 +1724,20 @@ impl Ctx {
             }
             "GetOffsetAtPoint" => {
                 let (x, y, _): (i32, i32, u32) = body.deserialize().unwrap_or((-1, -1, 0));
-                self.reply(h, &(geometry.and_then(|g| g.char_at(x, y)).map_or(-1, |i| i as i32),))
+                self.reply(
+                    h,
+                    &(geometry
+                        .and_then(|g| g.char_at(x, y))
+                        .map_or(-1, |i| i as i32),),
+                )
             }
             // Every character looks the same, as far as anything here says.
-            "GetAttributes" | "GetAttributeRun" => self.reply(h, &(HashMap::<String, String>::new(), 0i32, len as i32)),
-            "GetDefaultAttributes" | "GetDefaultAttributeSet" => self.reply(h, &(HashMap::<String, String>::new(),)),
+            "GetAttributes" | "GetAttributeRun" => {
+                self.reply(h, &(HashMap::<String, String>::new(), 0i32, len as i32))
+            }
+            "GetDefaultAttributes" | "GetDefaultAttributeSet" => {
+                self.reply(h, &(HashMap::<String, String>::new(),))
+            }
             "GetAttributeValue" => self.reply(h, &("",)),
             "GetBoundedRanges" => self.reply(h, &(Vec::<(i32, i32, String, Variant<'_>)>::new(),)),
             "ScrollSubstringTo" | "ScrollSubstringToPoint" => self.reply(h, &(false,)),
@@ -1245,8 +1746,17 @@ impl Ctx {
     }
 
     /// A field's EditableText interface: each change is made as typing it would be.
-    fn editable_text(&self, h: &Header<'_>, m: &str, body: &Body, target: &Target<'_>, snap: &Snapshot) {
-        let Target::Fixed(n @ Node { field: Some(f), .. }) = target else { return self.error(h, UNKNOWN_METHOD, m) };
+    fn editable_text(
+        &self,
+        h: &Header<'_>,
+        m: &str,
+        body: &Body,
+        target: &Target<'_>,
+        snap: &Snapshot,
+    ) {
+        let Target::Fixed(n @ Node { field: Some(f), .. }) = target else {
+            return self.error(h, UNKNOWN_METHOD, m);
+        };
         let len = f.text.chars().count();
         let at = |i: i32| usize::try_from(i).unwrap_or(0).min(len);
         let range = |(a, b): (i32, i32)| {
@@ -1256,12 +1766,18 @@ impl Ctx {
         match m {
             "SetTextContents" => {
                 // Not read as empty, which would clear the field.
-                let Ok(text) = body.deserialize::<String>() else { return self.error(h, "org.freedesktop.DBus.Error.InvalidArgs", m) };
+                let Ok(text) = body.deserialize::<String>() else {
+                    return self.error(h, "org.freedesktop.DBus.Error.InvalidArgs", m);
+                };
                 // To the end of the text as it is then, whatever's been typed since this snapshot.
-                self.reply(h, &(self.edit_text(n, snap, TextEdit::Replace(0, usize::MAX, text)),))
+                self.reply(
+                    h,
+                    &(self.edit_text(n, snap, TextEdit::Replace(0, usize::MAX, text)),),
+                )
             }
             "InsertText" => {
-                let (i, mut text, bytes): (i32, String, i32) = body.deserialize().unwrap_or_default();
+                let (i, mut text, bytes): (i32, String, i32) =
+                    body.deserialize().unwrap_or_default();
                 // The length is in bytes, and only cuts the text short.
                 if let Ok(bytes) = usize::try_from(bytes)
                     && bytes < text.len()
@@ -1272,7 +1788,10 @@ impl Ctx {
                     }
                     text.truncate(end);
                 }
-                self.reply(h, &(self.edit_text(n, snap, TextEdit::Replace(at(i), at(i), text)),))
+                self.reply(
+                    h,
+                    &(self.edit_text(n, snap, TextEdit::Replace(at(i), at(i), text)),),
+                )
             }
             "CopyText" => {
                 let (a, b) = range(body.deserialize().unwrap_or((0, 0)));
@@ -1285,10 +1804,15 @@ impl Ctx {
             }
             "DeleteText" => {
                 let (a, b) = range(body.deserialize().unwrap_or((0, 0)));
-                self.reply(h, &(self.edit_text(n, snap, TextEdit::Replace(a, b, String::new())),))
+                self.reply(
+                    h,
+                    &(self.edit_text(n, snap, TextEdit::Replace(a, b, String::new())),),
+                )
             }
             "PasteText" => {
-                let Ok(i) = body.deserialize::<i32>() else { return self.error(h, "org.freedesktop.DBus.Error.InvalidArgs", m) };
+                let Ok(i) = body.deserialize::<i32>() else {
+                    return self.error(h, "org.freedesktop.DBus.Error.InvalidArgs", m);
+                };
                 self.reply(h, &(self.edit_text(n, snap, TextEdit::Paste(at(i))),))
             }
             _ => self.error(h, UNKNOWN_METHOD, m),
@@ -1301,28 +1825,60 @@ impl Ctx {
         if old.text != new.text {
             let (at, gone, came) = text_change(&old.text, &new.text);
             if !gone.is_empty() {
-                self.event2(path, OBJECT_EVENT, "TextChanged", ("delete", at as i32, gone.chars().count() as i32), Variant::from(gone));
+                self.event2(
+                    path,
+                    OBJECT_EVENT,
+                    "TextChanged",
+                    ("delete", at as i32, gone.chars().count() as i32),
+                    Variant::from(gone),
+                );
             }
             if !came.is_empty() {
-                self.event2(path, OBJECT_EVENT, "TextChanged", ("insert", at as i32, came.chars().count() as i32), Variant::from(came));
+                self.event2(
+                    path,
+                    OBJECT_EVENT,
+                    "TextChanged",
+                    ("insert", at as i32, came.chars().count() as i32),
+                    Variant::from(came),
+                );
             }
         }
         let caret = |f: &Field| f.chars_before(f.caret);
         if caret(old) != caret(new) {
-            self.event(path, OBJECT_EVENT, "TextCaretMoved", ("", caret(new) as i32), Variant::from(0i32));
+            self.event(
+                path,
+                OBJECT_EVENT,
+                "TextCaretMoved",
+                ("", caret(new) as i32),
+                Variant::from(0i32),
+            );
         }
         let selected = |f: &Field| {
             let (a, b) = f.selection();
             (a != b).then(|| (f.chars_before(a), f.chars_before(b)))
         };
         if selected(old) != selected(new) {
-            self.event(path, OBJECT_EVENT, "TextSelectionChanged", ("", 0), Variant::from(0i32));
+            self.event(
+                path,
+                OBJECT_EVENT,
+                "TextSelectionChanged",
+                ("", 0),
+                Variant::from(0i32),
+            );
         }
     }
 
     /// Tells listeners what changed between two snapshots.
     fn emit_changes(&self, old: &Snapshot, new: &Snapshot) {
-        let state = |path: &str, what: &str, on: bool| self.event(path, OBJECT_EVENT, "StateChanged", (what, on as i32), Variant::from(0i32));
+        let state = |path: &str, what: &str, on: bool| {
+            self.event(
+                path,
+                OBJECT_EVENT,
+                "StateChanged",
+                (what, on as i32),
+                Variant::from(0i32),
+            )
+        };
         // What had the keyboard, by its path before any part becomes a new object below.
         let path_of = |s: &Snapshot| match s.focus {
             a11y::Focus::Node(id) => self.path(id),
@@ -1336,12 +1892,16 @@ impl Ctx {
         // each folder: a screen reader keeps how many rows and columns a table has until it
         // hears the table change, which it hears only after reading where the keyboard went,
         // so it read the last folder's count.
-        let new_list = old.rows.era != new.rows.era && old.get(a11y::LIST).is_some() && new.get(a11y::LIST).is_some();
+        let new_list = old.rows.era != new.rows.era
+            && old.get(a11y::LIST).is_some()
+            && new.get(a11y::LIST).is_some();
         {
             let served = self.served.lock().unwrap();
             let mut incarnations = self.incarnations.lock().unwrap();
             for n in new.fixed.iter().filter(|n| old.get(n.id).is_none()) {
-                if served.get(&n.id).is_some_and(|(role, name, description)| (*role, name, description) != (n.role, &n.name, &n.description)) {
+                if served.get(&n.id).is_some_and(|(role, name, description)| {
+                    (*role, name, description) != (n.role, &n.name, &n.description)
+                }) {
                     *incarnations.entry(n.id).or_default() += 1;
                 }
             }
@@ -1351,7 +1911,11 @@ impl Ctx {
         }
         let frame = self.path(a11y::FRAME);
         if old.window_focused != new.window_focused {
-            let member = if new.window_focused { "Activate" } else { "Deactivate" };
+            let member = if new.window_focused {
+                "Activate"
+            } else {
+                "Deactivate"
+            };
             self.event(&frame, WINDOW_EVENT, member, ("", 0), Variant::from(""));
             state(&frame, "active", new.window_focused);
         }
@@ -1362,7 +1926,9 @@ impl Ctx {
         let news: HashMap<u64, &Node> = new.fixed.iter().map(|n| (n.id, n)).collect();
         let focused = |s: &Snapshot, id: u64| s.window_focused && s.focus == a11y::Focus::Node(id);
         for n in &new.fixed {
-            let Some(o) = olds.get(&n.id).copied() else { continue };
+            let Some(o) = olds.get(&n.id).copied() else {
+                continue;
+            };
             let path = self.path(n.id);
             // A new folder's table is a new object, with nothing of the last one's to change: an
             // empty folder's "This folder is empty" was read twice.
@@ -1370,7 +1936,13 @@ impl Ctx {
                 continue;
             }
             if o.name != n.name {
-                self.event(&path, OBJECT_EVENT, "PropertyChange", ("accessible-name", 0), Variant::from(n.name.clone()));
+                self.event(
+                    &path,
+                    OBJECT_EVENT,
+                    "PropertyChange",
+                    ("accessible-name", 0),
+                    Variant::from(n.name.clone()),
+                );
             }
             // The filter box turning into a search, and back, among others. The unlock prompt's
             // line is announced instead (`emit_dialog`): as a description change too, it would
@@ -1378,18 +1950,35 @@ impl Ctx {
             // "Unlocking…" that's already over.
             // So is a name refused on Enter in the rename or new folder field
             // (`News::name_refused`). The error changing or going as the name is typed is sent.
-            let refused = n.id == a11y::NAME_FIELD && new.news.name_refused.0 != old.news.name_refused.0;
+            let refused =
+                n.id == a11y::NAME_FIELD && new.news.name_refused.0 != old.news.name_refused.0;
             // So is the folder showing gone (`News::gone_said`), or it would be heard twice.
             let gone = n.id == a11y::LIST && new.news.gone_said.0 != old.news.gone_said.0;
-            if o.description != n.description && !(n.id == a11y::DIALOG && new.get(a11y::PASSPHRASE).is_some()) && !refused && !gone {
-                self.event(&path, OBJECT_EVENT, "PropertyChange", ("accessible-description", 0), Variant::from(n.description.clone()));
+            if o.description != n.description
+                && !(n.id == a11y::DIALOG && new.get(a11y::PASSPHRASE).is_some())
+                && !refused
+                && !gone
+            {
+                self.event(
+                    &path,
+                    OBJECT_EVENT,
+                    "PropertyChange",
+                    ("accessible-description", 0),
+                    Variant::from(n.description.clone()),
+                );
             }
             let invalid = |n: &Node| n.field.as_ref().is_some_and(|f| f.error.is_some());
             if invalid(o) != invalid(n) {
                 state(&path, "invalid-entry", invalid(n));
             }
             if let Some((now, ..)) = n.value.filter(|_| o.value != n.value) {
-                self.event(&path, OBJECT_EVENT, "PropertyChange", ("accessible-value", 0), Variant::from(now));
+                self.event(
+                    &path,
+                    OBJECT_EVENT,
+                    "PropertyChange",
+                    ("accessible-value", 0),
+                    Variant::from(now),
+                );
             }
             if o.expanded != n.expanded {
                 state(&path, "expanded", n.expanded == Some(true));
@@ -1398,14 +1987,38 @@ impl Ctx {
                 state(&path, "checked", n.checked == Some(true));
                 if n.role == Role::ToggleButton {
                     state(&path, "pressed", n.checked == Some(true));
-                    self.event(&frame, OBJECT_EVENT, "Announcement", ("", POLITE), Variant::from(format!("{} {}", n.name, if n.checked == Some(true) { "on" } else { "off" })));
+                    self.event(
+                        &frame,
+                        OBJECT_EVENT,
+                        "Announcement",
+                        ("", POLITE),
+                        Variant::from(format!(
+                            "{} {}",
+                            n.name,
+                            if n.checked == Some(true) { "on" } else { "off" }
+                        )),
+                    );
                     continue;
                 }
                 // A screen reader reads that only of the part with the keyboard, and a box is
                 // often ticked from elsewhere: Space in Open With's list, A in a clash.
                 if !focused(new, n.id) && o.checked.is_some() && n.checked.is_some() {
-                    let said = format!("{}, {}", n.name, if n.checked == Some(true) { "checked" } else { "not checked" });
-                    self.event(&frame, OBJECT_EVENT, "Announcement", ("", POLITE), Variant::from(said));
+                    let said = format!(
+                        "{}, {}",
+                        n.name,
+                        if n.checked == Some(true) {
+                            "checked"
+                        } else {
+                            "not checked"
+                        }
+                    );
+                    self.event(
+                        &frame,
+                        OBJECT_EVENT,
+                        "Announcement",
+                        ("", POLITE),
+                        Variant::from(said),
+                    );
                 }
             }
             if let (Some(of), Some(nf)) = (&o.field, &n.field) {
@@ -1416,14 +2029,29 @@ impl Ctx {
                 } else if n.role == Role::Paragraph {
                     // The caret went to another line of a document: its text isn't an edit, so
                     // only the caret is said to move, and a screen reader reads the line there.
-                    self.event(&path, OBJECT_EVENT, "TextCaretMoved", ("", nf.chars_before(nf.caret) as i32), Variant::from(0i32));
+                    self.event(
+                        &path,
+                        OBJECT_EVENT,
+                        "TextCaretMoved",
+                        ("", nf.chars_before(nf.caret) as i32),
+                        Variant::from(0i32),
+                    );
                     if of.has_selection() || nf.has_selection() {
-                        self.event(&path, OBJECT_EVENT, "TextSelectionChanged", ("", 0), Variant::from(0i32));
+                        self.event(
+                            &path,
+                            OBJECT_EVENT,
+                            "TextSelectionChanged",
+                            ("", 0),
+                            Variant::from(0i32),
+                        );
                     }
                 }
             }
             // Whether it can be used: a menu or dialog opening over it, or closing, changes that.
-            let (was, is) = (o.enabled && !old.behind_in(n.id, |id| olds.get(&id).copied()), n.enabled && !new.behind_in(n.id, |id| news.get(&id).copied()));
+            let (was, is) = (
+                o.enabled && !old.behind_in(n.id, |id| olds.get(&id).copied()),
+                n.enabled && !new.behind_in(n.id, |id| news.get(&id).copied()),
+            );
             if was != is {
                 state(&path, "enabled", is);
                 state(&path, "sensitive", is);
@@ -1439,28 +2067,78 @@ impl Ctx {
             if o.selected != n.selected && n.parent != a11y::SIDEBAR && n.role != Role::Link {
                 state(&path, "selected", n.selected);
                 if matches!(n.role, Role::ListItem | Role::Tab) {
-                    self.event(&self.path(n.parent), OBJECT_EVENT, "SelectionChanged", ("", 0), Variant::from(0i32));
+                    self.event(
+                        &self.path(n.parent),
+                        OBJECT_EVENT,
+                        "SelectionChanged",
+                        ("", 0),
+                        Variant::from(0i32),
+                    );
                 }
             }
         }
         // Parts coming and going: places, the fields in the frame, and the Open With window's
         // apps as a search narrows them.
         for n in &new.fixed {
-            let Some(o) = olds.get(&n.id).copied().filter(|o| o.children != n.children) else { continue };
+            let Some(o) = olds
+                .get(&n.id)
+                .copied()
+                .filter(|o| o.children != n.children)
+            else {
+                continue;
+            };
             let path = self.path(n.id);
-            for (i, id) in o.children.iter().enumerate().rev().filter(|(_, id)| !n.children.contains(id)) {
-                self.event(&path, OBJECT_EVENT, "ChildrenChanged", ("remove", i as i32), Variant::from(self.fixed_ref(*id)));
+            for (i, id) in o
+                .children
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|(_, id)| !n.children.contains(id))
+            {
+                self.event(
+                    &path,
+                    OBJECT_EVENT,
+                    "ChildrenChanged",
+                    ("remove", i as i32),
+                    Variant::from(self.fixed_ref(*id)),
+                );
             }
-            for (i, id) in n.children.iter().enumerate().filter(|(_, id)| !o.children.contains(id)) {
-                self.event(&path, OBJECT_EVENT, "ChildrenChanged", ("add", i as i32), Variant::from(self.fixed_ref(*id)));
+            for (i, id) in n
+                .children
+                .iter()
+                .enumerate()
+                .filter(|(_, id)| !o.children.contains(id))
+            {
+                self.event(
+                    &path,
+                    OBJECT_EVENT,
+                    "ChildrenChanged",
+                    ("add", i as i32),
+                    Variant::from(self.fixed_ref(*id)),
+                );
             }
         }
         // The last folder's table gives way to this one's.
         if new_list && let Some(list) = new.get(a11y::LIST) {
-            let at = new.get(list.parent).and_then(|p| p.children.iter().position(|&c| c == a11y::LIST)).map_or(-1, |at| at as i32);
+            let at = new
+                .get(list.parent)
+                .and_then(|p| p.children.iter().position(|&c| c == a11y::LIST))
+                .map_or(-1, |at| at as i32);
             let parent = self.path(list.parent);
-            self.event(&parent, OBJECT_EVENT, "ChildrenChanged", ("remove", at), Variant::from(old_list));
-            self.event(&parent, OBJECT_EVENT, "ChildrenChanged", ("add", at), Variant::from(self.fixed_ref(a11y::LIST)));
+            self.event(
+                &parent,
+                OBJECT_EVENT,
+                "ChildrenChanged",
+                ("remove", at),
+                Variant::from(old_list),
+            );
+            self.event(
+                &parent,
+                OBJECT_EVENT,
+                "ChildrenChanged",
+                ("add", at),
+                Variant::from(self.fixed_ref(a11y::LIST)),
+            );
         }
 
         // The rows on show can't be used while a menu or dialog is open over them. A screen
@@ -1469,7 +2147,11 @@ impl Ctx {
         let same_folder = old.rows.era == new.rows.era;
         if old.rows_behind() != new.rows_behind() {
             let r = &new.rows;
-            for e in (0..r.len()).skip_while(|&at| !r.showing(at)).take_while(|&at| r.showing(at)).filter_map(|at| r.entry(at)) {
+            for e in (0..r.len())
+                .skip_while(|&at| !r.showing(at))
+                .take_while(|&at| r.showing(at))
+                .filter_map(|at| r.entry(at))
+            {
                 let path = row_path(r.era, &r.key(e));
                 state(&path, "enabled", !new.rows_behind());
                 state(&path, "sensitive", !new.rows_behind());
@@ -1483,37 +2165,86 @@ impl Ctx {
         let columns = |s: &Snapshot| s.rows.columns.iter().map(|c| c.column).collect::<Vec<_>>();
         let mut reordered = same_folder && columns(old) != columns(new);
         if same_folder && !Arc::ptr_eq(&old.rows.order, &new.rows.order) {
-            let gone: Vec<(usize, u32)> = old.rows.order.iter().enumerate().filter(|(_, e)| new.rows.position_of(&old.rows.key(**e)).is_none()).map(|(at, e)| (at, *e)).take(ROW_EVENTS + 1).collect();
-            let came: Vec<(usize, u32)> = new.rows.order.iter().enumerate().filter(|(_, e)| old.rows.position_of(&new.rows.key(**e)).is_none()).map(|(at, e)| (at, *e)).take(ROW_EVENTS + 1).collect();
+            let gone: Vec<(usize, u32)> = old
+                .rows
+                .order
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| new.rows.position_of(&old.rows.key(**e)).is_none())
+                .map(|(at, e)| (at, *e))
+                .take(ROW_EVENTS + 1)
+                .collect();
+            let came: Vec<(usize, u32)> = new
+                .rows
+                .order
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| old.rows.position_of(&new.rows.key(**e)).is_none())
+                .map(|(at, e)| (at, *e))
+                .take(ROW_EVENTS + 1)
+                .collect();
             if gone.is_empty() && came.is_empty() || gone.len() + came.len() > ROW_EVENTS {
                 reordered = true;
             } else {
                 for &(at, e) in gone.iter().rev() {
-                    self.event(&list, OBJECT_EVENT, "ChildrenChanged", ("remove", at as i32), Variant::from(self.row_ref(&old.rows, e)));
+                    self.event(
+                        &list,
+                        OBJECT_EVENT,
+                        "ChildrenChanged",
+                        ("remove", at as i32),
+                        Variant::from(self.row_ref(&old.rows, e)),
+                    );
                 }
                 for &(at, e) in &came {
-                    self.event(&list, OBJECT_EVENT, "ChildrenChanged", ("add", at as i32), Variant::from(self.row_ref(&new.rows, e)));
+                    self.event(
+                        &list,
+                        OBJECT_EVENT,
+                        "ChildrenChanged",
+                        ("add", at as i32),
+                        Variant::from(self.row_ref(&new.rows, e)),
+                    );
                 }
             }
         }
         if reordered {
-            self.event(&list, OBJECT_EVENT, "RowReordered", ("", 0), Variant::from(0i32));
+            self.event(
+                &list,
+                OBJECT_EVENT,
+                "RowReordered",
+                ("", 0),
+                Variant::from(0i32),
+            );
         }
 
         // Selection, by key. Rows that left the list aren't told they're no longer selected.
         if same_folder {
             let (was, is) = (old.rows.selected_keys(), new.rows.selected_keys());
-            let changed: Vec<&Cow<'_, [u8]>> = was.symmetric_difference(&is).filter(|k| new.rows.position_of(k).is_some()).collect();
+            let changed: Vec<&Cow<'_, [u8]>> = was
+                .symmetric_difference(&is)
+                .filter(|k| new.rows.position_of(k).is_some())
+                .collect();
             if changed.len() <= ROW_EVENTS {
                 for k in &changed {
                     state(&row_path(new.rows.era, k), "selected", is.contains(*k));
                 }
             }
             if !changed.is_empty() {
-                self.event(&list, OBJECT_EVENT, "SelectionChanged", ("", 0), Variant::from(0i32));
+                self.event(
+                    &list,
+                    OBJECT_EVENT,
+                    "SelectionChanged",
+                    ("", 0),
+                    Variant::from(0i32),
+                );
             }
         } else {
-            self.event(&list, OBJECT_EVENT, "SelectionChanged", ("", 0), Variant::from(0i32));
+            self.event(
+                &list,
+                OBJECT_EVENT,
+                "SelectionChanged",
+                ("", 0),
+                Variant::from(0i32),
+            );
         }
 
         // Focus last, so a screen reader reads the row as it is now.
@@ -1522,7 +2253,9 @@ impl Ctx {
             if let Some(p) = &had {
                 let still_there = match old.focus {
                     a11y::Focus::Node(id) => new.get(id).is_some(),
-                    a11y::Focus::Row(e) => same_folder && new.rows.position_of(&old.rows.key(e)).is_some(),
+                    a11y::Focus::Row(e) => {
+                        same_folder && new.rows.position_of(&old.rows.key(e)).is_some()
+                    }
                 };
                 if still_there {
                     state(p, "focused", false);
@@ -1530,7 +2263,13 @@ impl Ctx {
             }
             if let Some(p) = &has {
                 if let a11y::Focus::Row(e) = new.focus {
-                    self.event(&list, OBJECT_EVENT, "ActiveDescendantChanged", ("", new.rows.position(e).map_or(-1, |at| at as i32)), Variant::from(self.row_ref(&new.rows, e)));
+                    self.event(
+                        &list,
+                        OBJECT_EVENT,
+                        "ActiveDescendantChanged",
+                        ("", new.rows.position(e).map_or(-1, |at| at as i32)),
+                        Variant::from(self.row_ref(&new.rows, e)),
+                    );
                 }
                 state(p, "focused", true);
             }
@@ -1542,13 +2281,30 @@ impl Ctx {
     /// Announces what's new, and tells of jobs' progress.
     fn emit_news(&self, old: &Snapshot, new: &Snapshot) {
         for j in &new.news.jobs {
-            if old.news.jobs.iter().any(|o| o.id == j.id && o.percent != j.percent) {
-                self.event(&self.path(a11y::JOB0 + j.id), OBJECT_EVENT, "PropertyChange", ("accessible-value", 0), Variant::from(j.percent.map_or(0.0, f64::from)));
+            if old
+                .news
+                .jobs
+                .iter()
+                .any(|o| o.id == j.id && o.percent != j.percent)
+            {
+                self.event(
+                    &self.path(a11y::JOB0 + j.id),
+                    OBJECT_EVENT,
+                    "PropertyChange",
+                    ("accessible-value", 0),
+                    Variant::from(j.percent.map_or(0.0, f64::from)),
+                );
             }
         }
         let frame = self.path(a11y::FRAME);
         for (text, urgent) in new.news_since(old) {
-            self.event(&frame, OBJECT_EVENT, "Announcement", ("", if urgent { ASSERTIVE } else { POLITE }), Variant::from(text));
+            self.event(
+                &frame,
+                OBJECT_EVENT,
+                "Announcement",
+                ("", if urgent { ASSERTIVE } else { POLITE }),
+                Variant::from(text),
+            );
         }
     }
 
@@ -1556,14 +2312,22 @@ impl Ctx {
     /// what it says under that; and the passphrase prompt's line as it changes, which says
     /// when it's being tried and when it didn't work.
     fn emit_dialog(&self, old: &Snapshot, new: &Snapshot) {
-        let Some(d) = new.get(a11y::DIALOG) else { return };
+        let Some(d) = new.get(a11y::DIALOG) else {
+            return;
+        };
         let frame = self.path(a11y::FRAME);
         // The next clash can ask the same as the last, with the keyboard on the same button.
         let asked = |s: &Snapshot| s.modal.and_then(|m| m.asked);
         match old.get(a11y::DIALOG) {
             Some(o) if o.name == d.name && asked(old) == asked(new) => {
                 if o.description != d.description && new.get(a11y::PASSPHRASE).is_some() {
-                    self.event(&frame, OBJECT_EVENT, "Announcement", ("", ASSERTIVE), Variant::from(d.description.clone()));
+                    self.event(
+                        &frame,
+                        OBJECT_EVENT,
+                        "Announcement",
+                        ("", ASSERTIVE),
+                        Variant::from(d.description.clone()),
+                    );
                 }
             }
             // Moving the keyboard into it reads it: a screen reader says the dialog the part
@@ -1578,12 +2342,26 @@ impl Ctx {
                 {
                     let said = match (d.name.as_str(), d.description.as_str()) {
                         (asks, "") => asks.to_string(),
-                        (asks, says) if asks.ends_with(['?', '.', '!', '…']) => format!("{asks} {says}"),
+                        (asks, says) if asks.ends_with(['?', '.', '!', '…']) => {
+                            format!("{asks} {says}")
+                        }
                         (asks, says) => format!("{asks}. {says}"),
                     };
                     // Polite, so it follows what's said of the part with the keyboard.
-                    self.event(&frame, OBJECT_EVENT, "Announcement", ("", POLITE), Variant::from(said));
-                    self.event(&self.path(id), OBJECT_EVENT, "StateChanged", ("focused", 1), Variant::from(0i32));
+                    self.event(
+                        &frame,
+                        OBJECT_EVENT,
+                        "Announcement",
+                        ("", POLITE),
+                        Variant::from(said),
+                    );
+                    self.event(
+                        &self.path(id),
+                        OBJECT_EVENT,
+                        "StateChanged",
+                        ("focused", 1),
+                        Variant::from(0i32),
+                    );
                 }
             }
         }
@@ -1596,16 +2374,30 @@ mod tests {
 
     #[test]
     fn row_paths_name_the_folder_visit_and_the_file() {
-        assert_eq!(row_path(3, b"a b\xff"), "/org/a11y/atspi/accessible/r3_612062ff");
+        assert_eq!(
+            row_path(3, b"a b\xff"),
+            "/org/a11y/atspi/accessible/r3_612062ff"
+        );
         assert_eq!(parse_row("3_612062ff"), Some((3, b"a b\xff".to_vec())));
         assert_eq!(parse_row("3_6120620"), None, "half a byte");
         assert_eq!(parse_row("3_zz"), None);
         assert_eq!(parse_row("x_61"), None);
         assert_eq!(fixed_path(a11y::LIST), "/org/a11y/atspi/accessible/3");
         // A cell's path is its row's with its column first, and doesn't pass for a row's.
-        assert_eq!(cell_path(3, 2, b"a b\xff"), "/org/a11y/atspi/accessible/c2_3_612062ff");
-        assert_eq!(cell_path(3, 2, b"a").strip_prefix(PREFIX).and_then(|r| r.strip_prefix('r')), None);
-        assert_eq!(bits(&[STATE_FOCUSED, STATE_MANAGES_DESCENDANTS, STATE_VISIBLE]), vec![(1 << 12) | (1 << 31) | (1 << 30), 0]);
+        assert_eq!(
+            cell_path(3, 2, b"a b\xff"),
+            "/org/a11y/atspi/accessible/c2_3_612062ff"
+        );
+        assert_eq!(
+            cell_path(3, 2, b"a")
+                .strip_prefix(PREFIX)
+                .and_then(|r| r.strip_prefix('r')),
+            None
+        );
+        assert_eq!(
+            bits(&[STATE_FOCUSED, STATE_MANAGES_DESCENDANTS, STATE_VISIBLE]),
+            vec![(1 << 12) | (1 << 31) | (1 << 30), 0]
+        );
         assert_eq!(bits(&[STATE_SELECTABLE_TEXT]), vec![0, 1 << 6]);
     }
 
@@ -1613,32 +2405,61 @@ mod tests {
     fn a_field_is_read_by_character_word_and_line() {
         let c: Vec<char> = "my report.pdf".chars().collect();
         assert_eq!(segment(&c, 4, Unit::Char), (4, 5));
-        assert_eq!(segment(&c, 13, Unit::Char), (13, 13), "nothing past the end");
-        assert_eq!(segment(&c, 0, Unit::Word), (0, 3), "a word and the space after it");
+        assert_eq!(
+            segment(&c, 13, Unit::Char),
+            (13, 13),
+            "nothing past the end"
+        );
+        assert_eq!(
+            segment(&c, 0, Unit::Word),
+            (0, 3),
+            "a word and the space after it"
+        );
         assert_eq!(segment(&c, 2, Unit::Word), (0, 3));
         assert_eq!(segment(&c, 5, Unit::Word), (3, 10));
         assert_eq!(segment(&c, 11, Unit::Word), (10, 13));
         assert_eq!(segment(&c, 4, Unit::Line), (0, 13));
         assert_eq!(segment(&c, 13, Unit::Line), (0, 13));
         assert_eq!(before(&c, 5, Unit::Word), (0, 3));
-        assert_eq!(before(&c, 1, Unit::Word), (0, 0), "nothing before the first word");
-        assert_eq!(before(&c, 13, Unit::Word), (10, 13), "past the end, the last word is before");
+        assert_eq!(
+            before(&c, 1, Unit::Word),
+            (0, 0),
+            "nothing before the first word"
+        );
+        assert_eq!(
+            before(&c, 13, Unit::Word),
+            (10, 13),
+            "past the end, the last word is before"
+        );
         assert_eq!(before(&c, 4, Unit::Char), (3, 4));
         assert_eq!(after(&c, 1, Unit::Word), (3, 10));
         assert_eq!(after(&c, 11, Unit::Word), (13, 13));
         assert_eq!(after(&c, 12, Unit::Char), (13, 13));
         let c: Vec<char> = "..ab".chars().collect();
-        assert_eq!(segment(&c, 0, Unit::Word), (0, 2), "what comes before the first word stands alone");
+        assert_eq!(
+            segment(&c, 0, Unit::Word),
+            (0, 2),
+            "what comes before the first word stands alone"
+        );
         assert_eq!(segment(&[], 0, Unit::Word), (0, 0));
         assert_eq!(before(&[], 0, Unit::Char), (0, 0));
     }
 
     #[test]
     fn text_changes_say_what_went_and_came_in_characters() {
-        assert_eq!(text_change("report", "reports"), (6, String::new(), "s".into()));
+        assert_eq!(
+            text_change("report", "reports"),
+            (6, String::new(), "s".into())
+        );
         assert_eq!(text_change("aé日b", "ab"), (1, "é日".into(), String::new()));
-        assert_eq!(text_change("report.pdf", "x.pdf"), (0, "report".into(), "x".into()));
+        assert_eq!(
+            text_change("report.pdf", "x.pdf"),
+            (0, "report".into(), "x".into())
+        );
         assert_eq!(text_change("aa", "aaa"), (2, String::new(), "a".into()));
-        assert_eq!(text_change("same", "same"), (4, String::new(), String::new()));
+        assert_eq!(
+            text_change("same", "same"),
+            (4, String::new(), String::new())
+        );
     }
 }

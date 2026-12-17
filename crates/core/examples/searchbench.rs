@@ -21,7 +21,11 @@ fn build(root: &Path) {
                 let dir = root.join(format!("area-{a}/group-{b}/set-{c}"));
                 std::fs::create_dir_all(&dir).unwrap();
                 for _ in 0..100 {
-                    let name = if n % 500 == 0 { format!("report-{n}.pdf") } else { format!("file-{n}.txt") };
+                    let name = if n % 500 == 0 {
+                        format!("report-{n}.pdf")
+                    } else {
+                        format!("file-{n}.txt")
+                    };
                     std::fs::File::create(dir.join(name)).unwrap();
                     n += 1;
                 }
@@ -63,7 +67,10 @@ fn main() {
     build(&root);
     // Warm the page cache, as a folder someone is browsing would be.
     time(&root, "warm");
-    println!("{:28} {:>9} {:>9} {:>8}", "query", "first ms", "done ms", "matches");
+    println!(
+        "{:28} {:>9} {:>9} {:>8}",
+        "query", "first ms", "done ms", "matches"
+    );
     for q in ["report", "report-199500", "nothing-matches", "file-1", "e"] {
         let mut firsts = Vec::new();
         let mut dones = Vec::new();
@@ -74,8 +81,19 @@ fn main() {
             dones.push(ms(d));
             last = (n, cut);
         }
-        let first = if firsts.is_empty() { "-".to_string() } else { format!("{:.1}", median(firsts)) };
-        println!("{:28} {:>9} {:>9.1} {:>8}{}", format!("\"{q}\""), first, median(dones), last.0, if last.1 { " (limit)" } else { "" });
+        let first = if firsts.is_empty() {
+            "-".to_string()
+        } else {
+            format!("{:.1}", median(firsts))
+        };
+        println!(
+            "{:28} {:>9} {:>9.1} {:>8}{}",
+            format!("\"{q}\""),
+            first,
+            median(dones),
+            last.0,
+            if last.1 { " (limit)" } else { "" }
+        );
     }
     // A cancelled walk stops at its next tick, so the longest gap between ticks is the longest
     // a cancel can take.

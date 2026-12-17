@@ -21,13 +21,19 @@ pub fn new_names(names: &[&[u8]], folder: &[bool], find: &str, replace: &str) ->
         .iter()
         .enumerate()
         .map(|(i, &name)| {
-            let with = replace.replace(COUNTER, &format!("{:0width$}", i + 1)).into_bytes();
+            let with = replace
+                .replace(COUNTER, &format!("{:0width$}", i + 1))
+                .into_bytes();
             if !find.is_empty() {
                 replace_all(name, find.as_bytes(), &with)
             } else if replace.is_empty() {
                 name.to_vec()
             } else {
-                let keep = if folder.get(i).copied().unwrap_or(false) { &[][..] } else { extension(name) };
+                let keep = if folder.get(i).copied().unwrap_or(false) {
+                    &[][..]
+                } else {
+                    extension(name)
+                };
                 [&with[..], keep].concat()
             }
         })
@@ -70,12 +76,21 @@ pub enum Problem {
 /// What's wrong with each new name, if anything. `taken` says whether a name is already used in
 /// the folder. An item's own name isn't taken from it, and a name another item in the list is
 /// leaving doesn't count as taken, so items can swap names.
-pub fn problems(names: &[&[u8]], new: &[Vec<u8>], taken: impl Fn(&[u8]) -> bool) -> Vec<Option<Problem>> {
+pub fn problems(
+    names: &[&[u8]],
+    new: &[Vec<u8>],
+    taken: impl Fn(&[u8]) -> bool,
+) -> Vec<Option<Problem>> {
     let mut holders: HashMap<&[u8], Vec<usize>> = HashMap::new();
     for (i, n) in new.iter().enumerate() {
         holders.entry(n.as_slice()).or_default().push(i);
     }
-    let leaving: std::collections::HashSet<&[u8]> = names.iter().zip(new).filter(|(old, new)| **old != new.as_slice()).map(|(old, _)| *old).collect();
+    let leaving: std::collections::HashSet<&[u8]> = names
+        .iter()
+        .zip(new)
+        .filter(|(old, new)| **old != new.as_slice())
+        .map(|(old, _)| *old)
+        .collect();
     new.iter()
         .enumerate()
         .map(|(i, n)| {
@@ -98,22 +113,50 @@ mod tests {
     fn run(names: &[&str], find: &str, replace: &str) -> Vec<String> {
         let names: Vec<&[u8]> = names.iter().map(|n| n.as_bytes()).collect();
         let folder: Vec<bool> = names.iter().map(|n| n.ends_with(b"/")).collect();
-        let names: Vec<&[u8]> = names.iter().map(|n| n.strip_suffix(b"/").unwrap_or(n)).collect();
-        new_names(&names, &folder, find, replace).into_iter().map(|n| String::from_utf8(n).unwrap()).collect()
+        let names: Vec<&[u8]> = names
+            .iter()
+            .map(|n| n.strip_suffix(b"/").unwrap_or(n))
+            .collect();
+        new_names(&names, &folder, find, replace)
+            .into_iter()
+            .map(|n| String::from_utf8(n).unwrap())
+            .collect()
     }
 
     #[test]
     fn find_replaces_every_place_it_appears() {
-        assert_eq!(run(&["IMG_001.jpg", "IMG_IMG.jpg", "other.png"], "IMG", "Trip"), ["Trip_001.jpg", "Trip_Trip.jpg", "other.png"]);
-        assert_eq!(run(&["aaa"], "aa", "b"), ["ba"], "left to right, not overlapping");
-        assert_eq!(run(&["a.JPG"], ".JPG", ".jpg"), ["a.jpg"], "the extension too");
-        assert_eq!(run(&["a b c"], " ", ""), ["abc"], "replacing with nothing removes it");
+        assert_eq!(
+            run(&["IMG_001.jpg", "IMG_IMG.jpg", "other.png"], "IMG", "Trip"),
+            ["Trip_001.jpg", "Trip_Trip.jpg", "other.png"]
+        );
+        assert_eq!(
+            run(&["aaa"], "aa", "b"),
+            ["ba"],
+            "left to right, not overlapping"
+        );
+        assert_eq!(
+            run(&["a.JPG"], ".JPG", ".jpg"),
+            ["a.jpg"],
+            "the extension too"
+        );
+        assert_eq!(
+            run(&["a b c"], " ", ""),
+            ["abc"],
+            "replacing with nothing removes it"
+        );
         assert_eq!(run(&["a", "b"], "", ""), ["a", "b"], "nothing to do");
     }
 
     #[test]
     fn an_empty_find_names_the_whole_stem_and_keeps_the_extension() {
-        assert_eq!(run(&["x.jpg", "y.tar.gz", ".bashrc", "notes", "dir.d/"], "", "Trip {n}"), ["Trip 1.jpg", "Trip 2.gz", "Trip 3", "Trip 4", "Trip 5"]);
+        assert_eq!(
+            run(
+                &["x.jpg", "y.tar.gz", ".bashrc", "notes", "dir.d/"],
+                "",
+                "Trip {n}"
+            ),
+            ["Trip 1.jpg", "Trip 2.gz", "Trip 3", "Trip 4", "Trip 5"]
+        );
     }
 
     #[test]
@@ -123,7 +166,11 @@ mod tests {
         let new = run(&names, "", "{n}");
         assert_eq!(new[0], "01.png");
         assert_eq!(new[11], "12.png");
-        assert_eq!(run(&["a-x", "b-x"], "x", "{n}{n}"), ["a-11", "b-22"], "with Find too, and more than once");
+        assert_eq!(
+            run(&["a-x", "b-x"], "x", "{n}{n}"),
+            ["a-11", "b-22"],
+            "with Find too, and more than once"
+        );
     }
 
     #[test]
@@ -131,7 +178,11 @@ mod tests {
         let odd: &[u8] = b"caf\xe9 IMG.jpg";
         let new = new_names(&[odd], &[false], "IMG", "pic");
         assert_eq!(new[0], b"caf\xe9 pic.jpg");
-        assert_eq!(new_names(&[odd], &[false], "zzz", "y")[0], odd, "untouched when it doesn't match");
+        assert_eq!(
+            new_names(&[odd], &[false], "zzz", "y")[0],
+            odd,
+            "untouched when it doesn't match"
+        );
     }
 
     fn check(names: &[&str], new: &[&str], taken: &[&str]) -> Vec<Option<Problem>> {
@@ -143,13 +194,41 @@ mod tests {
     #[test]
     fn clashes_say_which_item_or_that_the_name_is_taken() {
         let folder = ["a", "b", "c", "other"];
-        assert_eq!(check(&["a", "b"], &["x", "x"], &folder), [Some(Problem::Twice(1)), Some(Problem::Twice(0))]);
-        assert_eq!(check(&["a", "b"], &["other", "y"], &folder), [Some(Problem::Taken), None]);
-        assert_eq!(check(&["a", "b"], &["b", "a"], &folder), [None, None], "a swap is fine");
-        assert_eq!(check(&["a", "b", "c"], &["b", "c", "d"], &folder), [None, None, None], "so is a chain");
-        assert_eq!(check(&["a", "b"], &["b", "b"], &folder), [Some(Problem::Twice(1)), Some(Problem::Twice(0))], "b staying put keeps its name");
-        assert_eq!(check(&["a", "b"], &["a", "b"], &folder), [None, None], "unchanged names are fine");
-        assert_eq!(check(&["a"], &["x/y"], &folder), [Some(Problem::Invalid("A name can't contain “/”"))]);
-        assert_eq!(check(&["a"], &[""], &folder), [Some(Problem::Invalid("The name can't be empty"))]);
+        assert_eq!(
+            check(&["a", "b"], &["x", "x"], &folder),
+            [Some(Problem::Twice(1)), Some(Problem::Twice(0))]
+        );
+        assert_eq!(
+            check(&["a", "b"], &["other", "y"], &folder),
+            [Some(Problem::Taken), None]
+        );
+        assert_eq!(
+            check(&["a", "b"], &["b", "a"], &folder),
+            [None, None],
+            "a swap is fine"
+        );
+        assert_eq!(
+            check(&["a", "b", "c"], &["b", "c", "d"], &folder),
+            [None, None, None],
+            "so is a chain"
+        );
+        assert_eq!(
+            check(&["a", "b"], &["b", "b"], &folder),
+            [Some(Problem::Twice(1)), Some(Problem::Twice(0))],
+            "b staying put keeps its name"
+        );
+        assert_eq!(
+            check(&["a", "b"], &["a", "b"], &folder),
+            [None, None],
+            "unchanged names are fine"
+        );
+        assert_eq!(
+            check(&["a"], &["x/y"], &folder),
+            [Some(Problem::Invalid("A name can't contain “/”"))]
+        );
+        assert_eq!(
+            check(&["a"], &[""], &folder),
+            [Some(Problem::Invalid("The name can't be empty"))]
+        );
     }
 }

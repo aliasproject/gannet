@@ -15,11 +15,16 @@ fn main() {
     let tx = Mutex::new(tx);
     let mut trash = TrashConfig::new(&folder, 0);
     trash.mount_of = Arc::new(|_| None);
-    let e = Engine::new(trash, Arc::new(move |ev| {
-        let _ = tx.lock().unwrap().send(ev);
-    }));
+    let e = Engine::new(
+        trash,
+        Arc::new(move |ev| {
+            let _ = tx.lock().unwrap().send(ev);
+        }),
+    );
     let t = Instant::now();
-    e.start(Request::Extract { archives: vec![archive] });
+    e.start(Request::Extract {
+        archives: vec![archive],
+    });
     let created = loop {
         match rx.recv().unwrap() {
             Event::Finished(o) => {
