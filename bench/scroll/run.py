@@ -25,6 +25,8 @@ p.add_argument("--apps", help="NAME=COMMAND,... to time whole programs on the sa
 p.add_argument("--folder", help="the folder for --apps")
 p.add_argument("--shots", help="a folder for a picture of where each option ended")
 a = p.parse_args()
+if a.shots:
+    Path(a.shots).mkdir(parents=True, exist_ok=True)
 
 nodes = [n for n in glob.glob("/dev/nvidia*") if not n.endswith("caps")] + sorted(glob.glob("/dev/dri/renderD*")) + ["/dev/udmabuf"]
 devices = [x for n in nodes if os.path.exists(n) for x in ("--dev-bind", n, n)]

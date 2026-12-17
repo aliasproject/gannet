@@ -2044,7 +2044,7 @@ impl App {
             Msg::Stats(g) => {
                 if g == self.stater_gen {
                     // They're read for rows past the edges too, and then nothing on screen changes.
-                    if self.list_drawn.is_none() || self.list_ink() != self.list_drawn {
+                    if self.chooser.is_some() || self.list_drawn.is_none() || self.list_ink() != self.list_drawn {
                         self.invalidate_list();
                     }
                     // A row's time can show it's changed since its thumbnail was made.
@@ -13000,11 +13000,30 @@ mod tests {
 
     #[test]
     fn painting_only_what_changed_leaves_the_same_picture_as_painting_it_all() {
+        walk_painting_changes("paint-changes", None);
+    }
+
+    /// Its bar says what's picked, which changes with the cursor.
+    #[test]
+    fn a_chooser_painting_only_what_changed_keeps_its_bar_right() {
+        use crate::chooser::Mode;
+        walk_painting_changes("paint-chooser-open", Some(Mode::Open));
+        walk_painting_changes("paint-chooser-folder", Some(Mode::Folder));
+    }
+
+    fn walk_painting_changes(tag: &str, chooser: Option<crate::chooser::Mode>) {
         let Some((font, index)) = crate::text::fc_match("sans") else { return };
-        let mut r = Rig::new("paint-changes");
+        let mut r = Rig::new(tag);
+        let choosing = chooser.is_some();
+        if let Some(mode) = chooser {
+            let spec = crate::chooser::Spec { mode, ..crate::chooser::Spec::default() };
+            r.app.chooser = Some(crate::chooser::Chooser::new(spec, &[], None));
+            r.open(r.work());
+        }
         for i in 0..300 {
             let name = format!("{}{i:03}.txt", ["a", "a longer name ", "W", "one with rather a lot to say for itself in its name "][i % 4]);
-            fs::write(r.work().join(name), vec![b'x'; i * 37]).unwrap();
+            // All one size in a chooser, so only its own words tell one pick from the next.
+            fs::write(r.work().join(name), vec![b'x'; if choosing { 0 } else { i * 37 }]).unwrap();
             if i % 9 == 0 {
                 fs::create_dir(r.work().join(format!("b{i:03}"))).unwrap();
             }
@@ -13012,7 +13031,7 @@ mod tests {
         r.app.text.add_font(&font, index);
         r.app.resized(1600, 700, 1.0);
         r.app.reload();
-        r.pump_until("loaded", |a| !a.loading && a.rows.len() > 300);
+        r.pump_until("loaded", |a| !a.loading && a.rows.len() > 30);
         let mut px = vec![0u32; 1600 * 700];
         r.app.invalidate_all();
         paint_changes(&mut r, &mut px, "at first");
@@ -13047,6 +13066,9 @@ mod tests {
                 _ => r.pump_until("sizes read", |_| true),
             }
             paint_changes(&mut r, &mut px, &format!("step {i}, a {what}"));
+        }
+        if choosing {
+            return;
         }
         // A row's scroll paints the columns, not the blank between them.
         r.app.set_hover(Hit::None);

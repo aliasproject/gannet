@@ -809,16 +809,25 @@ impl App {
 
     /// What to draw again for the next frame, which is then taken as drawn.
     pub fn take_damage(&mut self, all: bool) -> Region {
-        let drawn = if self.viewer { None } else { self.list_ink() };
-        let before = std::mem::replace(&mut self.list_drawn, drawn);
         let (dirty, list) = (std::mem::take(&mut self.dirty), std::mem::take(&mut self.list_dirty));
+        let l = self.layout();
+        // What's drawn elsewhere leaves the list as it was.
+        let before = if all || list || dirty.intersects(l.list) {
+            let drawn = if self.viewer { None } else { self.list_ink() };
+            std::mem::replace(&mut self.list_drawn, drawn)
+        } else {
+            None
+        };
         if all {
             return Region::all();
         }
         let mut out = Region::default();
         out.add(dirty);
         if list {
-            let l = self.layout();
+            // A chooser's bar there also says what's picked, and whether it can be.
+            if self.chooser.is_some() {
+                out.add(l.status);
+            }
             match (&before, &self.list_drawn) {
                 (Some(a), Some(b)) if a.area == l.list && b.area == l.list => a.changes(b, &mut out, l.status),
                 _ => {
