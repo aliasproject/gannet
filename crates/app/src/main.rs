@@ -911,12 +911,15 @@ mod bench {
         let optional = |r: Option<crate::canvas::Rect>| r.map_or_else(|| "null".to_string(), rect);
         let (empty_trash, info_open) = (optional(a.empty_trash_rect()), optional(a.info_open_rect()));
         let ticked = matches!(a.dialog, Some(crate::app::Dialog::Conflict { apply_to_all: true, .. }));
-        // The open dialog's box, its title's lines and its buttons.
+        // The open dialog's box, its title's lines and its buttons, and a plain one's message as
+        // it's drawn.
         let dialog = match a.dialog.take() {
             Some(d) => {
                 let (r, title, buttons) = (a.dialog_rect_for(&d), a.dialog_title(&d), a.dialog_button_rects(&d));
+                let plain = !matches!(d, crate::app::Dialog::Server(_) | crate::app::Dialog::Format(_) | crate::app::Dialog::RenameMany(_));
+                let message = if plain { a.dialog_message(&d) } else { Vec::new() };
                 a.dialog = Some(d);
-                format!("{{\"rect\":{},\"title\":{},\"buttons\":{}}}", rect(r), list(title.into_iter()), rects(buttons))
+                format!("{{\"rect\":{},\"title\":{},\"message\":{},\"buttons\":{}}}", rect(r), list(title.into_iter()), list(message.into_iter()), rects(buttons))
             }
             None => "null".to_string(),
         };

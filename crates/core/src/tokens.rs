@@ -42,14 +42,14 @@ pub mod aliasos {
     /// Links in Quick View's text and documents: accent, moved toward the text until it has 4.5:1 on base and surface, as text needs.
     pub const LINK: u32 = 0x7F96A1;
 
-    /// Selected rows, the place being shown and a menu's highlighted item. The theme's selection_background (or selection), or the background blended 35% toward the accent.
-    pub const SELECTION: u32 = 0x1B2328;
+    /// Selected rows, the place being shown and a menu's highlighted item. The theme's selection_background (or selection), or the background blended 35% toward the accent. One that stands out from base less than a 12% blend toward the text would is moved toward the accent until it does, so a selected row always stands out more than a hovered one.
+    pub const SELECTION: u32 = 0x2A343A;
 
     /// Text and icons on a selected row: the theme's selection_foreground, else its text, else black or white, whichever reaches 4.5:1 first.
     pub const ON_SELECTION: u32 = 0xD8DDE0;
 
     /// Quieter text on a selected row, such as its size and date: on-selection blended 25% toward selection, held to 4.5:1 on it.
-    pub const ON_SELECTION_MUTED: u32 = 0xA9AFB2;
+    pub const ON_SELECTION_MUTED: u32 = 0xADB3B7;
 
     /// The 3 px bar down a selected row's or place's edge, and the keyboard's outline on a selected row, so selection isn't told by colour alone: whichever of accent-mark and on-selection stands out more from selection, preferring one with 3:1 on the window too.
     pub const SELECTION_MARK: u32 = 0xD8DDE0;
@@ -126,14 +126,14 @@ pub mod aliasos_amber {
     /// Links in Quick View's text and documents: accent, moved toward the text until it has 4.5:1 on base and surface, as text needs.
     pub const LINK: u32 = 0xE0B36A;
 
-    /// Selected rows, the place being shown and a menu's highlighted item. The theme's selection_background (or selection), or the background blended 35% toward the accent.
-    pub const SELECTION: u32 = 0x261F17;
+    /// Selected rows, the place being shown and a menu's highlighted item. The theme's selection_background (or selection), or the background blended 35% toward the accent. One that stands out from base less than a 12% blend toward the text would is moved toward the accent until it does, so a selected row always stands out more than a hovered one.
+    pub const SELECTION: u32 = 0x392E1F;
 
     /// Text and icons on a selected row: the theme's selection_foreground, else its text, else black or white, whichever reaches 4.5:1 first.
     pub const ON_SELECTION: u32 = 0xE6DFD3;
 
     /// Quieter text on a selected row, such as its size and date: on-selection blended 25% toward selection, held to 4.5:1 on it.
-    pub const ON_SELECTION_MUTED: u32 = 0xB6AFA4;
+    pub const ON_SELECTION_MUTED: u32 = 0xBBB3A6;
 
     /// The 3 px bar down a selected row's or place's edge, and the keyboard's outline on a selected row, so selection isn't told by colour alone: whichever of accent-mark and on-selection stands out more from selection, preferring one with 3:1 on the window too.
     pub const SELECTION_MARK: u32 = 0xE6DFD3;
@@ -210,14 +210,14 @@ pub mod aliasos_azure {
     /// Links in Quick View's text and documents: accent, moved toward the text until it has 4.5:1 on base and surface, as text needs.
     pub const LINK: u32 = 0x5E9AC4;
 
-    /// Selected rows, the place being shown and a menu's highlighted item. The theme's selection_background (or selection), or the background blended 35% toward the accent.
-    pub const SELECTION: u32 = 0x11222E;
+    /// Selected rows, the place being shown and a menu's highlighted item. The theme's selection_background (or selection), or the background blended 35% toward the accent. One that stands out from base less than a 12% blend toward the text would is moved toward the accent until it does, so a selected row always stands out more than a hovered one.
+    pub const SELECTION: u32 = 0x192E3D;
 
     /// Text and icons on a selected row: the theme's selection_foreground, else its text, else black or white, whichever reaches 4.5:1 first.
     pub const ON_SELECTION: u32 = 0xDCE2E6;
 
     /// Quieter text on a selected row, such as its size and date: on-selection blended 25% toward selection, held to 4.5:1 on it.
-    pub const ON_SELECTION_MUTED: u32 = 0xA9B2B8;
+    pub const ON_SELECTION_MUTED: u32 = 0xABB5BC;
 
     /// The 3 px bar down a selected row's or place's edge, and the keyboard's outline on a selected row, so selection isn't told by colour alone: whichever of accent-mark and on-selection stands out more from selection, preferring one with 3:1 on the window too.
     pub const SELECTION_MARK: u32 = 0xDCE2E6;
@@ -294,14 +294,14 @@ pub mod aliasos_teal {
     /// Links in Quick View's text and documents: accent, moved toward the text until it has 4.5:1 on base and surface, as text needs.
     pub const LINK: u32 = 0x5EC4B6;
 
-    /// Selected rows, the place being shown and a menu's highlighted item. The theme's selection_background (or selection), or the background blended 35% toward the accent.
-    pub const SELECTION: u32 = 0x11282E;
+    /// Selected rows, the place being shown and a menu's highlighted item. The theme's selection_background (or selection), or the background blended 35% toward the accent. One that stands out from base less than a 12% blend toward the text would is moved toward the accent until it does, so a selected row always stands out more than a hovered one.
+    pub const SELECTION: u32 = 0x153035;
 
     /// Text and icons on a selected row: the theme's selection_foreground, else its text, else black or white, whichever reaches 4.5:1 first.
     pub const ON_SELECTION: u32 = 0xDCE2E6;
 
     /// Quieter text on a selected row, such as its size and date: on-selection blended 25% toward selection, held to 4.5:1 on it.
-    pub const ON_SELECTION_MUTED: u32 = 0xA9B4B8;
+    pub const ON_SELECTION_MUTED: u32 = 0xAAB6BA;
 
     /// The 3 px bar down a selected row's or place's edge, and the keyboard's outline on a selected row, so selection isn't told by colour alone: whichever of accent-mark and on-selection stands out more from selection, preferring one with 3:1 on the window too.
     pub const SELECTION_MARK: u32 = 0xDCE2E6;
@@ -378,7 +378,7 @@ pub mod ayu_dark {
     /// Links in Quick View's text and documents: accent, moved toward the text until it has 4.5:1 on base and surface, as text needs.
     pub const LINK: u32 = 0x53BDFA;
 
-    /// Selected rows, the place being shown and a menu's highlighted item. The theme's selection_background (or selection), or the background blended 35% toward the accent.
+    /// Selected rows, the place being shown and a menu's highlighted item. The theme's selection_background (or selection), or the background blended 35% toward the accent. One that stands out from base less than a 12% blend toward the text would is moved toward the accent until it does, so a selected row always stands out more than a hovered one.
     pub const SELECTION: u32 = 0x1B3A5B;
 
     /// Text and icons on a selected row: the theme's selection_foreground, else its text, else black or white, whichever reaches 4.5:1 first.
@@ -462,7 +462,7 @@ pub mod last_horizon {
     /// Links in Quick View's text and documents: accent, moved toward the text until it has 4.5:1 on base and surface, as text needs.
     pub const LINK: u32 = 0xB59790;
 
-    /// Selected rows, the place being shown and a menu's highlighted item. The theme's selection_background (or selection), or the background blended 35% toward the accent.
+    /// Selected rows, the place being shown and a menu's highlighted item. The theme's selection_background (or selection), or the background blended 35% toward the accent. One that stands out from base less than a 12% blend toward the text would is moved toward the accent until it does, so a selected row always stands out more than a hovered one.
     pub const SELECTION: u32 = 0x584E51;
 
     /// Text and icons on a selected row: the theme's selection_foreground, else its text, else black or white, whichever reaches 4.5:1 first.
@@ -546,7 +546,7 @@ pub mod matte_black {
     /// Links in Quick View's text and documents: accent, moved toward the text until it has 4.5:1 on base and surface, as text needs.
     pub const LINK: u32 = 0xE68E0D;
 
-    /// Selected rows, the place being shown and a menu's highlighted item. The theme's selection_background (or selection), or the background blended 35% toward the accent.
+    /// Selected rows, the place being shown and a menu's highlighted item. The theme's selection_background (or selection), or the background blended 35% toward the accent. One that stands out from base less than a 12% blend toward the text would is moved toward the accent until it does, so a selected row always stands out more than a hovered one.
     pub const SELECTION: u32 = 0x333333;
 
     /// Text and icons on a selected row: the theme's selection_foreground, else its text, else black or white, whichever reaches 4.5:1 first.
@@ -630,7 +630,7 @@ pub mod osaka_jade {
     /// Links in Quick View's text and documents: accent, moved toward the text until it has 4.5:1 on base and surface, as text needs.
     pub const LINK: u32 = 0x569677;
 
-    /// Selected rows, the place being shown and a menu's highlighted item. The theme's selection_background (or selection), or the background blended 35% toward the accent.
+    /// Selected rows, the place being shown and a menu's highlighted item. The theme's selection_background (or selection), or the background blended 35% toward the accent. One that stands out from base less than a 12% blend toward the text would is moved toward the accent until it does, so a selected row always stands out more than a hovered one.
     pub const SELECTION: u32 = 0xC1C497;
 
     /// Text and icons on a selected row: the theme's selection_foreground, else its text, else black or white, whichever reaches 4.5:1 first.
@@ -714,7 +714,7 @@ pub mod retro_82 {
     /// Links in Quick View's text and documents: accent, moved toward the text until it has 4.5:1 on base and surface, as text needs.
     pub const LINK: u32 = 0xFAA968;
 
-    /// Selected rows, the place being shown and a menu's highlighted item. The theme's selection_background (or selection), or the background blended 35% toward the accent.
+    /// Selected rows, the place being shown and a menu's highlighted item. The theme's selection_background (or selection), or the background blended 35% toward the accent. One that stands out from base less than a 12% blend toward the text would is moved toward the accent until it does, so a selected row always stands out more than a hovered one.
     pub const SELECTION: u32 = 0x134E5A;
 
     /// Text and icons on a selected row: the theme's selection_foreground, else its text, else black or white, whichever reaches 4.5:1 first.
@@ -798,7 +798,7 @@ pub mod light {
     /// Links in Quick View's text and documents: accent, moved toward the text until it has 4.5:1 on base and surface, as text needs.
     pub const LINK: u32 = 0x2865DC;
 
-    /// Selected rows, the place being shown and a menu's highlighted item. The theme's selection_background (or selection), or the background blended 35% toward the accent.
+    /// Selected rows, the place being shown and a menu's highlighted item. The theme's selection_background (or selection), or the background blended 35% toward the accent. One that stands out from base less than a 12% blend toward the text would is moved toward the accent until it does, so a selected row always stands out more than a hovered one.
     pub const SELECTION: u32 = 0xCFE0FC;
 
     /// Text and icons on a selected row: the theme's selection_foreground, else its text, else black or white, whichever reaches 4.5:1 first.
@@ -882,7 +882,7 @@ pub mod dark {
     /// Links in Quick View's text and documents: accent, moved toward the text until it has 4.5:1 on base and surface, as text needs.
     pub const LINK: u32 = 0x5B9BF5;
 
-    /// Selected rows, the place being shown and a menu's highlighted item. The theme's selection_background (or selection), or the background blended 35% toward the accent.
+    /// Selected rows, the place being shown and a menu's highlighted item. The theme's selection_background (or selection), or the background blended 35% toward the accent. One that stands out from base less than a 12% blend toward the text would is moved toward the accent until it does, so a selected row always stands out more than a hovered one.
     pub const SELECTION: u32 = 0x2C466E;
 
     /// Text and icons on a selected row: the theme's selection_foreground, else its text, else black or white, whichever reaches 4.5:1 first.

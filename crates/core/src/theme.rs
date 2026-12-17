@@ -43,6 +43,11 @@ pub const TEXT_CONTRAST: f32 = 4.5;
 /// WCAG 2.2 AA: icons, control borders and focus marks need 3:1.
 pub const GRAPHIC_CONTRAST: f32 = 3.0;
 
+/// How far from the window toward the text a row under the pointer is, and the least a selected
+/// row stands out: as much as a color this far along would.
+const HOVER_STEP: f32 = 0.08;
+const SELECTION_STEP: f32 = 0.12;
+
 /// The first color on the way from `start` to `end`, in twentieths, that `ok` accepts, or
 /// `end` if none does. A theme's own colors are kept where they're readable, and moved only
 /// as far as they need to be.
@@ -137,6 +142,10 @@ pub fn parse_colors(text: &str) -> Option<Colors> {
     let fg = get("foreground")?;
     let accent = get("accent").or_else(|| get("color4")).or_else(|| get("blue")).unwrap_or_else(|| blend(fg, bg, 0.3));
     let selection = get("selection_background").or_else(|| get("selection")).unwrap_or_else(|| blend(bg, accent, 0.35));
+    // A selected row stands out from the window more than a hovered one does. A theme's own
+    // selection can be fainter than that, so it moves toward the accent, then the text.
+    let stands_out = |s: Rgb| contrast(s, bg) >= contrast(blend(bg, fg, SELECTION_STEP), bg);
+    let selection = toward(toward(selection, accent, stands_out), fg, stands_out);
     // The theme's own, then its text color, then black or white.
     let on_selection = [get("selection_foreground"), Some(fg)].into_iter().flatten().find(|&c| contrast(selection, c) >= TEXT_CONTRAST).unwrap_or_else(|| readable_on(selection));
     let mode = text.lines().find_map(|l| {
@@ -148,7 +157,7 @@ pub fn parse_colors(text: &str) -> Option<Colors> {
         Some("dark") => true,
         _ => luminance(bg) < 0.4,
     };
-    let (surface, hover) = (blend(bg, fg, 0.04), blend(bg, fg, 0.08));
+    let (surface, hover) = (blend(bg, fg, 0.04), blend(bg, fg, HOVER_STEP));
     let border = blend(bg, fg, 0.16);
     // Red text sits on the bars, on buttons and on its own faint tint.
     let danger = get("color1").or_else(|| get("red")).unwrap_or(if luminance(bg) < 0.4 { 0xe06c75 } else { 0xc0392b });
@@ -455,6 +464,21 @@ mod tests {
         }
         assert_aa("built-in light", &builtin(false), true);
         assert_aa("built-in dark", &builtin(true), true);
+    }
+
+    /// The default aliasOS theme's own selection is fainter than a hovered row. Wherever a theme
+    /// has one like that, it's moved until it stands out more, and the others stay as they are.
+    #[test]
+    fn a_selected_row_stands_out_more_than_a_hovered_one() {
+        for (name, text) in aliasos_themes().chain([("light", LIGHT.to_string()), ("dark", DARK.to_string())]) {
+            let c = parse_colors(&text).unwrap();
+            let (sel, hover) = (contrast(c.selection, c.base), contrast(c.hover, c.base));
+            assert!(sel > hover, "{name}: selected {sel:.2}:1, hovered {hover:.2}:1");
+            assert!(contrast(c.selection, c.surface) > contrast(c.hover, c.surface), "{name}: in the sidebar");
+            if !name.starts_with("aliasos") {
+                assert!(text.to_lowercase().contains(&format!("{:06x}", c.selection)), "{name}: kept as the theme has it");
+            }
+        }
     }
 
     /// The check above fails a theme whose pair falls under WCAG 2.2 AA, as design/build --check

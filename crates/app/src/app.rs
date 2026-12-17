@@ -4001,6 +4001,32 @@ impl App {
         self.dialog_title(d).len() as i32
     }
 
+    /// The message under a plain dialog's title, in the lines it's drawn in. In a short window,
+    /// the lines that don't fit above the buttons go, the last one kept ending in "…". A screen
+    /// reader still has them all.
+    pub(crate) fn dialog_message(&mut self, d: &Dialog) -> Vec<String> {
+        let (_, body) = self.dialog_text(d);
+        let max = (self.px(size::DIALOG_WIDTH).min(self.w) - self.px(spacing::SPACE_16 * 2.0)) as f32;
+        let text = &mut self.text;
+        let mut lines = crate::connect::wrap(&body, max, |s| text.measure(s));
+        let rows = self.dialog_title_rows(d);
+        let room = (self.h - self.dialog_around_message(Self::dialog_has_line(d), rows)) / self.px(size::DIALOG_LINE).max(1);
+        let text = &mut self.text;
+        crate::connect::cut(&mut lines, room.max(0) as usize, max, |s| text.measure(s));
+        lines
+    }
+
+    /// Whether a plain dialog has a line above its buttons: a checkbox or a passphrase.
+    fn dialog_has_line(d: &Dialog) -> bool {
+        matches!(d, Dialog::Conflict { .. } | Dialog::Unlock { .. })
+    }
+
+    /// How much of a plain dialog's height everything but its message takes.
+    fn dialog_around_message(&self, line: bool, title_rows: i32) -> i32 {
+        let line = if line { self.dialog_line_h() + self.px(spacing::SPACE_10) } else { 0 };
+        self.px(spacing::SPACE_12) + title_rows * self.px(size::DIALOG_LINE) + self.px(spacing::SPACE_4) + line + self.dialog_button_h() + self.px(spacing::SPACE_12)
+    }
+
     /// What a dialog asks, and the line under it, as it's drawn and as a screen reader says it.
     /// A dialog with more to say has more lines under it, each after a newline.
     pub fn dialog_text(&self, d: &Dialog) -> (String, String) {
@@ -4401,13 +4427,14 @@ impl App {
             Dialog::RenameMany(rm) => self.rename_rect(rm.names.len()),
             Dialog::Server(a) => self.server_layout(a).rect,
             Dialog::Format(a) => self.format_layout(a).rect,
-            Dialog::Conflict { .. } | Dialog::Unlock { .. } => {
-                let rows = self.dialog_title_rows(d);
-                self.dialog_rect_sized(true, rows)
-            }
             _ => {
+                let line = Self::dialog_has_line(d);
                 let rows = self.dialog_title_rows(d);
-                self.dialog_rect_sized(false, rows)
+                let r = self.dialog_rect_sized(line, rows);
+                // Two lines of message fit the usual height. A longer one makes it taller.
+                let needs = self.dialog_around_message(line, rows) + self.dialog_message(d).len() as i32 * self.px(size::DIALOG_LINE);
+                let h = r.h.max(needs.min(self.h));
+                Rect::new(r.x, (self.h - h) / 2, r.w, h)
             }
         }
     }
@@ -15960,6 +15987,46 @@ mod tests {
         assert_eq!((a.field(ServerStop::User).unwrap().text.as_str(), a.field(ServerStop::Password).unwrap().text.as_str()), ("", ""));
     }
 
+    /// A plain dialog's message wraps at its edge instead of losing its middle. Two lines fit the
+    /// usual height, more make it taller, and in a window too short for them all the last one
+    /// that fits ends in "…", above the buttons.
+    #[test]
+    fn a_long_message_wraps_and_its_dialog_grows_when_it_must() {
+        let Some((path, index)) = crate::text::fc_match("sans") else { return };
+        let mut r = connect_rig("long-messages");
+        assert!(r.app.text.add_font(&path, index));
+        let file = r.work().join("Receipts and letters from the year we moved").join("a.txt");
+        let replace = Dialog::ConfirmReplace { paths: vec![file.clone()], existing: vec![file], at: 1 };
+        r.app.load_error = Some("a disk".into());
+        let empty = Dialog::ConfirmDelete { paths: vec!["/t/a".into(), "/t/b".into()], at: 1, empty: true };
+        let volume = Volume { block: "/b/s".into(), drive: "/d/s".into(), label: Some("Backup".into()), size: 8_000_000_000, mount: None, locked: true, unlocked: false, removable: true, formattable: true, identity: gannet_core::disks::Identity { id: "s".into(), size: 1, media_detected: 1 } };
+        let unlock = Dialog::Unlock { volume, field: crate::field::Field::new(""), at: 0, error: Some("The drive didn't answer, so it may have been pulled out. ".repeat(4).trim().to_string()), waiting: false };
+        for scale in [1, 2] {
+            r.app.text.set_size(crate::text::UI_PX * scale as f32, false);
+            for (d, lines) in [(&replace, 2..=2), (&empty, 1..=2), (&unlock, 3..=9)] {
+                let whole = r.app.dialog_text(d).1;
+                for (w, h, short) in [(900, 700, false), (size::MIN_WINDOW_WIDTH as i32, 230, true)] {
+                    r.app.resized(w * scale, h * scale, scale as f64);
+                    let message = r.app.dialog_message(d);
+                    let rect = r.app.dialog_rect_for(d);
+                    let line = matches!(d, Dialog::Unlock { .. });
+                    let max = (rect.w - 2 * r.app.px(spacing::SPACE_16)) as f32;
+                    assert!(message.iter().all(|l| r.app.text.measure(l) <= max), "{scale}x, {w}x{h}: {message:?}");
+                    if !short {
+                        assert_eq!(message.join(" "), whole, "{scale}x: every word is there");
+                        assert!(lines.contains(&message.len()), "{scale}x: {message:?}");
+                        assert_eq!(rect.h > r.app.dialog_rect_sized(line, 1).h, message.len() > 2, "{scale}x: only a longer one makes it taller");
+                    } else if line {
+                        assert!(message.last().unwrap().ends_with('…'), "{scale}x: {message:?}");
+                    }
+                    let end = rect.y + r.app.px(spacing::SPACE_12) + r.app.px(size::DIALOG_LINE) * (1 + message.len() as i32);
+                    let next = if line { r.app.dialog_check_rect_in(rect).y } else { r.app.dialog_button_rects(d)[0].y };
+                    assert!(end <= next && rect.y >= 0 && rect.bottom() <= h * scale, "{scale}x, {w}x{h}: ends at {end}, the next part starts at {next}, in {rect:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_servers_question_offers_its_answers_and_enter_takes_the_safe_one() {
         use crate::network::{Ask, Reply};
@@ -16871,11 +16938,12 @@ mod tests {
                         (rect, l.top, l.title.clone(), l.top + row * (l.title.len() + l.lines.len()) as i32, l.name.y)
                     }
                     _ => {
-                        let (title, body) = r.app.dialog_text(d);
+                        let (title, _) = r.app.dialog_text(d);
+                        let message = r.app.dialog_message(d).len();
                         let lines = r.app.title_lines(&title, (rect.w - r.app.px(spacing::SPACE_16 * 2.0)) as f32);
                         let top = rect.y + r.app.px(spacing::SPACE_12);
                         let next = if matches!(d, Dialog::Conflict { .. } | Dialog::Unlock { .. }) { r.app.dialog_check_rect_in(rect).y } else { buttons };
-                        (rect, top, lines.clone(), top + row * (lines.len() + body.split('\n').count()) as i32, next)
+                        (rect, top, lines.clone(), top + row * (lines.len() + message) as i32, next)
                     }
                 }
             };

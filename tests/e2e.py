@@ -5433,6 +5433,73 @@ color5 = "#A398AA"
 color8 = "#46525A"
 """
 
+def screen_pixel(a, name):
+    """Takes a picture of the screen, and gives a function from a point in the window to its colour."""
+    a.shot(name)
+    ppm = SCRATCH / f"{name}.ppm"
+    subprocess.run(["grim", "-t", "ppm", str(ppm)], env=a.env, capture_output=True, timeout=10)
+    data = ppm.read_bytes()
+    size = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", data)
+    w, px = int(size[1]), data[size.end():]
+    return lambda x, y: px[(y * w + x) * 3] << 16 | px[(y * w + x) * 3 + 1] << 8 | px[(y * w + x) * 3 + 2]
+
+
+@check
+def a_selected_row_stands_out_more_than_a_hovered_one_in_the_aliasos_theme(h):
+    """aliasOS's own selection colour is fainter than a hovered row, so it's made stronger."""
+    fs = fresh_fs()
+    tree(fs, {f"f{i}.txt": "" for i in range(4)})
+    client = SCRATCH / "client"
+    if client.exists():
+        shutil.rmtree(client)
+    cur = client / "home/.local/state/aliasos/current/theme"
+    cur.mkdir(parents=True)
+    (cur / "colors.toml").write_text(ALIASOS_THEME)
+    a = App(h, fs)
+    try:
+        a.wait(lambda s: s["count"] == 4, "listing")
+        a.click(ROW_X, row_y(1))
+        a.wait(lambda s: s["selected"] == ["f1.txt"], "one selected")
+        a.move(ROW_X, row_y(2))
+        time.sleep(0.3)
+        # Between the name and the date, where a row has only its background.
+        pixel = screen_pixel(a, "selection-aliasos")
+        selected, hovered, plain = (pixel(ROW_X + 250, row_y(i)) for i in (1, 2, 3))
+        assert plain == 0x131A1F, f"the window is #{plain:06x}"
+        light = lambda c: sum(c >> k & 255 for k in (16, 8, 0))
+        assert light(plain) < light(hovered) < light(selected), f"plain #{plain:06x}, hovered #{hovered:06x}, selected #{selected:06x}"
+    finally:
+        a.close()
+        shutil.rmtree(client)
+
+
+@check
+def a_dialogs_long_message_wraps_instead_of_losing_its_middle(h):
+    fs = fresh_fs()
+    archive = "Receipts and letters from the year we moved to the coast.tar.zst"
+    zip_bomb(fs / archive, 512 << 20)
+    a = App(h, fs, extra_env={"GANNET_EXTRACT_ASK_AFTER": str(1 << 20)})
+    a.wait(lambda s: s["names"] == [archive], "listed")
+    a.key("Home")
+    a.wait(lambda s: s["selected"] == [archive])
+    a.key("Return")
+    s = a.wait(lambda s: s["dialog"] == "expands" and s["targets"]["dialog"], "the question")
+    d = s["targets"]["dialog"]
+    a.shot("long-message")
+    first, *rest = d["message"]
+    assert first == "Keep going or Stop?" and len(rest) == 2, d
+    said = " ".join(rest)
+    assert said.startswith(f"“{archive}” is ") and said.endswith(" so far.") and "…" not in said, d
+    # The last line ends above the buttons, which are in the dialog.
+    x, y, w, hh = d["rect"]
+    assert y + 12 + 26 * (len(d["title"]) + 3) <= min(b[1] for b in d["buttons"]), d
+    assert all(by + bh <= y + hh for _, by, _, bh in d["buttons"]), d
+    time.sleep(0.45)  # A new question ignores input for a moment.
+    a.key("Escape")
+    a.wait(lambda s: not s["dialog"] and not s["jobs"], "stopped")
+    a.close()
+
+
 # Code's colours in each theme, as design/tokens.json has them: comment, string, keyword, number.
 CODE_COLOURS = {"light": (0x696C6F, 0x3A7B37, 0xA626A4, 0x916421), "aliasos": (0x808A90, 0x93A58D, 0xA398AA, 0xC8B893)}
 
