@@ -36,10 +36,7 @@ fn file_name(path: &Path) -> String {
 /// Where a thumbnail of this file could be, biggest first.
 pub fn candidates(cache_home: &Path, path: &Path) -> Vec<PathBuf> {
     let name = file_name(path);
-    SIZES
-        .iter()
-        .map(|size| cache_home.join("thumbnails").join(size).join(&name))
-        .collect()
+    SIZES.iter().map(|size| cache_home.join("thumbnails").join(size).join(&name)).collect()
 }
 
 /// Where the thumbnail Gannet makes of a file goes.
@@ -50,10 +47,7 @@ pub fn normal(cache_home: &Path, path: &Path) -> PathBuf {
 /// Where Gannet notes that it couldn't make a thumbnail of a file, so it isn't tried again until
 /// the file changes.
 pub fn failure(cache_home: &Path, path: &Path) -> PathBuf {
-    cache_home
-        .join("thumbnails/fail")
-        .join(FAIL_FOLDER)
-        .join(file_name(path))
+    cache_home.join("thumbnails/fail").join(FAIL_FOLDER).join(file_name(path))
 }
 
 /// Whether a file is in the thumbnail cache itself. The spec says not to make thumbnails of
@@ -73,9 +67,7 @@ pub fn text<'a>(png: &'a [u8], key: &str) -> Option<&'a [u8]> {
             return None;
         }
         if kind == b"tEXt"
-            && let Some(value) = body
-                .strip_prefix(key.as_bytes())
-                .and_then(|v| v.strip_prefix(b"\0"))
+            && let Some(value) = body.strip_prefix(key.as_bytes()).and_then(|v| v.strip_prefix(b"\0"))
         {
             return Some(value);
         }
@@ -87,11 +79,7 @@ pub fn text<'a>(png: &'a [u8], key: &str) -> Option<&'a [u8]> {
 /// The modified time a thumbnail says it was made from, if it says. A thumbnail that doesn't
 /// match its file is out of date and shows the wrong picture.
 pub fn recorded_mtime(png: &[u8]) -> Option<i64> {
-    std::str::from_utf8(text(png, "Thumb::MTime")?)
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
+    std::str::from_utf8(text(png, "Thumb::MTime")?).ok()?.trim().parse().ok()
 }
 
 #[cfg(test)]
@@ -116,10 +104,7 @@ mod tests {
 
     #[test]
     fn uris_match_what_glib_writes() {
-        assert_eq!(
-            thumbnail_uri(Path::new("/a b/it's (1)+@,_-~.png")),
-            "file:///a%20b/it's%20(1)+@,_-~.png"
-        );
+        assert_eq!(thumbnail_uri(Path::new("/a b/it's (1)+@,_-~.png")), "file:///a%20b/it's%20(1)+@,_-~.png");
         assert_eq!(thumbnail_uri(Path::new("/x#y%z?")), "file:///x%23y%25z%3F");
         assert_eq!(thumbnail_uri(Path::new("/é")), "file:///%C3%A9");
     }
@@ -128,60 +113,31 @@ mod tests {
     fn the_name_is_the_hash_of_the_uri() {
         // From the freedesktop spec's example, checked with md5sum.
         let found = candidates(Path::new("/c"), Path::new("/home/jens/photos/me.png"));
-        assert_eq!(
-            found[3],
-            Path::new("/c/thumbnails/normal/c6ee772d9e49320e97ec29a7eb5b1697.png")
-        );
+        assert_eq!(found[3], Path::new("/c/thumbnails/normal/c6ee772d9e49320e97ec29a7eb5b1697.png"));
         assert!(found[0].starts_with("/c/thumbnails/xx-large"));
     }
 
     #[test]
     fn gannets_own_places() {
         let photo = Path::new("/home/jens/photos/me.png");
-        assert_eq!(
-            normal(Path::new("/c"), photo),
-            Path::new("/c/thumbnails/normal/c6ee772d9e49320e97ec29a7eb5b1697.png")
-        );
-        assert_eq!(
-            failure(Path::new("/c"), photo),
-            Path::new("/c/thumbnails/fail/gannet/c6ee772d9e49320e97ec29a7eb5b1697.png")
-        );
-        assert!(is_inside(
-            Path::new("/c"),
-            Path::new("/c/thumbnails/large/x.png")
-        ));
-        assert!(!is_inside(
-            Path::new("/c"),
-            Path::new("/c/thumbnailsx/x.png")
-        ));
+        assert_eq!(normal(Path::new("/c"), photo), Path::new("/c/thumbnails/normal/c6ee772d9e49320e97ec29a7eb5b1697.png"));
+        assert_eq!(failure(Path::new("/c"), photo), Path::new("/c/thumbnails/fail/gannet/c6ee772d9e49320e97ec29a7eb5b1697.png"));
+        assert!(is_inside(Path::new("/c"), Path::new("/c/thumbnails/large/x.png")));
+        assert!(!is_inside(Path::new("/c"), Path::new("/c/thumbnailsx/x.png")));
         assert!(!is_inside(Path::new("/c"), photo));
     }
 
     #[test]
     fn reads_any_text_entry() {
-        let p = png(&[
-            chunk(b"tEXt", b"Software\0Gannet 1"),
-            chunk(b"tEXt", b"Thumb::MTimeX\0no"),
-            chunk(b"tEXt", b"Thumb::MTime\x005"),
-            chunk(b"IEND", b""),
-        ]);
+        let p = png(&[chunk(b"tEXt", b"Software\0Gannet 1"), chunk(b"tEXt", b"Thumb::MTimeX\0no"), chunk(b"tEXt", b"Thumb::MTime\x005"), chunk(b"IEND", b"")]);
         assert_eq!(text(&p, "Software"), Some(&b"Gannet 1"[..]));
-        assert_eq!(
-            text(&p, "Thumb::MTime"),
-            Some(&b"5"[..]),
-            "a longer key isn't this one"
-        );
+        assert_eq!(text(&p, "Thumb::MTime"), Some(&b"5"[..]), "a longer key isn't this one");
         assert_eq!(text(&p, "Thumb::URI"), None);
     }
 
     #[test]
     fn reads_the_recorded_time() {
-        let p = png(&[
-            chunk(b"IHDR", &[0; 13]),
-            chunk(b"tEXt", b"Software\0x"),
-            chunk(b"tEXt", b"Thumb::MTime\x001234"),
-            chunk(b"IEND", b""),
-        ]);
+        let p = png(&[chunk(b"IHDR", &[0; 13]), chunk(b"tEXt", b"Software\0x"), chunk(b"tEXt", b"Thumb::MTime\x001234"), chunk(b"IEND", b"")]);
         assert_eq!(recorded_mtime(&p), Some(1234));
     }
 
@@ -189,10 +145,7 @@ mod tests {
     fn bad_or_missing_times_are_none() {
         assert_eq!(recorded_mtime(b"not a png"), None);
         assert_eq!(recorded_mtime(&png(&[chunk(b"IEND", b"")])), None);
-        assert_eq!(
-            recorded_mtime(&png(&[chunk(b"tEXt", b"Thumb::MTime\0soon")])),
-            None
-        );
+        assert_eq!(recorded_mtime(&png(&[chunk(b"tEXt", b"Thumb::MTime\0soon")])), None);
         // A length that runs off the end, and one big enough to overflow.
         let mut cut = png(&[chunk(b"tEXt", b"Thumb::MTime\x001234")]);
         cut.truncate(cut.len() - 8);

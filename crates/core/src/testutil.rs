@@ -15,10 +15,7 @@ impl Scratch {
     pub fn new() -> Self {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         // scripts/sandbox-run.sh sets this, inside bubblewrap with the real home hidden.
-        assert!(
-            std::env::var_os("GANNET_TEST_SANDBOX").is_some(),
-            "run tests with scripts/test.sh, not plain cargo test"
-        );
+        assert!(std::env::var_os("GANNET_TEST_SANDBOX").is_some(), "run tests with scripts/test.sh, not plain cargo test");
         let base = std::env::temp_dir();
         assert!(base.is_absolute(), "temp dir must be absolute: {base:?}");
         let dir = base.join(format!("gannet-test-{}-{n}", std::process::id()));
@@ -64,10 +61,8 @@ impl PrivateBus {
         let dir = Scratch::new();
         // A config of our own, so nothing from the system's bus setup comes along.
         let config = dir.path().join("bus.conf");
-        std::fs::write(
-            &config,
-            format!(
-                r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+        std::fs::write(&config, format!(
+            r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
  "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
 <busconfig>
   <type>session</type>
@@ -80,30 +75,19 @@ impl PrivateBus {
   </policy>
 </busconfig>
 "#,
-                dir.path().join("bus").display()
-            ),
-        )
+            dir.path().join("bus").display()
+        ))
         .unwrap();
         let daemon = Command::new("dbus-daemon")
-            .args([
-                "--nofork",
-                "--print-address=1",
-                &format!("--config-file={}", config.display()),
-            ])
+            .args(["--nofork", "--print-address=1", &format!("--config-file={}", config.display())])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .expect("dbus-daemon must be installed to run the D-Bus tests");
         // Owned before anything can fail, so the daemon is always stopped.
-        let mut bus = Self {
-            daemon,
-            address: String::new(),
-            _dir: dir,
-        };
+        let mut bus = Self { daemon, address: String::new(), _dir: dir };
         let mut line = String::new();
-        BufReader::new(bus.daemon.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
+        BufReader::new(bus.daemon.stdout.take().unwrap()).read_line(&mut line).unwrap();
         assert!(!line.trim().is_empty(), "dbus-daemon printed no address");
         bus.address = line.trim().to_string();
         bus

@@ -50,9 +50,7 @@ impl Drive {
     /// Whether it's meant to be taken out. Plenty of internal disks can be powered off, so
     /// that alone doesn't count.
     pub fn can_come_out(&self) -> bool {
-        self.removable
-            || self.ejectable
-            || ["usb", "sdio", "ieee1394"].contains(&self.connection.as_str())
+        self.removable || self.ejectable || ["usb", "sdio", "ieee1394"].contains(&self.connection.as_str())
     }
 }
 
@@ -158,16 +156,7 @@ fn string_of(p: &Properties, key: &str) -> String {
 /// A byte string, as udisks2 gives paths: maybe ending in a zero byte.
 fn bytes(v: &Variant) -> Option<Vec<u8>> {
     let Variant::Array(a) = v else { return None };
-    let mut out: Vec<u8> = a
-        .iter()
-        .map(|b| {
-            if let Variant::U8(b) = b {
-                Some(*b)
-            } else {
-                None
-            }
-        })
-        .collect::<Option<_>>()?;
+    let mut out: Vec<u8> = a.iter().map(|b| if let Variant::U8(b) = b { Some(*b) } else { None }).collect::<Option<_>>()?;
     while out.last() == Some(&0) {
         out.pop();
     }
@@ -177,22 +166,13 @@ fn bytes(v: &Variant) -> Option<Vec<u8>> {
 /// One path, as udisks2 gives it: a byte string, empty for none.
 fn path_of(p: &Properties, key: &str) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
-    p.get(key)
-        .and_then(|v| bytes(v))
-        .filter(|b| !b.is_empty())
-        .map(|b| PathBuf::from(std::ffi::OsString::from_vec(b)))
+    p.get(key).and_then(|v| bytes(v)).filter(|b| !b.is_empty()).map(|b| PathBuf::from(std::ffi::OsString::from_vec(b)))
 }
 
 fn paths_of(p: &Properties, key: &str) -> Vec<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
-    let Some(Variant::Array(a)) = p.get(key).map(|v| &**v) else {
-        return Vec::new();
-    };
-    a.iter()
-        .filter_map(bytes)
-        .filter(|b| !b.is_empty())
-        .map(|b| PathBuf::from(std::ffi::OsString::from_vec(b)))
-        .collect()
+    let Some(Variant::Array(a)) = p.get(key).map(|v| &**v) else { return Vec::new() };
+    a.iter().filter_map(bytes).filter(|b| !b.is_empty()).map(|b| PathBuf::from(std::ffi::OsString::from_vec(b))).collect()
 }
 
 impl Snapshot {
@@ -220,9 +200,7 @@ impl Snapshot {
             }
             if let Some(b) = iface("Block") {
                 let mount_points = iface("Filesystem").map(|f| paths_of(f, "MountPoints"));
-                let encrypted = iface("Encrypted").map(|e| {
-                    Some(string_of(e, "CleartextDevice")).filter(|c| !c.is_empty() && c != NONE)
-                });
+                let encrypted = iface("Encrypted").map(|e| Some(string_of(e, "CleartextDevice")).filter(|c| !c.is_empty() && c != NONE));
                 out.blocks.insert(
                     path.clone(),
                     Block {
@@ -239,19 +217,12 @@ impl Snapshot {
                         mount_points,
                         encrypted,
                         table: iface("PartitionTable").is_some(),
-                        partition_of: iface("Partition")
-                            .map(|p| string_of(p, "Table"))
-                            .filter(|t| t != NONE)
-                            .unwrap_or_default(),
+                        partition_of: iface("Partition").map(|p| string_of(p, "Table")).filter(|t| t != NONE).unwrap_or_default(),
                         swap: iface("Swapspace").is_some_and(|w| bool_of(w, "Active")),
                         container: iface("Partition").is_some_and(|p| bool_of(p, "IsContainer")),
                         uuid: string_of(b, "IdUUID"),
-                        part_uuid: iface("Partition")
-                            .map(|p| string_of(p, "UUID"))
-                            .unwrap_or_default(),
-                        part_name: iface("Partition")
-                            .map(|p| string_of(p, "Name"))
-                            .unwrap_or_default(),
+                        part_uuid: iface("Partition").map(|p| string_of(p, "UUID")).unwrap_or_default(),
+                        part_name: iface("Partition").map(|p| string_of(p, "Name")).unwrap_or_default(),
                         device: path_of(b, "Device"),
                         loop_file: iface("Loop").and_then(|l| path_of(l, "BackingFile")),
                         devnum: u64_of(b, "DeviceNumber"),
@@ -279,9 +250,7 @@ impl Snapshot {
         let mut formattable: HashMap<&str, bool> = HashMap::new();
         for block in self.blocks.values() {
             let underlying = self.underlying(block);
-            let Some(drive) = self.drives.get(&underlying.drive) else {
-                continue;
-            };
+            let Some(drive) = self.drives.get(&underlying.drive) else { continue };
             let locked = block.encrypted == Some(None);
             let shown = match (&block.mount_points, &block.encrypted) {
                 (Some(_), _) => block.id_usage == "filesystem",
@@ -291,36 +260,18 @@ impl Snapshot {
             if !shown || block.hint_ignore || underlying.hint_system || underlying.hint_ignore {
                 continue;
             }
-            let label = [
-                &block.label,
-                &block.hint_name,
-                &underlying.label,
-                &underlying.hint_name,
-            ]
-            .into_iter()
-            .find(|l| !l.is_empty())
-            .cloned();
+            let label = [&block.label, &block.hint_name, &underlying.label, &underlying.hint_name].into_iter().find(|l| !l.is_empty()).cloned();
             out.push(Volume {
                 block: block.path.clone(),
                 drive: drive.path.clone(),
                 label,
-                size: if block.size > 0 {
-                    block.size
-                } else {
-                    underlying.size
-                },
+                size: if block.size > 0 { block.size } else { underlying.size },
                 mount: block.mount_points.as_ref().and_then(|m| m.first().cloned()),
                 locked,
                 unlocked: block.crypto_backing != NONE && !block.crypto_backing.is_empty(),
                 removable: drive.can_come_out(),
-                formattable: *formattable
-                    .entry(drive.path.as_str())
-                    .or_insert_with(|| self.format_refusal(&drive.path).is_none()),
-                identity: Identity {
-                    id: drive.id.clone(),
-                    size: drive.size,
-                    media_detected: drive.media_detected,
-                },
+                formattable: *formattable.entry(drive.path.as_str()).or_insert_with(|| self.format_refusal(&drive.path).is_none()),
+                identity: Identity { id: drive.id.clone(), size: drive.size, media_detected: drive.media_detected },
             });
         }
         out
@@ -328,42 +279,19 @@ impl Snapshot {
 
     /// Whether the drive at `drive` is still the one `identity` describes.
     pub fn same_drive(&self, drive: &str, identity: &Identity) -> bool {
-        self.drives.get(drive).is_some_and(|d| {
-            d.id == identity.id
-                && d.size == identity.size
-                && d.media_detected == identity.media_detected
-        })
+        self.drives.get(drive).is_some_and(|d| d.id == identity.id && d.size == identity.size && d.media_detected == identity.media_detected)
     }
 
     /// The blocks on a drive, including unlocked contents of encrypted ones.
     fn on_drive(&self, drive: &str) -> Vec<&Block> {
-        self.blocks
-            .values()
-            .filter(|b| self.underlying(b).drive == drive)
-            .collect()
+        self.blocks.values().filter(|b| self.underlying(b).drive == drive).collect()
     }
 
     /// The block that's the whole of a drive: the one with the partition table, or the only
     /// block on it that isn't a partition, as on a card with no table.
     pub fn whole_disk(&self, drive: &str) -> Option<&Block> {
-        let whole: Vec<&Block> = self
-            .blocks
-            .values()
-            .filter(|b| {
-                b.drive == drive
-                    && b.partition_of.is_empty()
-                    && (b.crypto_backing.is_empty() || b.crypto_backing == NONE)
-            })
-            .collect();
-        whole
-            .iter()
-            .find(|b| b.table)
-            .or(if whole.len() == 1 {
-                whole.first()
-            } else {
-                None
-            })
-            .copied()
+        let whole: Vec<&Block> = self.blocks.values().filter(|b| b.drive == drive && b.partition_of.is_empty() && (b.crypto_backing.is_empty() || b.crypto_backing == NONE)).collect();
+        whole.iter().find(|b| b.table).or(if whole.len() == 1 { whole.first() } else { None }).copied()
     }
 
     /// Why the drive at `drive` can't be formatted, if it can't. Only a drive meant to come
@@ -371,22 +299,13 @@ impl Snapshot {
     /// one with the system mounted from it or swap in use on it, one that's part of a RAID or
     /// LVM set, or the stick a live or installer system is running from (`started_from`).
     pub fn format_refusal(&self, drive: &str) -> Option<&'static str> {
-        let Some(d) = self.drives.get(drive) else {
-            return Some("it's been taken out");
-        };
+        let Some(d) = self.drives.get(drive) else { return Some("it's been taken out") };
         if !(d.removable || ["usb", "sdio", "ieee1394"].contains(&d.connection.as_str())) {
             return Some("it isn't a removable drive");
         }
         let blocks = self.on_drive(drive);
-        let system_mount = |b: &Block| {
-            b.mount_points
-                .as_ref()
-                .is_some_and(|m| m.iter().any(|p| is_system_path(p)))
-        };
-        if blocks
-            .iter()
-            .any(|b| b.hint_system || b.swap || system_mount(b))
-        {
+        let system_mount = |b: &Block| b.mount_points.as_ref().is_some_and(|m| m.iter().any(|p| is_system_path(p)));
+        if blocks.iter().any(|b| b.hint_system || b.swap || system_mount(b)) {
             return Some("the system uses it");
         }
         if let Some(why) = self.started_from(&blocks) {
@@ -395,10 +314,7 @@ impl Snapshot {
         if let Some(why) = self.built_on(&blocks) {
             return Some(why);
         }
-        if blocks
-            .iter()
-            .any(|b| b.id_usage == "raid" || b.id_type == "LVM2_member")
-        {
+        if blocks.iter().any(|b| b.id_usage == "raid" || b.id_type == "LVM2_member") {
             return Some("it's part of a RAID or LVM set");
         }
         if self.whole_disk(drive).is_none() {
@@ -412,18 +328,8 @@ impl Snapshot {
     /// line booted from, or one holds the file a loop device is made from (as a live system's
     /// squashfs is). The last can be any file in use as a loop device, which is refused too.
     fn started_from(&self, blocks: &[&Block]) -> Option<&'static str> {
-        const LIVE: [&str; 5] = [
-            "/run/archiso",
-            "/run/initramfs",
-            "/run/live",
-            "/cdrom",
-            "/lib/live/mount",
-        ];
-        let mounts: Vec<&PathBuf> = blocks
-            .iter()
-            .filter_map(|b| b.mount_points.as_ref())
-            .flatten()
-            .collect();
+        const LIVE: [&str; 5] = ["/run/archiso", "/run/initramfs", "/run/live", "/cdrom", "/lib/live/mount"];
+        let mounts: Vec<&PathBuf> = blocks.iter().filter_map(|b| b.mount_points.as_ref()).flatten().collect();
         let live = mounts.iter().any(|m| LIVE.iter().any(|l| m.starts_with(l)));
         let booted = blocks.iter().any(|b| {
             self.boot.iter().any(|r| match r.split_once('=') {
@@ -431,20 +337,13 @@ impl Snapshot {
                 Some(("LABEL", l)) => !l.is_empty() && b.label == l,
                 Some(("PARTUUID", u)) => !u.is_empty() && b.part_uuid.eq_ignore_ascii_case(u),
                 Some(("PARTLABEL", l)) => !l.is_empty() && b.part_name == l,
-                _ => b
-                    .device
-                    .as_ref()
-                    .is_some_and(|d| std::path::Path::new(r) == d),
+                _ => b.device.as_ref().is_some_and(|d| std::path::Path::new(r) == d),
             })
         });
         if live || booted {
             return Some("the running system started from it");
         }
-        let looped = self
-            .blocks
-            .values()
-            .filter_map(|b| b.loop_file.as_ref())
-            .any(|f| mounts.iter().any(|m| f.starts_with(m)));
+        let looped = self.blocks.values().filter_map(|b| b.loop_file.as_ref()).any(|f| mounts.iter().any(|m| f.starts_with(m)));
         looped.then_some("a file on it is in use (as a loop device)")
     }
 
@@ -457,26 +356,10 @@ impl Snapshot {
     fn built_on(&self, blocks: &[&Block]) -> Option<&'static str> {
         let held = self.holders.as_ref()?;
         for b in blocks.iter().filter(|b| self.drives.contains_key(&b.drive)) {
-            let Some(Some(holders)) = held.get(&b.path) else {
-                return Some("can't tell what's built on it");
-            };
-            let cleartext = b
-                .encrypted
-                .clone()
-                .flatten()
-                .and_then(|c| self.blocks.get(&c))
-                .and_then(|c| c.device.as_ref())
-                .and_then(|d| d.file_name())
-                .map(|n| n.to_string_lossy().into_owned());
-            if let Some(h) = holders
-                .iter()
-                .find(|h| cleartext.as_deref() != Some(h.as_str()))
-            {
-                return Some(if h.starts_with("md") {
-                    "it's part of a RAID or LVM set"
-                } else {
-                    "another device is built on it, as a live system's can be"
-                });
+            let Some(Some(holders)) = held.get(&b.path) else { return Some("can't tell what's built on it") };
+            let cleartext = b.encrypted.clone().flatten().and_then(|c| self.blocks.get(&c)).and_then(|c| c.device.as_ref()).and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned());
+            if let Some(h) = holders.iter().find(|h| cleartext.as_deref() != Some(h.as_str())) {
+                return Some(if h.starts_with("md") { "it's part of a RAID or LVM set" } else { "another device is built on it, as a live system's can be" });
             }
         }
         None
@@ -486,29 +369,12 @@ impl Snapshot {
     /// disk's own filesystem when it has no partitions. An unlocked partition is told by what's
     /// inside it. An MBR extended partition is left out, as its logical partitions are each told.
     fn parts(&self, drive: &str) -> Vec<(&Block, Option<&Block>)> {
-        let Some(whole) = self.whole_disk(drive) else {
-            return Vec::new();
-        };
-        let mut parts: Vec<&Block> = self
-            .blocks
-            .values()
-            .filter(|b| b.partition_of == whole.path && !b.container)
-            .collect();
+        let Some(whole) = self.whole_disk(drive) else { return Vec::new() };
+        let mut parts: Vec<&Block> = self.blocks.values().filter(|b| b.partition_of == whole.path && !b.container).collect();
         if parts.is_empty() && !whole.id_usage.is_empty() {
             parts.push(whole);
         }
-        parts
-            .into_iter()
-            .map(|p| {
-                (
-                    p,
-                    p.encrypted
-                        .clone()
-                        .flatten()
-                        .and_then(|c| self.blocks.get(&c)),
-                )
-            })
-            .collect()
+        parts.into_iter().map(|p| (p, p.encrypted.clone().flatten().and_then(|c| self.blocks.get(&c)))).collect()
     }
 }
 
@@ -545,12 +411,7 @@ fn unescape(s: &str) -> String {
     let b = s.as_bytes();
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'\\'
-            && b.get(i + 1) == Some(&b'x')
-            && let Some(n) = s
-                .get(i + 2..i + 4)
-                .and_then(|h| u8::from_str_radix(h, 16).ok())
-        {
+        if b[i] == b'\\' && b.get(i + 1) == Some(&b'x') && let Some(n) = s.get(i + 2..i + 4).and_then(|h| u8::from_str_radix(h, 16).ok()) {
             out.push(n);
             i += 4;
         } else {
@@ -567,28 +428,18 @@ fn unescape(s: &str) -> String {
 /// `PARTUUID=…`, `PARTLABEL=…` or a path. A dracut `live:` prefix (`root=live:CDLABEL=…`) is
 /// read through. A `/dev/disk/by-*/` link becomes the same, by its name for UUIDs and labels;
 /// `resolve` follows by-id, by-path and other links to the device they point at.
-pub fn boot_devices(
-    cmdline: &str,
-    resolve: impl Fn(&std::path::Path) -> Option<PathBuf>,
-) -> Vec<String> {
+pub fn boot_devices(cmdline: &str, resolve: impl Fn(&std::path::Path) -> Option<PathBuf>) -> Vec<String> {
     let mut out = Vec::new();
     for word in kernel_params(cmdline) {
-        let Some((key, value)) = word.split_once('=') else {
-            continue;
-        };
+        let Some((key, value)) = word.split_once('=') else { continue };
         let value = value.strip_prefix("live:").unwrap_or(value);
         let r = match key {
             "root" | "archisodevice" => match value.split_once('=') {
                 Some(("CDLABEL" | "LABEL", l)) => format!("LABEL={}", unescape(l)),
-                Some((k @ ("UUID" | "PARTUUID" | "PARTLABEL"), v)) => {
-                    format!("{k}={}", unescape(v))
-                }
+                Some((k @ ("UUID" | "PARTUUID" | "PARTLABEL"), v)) => format!("{k}={}", unescape(v)),
                 // A link name with `..` in it could lead anywhere: it names nothing.
                 _ if value.split('/').any(|c| c == "..") => continue,
-                _ => match value
-                    .strip_prefix("/dev/disk/by-")
-                    .and_then(|by| by.split_once('/'))
-                {
+                _ => match value.strip_prefix("/dev/disk/by-").and_then(|by| by.split_once('/')) {
                     Some(("uuid", v)) => format!("UUID={v}"),
                     Some(("label", v)) => format!("LABEL={}", unescape(v)),
                     Some(("partuuid", v)) => format!("PARTUUID={v}"),
@@ -616,11 +467,7 @@ pub fn holders_of(sysfs: &std::path::Path, devnum: u64) -> Option<Vec<String>> {
     if devnum == 0 {
         return None;
     }
-    let dir = sysfs.join(format!(
-        "dev/block/{}:{}/holders",
-        rustix::fs::major(devnum),
-        rustix::fs::minor(devnum)
-    ));
+    let dir = sysfs.join(format!("dev/block/{}:{}/holders", rustix::fs::major(devnum), rustix::fs::minor(devnum)));
     let mut out = Vec::new();
     for e in std::fs::read_dir(dir).ok()? {
         out.push(e.ok()?.file_name().to_string_lossy().into_owned());
@@ -632,29 +479,20 @@ pub fn holders_of(sysfs: &std::path::Path, devnum: u64) -> Option<Vec<String>> {
 /// The kernel's command line, read once: it doesn't change while the system runs.
 fn proc_cmdline() -> &'static str {
     static CMDLINE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    CMDLINE.get_or_init(|| {
-        String::from_utf8_lossy(&std::fs::read("/proc/cmdline").unwrap_or_default()).into_owned()
-    })
+    CMDLINE.get_or_init(|| String::from_utf8_lossy(&std::fs::read("/proc/cmdline").unwrap_or_default()).into_owned())
 }
 
 /// Where a `/dev/disk/by-*` link leads, when that's a device under /dev.
 fn resolve_dev(p: &std::path::Path) -> Option<PathBuf> {
-    std::fs::canonicalize(p)
-        .ok()
-        .filter(|to| to.starts_with("/dev/"))
+    std::fs::canonicalize(p).ok().filter(|to| to.starts_with("/dev/"))
 }
 
 /// Where the running system's own filesystems are mounted. A drive with one of them mounted from
 /// it is never formatted. Anything under `/var/` counts, which also refuses a stick mounted at
 /// `/var/mnt/…` (as Fedora Atomic can): rare for a stick, and the safe side to be on.
 fn is_system_path(p: &std::path::Path) -> bool {
-    const AT: [&str; 11] = [
-        "/", "/boot", "/efi", "/home", "/usr", "/var", "/opt", "/srv", "/nix", "/root", "/etc",
-    ];
-    AT.iter().any(|a| p == std::path::Path::new(a))
-        || ["/boot/", "/efi/", "/usr/", "/var/"]
-            .iter()
-            .any(|a| p.to_str().is_some_and(|p| p.starts_with(a)))
+    const AT: [&str; 11] = ["/", "/boot", "/efi", "/home", "/usr", "/var", "/opt", "/srv", "/nix", "/root", "/etc"];
+    AT.iter().any(|a| p == std::path::Path::new(a)) || ["/boot/", "/efi/", "/usr/", "/var/"].iter().any(|a| p.to_str().is_some_and(|p| p.starts_with(a)))
 }
 
 /// A filesystem a drive can be formatted with.
@@ -712,11 +550,7 @@ impl FsKind {
     /// allowed: the drive then has none.
     pub fn label(self, typed: &str) -> Result<String, String> {
         if let Some(c) = typed.chars().find(|c| c.is_control() || *c == '/') {
-            return Err(if c == '/' {
-                "Names can't have “/”.".to_string()
-            } else {
-                "No control characters.".to_string()
-            });
+            return Err(if c == '/' { "Names can't have “/”.".to_string() } else { "No control characters.".to_string() });
         }
         if typed.starts_with(' ') || typed.ends_with(' ') {
             return Err("No space at the start or end.".to_string());
@@ -735,10 +569,7 @@ impl FsKind {
                 Ok(typed.to_string())
             }
             FsKind::Fat32 => {
-                if let Some(c) = typed
-                    .chars()
-                    .find(|c| !(c.is_ascii_alphanumeric() || *c == ' ' || FAT_SYMBOLS.contains(*c)))
-                {
+                if let Some(c) = typed.chars().find(|c| !(c.is_ascii_alphanumeric() || *c == ' ' || FAT_SYMBOLS.contains(*c))) {
                     return Err(format!("“{c}” can't be used on FAT32."));
                 }
                 let n = typed.len();
@@ -835,11 +666,7 @@ pub struct FormatFailed {
 
 impl FormatFailed {
     pub fn before_erasing(error: DiskError) -> Self {
-        Self {
-            error,
-            left: Left::Untouched,
-            left_unmounted: false,
-        }
+        Self { error, left: Left::Untouched, left_unmounted: false }
     }
 }
 
@@ -901,40 +728,15 @@ fn disk_error(e: zbus::Error, unlocking: bool) -> DiskError {
                 Some("NotAuthorizedDismissed") => DiskError::Cancelled,
                 Some(n) if n.starts_with("NotAuthorized") => DiskError::NotAuthorized,
                 Some("DeviceBusy") => DiskError::Busy,
-                Some("Failed")
-                    if unlocking
-                        && (message.contains("passphrase")
-                            || message.contains("not permitted")
-                            || message.contains("No key available")) =>
-                {
-                    DiskError::WrongPassphrase
-                }
+                Some("Failed") if unlocking && (message.contains("passphrase") || message.contains("not permitted") || message.contains("No key available")) => DiskError::WrongPassphrase,
                 // Unmounting something busy can come back as a plain failure.
-                Some("Failed")
-                    if message.contains("target is busy") || message.contains("is busy") =>
-                {
-                    DiskError::Busy
-                }
-                _ if name.starts_with("org.freedesktop.DBus.Error.ServiceUnknown")
-                    || name.starts_with("org.freedesktop.DBus.Error.NameHasNoOwner") =>
-                {
-                    DiskError::NoService
-                }
-                _ if name == "org.freedesktop.DBus.Error.UnknownObject"
-                    || name == "org.freedesktop.DBus.Error.UnknownMethod" =>
-                {
-                    DiskError::Changed
-                }
-                _ => DiskError::Other(if message.is_empty() {
-                    name.to_string()
-                } else {
-                    message
-                }),
+                Some("Failed") if message.contains("target is busy") || message.contains("is busy") => DiskError::Busy,
+                _ if name.starts_with("org.freedesktop.DBus.Error.ServiceUnknown") || name.starts_with("org.freedesktop.DBus.Error.NameHasNoOwner") => DiskError::NoService,
+                _ if name == "org.freedesktop.DBus.Error.UnknownObject" || name == "org.freedesktop.DBus.Error.UnknownMethod" => DiskError::Changed,
+                _ => DiskError::Other(if message.is_empty() { name.to_string() } else { message }),
             }
         }
-        zbus::Error::InputOutput(_) | zbus::Error::Handshake(_) | zbus::Error::Address(_) => {
-            DiskError::NoService
-        }
+        zbus::Error::InputOutput(_) | zbus::Error::Handshake(_) | zbus::Error::Address(_) => DiskError::NoService,
         _ => DiskError::Other(e.to_string()),
     }
 }
@@ -942,12 +744,9 @@ fn disk_error(e: zbus::Error, unlocking: bool) -> DiskError {
 /// Whether udisks2 refused a call before doing anything: polkit said no, or the device was busy.
 /// Told by the error's name only, never its message.
 fn refused_before_starting(e: &zbus::Error) -> bool {
-    let zbus::Error::MethodError(name, ..) = e else {
-        return false;
-    };
+    let zbus::Error::MethodError(name, ..) = e else { return false };
     let name = name.as_str();
-    name.starts_with("org.freedesktop.UDisks2.Error.NotAuthorized")
-        || name == "org.freedesktop.UDisks2.Error.DeviceBusy"
+    name.starts_with("org.freedesktop.UDisks2.Error.NotAuthorized") || name == "org.freedesktop.UDisks2.Error.DeviceBusy"
 }
 
 /// Options for each call: polkit may ask the user, rather than just saying no.
@@ -973,11 +772,7 @@ pub const ACTION_LIMIT: Duration = Duration::from_secs(600);
 
 impl Udisks {
     pub fn new(bus: Bus) -> Self {
-        Self {
-            bus,
-            cmdline: PathBuf::from("/proc/cmdline"),
-            sysfs: PathBuf::from("/sys"),
-        }
+        Self { bus, cmdline: PathBuf::from("/proc/cmdline"), sysfs: PathBuf::from("/sys") }
     }
 
     /// Test seam: reads what's built on each block from `root`, laid out as /sys, instead.
@@ -998,9 +793,7 @@ impl Udisks {
 
     /// Test seam: calls that take longer than `limit` fail, as a hung udisks2's would.
     pub fn connect_with_limit(address: &str, limit: Duration) -> Result<Self, DiskError> {
-        Bus::connect_with_limit(address, limit)
-            .map(Self::new)
-            .map_err(|e| disk_error(e, false))
+        Bus::connect_with_limit(address, limit).map(Self::new).map_err(|e| disk_error(e, false))
     }
 
     pub fn bus(&self) -> &Bus {
@@ -1008,16 +801,7 @@ impl Udisks {
     }
 
     pub fn snapshot(&self) -> Result<Snapshot, DiskError> {
-        let objects: Objects = self
-            .bus
-            .call(
-                SERVICE,
-                ROOT,
-                "org.freedesktop.DBus.ObjectManager",
-                "GetManagedObjects",
-                &(),
-            )
-            .map_err(|e| disk_error(e, false))?;
+        let objects: Objects = self.bus.call(SERVICE, ROOT, "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", &()).map_err(|e| disk_error(e, false))?;
         let mut s = Snapshot::from_objects(&objects);
         let cmdline = match self.cmdline.as_path() {
             p if p == std::path::Path::new("/proc/cmdline") => proc_cmdline().to_string(),
@@ -1025,41 +809,24 @@ impl Udisks {
         };
         s.boot = boot_devices(&cmdline, resolve_dev);
         // Only blocks on a drive, a handful, and only when udisks2 says something changed.
-        s.holders = Some(
-            s.blocks
-                .values()
-                .filter(|b| s.drives.contains_key(&b.drive))
-                .map(|b| (b.path.clone(), holders_of(&self.sysfs, b.devnum)))
-                .collect(),
-        );
+        s.holders = Some(s.blocks.values().filter(|b| s.drives.contains_key(&b.drive)).map(|b| (b.path.clone(), holders_of(&self.sysfs, b.devnum))).collect());
         Ok(s)
     }
 
     /// The snapshot, once it's been checked that `volume`'s drive is still the one it was.
     fn checked(&self, volume: &Volume) -> Result<Snapshot, DiskError> {
         let now = self.snapshot()?;
-        if !now.same_drive(&volume.drive, &volume.identity)
-            || !now.blocks.contains_key(&volume.block)
-        {
+        if !now.same_drive(&volume.drive, &volume.identity) || !now.blocks.contains_key(&volume.block) {
             return Err(DiskError::Changed);
         }
         Ok(now)
     }
 
-    fn call<R>(
-        &self,
-        path: &str,
-        interface: &str,
-        method: &str,
-        body: &(impl serde::Serialize + zbus::zvariant::DynamicType),
-        unlocking: bool,
-    ) -> Result<R, DiskError>
+    fn call<R>(&self, path: &str, interface: &str, method: &str, body: &(impl serde::Serialize + zbus::zvariant::DynamicType), unlocking: bool) -> Result<R, DiskError>
     where
         R: for<'d> zbus::zvariant::DynamicDeserialize<'d>,
     {
-        self.bus
-            .call(SERVICE, path, &format!("{PREFIX}{interface}"), method, body)
-            .map_err(|e| disk_error(e, unlocking))
+        self.bus.call(SERVICE, path, &format!("{PREFIX}{interface}"), method, body).map_err(|e| disk_error(e, unlocking))
     }
 
     /// Unmounts a block. A program that was just told to let go of a folder on it, like this
@@ -1082,11 +849,7 @@ impl Udisks {
     fn mount_block(&self, block: &str) -> Result<PathBuf, DiskError> {
         match self.call::<String>(block, "Filesystem", "Mount", &(options(),), false) {
             Ok(at) => Ok(PathBuf::from(at)),
-            Err(e) => match self
-                .snapshot()
-                .ok()
-                .and_then(|s| s.blocks.get(block)?.mount_points.as_ref()?.first().cloned())
-            {
+            Err(e) => match self.snapshot().ok().and_then(|s| s.blocks.get(block)?.mount_points.as_ref()?.first().cloned()) {
                 Some(at) => Ok(at),
                 None => Err(e),
             },
@@ -1096,11 +859,7 @@ impl Udisks {
     /// Mounts a volume that isn't locked, and says where.
     pub fn mount(&self, volume: &Volume) -> Result<PathBuf, DiskError> {
         let now = self.checked(volume)?;
-        if let Some(at) = now
-            .blocks
-            .get(&volume.block)
-            .and_then(|b| b.mount_points.as_ref()?.first().cloned())
-        {
+        if let Some(at) = now.blocks.get(&volume.block).and_then(|b| b.mount_points.as_ref()?.first().cloned()) {
             return Ok(at);
         }
         self.mount_block(&volume.block)
@@ -1109,13 +868,7 @@ impl Udisks {
     /// Unlocks an encrypted volume with its passphrase and mounts what's inside, and says where.
     pub fn unlock(&self, volume: &Volume, passphrase: &str) -> Result<PathBuf, DiskError> {
         self.checked(volume)?;
-        let cleartext: OwnedObjectPath = self.call(
-            &volume.block,
-            "Encrypted",
-            "Unlock",
-            &(passphrase, options()),
-            true,
-        )?;
+        let cleartext: OwnedObjectPath = self.call(&volume.block, "Encrypted", "Unlock", &(passphrase, options()), true)?;
         // The contents' filesystem can take a moment to show up after the unlock returns.
         let mut tries = 0;
         let mounted = loop {
@@ -1125,11 +878,7 @@ impl Udisks {
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 // Something other than a filesystem inside, like LVM: there's nothing here to open.
-                Err(DiskError::Changed) => {
-                    break Err(DiskError::Other(
-                        "there's nothing on it that can be opened".into(),
-                    ));
-                }
+                Err(DiskError::Changed) => break Err(DiskError::Other("there's nothing on it that can be opened".into())),
                 other => break other,
             }
         };
@@ -1143,20 +892,12 @@ impl Udisks {
     /// Unmounts a volume, and locks it again if it was encrypted.
     pub fn unmount(&self, volume: &Volume) -> Result<(), DiskError> {
         let now = self.checked(volume)?;
-        let Some(block) = now.blocks.get(&volume.block) else {
-            return Err(DiskError::Changed);
-        };
+        let Some(block) = now.blocks.get(&volume.block) else { return Err(DiskError::Changed) };
         if block.mount_points.as_ref().is_some_and(|m| !m.is_empty()) {
             self.unmount_block(&block.path)?;
         }
         if block.crypto_backing != NONE && now.blocks.contains_key(&block.crypto_backing) {
-            self.call::<()>(
-                &block.crypto_backing,
-                "Encrypted",
-                "Lock",
-                &(options(),),
-                false,
-            )?;
+            self.call::<()>(&block.crypto_backing, "Encrypted", "Lock", &(options(),), false)?;
         }
         Ok(())
     }
@@ -1185,9 +926,7 @@ impl Udisks {
     pub fn eject(&self, volume: &Volume) -> Result<(), DiskError> {
         let now = self.checked(volume)?;
         self.release(&now, &volume.drive)?;
-        let Some(drive) = now.drives.get(&volume.drive) else {
-            return Err(DiskError::Changed);
-        };
+        let Some(drive) = now.drives.get(&volume.drive) else { return Err(DiskError::Changed) };
         // Ejecting opens a tray or lets a card go. Powering off then makes it safe to pull out,
         // and a drive that can be powered off doesn't need its eject to have worked.
         let mut ejected = false;
@@ -1213,8 +952,7 @@ impl Udisks {
     /// The program udisks2 is missing to make `kind`, if it is. A udisks2 too old to say is
     /// taken at its word when it formats.
     fn missing(&self, kind: FsKind) -> Option<String> {
-        match self.call::<(bool, String)>(MANAGER, "Manager", "CanFormat", &(kind.udisks(),), false)
-        {
+        match self.call::<(bool, String)>(MANAGER, "Manager", "CanFormat", &(kind.udisks(),), false) {
             Ok((false, utility)) => Some(utility),
             _ => None,
         }
@@ -1223,15 +961,7 @@ impl Udisks {
     /// Whether udisks2 is 2.10 or newer, which passes `mkfs-args` on to mkfs. Read from its
     /// Manager's Version; nothing is formatted to find out.
     fn takes_mkfs_args(&self) -> bool {
-        let Ok(v) = self.bus.call::<_, OwnedVariant>(
-            SERVICE,
-            MANAGER,
-            "org.freedesktop.DBus.Properties",
-            "Get",
-            &(format!("{PREFIX}Manager"), "Version"),
-        ) else {
-            return false;
-        };
+        let Ok(v) = self.bus.call::<_, OwnedVariant>(SERVICE, MANAGER, "org.freedesktop.DBus.Properties", "Get", &(format!("{PREFIX}Manager"), "Version")) else { return false };
         let Variant::Str(v) = &*v else { return false };
         let mut n = v.as_str().split('.').map(|p| p.parse::<u32>().unwrap_or(0));
         (n.next().unwrap_or(0), n.next().unwrap_or(0)) >= (2, 10)
@@ -1243,70 +973,28 @@ impl Udisks {
         if let Some(why) = now.format_refusal(&volume.drive) {
             return Err(DiskError::Other(why.to_string()));
         }
-        let (Some(drive), Some(whole)) =
-            (now.drives.get(&volume.drive), now.whole_disk(&volume.drive))
-        else {
-            return Err(DiskError::Changed);
-        };
+        let (Some(drive), Some(whole)) = (now.drives.get(&volume.drive), now.whole_disk(&volume.drive)) else { return Err(DiskError::Changed) };
         let parts = now
             .parts(&volume.drive)
             .into_iter()
             .map(|(p, inside)| {
                 let shown = inside.unwrap_or(p);
-                let label = [&shown.label, &shown.hint_name, &p.label, &p.hint_name]
-                    .into_iter()
-                    .find(|l| !l.is_empty())
-                    .cloned();
+                let label = [&shown.label, &shown.hint_name, &p.label, &p.hint_name].into_iter().find(|l| !l.is_empty()).cloned();
                 // What's stored, as the filesystem says, when it's mounted to ask.
-                let stored = shown
-                    .mount_points
-                    .as_ref()
-                    .and_then(|m| m.first())
-                    .and_then(|at| rustix::fs::statvfs(at).ok())
-                    .map(|s| (s.f_blocks - s.f_bfree.min(s.f_blocks)).saturating_mul(s.f_frsize));
-                Part {
-                    label,
-                    size: p.size,
-                    stored,
-                    locked: p.encrypted == Some(None),
-                }
+                let stored = shown.mount_points.as_ref().and_then(|m| m.first()).and_then(|at| rustix::fs::statvfs(at).ok()).map(|s| (s.f_blocks - s.f_bfree.min(s.f_blocks)).saturating_mul(s.f_frsize));
+                Part { label, size: p.size, stored, locked: p.encrypted == Some(None) }
             })
             .collect();
-        let model = [drive.vendor.as_str(), drive.model.as_str()]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let mut missing: Vec<(FsKind, String)> = FsKind::ALL
-            .into_iter()
-            .filter_map(|k| {
-                self.missing(k)
-                    .map(|u| (k, format!("needs the {} package", package_for(&u))))
-            })
-            .collect();
+        let model = [drive.vendor.as_str(), drive.model.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+        let mut missing: Vec<(FsKind, String)> = FsKind::ALL.into_iter().filter_map(|k| self.missing(k).map(|u| (k, format!("needs the {} package", package_for(&u))))).collect();
         let mkfs_args = self.takes_mkfs_args();
         // Without asking for FAT32, a drive this small would get FAT16.
         // The partition it makes: from 1 MiB in, short of the GPT's backup at the end.
         let partition = drive.size.saturating_sub(PARTITION_SLACK);
-        if !mkfs_args
-            && partition < FAT32_LEAST
-            && !missing.iter().any(|(k, _)| *k == FsKind::Fat32)
-        {
-            missing.push((
-                FsKind::Fat32,
-                "needs udisks2 2.10 or newer on a drive under 512 MiB".into(),
-            ));
+        if !mkfs_args && partition < FAT32_LEAST && !missing.iter().any(|(k, _)| *k == FsKind::Fat32) {
+            missing.push((FsKind::Fat32, "needs udisks2 2.10 or newer on a drive under 512 MiB".into()));
         }
-        Ok(FormatTarget {
-            drive: drive.path.clone(),
-            identity: volume.identity.clone(),
-            whole: whole.path.clone(),
-            model,
-            size: drive.size,
-            parts,
-            missing,
-            mkfs_args,
-        })
+        Ok(FormatTarget { drive: drive.path.clone(), identity: volume.identity.clone(), whole: whole.path.clone(), model, size: drive.size, parts, missing, mkfs_args })
     }
 
     /// Erases the whole drive and makes one partition of `kind` filling it, named `label` (as
@@ -1324,18 +1012,9 @@ impl Udisks {
     ///
     /// When it stops or fails before the erasing, what was mounted is mounted again, and the
     /// failure says whether it all was.
-    pub fn format(
-        &self,
-        target: &FormatTarget,
-        kind: FsKind,
-        label: &str,
-        step: &mut dyn FnMut(FormatStep) -> bool,
-    ) -> Result<Option<PathBuf>, FormatFailed> {
+    pub fn format(&self, target: &FormatTarget, kind: FsKind, label: &str, step: &mut dyn FnMut(FormatStep) -> bool) -> Result<Option<PathBuf>, FormatFailed> {
         let check = |now: &Snapshot| -> Result<(), DiskError> {
-            if !now.same_drive(&target.drive, &target.identity)
-                || now.whole_disk(&target.drive).map(|b| b.path.as_str())
-                    != Some(target.whole.as_str())
-            {
+            if !now.same_drive(&target.drive, &target.identity) || now.whole_disk(&target.drive).map(|b| b.path.as_str()) != Some(target.whole.as_str()) {
                 return Err(DiskError::Changed);
             }
             match now.format_refusal(&target.drive) {
@@ -1350,68 +1029,36 @@ impl Udisks {
         }
         // What's mounted now, to mount again if it goes no further. Unlocked contents can't be.
         let blocks = now.on_drive(&target.drive);
-        let mounted: Vec<String> = blocks
-            .iter()
-            .filter(|b| b.crypto_backing.is_empty() || b.crypto_backing == NONE)
-            .filter(|b| b.mount_points.as_ref().is_some_and(|m| !m.is_empty()))
-            .map(|b| b.path.clone())
-            .collect();
+        let mounted: Vec<String> = blocks.iter().filter(|b| b.crypto_backing.is_empty() || b.crypto_backing == NONE).filter(|b| b.mount_points.as_ref().is_some_and(|m| !m.is_empty())).map(|b| b.path.clone()).collect();
         let unlocked = blocks.iter().any(|b| matches!(b.encrypted, Some(Some(_))));
         // Mounted again only if it's still the same drive and the same blocks on it: after a
         // stick's been swapped, a block's path can be another stick's.
         let undo = |error: DiskError| {
-            let same = self
-                .snapshot()
-                .ok()
-                .filter(|s| s.same_drive(&target.drive, &target.identity));
+            let same = self.snapshot().ok().filter(|s| s.same_drive(&target.drive, &target.identity));
             let mut all = !unlocked;
             for b in &mounted {
-                let there = same
-                    .as_ref()
-                    .is_some_and(|s| s.blocks.get(b).is_some_and(|x| x.drive == target.drive));
+                let there = same.as_ref().is_some_and(|s| s.blocks.get(b).is_some_and(|x| x.drive == target.drive));
                 all &= there && self.mount_block(b).is_ok();
             }
-            FormatFailed {
-                error,
-                left: Left::Untouched,
-                left_unmounted: !all,
-            }
+            FormatFailed { error, left: Left::Untouched, left_unmounted: !all }
         };
         self.release(&now, &target.drive).map_err(undo)?;
         // Unmounting can take a while, and the drive can change meanwhile.
         let again = self.snapshot().map_err(undo)?;
-        check(&again).map_err(|e| {
-            undo(match e {
-                DiskError::Other(why) => {
-                    DiskError::Other(format!("{why}, which changed while it was being unmounted"))
-                }
-                e => e,
-            })
-        })?;
+        check(&again).map_err(|e| undo(match e {
+            DiskError::Other(why) => DiskError::Other(format!("{why}, which changed while it was being unmounted")),
+            e => e,
+        }))?;
         if !step(FormatStep::Erasing) {
             return Err(undo(DiskError::Cancelled));
         }
         // Only udisks2's own refusals before it begins, by their error names (polkit's
         // NotAuthorized*, or DeviceBusy), leave it untouched. Any other failure, like a timeout,
         // the drive going, or a plain Failed whatever its message says, can come partway through.
-        if let Err(e) = self.bus.call::<_, ()>(
-            SERVICE,
-            &target.whole,
-            &format!("{PREFIX}Block"),
-            "Format",
-            &("gpt", options()),
-        ) {
+        if let Err(e) = self.bus.call::<_, ()>(SERVICE, &target.whole, &format!("{PREFIX}Block"), "Format", &("gpt", options())) {
             let untouched = refused_before_starting(&e);
             let error = disk_error(e, false);
-            return Err(if untouched {
-                undo(error)
-            } else {
-                FormatFailed {
-                    error,
-                    left: Left::MaybeErased,
-                    left_unmounted: true,
-                }
-            });
+            return Err(if untouched { undo(error) } else { FormatFailed { error, left: Left::MaybeErased, left_unmounted: true } });
         }
         step(FormatStep::Making);
         let mut made = options();
@@ -1426,35 +1073,11 @@ impl Udisks {
             made.insert("mkfs-args", Variant::from(vec!["-F", "32"]));
         }
         let created: OwnedObjectPath = self
-            .call(
-                &target.whole,
-                "PartitionTable",
-                "CreatePartitionAndFormat",
-                &(
-                    1u64 << 20,
-                    0u64,
-                    kind.partition_type(),
-                    "",
-                    options(),
-                    kind.udisks(),
-                    made,
-                ),
-                false,
-            )
+            .call(&target.whole, "PartitionTable", "CreatePartitionAndFormat", &(1u64 << 20, 0u64, kind.partition_type(), "", options(), kind.udisks(), made), false)
             .map_err(|error| {
                 // The partition can be made and its filesystem then fail, as when mkfs is missing.
-                let partitioned = self
-                    .snapshot()
-                    .is_ok_and(|s| s.blocks.values().any(|b| b.partition_of == target.whole));
-                FormatFailed {
-                    error,
-                    left: if partitioned {
-                        Left::Unformatted
-                    } else {
-                        Left::Erased
-                    },
-                    left_unmounted: true,
-                }
+                let partitioned = self.snapshot().is_ok_and(|s| s.blocks.values().any(|b| b.partition_of == target.whole));
+                FormatFailed { error, left: if partitioned { Left::Unformatted } else { Left::Erased }, left_unmounted: true }
             })?;
         step(FormatStep::Opening);
         // It's formatted. Its filesystem can take a moment to show, and not opening it isn't
@@ -1479,92 +1102,38 @@ mod tests {
     }
 
     fn props(list: Vec<(&str, OwnedVariant)>) -> Properties {
-        list.into_iter()
-            .map(|(k, val)| (k.to_string(), val))
-            .collect()
+        list.into_iter().map(|(k, val)| (k.to_string(), val)).collect()
     }
 
     fn object(objects: &mut Objects, path: &str, interfaces: Vec<(&str, Properties)>) {
         let path = OwnedObjectPath::try_from(format!("{ROOT}/{path}")).unwrap();
-        objects.insert(
-            path,
-            interfaces
-                .into_iter()
-                .map(|(i, p)| (format!("{PREFIX}{i}"), p))
-                .collect(),
-        );
+        objects.insert(path, interfaces.into_iter().map(|(i, p)| (format!("{PREFIX}{i}"), p)).collect());
     }
 
     fn drive(objects: &mut Objects, name: &str, id: &str, removable: bool) {
         // Internal disks can often be powered off too, which doesn't make them removable.
-        object(
-            objects,
-            &format!("drives/{name}"),
-            vec![(
-                "Drive",
-                props(vec![
-                    ("Id", v(Variant::from(id.to_string()))),
-                    ("Size", v(Variant::U64(32_000_000_000))),
-                    ("Removable", v(Variant::Bool(removable))),
-                    ("CanPowerOff", v(Variant::Bool(true))),
-                    (
-                        "ConnectionBus",
-                        v(Variant::from(
-                            if removable { "usb" } else { "" }.to_string(),
-                        )),
-                    ),
-                    ("TimeMediaDetected", v(Variant::U64(1000))),
-                ]),
-            )],
-        );
+        object(objects, &format!("drives/{name}"), vec![("Drive", props(vec![("Id", v(Variant::from(id.to_string()))), ("Size", v(Variant::U64(32_000_000_000))), ("Removable", v(Variant::Bool(removable))), ("CanPowerOff", v(Variant::Bool(true))), ("ConnectionBus", v(Variant::from(if removable { "usb" } else { "" }.to_string()))), ("TimeMediaDetected", v(Variant::U64(1000)))]))]);
     }
 
     fn block(name: &str, drive: &str, label: &str, usage: &str, hint_system: bool) -> Properties {
-        let drive_path = if drive == "/" {
-            "/".to_string()
-        } else {
-            format!("{ROOT}/drives/{drive}")
-        };
+        let drive_path = if drive == "/" { "/".to_string() } else { format!("{ROOT}/drives/{drive}") };
         props(vec![
-            (
-                "Drive",
-                v(Variant::from(
-                    OwnedObjectPath::try_from(drive_path).unwrap(),
-                )),
-            ),
+            ("Drive", v(Variant::from(OwnedObjectPath::try_from(drive_path).unwrap()))),
             ("IdLabel", v(Variant::from(label.to_string()))),
             ("IdUsage", v(Variant::from(usage.to_string()))),
             ("Size", v(Variant::U64(16_000_000_000))),
             ("HintSystem", v(Variant::Bool(hint_system))),
             ("HintIgnore", v(Variant::Bool(false))),
-            (
-                "CryptoBackingDevice",
-                v(Variant::from(
-                    OwnedObjectPath::try_from(if name.starts_with("dm") {
-                        format!("{ROOT}/block_devices/sdb2")
-                    } else {
-                        "/".to_string()
-                    })
-                    .unwrap(),
-                )),
-            ),
+            ("CryptoBackingDevice", v(Variant::from(OwnedObjectPath::try_from(if name.starts_with("dm") { format!("{ROOT}/block_devices/sdb2") } else { "/".to_string() }).unwrap()))),
         ])
     }
 
     fn partition_of(table: &str) -> Properties {
-        props(vec![(
-            "Table",
-            v(Variant::from(
-                OwnedObjectPath::try_from(format!("{ROOT}/block_devices/{table}")).unwrap(),
-            )),
-        )])
+        props(vec![("Table", v(Variant::from(OwnedObjectPath::try_from(format!("{ROOT}/block_devices/{table}")).unwrap())))])
     }
 
     fn mounts(points: &[&str]) -> Properties {
-        let list: Vec<Vec<u8>> = points
-            .iter()
-            .map(|p| [p.as_bytes(), b"\0"].concat())
-            .collect();
+        let list: Vec<Vec<u8>> = points.iter().map(|p| [p.as_bytes(), b"\0"].concat()).collect();
         props(vec![("MountPoints", v(Variant::from(list)))])
     }
 
@@ -1574,90 +1143,16 @@ mod tests {
         let mut o = Objects::new();
         drive(&mut o, "Internal", "Samsung-SSD", false);
         drive(&mut o, "Stick", "Kingston-DataTraveler-1234", true);
-        object(
-            &mut o,
-            "block_devices/nvme0n1p1",
-            vec![
-                (
-                    "Block",
-                    block("nvme0n1p1", "Internal", "", "filesystem", true),
-                ),
-                ("Filesystem", mounts(&["/boot"])),
-            ],
-        );
-        object(
-            &mut o,
-            "block_devices/sdb",
-            vec![
-                ("Block", block("sdb", "Stick", "", "", false)),
-                ("PartitionTable", props(vec![])),
-            ],
-        );
-        object(
-            &mut o,
-            "block_devices/sdb1",
-            vec![
-                (
-                    "Block",
-                    block("sdb1", "Stick", "PHOTOS", "filesystem", false),
-                ),
-                ("Filesystem", mounts(&["/run/media/me/PHOTOS"])),
-                ("Partition", partition_of("sdb")),
-            ],
-        );
-        let cleartext = if unlocked {
-            format!("{ROOT}/block_devices/dm_2d1")
-        } else {
-            "/".to_string()
-        };
-        object(
-            &mut o,
-            "block_devices/sdb2",
-            vec![
-                ("Block", block("sdb2", "Stick", "", "crypto", false)),
-                (
-                    "Encrypted",
-                    props(vec![(
-                        "CleartextDevice",
-                        v(Variant::from(OwnedObjectPath::try_from(cleartext).unwrap())),
-                    )]),
-                ),
-                ("Partition", partition_of("sdb")),
-            ],
-        );
-        object(
-            &mut o,
-            "block_devices/sdb3",
-            vec![
-                (
-                    "Block",
-                    block("sdb3", "Stick", "SPARE", "filesystem", false),
-                ),
-                ("Filesystem", mounts(&[])),
-                ("Partition", partition_of("sdb")),
-            ],
-        );
+        object(&mut o, "block_devices/nvme0n1p1", vec![("Block", block("nvme0n1p1", "Internal", "", "filesystem", true)), ("Filesystem", mounts(&["/boot"]))]);
+        object(&mut o, "block_devices/sdb", vec![("Block", block("sdb", "Stick", "", "", false)), ("PartitionTable", props(vec![]))]);
+        object(&mut o, "block_devices/sdb1", vec![("Block", block("sdb1", "Stick", "PHOTOS", "filesystem", false)), ("Filesystem", mounts(&["/run/media/me/PHOTOS"])), ("Partition", partition_of("sdb"))]);
+        let cleartext = if unlocked { format!("{ROOT}/block_devices/dm_2d1") } else { "/".to_string() };
+        object(&mut o, "block_devices/sdb2", vec![("Block", block("sdb2", "Stick", "", "crypto", false)), ("Encrypted", props(vec![("CleartextDevice", v(Variant::from(OwnedObjectPath::try_from(cleartext).unwrap())))])), ("Partition", partition_of("sdb"))]);
+        object(&mut o, "block_devices/sdb3", vec![("Block", block("sdb3", "Stick", "SPARE", "filesystem", false)), ("Filesystem", mounts(&[])), ("Partition", partition_of("sdb"))]);
         if unlocked {
-            object(
-                &mut o,
-                "block_devices/dm_2d1",
-                vec![
-                    (
-                        "Block",
-                        block("dm_2d1", "/", "SECRETS", "filesystem", false),
-                    ),
-                    ("Filesystem", mounts(&["/run/media/me/SECRETS"])),
-                ],
-            );
+            object(&mut o, "block_devices/dm_2d1", vec![("Block", block("dm_2d1", "/", "SECRETS", "filesystem", false)), ("Filesystem", mounts(&["/run/media/me/SECRETS"]))]);
         }
-        object(
-            &mut o,
-            "block_devices/loop0",
-            vec![
-                ("Block", block("loop0", "/", "snap", "filesystem", false)),
-                ("Filesystem", mounts(&["/snap/x"])),
-            ],
-        );
+        object(&mut o, "block_devices/loop0", vec![("Block", block("loop0", "/", "snap", "filesystem", false)), ("Filesystem", mounts(&["/snap/x"]))]);
         o
     }
 
@@ -1665,34 +1160,10 @@ mod tests {
     fn the_sidebar_gets_removable_volumes_and_not_the_system() {
         let s = Snapshot::from_objects(&machine(false));
         let volumes = s.volumes();
-        let shown: Vec<(Option<&str>, Option<&str>, bool, bool)> = volumes
-            .iter()
-            .map(|v| {
-                (
-                    v.label.as_deref(),
-                    v.mount.as_ref().and_then(|m| m.to_str()),
-                    v.locked,
-                    v.removable,
-                )
-            })
-            .collect();
-        assert_eq!(
-            shown,
-            [
-                (Some("PHOTOS"), Some("/run/media/me/PHOTOS"), false, true),
-                (None, None, true, true),
-                (Some("SPARE"), None, false, true)
-            ]
-        );
+        let shown: Vec<(Option<&str>, Option<&str>, bool, bool)> = volumes.iter().map(|v| (v.label.as_deref(), v.mount.as_ref().and_then(|m| m.to_str()), v.locked, v.removable)).collect();
+        assert_eq!(shown, [(Some("PHOTOS"), Some("/run/media/me/PHOTOS"), false, true), (None, None, true, true), (Some("SPARE"), None, false, true)]);
         let photos = &s.volumes()[0];
-        assert_eq!(
-            photos.identity,
-            Identity {
-                id: "Kingston-DataTraveler-1234".into(),
-                size: 32_000_000_000,
-                media_detected: 1000
-            }
-        );
+        assert_eq!(photos.identity, Identity { id: "Kingston-DataTraveler-1234".into(), size: 32_000_000_000, media_detected: 1000 });
         assert!(photos.block.ends_with("/sdb1") && photos.drive.ends_with("/drives/Stick"));
     }
 
@@ -1700,31 +1171,11 @@ mod tests {
     fn an_internal_disk_that_can_power_off_gets_no_eject_button() {
         let mut o = machine(false);
         drive(&mut o, "Data", "WD-Blue", false);
-        object(
-            &mut o,
-            "block_devices/sdc1",
-            vec![
-                ("Block", block("sdc1", "Data", "DATA", "filesystem", false)),
-                ("Filesystem", mounts(&["/run/media/me/DATA"])),
-            ],
-        );
+        object(&mut o, "block_devices/sdc1", vec![("Block", block("sdc1", "Data", "DATA", "filesystem", false)), ("Filesystem", mounts(&["/run/media/me/DATA"]))]);
         let s = Snapshot::from_objects(&o);
-        let data = s
-            .volumes()
-            .into_iter()
-            .find(|v| v.label.as_deref() == Some("DATA"))
-            .unwrap();
-        assert!(
-            !data.removable,
-            "shown, as udisks2 doesn't call it the system's, but it doesn't come out"
-        );
-        assert!(
-            s.volumes()
-                .iter()
-                .filter(|v| v.label.as_deref() != Some("DATA"))
-                .all(|v| v.removable),
-            "the USB stick does"
-        );
+        let data = s.volumes().into_iter().find(|v| v.label.as_deref() == Some("DATA")).unwrap();
+        assert!(!data.removable, "shown, as udisks2 doesn't call it the system's, but it doesn't come out");
+        assert!(s.volumes().iter().filter(|v| v.label.as_deref() != Some("DATA")).all(|v| v.removable), "the USB stick does");
     }
 
     #[test]
@@ -1732,22 +1183,12 @@ mod tests {
         let s = Snapshot::from_objects(&machine(true));
         let volumes = s.volumes();
         let labels: Vec<Option<&str>> = volumes.iter().map(|v| v.label.as_deref()).collect();
-        assert_eq!(
-            labels,
-            [Some("SECRETS"), Some("PHOTOS"), Some("SPARE")],
-            "the locked one is gone, and its contents show"
-        );
+        assert_eq!(labels, [Some("SECRETS"), Some("PHOTOS"), Some("SPARE")], "the locked one is gone, and its contents show");
         let secrets = &s.volumes()[0];
-        assert!(
-            secrets.drive.ends_with("/drives/Stick"),
-            "on the stick it's really on"
-        );
+        assert!(secrets.drive.ends_with("/drives/Stick"), "on the stick it's really on");
         assert!(!secrets.locked && secrets.removable && secrets.unlocked);
         assert!(!s.volumes()[1].unlocked, "a plain one isn't");
-        assert_eq!(
-            s.blocks[&format!("{ROOT}/block_devices/sdb2")].encrypted,
-            Some(Some(format!("{ROOT}/block_devices/dm_2d1")))
-        );
+        assert_eq!(s.blocks[&format!("{ROOT}/block_devices/sdb2")].encrypted, Some(Some(format!("{ROOT}/block_devices/dm_2d1"))));
     }
 
     #[test]
@@ -1757,10 +1198,7 @@ mod tests {
         assert!(before.same_drive(&picked.drive, &picked.identity));
         let mut swapped = machine(false);
         drive(&mut swapped, "Stick", "SanDisk-Ultra-9999", true);
-        assert!(
-            !Snapshot::from_objects(&swapped).same_drive(&picked.drive, &picked.identity),
-            "another stick at the same path"
-        );
+        assert!(!Snapshot::from_objects(&swapped).same_drive(&picked.drive, &picked.identity), "another stick at the same path");
         let mut gone = machine(false);
         gone.retain(|p, _| !p.as_str().ends_with("/Stick"));
         assert!(!Snapshot::from_objects(&gone).same_drive(&picked.drive, &picked.identity));
@@ -1771,235 +1209,87 @@ mod tests {
         let stick = format!("{ROOT}/drives/Stick");
         let s = Snapshot::from_objects(&machine(true));
         assert_eq!(s.format_refusal(&stick), None);
-        assert!(
-            s.volumes().iter().all(|v| v.formattable),
-            "the stick's volumes offer it"
-        );
-        assert_eq!(
-            s.whole_disk(&stick).map(|b| b.path.as_str()),
-            Some(format!("{ROOT}/block_devices/sdb").as_str())
-        );
-        let parts: Vec<(&str, bool)> = s
-            .parts(&stick)
-            .iter()
-            .map(|(p, inside)| {
-                (
-                    inside.map_or(p.label.as_str(), |i| i.label.as_str()),
-                    p.encrypted.is_some(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            parts,
-            [("PHOTOS", false), ("SECRETS", true), ("SPARE", false)],
-            "each partition, an unlocked one by what's inside"
-        );
-        assert_eq!(
-            s.format_refusal(&format!("{ROOT}/drives/Internal")),
-            Some("it isn't a removable drive")
-        );
+        assert!(s.volumes().iter().all(|v| v.formattable), "the stick's volumes offer it");
+        assert_eq!(s.whole_disk(&stick).map(|b| b.path.as_str()), Some(format!("{ROOT}/block_devices/sdb").as_str()));
+        let parts: Vec<(&str, bool)> = s.parts(&stick).iter().map(|(p, inside)| (inside.map_or(p.label.as_str(), |i| i.label.as_str()), p.encrypted.is_some())).collect();
+        assert_eq!(parts, [("PHOTOS", false), ("SECRETS", true), ("SPARE", false)], "each partition, an unlocked one by what's inside");
+        assert_eq!(s.format_refusal(&format!("{ROOT}/drives/Internal")), Some("it isn't a removable drive"));
         // An internal disk udisks2 doesn't call the system's still shows, but isn't offered.
         let mut o = machine(false);
         drive(&mut o, "Data", "WD-Blue", false);
-        object(
-            &mut o,
-            "block_devices/sdc1",
-            vec![
-                ("Block", block("sdc1", "Data", "DATA", "filesystem", false)),
-                ("Filesystem", mounts(&["/run/media/me/DATA"])),
-            ],
-        );
-        let data = Snapshot::from_objects(&o)
-            .volumes()
-            .into_iter()
-            .find(|v| v.label.as_deref() == Some("DATA"))
-            .unwrap();
+        object(&mut o, "block_devices/sdc1", vec![("Block", block("sdc1", "Data", "DATA", "filesystem", false)), ("Filesystem", mounts(&["/run/media/me/DATA"]))]);
+        let data = Snapshot::from_objects(&o).volumes().into_iter().find(|v| v.label.as_deref() == Some("DATA")).unwrap();
         assert!(!data.formattable);
         // A stick with anything of the system's on it: marked so, holding /boot, or swap.
-        for (what, iface) in [
-            ("system", None),
-            ("boot", Some(("Filesystem", mounts(&["/boot"])))),
-            ("efi", Some(("Filesystem", mounts(&["/boot/efi"])))),
-            (
-                "swap",
-                Some(("Swapspace", props(vec![("Active", v(Variant::Bool(true)))]))),
-            ),
-        ] {
+        for (what, iface) in [("system", None), ("boot", Some(("Filesystem", mounts(&["/boot"])))), ("efi", Some(("Filesystem", mounts(&["/boot/efi"])))), ("swap", Some(("Swapspace", props(vec![("Active", v(Variant::Bool(true)))]))))] {
             let mut o = machine(false);
-            let mut parts = vec![
-                (
-                    "Block",
-                    block("sdb4", "Stick", "X", "other", what == "system"),
-                ),
-                ("Partition", partition_of("sdb")),
-            ];
+            let mut parts = vec![("Block", block("sdb4", "Stick", "X", "other", what == "system")), ("Partition", partition_of("sdb"))];
             parts.extend(iface);
             object(&mut o, "block_devices/sdb4", parts);
             let s = Snapshot::from_objects(&o);
-            assert_eq!(
-                s.format_refusal(&stick),
-                Some("the system uses it"),
-                "{what}"
-            );
-            assert!(
-                s.volumes().iter().all(|v| !v.formattable),
-                "{what}: no volume on it offers it"
-            );
+            assert_eq!(s.format_refusal(&stick), Some("the system uses it"), "{what}");
+            assert!(s.volumes().iter().all(|v| !v.formattable), "{what}: no volume on it offers it");
         }
         // Part of an LVM set.
         let mut o = machine(false);
         let mut pv = block("sdb4", "Stick", "", "raid", false);
         pv.insert("IdType".into(), v(Variant::from("LVM2_member".to_string())));
         object(&mut o, "block_devices/sdb4", vec![("Block", pv)]);
-        assert_eq!(
-            Snapshot::from_objects(&o).format_refusal(&stick),
-            Some("it's part of a RAID or LVM set")
-        );
+        assert_eq!(Snapshot::from_objects(&o).format_refusal(&stick), Some("it's part of a RAID or LVM set"));
     }
 
     #[test]
     fn an_extended_partition_is_not_told_twice() {
         let mut o = machine(false);
-        object(
-            &mut o,
-            "block_devices/sdb4",
-            vec![
-                ("Block", block("sdb4", "Stick", "", "", false)),
-                ("Partition", {
-                    let mut p = partition_of("sdb");
-                    p.insert("IsContainer".into(), v(Variant::Bool(true)));
-                    p
-                }),
-            ],
-        );
-        object(
-            &mut o,
-            "block_devices/sdb5",
-            vec![
-                (
-                    "Block",
-                    block("sdb5", "Stick", "LOGICAL", "filesystem", false),
-                ),
-                ("Filesystem", mounts(&[])),
-                ("Partition", partition_of("sdb")),
-            ],
-        );
+        object(&mut o, "block_devices/sdb4", vec![("Block", block("sdb4", "Stick", "", "", false)), ("Partition", { let mut p = partition_of("sdb"); p.insert("IsContainer".into(), v(Variant::Bool(true))); p })]);
+        object(&mut o, "block_devices/sdb5", vec![("Block", block("sdb5", "Stick", "LOGICAL", "filesystem", false)), ("Filesystem", mounts(&[])), ("Partition", partition_of("sdb"))]);
         let s = Snapshot::from_objects(&o);
-        let labels: Vec<&str> = s
-            .parts(&format!("{ROOT}/drives/Stick"))
-            .iter()
-            .map(|(p, _)| p.label.as_str())
-            .collect();
-        assert_eq!(
-            labels,
-            ["PHOTOS", "", "SPARE", "LOGICAL"],
-            "the logical partition, not its container"
-        );
+        let labels: Vec<&str> = s.parts(&format!("{ROOT}/drives/Stick")).iter().map(|(p, _)| p.label.as_str()).collect();
+        assert_eq!(labels, ["PHOTOS", "", "SPARE", "LOGICAL"], "the logical partition, not its container");
     }
 
     #[test]
     fn the_boot_device_is_read_from_the_command_line() {
         let none = |_: &std::path::Path| None;
         let boot = |c: &str| boot_devices(c, none);
-        assert_eq!(
-            boot("BOOT_IMAGE=/vmlinuz root=UUID=abcd rw quiet"),
-            ["UUID=abcd"]
-        );
-        assert_eq!(
-            boot("archisobasedir=arch archisodevice=UUID=2026-01-01 archisolabel=ARCH_202601"),
-            ["UUID=2026-01-01", "LABEL=ARCH_202601"]
-        );
-        assert_eq!(
-            boot("root=/dev/disk/by-partuuid/1234-02 root=/dev/sda2 root=PARTLABEL=linux"),
-            ["PARTUUID=1234-02", "/dev/sda2", "PARTLABEL=linux"]
-        );
+        assert_eq!(boot("BOOT_IMAGE=/vmlinuz root=UUID=abcd rw quiet"), ["UUID=abcd"]);
+        assert_eq!(boot("archisobasedir=arch archisodevice=UUID=2026-01-01 archisolabel=ARCH_202601"), ["UUID=2026-01-01", "LABEL=ARCH_202601"]);
+        assert_eq!(boot("root=/dev/disk/by-partuuid/1234-02 root=/dev/sda2 root=PARTLABEL=linux"), ["PARTUUID=1234-02", "/dev/sda2", "PARTLABEL=linux"]);
         assert!(boot("rootflags=subvol=@ rootfstype=btrfs").is_empty());
         // Arch's search by UUID, and a search file only when it names a device.
-        assert_eq!(
-            boot(
-                "archisosearchuuid=2026-01-01-10-00 archisosearchfilename=/boot/x.uuid archisosearchfilename=/dev/sdc1"
-            ),
-            ["UUID=2026-01-01-10-00", "/dev/sdc1"]
-        );
+        assert_eq!(boot("archisosearchuuid=2026-01-01-10-00 archisosearchfilename=/boot/x.uuid archisosearchfilename=/dev/sdc1"), ["UUID=2026-01-01-10-00", "/dev/sdc1"]);
         // Quotes round the whole parameter, or round a value with spaces, as the kernel reads them.
         assert_eq!(boot("quiet \"root=UUID=x\" splash"), ["UUID=x"]);
         assert_eq!(boot("root=\"LABEL=my usb\" quiet"), ["LABEL=my usb"]);
         assert_eq!(kernel_params("a=\"b c\" \"d e\"  f"), ["a=b c", "d e", "f"]);
         // dracut's live: prefix, and escaped labels.
-        assert_eq!(
-            boot("root=live:CDLABEL=Fedora-WS-Live-41 rd.live.image"),
-            ["LABEL=Fedora-WS-Live-41"]
-        );
+        assert_eq!(boot("root=live:CDLABEL=Fedora-WS-Live-41 rd.live.image"), ["LABEL=Fedora-WS-Live-41"]);
         assert_eq!(boot("root=live:UUID=abcd"), ["UUID=abcd"]);
-        assert_eq!(
-            boot("root=live:LABEL=my\\x20usb root=/dev/disk/by-label/my\\x20usb"),
-            ["LABEL=my usb", "LABEL=my usb"]
-        );
+        assert_eq!(boot("root=live:LABEL=my\\x20usb root=/dev/disk/by-label/my\\x20usb"), ["LABEL=my usb", "LABEL=my usb"]);
         // by-id and by-path links are followed to their device.
-        let resolve = |p: &std::path::Path| {
-            (p == std::path::Path::new("/dev/disk/by-id/usb-SanDisk_Ultra-0:0-part1"))
-                .then(|| PathBuf::from("/dev/sdb1"))
-        };
-        assert_eq!(
-            boot_devices(
-                "root=/dev/disk/by-id/usb-SanDisk_Ultra-0:0-part1 archisodevice=/dev/disk/by-path/x",
-                resolve
-            ),
-            ["/dev/sdb1", "/dev/disk/by-path/x"]
-        );
+        let resolve = |p: &std::path::Path| (p == std::path::Path::new("/dev/disk/by-id/usb-SanDisk_Ultra-0:0-part1")).then(|| PathBuf::from("/dev/sdb1"));
+        assert_eq!(boot_devices("root=/dev/disk/by-id/usb-SanDisk_Ultra-0:0-part1 archisodevice=/dev/disk/by-path/x", resolve), ["/dev/sdb1", "/dev/disk/by-path/x"]);
         // A link name with `..` names nothing, and a link is only taken to a device under /dev.
         let anywhere = |_: &std::path::Path| Some(PathBuf::from("/dev/sdb1"));
-        assert!(
-            boot_devices(
-                "root=/dev/disk/by-id/../../sdb1 archisodevice=/dev/disk/by-label/x/..",
-                anywhere
-            )
-            .is_empty()
-        );
+        assert!(boot_devices("root=/dev/disk/by-id/../../sdb1 archisodevice=/dev/disk/by-label/x/..", anywhere).is_empty());
         let scratch = crate::testutil::Scratch::new();
         std::os::unix::fs::symlink("/dev/null", scratch.path().join("to-dev")).unwrap();
         std::os::unix::fs::symlink(scratch.path(), scratch.path().join("elsewhere")).unwrap();
-        assert_eq!(
-            resolve_dev(&scratch.path().join("to-dev")),
-            Some(PathBuf::from("/dev/null"))
-        );
+        assert_eq!(resolve_dev(&scratch.path().join("to-dev")), Some(PathBuf::from("/dev/null")));
         assert_eq!(resolve_dev(&scratch.path().join("elsewhere")), None);
         // Matched against the blocks on a drive.
         let mut s = Snapshot::from_objects(&machine(false));
         let stick = format!("{ROOT}/drives/Stick");
-        s.blocks
-            .get_mut(&format!("{ROOT}/block_devices/sdb1"))
-            .unwrap()
-            .uuid = "ABCD-1234".into();
+        s.blocks.get_mut(&format!("{ROOT}/block_devices/sdb1")).unwrap().uuid = "ABCD-1234".into();
         s.boot = boot("root=UUID=abcd-1234");
-        assert_eq!(
-            s.format_refusal(&stick),
-            Some("the running system started from it"),
-            "a UUID in either case"
-        );
+        assert_eq!(s.format_refusal(&stick), Some("the running system started from it"), "a UUID in either case");
         s.boot = boot("archisolabel=SPARE");
-        assert_eq!(
-            s.format_refusal(&stick),
-            Some("the running system started from it")
-        );
-        s.blocks
-            .get_mut(&format!("{ROOT}/block_devices/sdb3"))
-            .unwrap()
-            .device = Some("/dev/sdb3".into());
-        s.boot = boot_devices("root=/dev/disk/by-id/usb-SanDisk_Ultra-0:0-part3", |_| {
-            Some(PathBuf::from("/dev/sdb3"))
-        });
-        assert_eq!(
-            s.format_refusal(&stick),
-            Some("the running system started from it"),
-            "a by-id link to it"
-        );
+        assert_eq!(s.format_refusal(&stick), Some("the running system started from it"));
+        s.blocks.get_mut(&format!("{ROOT}/block_devices/sdb3")).unwrap().device = Some("/dev/sdb3".into());
+        s.boot = boot_devices("root=/dev/disk/by-id/usb-SanDisk_Ultra-0:0-part3", |_| Some(PathBuf::from("/dev/sdb3")));
+        assert_eq!(s.format_refusal(&stick), Some("the running system started from it"), "a by-id link to it");
         s.boot = boot("root=UUID=");
-        assert_eq!(
-            s.format_refusal(&stick),
-            None,
-            "an empty one matches nothing"
-        );
+        assert_eq!(s.format_refusal(&stick), None, "an empty one matches nothing");
     }
 
     #[test]
@@ -2010,38 +1300,19 @@ mod tests {
         std::fs::create_dir_all(sys.path().join("dev/block/8:17/holders/dm-3")).unwrap();
         std::fs::create_dir_all(sys.path().join("dev/block/8:17/holders/loop0")).unwrap();
         std::fs::create_dir_all(sys.path().join("dev/block/8:18/holders")).unwrap();
-        assert_eq!(
-            holders_of(sys.path(), dev),
-            Some(vec!["dm-3".to_string(), "loop0".to_string()])
-        );
-        assert_eq!(
-            holders_of(sys.path(), rustix::fs::makedev(8, 18)),
-            Some(vec![]),
-            "none"
-        );
-        assert_eq!(
-            holders_of(sys.path(), rustix::fs::makedev(8, 19)),
-            None,
-            "can't be read"
-        );
+        assert_eq!(holders_of(sys.path(), dev), Some(vec!["dm-3".to_string(), "loop0".to_string()]));
+        assert_eq!(holders_of(sys.path(), rustix::fs::makedev(8, 18)), Some(vec![]), "none");
+        assert_eq!(holders_of(sys.path(), rustix::fs::makedev(8, 19)), None, "can't be read");
         assert_eq!(holders_of(sys.path(), 0), None, "no device number");
         let stick = format!("{ROOT}/drives/Stick");
         let sdb1 = format!("{ROOT}/block_devices/sdb1");
         let refusal = |unlocked: bool, holder: &str, on: &str| {
             let mut s = Snapshot::from_objects(&machine(unlocked));
             if unlocked {
-                s.blocks
-                    .get_mut(&format!("{ROOT}/block_devices/dm_2d1"))
-                    .unwrap()
-                    .device = Some("/dev/dm-0".into());
+                s.blocks.get_mut(&format!("{ROOT}/block_devices/dm_2d1")).unwrap().device = Some("/dev/dm-0".into());
             }
             // Every block on the stick read, with nothing built on it but `holder` on `on`.
-            let mut held: BTreeMap<String, Option<Vec<String>>> = s
-                .blocks
-                .values()
-                .filter(|b| b.drive == stick)
-                .map(|b| (b.path.clone(), Some(vec![])))
-                .collect();
+            let mut held: BTreeMap<String, Option<Vec<String>>> = s.blocks.values().filter(|b| b.drive == stick).map(|b| (b.path.clone(), Some(vec![]))).collect();
             if !holder.is_empty() {
                 held.insert(on.to_string(), Some(vec![holder.to_string()]));
             }
@@ -2049,63 +1320,26 @@ mod tests {
             s.format_refusal(&stick)
         };
         assert_eq!(refusal(false, "", ""), None, "nothing built on it");
-        assert_eq!(
-            refusal(false, "bcache0", &sdb1),
-            Some("another device is built on it, as a live system's can be")
-        );
-        assert_eq!(
-            refusal(false, "nbd0", &sdb1),
-            Some("another device is built on it, as a live system's can be")
-        );
+        assert_eq!(refusal(false, "bcache0", &sdb1), Some("another device is built on it, as a live system's can be"));
+        assert_eq!(refusal(false, "nbd0", &sdb1), Some("another device is built on it, as a live system's can be"));
         // Fails closed: a block on the stick /sys couldn't say about refuses it.
         let mut s = Snapshot::from_objects(&machine(false));
-        let mut held: BTreeMap<String, Option<Vec<String>>> = s
-            .blocks
-            .values()
-            .filter(|b| b.drive == stick)
-            .map(|b| (b.path.clone(), Some(vec![])))
-            .collect();
+        let mut held: BTreeMap<String, Option<Vec<String>>> = s.blocks.values().filter(|b| b.drive == stick).map(|b| (b.path.clone(), Some(vec![]))).collect();
         held.insert(sdb1.clone(), None);
         s.holders = Some(held.clone());
-        assert_eq!(
-            s.format_refusal(&stick),
-            Some("can't tell what's built on it")
-        );
+        assert_eq!(s.format_refusal(&stick), Some("can't tell what's built on it"));
         held.remove(&sdb1);
         s.holders = Some(held);
-        assert_eq!(
-            s.format_refusal(&stick),
-            Some("can't tell what's built on it"),
-            "nor one it wasn't asked about"
-        );
+        assert_eq!(s.format_refusal(&stick), Some("can't tell what's built on it"), "nor one it wasn't asked about");
         // Ventoy's device-mapper device over a partition that isn't mounted.
-        assert_eq!(
-            refusal(false, "dm-3", &format!("{ROOT}/block_devices/sdb3")),
-            Some("another device is built on it, as a live system's can be")
-        );
-        assert_eq!(
-            refusal(false, "loop0", &sdb1),
-            Some("another device is built on it, as a live system's can be")
-        );
-        assert_eq!(
-            refusal(false, "md127", &sdb1),
-            Some("it's part of a RAID or LVM set")
-        );
+        assert_eq!(refusal(false, "dm-3", &format!("{ROOT}/block_devices/sdb3")), Some("another device is built on it, as a live system's can be"));
+        assert_eq!(refusal(false, "loop0", &sdb1), Some("another device is built on it, as a live system's can be"));
+        assert_eq!(refusal(false, "md127", &sdb1), Some("it's part of a RAID or LVM set"));
         // The whole disk mapped, too.
-        assert_eq!(
-            refusal(false, "dm-1", &format!("{ROOT}/block_devices/sdb")),
-            Some("another device is built on it, as a live system's can be")
-        );
+        assert_eq!(refusal(false, "dm-1", &format!("{ROOT}/block_devices/sdb")), Some("another device is built on it, as a live system's can be"));
         // An unlocked encrypted partition's own contents are fine: they're locked first.
-        assert_eq!(
-            refusal(true, "dm-0", &format!("{ROOT}/block_devices/sdb2")),
-            None
-        );
-        assert_eq!(
-            refusal(true, "dm-5", &format!("{ROOT}/block_devices/sdb2")),
-            Some("another device is built on it, as a live system's can be"),
-            "another one isn't"
-        );
+        assert_eq!(refusal(true, "dm-0", &format!("{ROOT}/block_devices/sdb2")), None);
+        assert_eq!(refusal(true, "dm-5", &format!("{ROOT}/block_devices/sdb2")), Some("another device is built on it, as a live system's can be"), "another one isn't");
     }
 
     /// The longest names `FsKind::label` takes are what the real mkfs tools take, and one more
@@ -2113,10 +1347,7 @@ mod tests {
     /// that isn't installed is skipped.
     #[test]
     fn name_limits_are_what_mkfs_takes() {
-        assert!(
-            std::env::var_os("GANNET_TEST_SANDBOX").is_some(),
-            "run tests with scripts/test.sh"
-        );
+        assert!(std::env::var_os("GANNET_TEST_SANDBOX").is_some(), "run tests with scripts/test.sh");
         use std::process::Command;
         let scratch = crate::testutil::Scratch::new();
         let image = |name: &str, size: u64| {
@@ -2124,76 +1355,36 @@ mod tests {
             std::fs::File::create(&p).unwrap().set_len(size).unwrap();
             p
         };
-        let ok = |tool: &str, args: &[&str], img: &std::path::Path| {
-            Command::new(tool)
-                .args(args)
-                .arg(img)
-                .output()
-                .is_ok_and(|o| o.status.success())
-        };
-        let read = |tool: &str, img: &std::path::Path| {
-            Command::new(tool)
-                .arg(img)
-                .output()
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                .unwrap_or_default()
-        };
+        let ok = |tool: &str, args: &[&str], img: &std::path::Path| Command::new(tool).args(args).arg(img).output().is_ok_and(|o| o.status.success());
+        let read = |tool: &str, img: &std::path::Path| Command::new(tool).arg(img).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
         if std::path::Path::new("/usr/bin/mkfs.exfat").exists() {
             let img = image("exfat.img", 64 << 20);
-            for (fits, longer) in [
-                ("ABCDEFGHIJK", "ABCDEFGHIJKL"),
-                ("ÉÉÉÉÉÉÉÉÉÉÉ", "ÉÉÉÉÉÉÉÉÉÉÉÉ"),
-                ("😀😀😀😀😀", "😀😀😀😀😀😀"),
-            ] {
+            for (fits, longer) in [("ABCDEFGHIJK", "ABCDEFGHIJKL"), ("ÉÉÉÉÉÉÉÉÉÉÉ", "ÉÉÉÉÉÉÉÉÉÉÉÉ"), ("😀😀😀😀😀", "😀😀😀😀😀😀")] {
                 let name = FsKind::Exfat.label(fits).unwrap();
                 assert!(ok("/usr/bin/mkfs.exfat", &["-L", &name], &img), "{fits}");
-                assert!(
-                    read("/usr/bin/exfatlabel", &img).ends_with(&name),
-                    "{fits}: {}",
-                    read("/usr/bin/exfatlabel", &img)
-                );
-                assert!(
-                    FsKind::Exfat.label(longer).is_err()
-                        && !ok("/usr/bin/mkfs.exfat", &["-L", longer], &img),
-                    "{longer}"
-                );
+                assert!(read("/usr/bin/exfatlabel", &img).ends_with(&name), "{fits}: {}", read("/usr/bin/exfatlabel", &img));
+                assert!(FsKind::Exfat.label(longer).is_err() && !ok("/usr/bin/mkfs.exfat", &["-L", longer], &img), "{longer}");
             }
         }
         if std::path::Path::new("/usr/bin/mkfs.fat").exists() {
             let img = image("fat.img", 600 << 20);
             for fits in ["ABCDEFGHIJK", "my-cam_(2)!", "A#$%&'@^`{}", "A ~ B"] {
                 let name = FsKind::Fat32.label(fits).unwrap();
-                assert!(
-                    ok("/usr/bin/mkfs.fat", &["-F", "32", "-n", &name], &img),
-                    "{fits}"
-                );
+                assert!(ok("/usr/bin/mkfs.fat", &["-F", "32", "-n", &name], &img), "{fits}");
                 assert_eq!(read("/usr/bin/fatlabel", &img), name);
             }
             for longer in ["ABCDEFGHIJKL", "A.B", "A+B", "é"] {
-                assert!(
-                    FsKind::Fat32.label(longer).is_err()
-                        && !ok("/usr/bin/mkfs.fat", &["-F", "32", "-n", longer], &img),
-                    "{longer}"
-                );
+                assert!(FsKind::Fat32.label(longer).is_err() && !ok("/usr/bin/mkfs.fat", &["-F", "32", "-n", longer], &img), "{longer}");
             }
             // mkfs.fat takes NO NAME, but writes it as no name at all.
-            assert!(
-                FsKind::Fat32.label("NO NAME").is_err()
-                    && ok("/usr/bin/mkfs.fat", &["-F", "32", "-n", "NO NAME"], &img)
-            );
+            assert!(FsKind::Fat32.label("NO NAME").is_err() && ok("/usr/bin/mkfs.fat", &["-F", "32", "-n", "NO NAME"], &img));
             assert_eq!(read("/usr/bin/fatlabel", &img), "");
         }
         if std::path::Path::new("/usr/bin/mkfs.ext4").exists() {
             let img = image("ext4.img", 64 << 20);
-            for (fits, longer) in [
-                ("ABCDEFGHIJKLMNOP", "ABCDEFGHIJKLMNOPQ"),
-                ("éééééééé", "éééééééééa"),
-            ] {
+            for (fits, longer) in [("ABCDEFGHIJKLMNOP", "ABCDEFGHIJKLMNOPQ"), ("éééééééé", "éééééééééa")] {
                 let name = FsKind::Ext4.label(fits).unwrap();
-                assert!(
-                    ok("/usr/bin/mkfs.ext4", &["-q", "-F", "-L", &name], &img),
-                    "{fits}"
-                );
+                assert!(ok("/usr/bin/mkfs.ext4", &["-q", "-F", "-L", &name], &img), "{fits}");
                 assert_eq!(read("/usr/bin/e2label", &img), name);
                 // mkfs.ext4 cuts a longer one short rather than failing: refused here instead.
                 assert!(FsKind::Ext4.label(longer).is_err(), "{longer}");
@@ -2206,92 +1397,28 @@ mod tests {
     #[test]
     fn names_fit_the_format() {
         assert_eq!(FsKind::Exfat.label("Holiday 26"), Ok("Holiday 26".into()));
-        assert_eq!(
-            FsKind::Exfat.label("Holiday photos"),
-            Err("11 characters at most. This has 14.".into())
-        );
-        assert_eq!(
-            FsKind::Exfat.label("😀😀😀😀😀😀"),
-            Err("11 at most, emoji count 2. This has 12.".into()),
-            "emoji count as 2, and it says so"
-        );
-        assert_eq!(
-            FsKind::Exfat.label("Fotos férias"),
-            Err("11 characters at most. This has 12.".into())
-        );
-        assert_eq!(
-            FsKind::Exfat.label("Fotos féria"),
-            Ok("Fotos féria".into()),
-            "characters, not bytes"
-        );
-        assert_eq!(
-            FsKind::Fat32.label("photos 2026"),
-            Ok("PHOTOS 2026".into()),
-            "in capitals"
-        );
-        assert_eq!(
-            FsKind::Fat32.label("photos 20266"),
-            Err("11 characters at most. This has 12.".into())
-        );
-        assert_eq!(
-            FsKind::Fat32.label("fotos.old"),
-            Err("“.” can't be used on FAT32.".into())
-        );
-        assert_eq!(
-            FsKind::Fat32.label("férias"),
-            Err("“é” can't be used on FAT32.".into())
-        );
-        assert_eq!(
-            FsKind::Fat32.label("a+b"),
-            Err("“+” can't be used on FAT32.".into())
-        );
-        assert_eq!(
-            FsKind::Fat32.label("my-cam_(2)"),
-            Ok("MY-CAM_(2)".into()),
-            "every symbol FAT allows"
-        );
-        assert_eq!(
-            FsKind::Fat32.label("no name"),
-            Err("“NO NAME” means no name on FAT32.".into())
-        );
-        assert_eq!(
-            FsKind::Exfat.label("NO NAME"),
-            Ok("NO NAME".into()),
-            "only FAT32 reads it so"
-        );
+        assert_eq!(FsKind::Exfat.label("Holiday photos"), Err("11 characters at most. This has 14.".into()));
+        assert_eq!(FsKind::Exfat.label("😀😀😀😀😀😀"), Err("11 at most, emoji count 2. This has 12.".into()), "emoji count as 2, and it says so");
+        assert_eq!(FsKind::Exfat.label("Fotos férias"), Err("11 characters at most. This has 12.".into()));
+        assert_eq!(FsKind::Exfat.label("Fotos féria"), Ok("Fotos féria".into()), "characters, not bytes");
+        assert_eq!(FsKind::Fat32.label("photos 2026"), Ok("PHOTOS 2026".into()), "in capitals");
+        assert_eq!(FsKind::Fat32.label("photos 20266"), Err("11 characters at most. This has 12.".into()));
+        assert_eq!(FsKind::Fat32.label("fotos.old"), Err("“.” can't be used on FAT32.".into()));
+        assert_eq!(FsKind::Fat32.label("férias"), Err("“é” can't be used on FAT32.".into()));
+        assert_eq!(FsKind::Fat32.label("a+b"), Err("“+” can't be used on FAT32.".into()));
+        assert_eq!(FsKind::Fat32.label("my-cam_(2)"), Ok("MY-CAM_(2)".into()), "every symbol FAT allows");
+        assert_eq!(FsKind::Fat32.label("no name"), Err("“NO NAME” means no name on FAT32.".into()));
+        assert_eq!(FsKind::Exfat.label("NO NAME"), Ok("NO NAME".into()), "only FAT32 reads it so");
         for kind in FsKind::ALL {
-            assert_eq!(
-                kind.label("   "),
-                Err("No space at the start or end.".into()),
-                "{kind:?}: spaces alone"
-            );
-            assert_eq!(
-                kind.label(" a"),
-                Err("No space at the start or end.".into())
-            );
-            assert_eq!(
-                kind.label("a "),
-                Err("No space at the start or end.".into())
-            );
+            assert_eq!(kind.label("   "), Err("No space at the start or end.".into()), "{kind:?}: spaces alone");
+            assert_eq!(kind.label(" a"), Err("No space at the start or end.".into()));
+            assert_eq!(kind.label("a "), Err("No space at the start or end.".into()));
             assert!(kind.label("a b").is_ok());
         }
-        assert_eq!(
-            FsKind::Ext4.label("sixteen-letters!"),
-            Ok("sixteen-letters!".into())
-        );
-        assert_eq!(
-            FsKind::Ext4.label("dezasseis-férias"),
-            Err("16 bytes at most. This has 17.".into())
-        );
-        assert_eq!(
-            FsKind::Ext4.label("a/b"),
-            Err("Names can't have “/”.".into())
-        );
-        assert_eq!(
-            FsKind::Fat32.label(""),
-            Ok(String::new()),
-            "no name at all is fine"
-        );
+        assert_eq!(FsKind::Ext4.label("sixteen-letters!"), Ok("sixteen-letters!".into()));
+        assert_eq!(FsKind::Ext4.label("dezasseis-férias"), Err("16 bytes at most. This has 17.".into()));
+        assert_eq!(FsKind::Ext4.label("a/b"), Err("Names can't have “/”.".into()));
+        assert_eq!(FsKind::Fat32.label(""), Ok(String::new()), "no name at all is fine");
         assert_eq!(package_for("mkfs.exfat"), "exfatprogs");
         assert_eq!(package_for("mkfs.vfat"), "dosfstools");
         assert_eq!(package_for("mkfs.ext4"), "e2fsprogs");
@@ -2299,75 +1426,15 @@ mod tests {
 
     #[test]
     fn udisks_errors_become_words() {
-        let err = |name: &str, message: &str| {
-            zbus::Error::MethodError(
-                name.try_into().unwrap(),
-                Some(message.to_string()),
-                zbus::message::Message::method_call("/", "x")
-                    .build(&())
-                    .unwrap(),
-            )
-        };
-        assert_eq!(
-            disk_error(
-                err("org.freedesktop.UDisks2.Error.NotAuthorizedCanObtain", ""),
-                false
-            ),
-            DiskError::NotAuthorized
-        );
-        assert_eq!(
-            disk_error(
-                err("org.freedesktop.UDisks2.Error.NotAuthorizedDismissed", ""),
-                false
-            ),
-            DiskError::Cancelled,
-            "the user said no"
-        );
-        assert_eq!(
-            disk_error(
-                err("org.freedesktop.UDisks2.Error.DeviceBusy", "busy"),
-                false
-            ),
-            DiskError::Busy
-        );
-        assert_eq!(
-            disk_error(
-                err(
-                    "org.freedesktop.UDisks2.Error.Failed",
-                    "Error unmounting: target is busy"
-                ),
-                false
-            ),
-            DiskError::Busy
-        );
-        assert_eq!(
-            disk_error(
-                err(
-                    "org.freedesktop.UDisks2.Error.Failed",
-                    "Failed to activate device: Incorrect passphrase."
-                ),
-                true
-            ),
-            DiskError::WrongPassphrase
-        );
-        assert_eq!(
-            disk_error(
-                err(
-                    "org.freedesktop.UDisks2.Error.Failed",
-                    "Failed to activate device: Incorrect passphrase."
-                ),
-                false
-            ),
-            DiskError::Other("Failed to activate device: Incorrect passphrase.".into())
-        );
-        assert_eq!(
-            disk_error(err("org.freedesktop.DBus.Error.ServiceUnknown", ""), false),
-            DiskError::NoService
-        );
-        assert_eq!(
-            disk_error(err("org.freedesktop.DBus.Error.UnknownObject", ""), false),
-            DiskError::Changed
-        );
+        let err = |name: &str, message: &str| zbus::Error::MethodError(name.try_into().unwrap(), Some(message.to_string()), zbus::message::Message::method_call("/", "x").build(&()).unwrap());
+        assert_eq!(disk_error(err("org.freedesktop.UDisks2.Error.NotAuthorizedCanObtain", ""), false), DiskError::NotAuthorized);
+        assert_eq!(disk_error(err("org.freedesktop.UDisks2.Error.NotAuthorizedDismissed", ""), false), DiskError::Cancelled, "the user said no");
+        assert_eq!(disk_error(err("org.freedesktop.UDisks2.Error.DeviceBusy", "busy"), false), DiskError::Busy);
+        assert_eq!(disk_error(err("org.freedesktop.UDisks2.Error.Failed", "Error unmounting: target is busy"), false), DiskError::Busy);
+        assert_eq!(disk_error(err("org.freedesktop.UDisks2.Error.Failed", "Failed to activate device: Incorrect passphrase."), true), DiskError::WrongPassphrase);
+        assert_eq!(disk_error(err("org.freedesktop.UDisks2.Error.Failed", "Failed to activate device: Incorrect passphrase."), false), DiskError::Other("Failed to activate device: Incorrect passphrase.".into()));
+        assert_eq!(disk_error(err("org.freedesktop.DBus.Error.ServiceUnknown", ""), false), DiskError::NoService);
+        assert_eq!(disk_error(err("org.freedesktop.DBus.Error.UnknownObject", ""), false), DiskError::Changed);
     }
 
     /// The stand-in udisks2 (`examples/udisks-standin.rs`) on a bus of its own, which
@@ -2385,38 +1452,16 @@ mod tests {
             use std::io::BufRead;
             // scripts/test.sh says where it built it. Without that, it's beside the tests, where
             // cargo before 1.100 put them.
-            let exe = std::env::var_os("GANNET_UDISKS_STANDIN").map_or_else(
-                || {
-                    std::env::current_exe()
-                        .unwrap()
-                        .parent()
-                        .unwrap()
-                        .parent()
-                        .unwrap()
-                        .join("examples/udisks-standin")
-                },
-                std::path::PathBuf::from,
-            );
+            let exe = std::env::var_os("GANNET_UDISKS_STANDIN").map_or_else(|| std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("examples/udisks-standin"), std::path::PathBuf::from);
             let bus = crate::testutil::PrivateBus::start();
             let root = crate::testutil::Scratch::new();
-            let mut child = std::process::Command::new(&exe)
-                .args([&bus.address, root.path().to_str().unwrap()])
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .spawn()
-                .unwrap_or_else(|e| panic!("{}: {e}", exe.display()));
+            let mut child = std::process::Command::new(&exe).args([&bus.address, root.path().to_str().unwrap()]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap_or_else(|e| panic!("{}: {e}", exe.display()));
             let input = child.stdin.take().unwrap();
             let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
             let mut line = String::new();
             output.read_line(&mut line).unwrap();
             assert_eq!(line.trim(), "ok", "the stand-in started");
-            Self {
-                child,
-                input,
-                output,
-                bus,
-                root,
-            }
+            Self { child, input, output, bus, root }
         }
 
         fn say(&mut self, command: &str) {
@@ -2429,9 +1474,7 @@ mod tests {
 
         /// udisks2 through it, reading the stand-in's own /sys.
         fn udisks(&self) -> Udisks {
-            Udisks::connect(&self.bus.address)
-                .unwrap()
-                .with_sysfs(self.root.path().join(".sys"))
+            Udisks::connect(&self.bus.address).unwrap().with_sysfs(self.root.path().join(".sys"))
         }
 
         /// The formatting calls it was asked to make.
@@ -2460,29 +1503,20 @@ mod tests {
 
     #[test]
     fn mounting_unlocking_and_ejecting_through_udisks() {
-        assert!(
-            std::env::var_os("GANNET_TEST_SANDBOX").is_some(),
-            "run tests with scripts/test.sh"
-        );
+        assert!(std::env::var_os("GANNET_TEST_SANDBOX").is_some(), "run tests with scripts/test.sh");
         let mut standin = StandIn::start();
         standin.say("drive Stick Kingston-1234");
         standin.say("fs sdb1 Stick PHOTOS");
         standin.say("luks sdb2 Stick hunter2 SECRETS");
         let udisks = standin.udisks();
         let volumes = udisks.snapshot().unwrap().volumes();
-        let labels: Vec<(Option<&str>, bool)> = volumes
-            .iter()
-            .map(|v| (v.label.as_deref(), v.locked))
-            .collect();
+        let labels: Vec<(Option<&str>, bool)> = volumes.iter().map(|v| (v.label.as_deref(), v.locked)).collect();
         assert_eq!(labels, [(Some("PHOTOS"), false), (None, true)]);
         let (photos, secret) = (volumes[0].clone(), volumes[1].clone());
         // Mounting says where, and the snapshot agrees.
         let at = udisks.mount(&photos).unwrap();
         assert_eq!(at, standin.root.path().join("PHOTOS"));
-        assert_eq!(
-            udisks.snapshot().unwrap().volumes()[0].mount.as_ref(),
-            Some(&at)
-        );
+        assert_eq!(udisks.snapshot().unwrap().volumes()[0].mount.as_ref(), Some(&at));
         // Busy, then not.
         standin.say("busy sdb1");
         assert_eq!(udisks.unmount(&photos), Err(DiskError::Busy));
@@ -2499,37 +1533,16 @@ mod tests {
         letting_go.join().unwrap();
         assert_eq!(udisks.snapshot().unwrap().volumes()[0].mount, None);
         // A wrong passphrase, then the right one, which mounts what's inside.
-        assert_eq!(
-            udisks.unlock(&secret, "nope"),
-            Err(DiskError::WrongPassphrase)
-        );
+        assert_eq!(udisks.unlock(&secret, "nope"), Err(DiskError::WrongPassphrase));
         let inside = udisks.unlock(&secret, "hunter2").unwrap();
         assert_eq!(inside, standin.root.path().join("SECRETS"));
         let now = udisks.snapshot().unwrap().volumes();
-        let shown: Vec<(Option<&str>, bool)> = now
-            .iter()
-            .map(|v| (v.label.as_deref(), v.mount.is_some()))
-            .collect();
-        assert!(
-            shown.contains(&(Some("SECRETS"), true)) && !now.iter().any(|v| v.locked),
-            "unlocked shows as what's inside: {shown:?}"
-        );
+        let shown: Vec<(Option<&str>, bool)> = now.iter().map(|v| (v.label.as_deref(), v.mount.is_some())).collect();
+        assert!(shown.contains(&(Some("SECRETS"), true)) && !now.iter().any(|v| v.locked), "unlocked shows as what's inside: {shown:?}");
         // Unmounting the contents locks the volume again.
-        let secrets = now
-            .iter()
-            .find(|v| v.label.as_deref() == Some("SECRETS"))
-            .unwrap()
-            .clone();
+        let secrets = now.iter().find(|v| v.label.as_deref() == Some("SECRETS")).unwrap().clone();
         udisks.unmount(&secrets).unwrap();
-        assert!(
-            udisks
-                .snapshot()
-                .unwrap()
-                .volumes()
-                .iter()
-                .any(|v| v.locked),
-            "locked again"
-        );
+        assert!(udisks.snapshot().unwrap().volumes().iter().any(|v| v.locked), "locked again");
         // Ejecting unmounts and locks everything on the drive, then it's gone.
         udisks.mount(&photos).unwrap();
         udisks.unlock(&secret, "hunter2").unwrap();
@@ -2539,18 +1552,12 @@ mod tests {
             tries += 1;
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(
-            udisks.snapshot().unwrap().volumes().is_empty(),
-            "powered off and gone"
-        );
+        assert!(udisks.snapshot().unwrap().volumes().is_empty(), "powered off and gone");
     }
 
     #[test]
     fn formatting_a_drive_through_udisks() {
-        assert!(
-            std::env::var_os("GANNET_TEST_SANDBOX").is_some(),
-            "run tests with scripts/test.sh"
-        );
+        assert!(std::env::var_os("GANNET_TEST_SANDBOX").is_some(), "run tests with scripts/test.sh");
         let mut standin = StandIn::start();
         standin.say("drive Stick Kingston-1234");
         standin.say("model Stick SanDisk Ultra");
@@ -2560,225 +1567,91 @@ mod tests {
         let photos = udisks.snapshot().unwrap().volumes()[0].clone();
         assert!(photos.formattable);
         udisks.mount(&photos).unwrap();
-        let secret = udisks
-            .snapshot()
-            .unwrap()
-            .volumes()
-            .into_iter()
-            .find(|v| v.locked)
-            .unwrap();
+        let secret = udisks.snapshot().unwrap().volumes().into_iter().find(|v| v.locked).unwrap();
         udisks.unlock(&secret, "hunter2").unwrap();
         standin.say("lacks ext4 mkfs.ext4");
         let target = udisks.look_to_format(&photos).unwrap();
         assert_eq!(target.model, "SanDisk Ultra");
         assert_eq!(target.whole, format!("{ROOT}/block_devices/Stick"));
-        let parts: Vec<(Option<&str>, bool, bool)> = target
-            .parts
-            .iter()
-            .map(|p| (p.label.as_deref(), p.stored.is_some(), p.locked))
-            .collect();
-        assert_eq!(
-            parts,
-            [
-                (Some("PHOTOS"), true, false),
-                (Some("SECRETS"), true, false)
-            ],
-            "what's on it, and how much is stored where it's mounted"
-        );
-        assert_eq!(
-            target.missing,
-            [(FsKind::Ext4, "needs the e2fsprogs package".to_string())]
-        );
+        let parts: Vec<(Option<&str>, bool, bool)> = target.parts.iter().map(|p| (p.label.as_deref(), p.stored.is_some(), p.locked)).collect();
+        assert_eq!(parts, [(Some("PHOTOS"), true, false), (Some("SECRETS"), true, false)], "what's on it, and how much is stored where it's mounted");
+        assert_eq!(target.missing, [(FsKind::Ext4, "needs the e2fsprogs package".to_string())]);
         assert!(target.mkfs_args, "udisks2 2.12 takes mkfs-args");
         // Stopped before the erasing: nothing's asked of udisks2 but the unmounting, and PHOTOS is
         // mounted again. SECRETS can't be unlocked again without its passphrase, which is said.
         let mut steps = Vec::new();
-        assert_eq!(
-            udisks.format(&target, FsKind::Exfat, "NEW", &mut |s| {
-                steps.push(s);
-                s < FormatStep::Erasing
-            }),
-            Err(FormatFailed {
-                error: DiskError::Cancelled,
-                left: Left::Untouched,
-                left_unmounted: true
-            })
-        );
+        assert_eq!(udisks.format(&target, FsKind::Exfat, "NEW", &mut |s| { steps.push(s); s < FormatStep::Erasing }), Err(FormatFailed { error: DiskError::Cancelled, left: Left::Untouched, left_unmounted: true }));
         assert_eq!(steps, [FormatStep::Unmounting, FormatStep::Erasing]);
         assert!(standin.asked().is_empty());
-        let mounted = |u: &Udisks| {
-            u.snapshot()
-                .unwrap()
-                .volumes()
-                .iter()
-                .filter(|v| v.mount.is_some())
-                .filter_map(|v| v.label.clone())
-                .collect::<Vec<_>>()
-        };
+        let mounted = |u: &Udisks| u.snapshot().unwrap().volumes().iter().filter(|v| v.mount.is_some()).filter_map(|v| v.label.clone()).collect::<Vec<_>>();
         assert_eq!(mounted(&udisks), ["PHOTOS"], "mounted again");
         // A no at polkit's prompt changes nothing: it's all mounted again.
-        let target = udisks
-            .look_to_format(&udisks.snapshot().unwrap().volumes()[0])
-            .unwrap();
+        let target = udisks.look_to_format(&udisks.snapshot().unwrap().volumes()[0]).unwrap();
         standin.say("refuse");
-        assert_eq!(
-            udisks.format(&target, FsKind::Exfat, "NEW", &mut |_| true),
-            Err(FormatFailed {
-                error: DiskError::Cancelled,
-                left: Left::Untouched,
-                left_unmounted: false
-            })
-        );
+        assert_eq!(udisks.format(&target, FsKind::Exfat, "NEW", &mut |_| true), Err(FormatFailed { error: DiskError::Cancelled, left: Left::Untouched, left_unmounted: false }));
         assert_eq!(udisks.snapshot().unwrap().volumes().len(), 2, "still there");
         assert_eq!(mounted(&udisks), ["PHOTOS"], "mounted again");
         // Formatted: everything was unmounted and locked first, the stand-in refusing otherwise,
         // then a new table and one partition, which is mounted.
         let mut steps = Vec::new();
-        let at = udisks
-            .format(&target, FsKind::Exfat, "Holiday", &mut |s| {
-                steps.push(s);
-                true
-            })
-            .unwrap();
-        assert_eq!(
-            steps,
-            [
-                FormatStep::Unmounting,
-                FormatStep::Erasing,
-                FormatStep::Making,
-                FormatStep::Opening
-            ]
-        );
+        let at = udisks.format(&target, FsKind::Exfat, "Holiday", &mut |s| { steps.push(s); true }).unwrap();
+        assert_eq!(steps, [FormatStep::Unmounting, FormatStep::Erasing, FormatStep::Making, FormatStep::Opening]);
         assert_eq!(at, Some(standin.root.path().join("Holiday")));
         let now = udisks.snapshot().unwrap().volumes();
-        let shown: Vec<(Option<&str>, bool)> = now
-            .iter()
-            .map(|v| (v.label.as_deref(), v.mount.is_some()))
-            .collect();
+        let shown: Vec<(Option<&str>, bool)> = now.iter().map(|v| (v.label.as_deref(), v.mount.is_some())).collect();
         assert_eq!(shown, [(Some("Holiday"), true)]);
-        assert_eq!(
-            standin.asked(),
-            [
-                "Format Stick gpt auth.no_user_interaction=false",
-                "Format Stick gpt auth.no_user_interaction=false",
-                "CreatePartitionAndFormat Stick 1048576 0 ebd0a0a2-b9e5-4433-87c0-68b6b72699c7 \"\" exfat auth.no_user_interaction=false label=Holiday",
-            ]
-        );
+        assert_eq!(standin.asked(), [
+            "Format Stick gpt auth.no_user_interaction=false",
+            "Format Stick gpt auth.no_user_interaction=false",
+            "CreatePartitionAndFormat Stick 1048576 0 ebd0a0a2-b9e5-4433-87c0-68b6b72699c7 \"\" exfat auth.no_user_interaction=false label=Holiday",
+        ]);
         // ext4's top folder is made the user's.
         let target = udisks.look_to_format(&now[0]).unwrap();
-        udisks
-            .format(&target, FsKind::Ext4, "linux", &mut |_| true)
-            .unwrap();
+        udisks.format(&target, FsKind::Ext4, "linux", &mut |_| true).unwrap();
         assert!(standin.asked().last().unwrap().ends_with("0fc63daf-8483-4772-8e79-3d69d8477de4 \"\" ext4 auth.no_user_interaction=false label=linux take-ownership=true"));
         // FAT32 is asked for as such, where udisks2 passes mkfs-args on.
-        let target = udisks
-            .look_to_format(&udisks.snapshot().unwrap().volumes()[0])
-            .unwrap();
-        udisks
-            .format(&target, FsKind::Fat32, "CAMERA", &mut |_| true)
-            .unwrap();
+        let target = udisks.look_to_format(&udisks.snapshot().unwrap().volumes()[0]).unwrap();
+        udisks.format(&target, FsKind::Fat32, "CAMERA", &mut |_| true).unwrap();
         assert!(standin.asked().last().unwrap().ends_with("ebd0a0a2-b9e5-4433-87c0-68b6b72699c7 \"\" vfat auth.no_user_interaction=false label=CAMERA mkfs-args=-F,32"), "{:?}", standin.asked());
         standin.say("version 2.9.5");
-        let target = udisks
-            .look_to_format(&udisks.snapshot().unwrap().volumes()[0])
-            .unwrap();
-        assert!(
-            !target.mkfs_args && target.missing.iter().all(|(k, _)| *k != FsKind::Fat32),
-            "an older udisks2 on a 16 GB drive: mkfs.fat picks FAT32 itself"
-        );
-        udisks
-            .format(&target, FsKind::Fat32, "CAMERA", &mut |_| true)
-            .unwrap();
-        assert!(
-            standin
-                .asked()
-                .last()
-                .unwrap()
-                .ends_with("vfat auth.no_user_interaction=false label=CAMERA"),
-            "{:?}",
-            standin.asked()
-        );
+        let target = udisks.look_to_format(&udisks.snapshot().unwrap().volumes()[0]).unwrap();
+        assert!(!target.mkfs_args && target.missing.iter().all(|(k, _)| *k != FsKind::Fat32), "an older udisks2 on a 16 GB drive: mkfs.fat picks FAT32 itself");
+        udisks.format(&target, FsKind::Fat32, "CAMERA", &mut |_| true).unwrap();
+        assert!(standin.asked().last().unwrap().ends_with("vfat auth.no_user_interaction=false label=CAMERA"), "{:?}", standin.asked());
         // Another stick in its place is left alone.
         standin.say("unplug Stick");
         std::thread::sleep(Duration::from_millis(100));
         standin.say("drive Stick SanDisk-9999");
         standin.say("fs sdb1 Stick OTHER");
-        assert_eq!(
-            udisks
-                .format(&target, FsKind::Exfat, "X", &mut |_| true)
-                .map_err(|f| f.error),
-            Err(DiskError::Changed)
-        );
+        assert_eq!(udisks.format(&target, FsKind::Exfat, "X", &mut |_| true).map_err(|f| f.error), Err(DiskError::Changed));
         // A drive that isn't removable, or that the system uses, is never formatted.
         standin.say("internal Disk WD-1");
         standin.say("fs sdc1 Disk DATA");
-        let data = udisks
-            .snapshot()
-            .unwrap()
-            .volumes()
-            .into_iter()
-            .find(|v| v.label.as_deref() == Some("DATA"))
-            .unwrap();
+        let data = udisks.snapshot().unwrap().volumes().into_iter().find(|v| v.label.as_deref() == Some("DATA")).unwrap();
         assert!(!data.formattable);
-        assert_eq!(
-            udisks.look_to_format(&data),
-            Err(DiskError::Other("it isn't a removable drive".into()))
-        );
-        let other = udisks
-            .snapshot()
-            .unwrap()
-            .volumes()
-            .into_iter()
-            .find(|v| v.label.as_deref() == Some("OTHER"))
-            .unwrap();
+        assert_eq!(udisks.look_to_format(&data), Err(DiskError::Other("it isn't a removable drive".into())));
+        let other = udisks.snapshot().unwrap().volumes().into_iter().find(|v| v.label.as_deref() == Some("OTHER")).unwrap();
         let target = udisks.look_to_format(&other).unwrap();
         standin.say("at sdb1 /boot");
-        assert_eq!(
-            udisks
-                .format(&target, FsKind::Exfat, "X", &mut |_| true)
-                .map_err(|f| f.error),
-            Err(DiskError::Other("the system uses it".into()))
-        );
+        assert_eq!(udisks.format(&target, FsKind::Exfat, "X", &mut |_| true).map_err(|f| f.error), Err(DiskError::Other("the system uses it".into())));
         assert_eq!(standin.asked().len(), 9, "nothing more was asked");
     }
 
     /// The format in a thread of its own, so the stand-in can be told things while it unmounts.
-    fn format_meanwhile(
-        standin: &StandIn,
-        target: FormatTarget,
-    ) -> std::thread::JoinHandle<Result<Option<PathBuf>, FormatFailed>> {
-        let (address, sys) = (
-            standin.bus.address.clone(),
-            standin.root.path().join(".sys"),
-        );
-        std::thread::spawn(move || {
-            Udisks::connect(&address).unwrap().with_sysfs(sys).format(
-                &target,
-                FsKind::Exfat,
-                "X",
-                &mut |_| true,
-            )
-        })
+    fn format_meanwhile(standin: &StandIn, target: FormatTarget) -> std::thread::JoinHandle<Result<Option<PathBuf>, FormatFailed>> {
+        let (address, sys) = (standin.bus.address.clone(), standin.root.path().join(".sys"));
+        std::thread::spawn(move || Udisks::connect(&address).unwrap().with_sysfs(sys).format(&target, FsKind::Exfat, "X", &mut |_| true))
     }
 
     #[test]
     fn a_drive_that_changes_while_it_unmounts_is_left_alone() {
-        assert!(
-            std::env::var_os("GANNET_TEST_SANDBOX").is_some(),
-            "run tests with scripts/test.sh"
-        );
+        assert!(std::env::var_os("GANNET_TEST_SANDBOX").is_some(), "run tests with scripts/test.sh");
         let mut standin = StandIn::start();
         standin.say("drive Stick Kingston-1234");
         standin.say("fs sdb1 Stick PHOTOS");
         standin.say("fs sdb2 Stick OTHER");
         let udisks = standin.udisks();
-        let photos = udisks
-            .snapshot()
-            .unwrap()
-            .volumes()
-            .into_iter()
-            .find(|v| v.label.as_deref() == Some("PHOTOS"))
-            .unwrap();
+        let photos = udisks.snapshot().unwrap().volumes().into_iter().find(|v| v.label.as_deref() == Some("PHOTOS")).unwrap();
         udisks.mount(&photos).unwrap();
         // The system mounted from it while it unmounts.
         standin.say("slow sdb1 600");
@@ -2787,68 +1660,27 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         standin.say("at sdb2 /boot");
         let failed = formatting.join().unwrap().unwrap_err();
-        assert_eq!(
-            failed,
-            FormatFailed {
-                error: DiskError::Other(
-                    "the system uses it, which changed while it was being unmounted".into()
-                ),
-                left: Left::Untouched,
-                left_unmounted: false
-            }
-        );
+        assert_eq!(failed, FormatFailed { error: DiskError::Other("the system uses it, which changed while it was being unmounted".into()), left: Left::Untouched, left_unmounted: false });
         assert!(standin.asked().is_empty(), "nothing erased");
-        assert!(
-            udisks
-                .snapshot()
-                .unwrap()
-                .volumes()
-                .iter()
-                .any(|v| v.label.as_deref() == Some("PHOTOS") && v.mount.is_some()),
-            "mounted again"
-        );
+        assert!(udisks.snapshot().unwrap().volumes().iter().any(|v| v.label.as_deref() == Some("PHOTOS") && v.mount.is_some()), "mounted again");
         // Another stick of the same make put in its place while it unmounts.
         standin.say("drive Card SD-1");
         standin.say("fs mmc1 Card CARD");
-        let card = udisks
-            .snapshot()
-            .unwrap()
-            .volumes()
-            .into_iter()
-            .find(|v| v.label.as_deref() == Some("CARD"))
-            .unwrap();
+        let card = udisks.snapshot().unwrap().volumes().into_iter().find(|v| v.label.as_deref() == Some("CARD")).unwrap();
         udisks.mount(&card).unwrap();
         standin.say("slow mmc1 600");
         let target = udisks.look_to_format(&card).unwrap();
         let formatting = format_meanwhile(&standin, target);
         std::thread::sleep(Duration::from_millis(200));
         standin.say("swap Card");
-        assert_eq!(
-            formatting.join().unwrap().unwrap_err(),
-            FormatFailed {
-                error: DiskError::Changed,
-                left: Left::Untouched,
-                left_unmounted: true
-            }
-        );
+        assert_eq!(formatting.join().unwrap().unwrap_err(), FormatFailed { error: DiskError::Changed, left: Left::Untouched, left_unmounted: true });
         assert!(standin.asked().is_empty(), "nothing erased");
-        assert!(
-            udisks
-                .snapshot()
-                .unwrap()
-                .volumes()
-                .iter()
-                .any(|v| v.label.as_deref() == Some("CARD") && v.mount.is_none()),
-            "another card's partition isn't mounted for it"
-        );
+        assert!(udisks.snapshot().unwrap().volumes().iter().any(|v| v.label.as_deref() == Some("CARD") && v.mount.is_none()), "another card's partition isn't mounted for it");
     }
 
     #[test]
     fn a_stick_the_running_system_started_from_is_never_formatted() {
-        assert!(
-            std::env::var_os("GANNET_TEST_SANDBOX").is_some(),
-            "run tests with scripts/test.sh"
-        );
+        assert!(std::env::var_os("GANNET_TEST_SANDBOX").is_some(), "run tests with scripts/test.sh");
         let mut standin = StandIn::start();
         let cmdline = standin.root.path().join("cmdline");
         std::fs::write(&cmdline, "BOOT_IMAGE=/vmlinuz quiet\n").unwrap();
@@ -2861,49 +1693,22 @@ mod tests {
         standin.say("at sdb1 /run/archiso/bootmnt");
         assert!(!offered(&udisks));
         let v = udisks.snapshot().unwrap().volumes()[0].clone();
-        assert_eq!(
-            udisks.look_to_format(&v),
-            Err(DiskError::Other(
-                "the running system started from it".into()
-            ))
-        );
+        assert_eq!(udisks.look_to_format(&v), Err(DiskError::Other("the running system started from it".into())));
         // Holding the file its root filesystem is a loop device of.
         let at = standin.root.path().join("ARCH_202601");
         standin.say(&format!("at sdb1 {}", at.display()));
         assert!(offered(&udisks));
-        standin.say(&format!(
-            "loop loop0 {}/arch/x86_64/airootfs.sfs",
-            at.display()
-        ));
+        standin.say(&format!("loop loop0 {}/arch/x86_64/airootfs.sfs", at.display()));
         assert!(!offered(&udisks));
         let v = udisks.snapshot().unwrap().volumes()[0].clone();
-        assert_eq!(
-            udisks.look_to_format(&v),
-            Err(DiskError::Other(
-                "a file on it is in use (as a loop device)".into()
-            ))
-        );
+        assert_eq!(udisks.look_to_format(&v), Err(DiskError::Other("a file on it is in use (as a loop device)".into())));
         // The device the kernel's command line booted from, by UUID, label or path.
         standin.say("drive Card SD-1");
         standin.say("fs mmc1 Card LIVE");
         standin.say("uuid mmc1 2026-01-01-10-00-00-00");
-        let card = |u: &Udisks| {
-            u.snapshot()
-                .unwrap()
-                .volumes()
-                .into_iter()
-                .find(|v| v.label.as_deref() == Some("LIVE"))
-                .unwrap()
-                .formattable
-        };
+        let card = |u: &Udisks| u.snapshot().unwrap().volumes().into_iter().find(|v| v.label.as_deref() == Some("LIVE")).unwrap().formattable;
         assert!(card(&udisks));
-        for line in [
-            "archisodevice=UUID=2026-01-01-10-00-00-00",
-            "archisolabel=LIVE",
-            "root=/dev/disk/by-uuid/2026-01-01-10-00-00-00",
-            "root=/dev/mmc1",
-            "root=LABEL=LIVE",
-        ] {
+        for line in ["archisodevice=UUID=2026-01-01-10-00-00-00", "archisolabel=LIVE", "root=/dev/disk/by-uuid/2026-01-01-10-00-00-00", "root=/dev/mmc1", "root=LABEL=LIVE"] {
             std::fs::write(&cmdline, format!("BOOT_IMAGE=/vmlinuz {line} quiet\n")).unwrap();
             assert!(!card(&udisks), "{line}");
         }
@@ -2913,42 +1718,25 @@ mod tests {
 
     #[test]
     fn an_erase_that_fails_partway_may_have_erased_it() {
-        assert!(
-            std::env::var_os("GANNET_TEST_SANDBOX").is_some(),
-            "run tests with scripts/test.sh"
-        );
+        assert!(std::env::var_os("GANNET_TEST_SANDBOX").is_some(), "run tests with scripts/test.sh");
         let mut standin = StandIn::start();
         standin.say("drive Stick Kingston-1234");
         standin.say("fs sdb1 Stick PHOTOS");
-        let udisks = Udisks::connect_with_limit(&standin.bus.address, Duration::from_millis(1500))
-            .unwrap()
-            .with_sysfs(standin.root.path().join(".sys"));
+        let udisks = Udisks::connect_with_limit(&standin.bus.address, Duration::from_millis(1500)).unwrap().with_sysfs(standin.root.path().join(".sys"));
         let photos = udisks.snapshot().unwrap().volumes()[0].clone();
         let mounted = |u: &Udisks| u.snapshot().unwrap().volumes()[0].mount.is_some();
         // A plain failure, and one that times out: maybe erased, and not mounted again.
-        for (say, timeout) in [
-            ("fail Error wiping device: Input/output error", false),
-            ("hang 3000", true),
-        ] {
+        for (say, timeout) in [("fail Error wiping device: Input/output error", false), ("hang 3000", true)] {
             udisks.mount(&photos).unwrap();
             standin.say(say);
             let target = udisks.look_to_format(&photos).unwrap();
-            let failed = udisks
-                .format(&target, FsKind::Exfat, "X", &mut |_| true)
-                .unwrap_err();
-            assert_eq!(
-                (failed.left, failed.left_unmounted),
-                (Left::MaybeErased, true),
-                "{say}: {failed:?}"
-            );
+            let failed = udisks.format(&target, FsKind::Exfat, "X", &mut |_| true).unwrap_err();
+            assert_eq!((failed.left, failed.left_unmounted), (Left::MaybeErased, true), "{say}: {failed:?}");
             if timeout {
                 // The stand-in is still busy with it for a moment.
                 std::thread::sleep(Duration::from_millis(2000));
             } else {
-                assert_eq!(
-                    failed.error,
-                    DiskError::Other("Error wiping device: Input/output error".into())
-                );
+                assert_eq!(failed.error, DiskError::Other("Error wiping device: Input/output error".into()));
             }
             assert!(!mounted(&udisks), "{say}: not mounted again");
         }
@@ -2956,83 +1744,44 @@ mod tests {
         udisks.mount(&photos).unwrap();
         standin.say("fail Error wiping device: device is busy");
         let target = udisks.look_to_format(&photos).unwrap();
-        let failed = udisks
-            .format(&target, FsKind::Exfat, "X", &mut |_| true)
-            .unwrap_err();
-        assert_eq!(
-            (failed.error.clone(), failed.left, failed.left_unmounted),
-            (DiskError::Busy, Left::MaybeErased, true),
-            "{failed:?}"
-        );
+        let failed = udisks.format(&target, FsKind::Exfat, "X", &mut |_| true).unwrap_err();
+        assert_eq!((failed.error.clone(), failed.left, failed.left_unmounted), (DiskError::Busy, Left::MaybeErased, true), "{failed:?}");
         assert!(!mounted(&udisks), "not mounted again");
         // DeviceBusy, udisks2's own refusal before it begins: nothing erased, mounted again.
         udisks.mount(&photos).unwrap();
         standin.say("fail busy");
         let target = udisks.look_to_format(&photos).unwrap();
-        assert_eq!(
-            udisks.format(&target, FsKind::Exfat, "X", &mut |_| true),
-            Err(FormatFailed {
-                error: DiskError::Busy,
-                left: Left::Untouched,
-                left_unmounted: false
-            })
-        );
+        assert_eq!(udisks.format(&target, FsKind::Exfat, "X", &mut |_| true), Err(FormatFailed { error: DiskError::Busy, left: Left::Untouched, left_unmounted: false }));
         assert!(mounted(&udisks), "mounted again");
         // Partitioned, then its filesystem couldn't be made.
         standin.say("nomkfs");
         let target = udisks.look_to_format(&photos).unwrap();
-        let failed = udisks
-            .format(&target, FsKind::Fat32, "X", &mut |_| true)
-            .unwrap_err();
+        let failed = udisks.format(&target, FsKind::Fat32, "X", &mut |_| true).unwrap_err();
         assert_eq!(failed.left, Left::Unformatted, "{failed:?}");
-        assert_eq!(
-            standin
-                .asked()
-                .iter()
-                .filter(|a| a.starts_with("Format"))
-                .count(),
-            5
-        );
+        assert_eq!(standin.asked().iter().filter(|a| a.starts_with("Format")).count(), 5);
     }
 
     #[test]
     fn fat32_is_offered_on_an_older_udisks_from_512_mib_of_partition() {
-        assert!(
-            std::env::var_os("GANNET_TEST_SANDBOX").is_some(),
-            "run tests with scripts/test.sh"
-        );
+        assert!(std::env::var_os("GANNET_TEST_SANDBOX").is_some(), "run tests with scripts/test.sh");
         let mut standin = StandIn::start();
         standin.say("drive Stick Kingston-1234");
         standin.say("fs sdb1 Stick SMALL");
         standin.say("version 2.9.5");
         let udisks = standin.udisks();
-        let fat32 = |u: &Udisks| {
-            let v = u.snapshot().unwrap().volumes()[0].clone();
-            u.look_to_format(&v)
-                .unwrap()
-                .missing
-                .into_iter()
-                .find(|(k, _)| *k == FsKind::Fat32)
-                .map(|(_, why)| why)
-        };
+        let fat32 = |u: &Udisks| { let v = u.snapshot().unwrap().volumes()[0].clone(); u.look_to_format(&v).unwrap().missing.into_iter().find(|(k, _)| *k == FsKind::Fat32).map(|(_, why)| why) };
         // A 514 MiB drive makes a 512 MiB partition; a 513 MiB one, less.
         standin.say(&format!("size Stick {}", 514u64 << 20));
         assert_eq!(fat32(&udisks), None);
         standin.say(&format!("size Stick {}", 513u64 << 20));
-        assert_eq!(
-            fat32(&udisks).as_deref(),
-            Some("needs udisks2 2.10 or newer on a drive under 512 MiB")
-        );
+        assert_eq!(fat32(&udisks).as_deref(), Some("needs udisks2 2.10 or newer on a drive under 512 MiB"));
         standin.say("version 2.10.1");
         assert_eq!(fat32(&udisks), None, "asked for as FAT32");
     }
 
     #[test]
     fn a_ventoy_style_stick_is_never_formatted() {
-        assert!(
-            std::env::var_os("GANNET_TEST_SANDBOX").is_some(),
-            "run tests with scripts/test.sh"
-        );
+        assert!(std::env::var_os("GANNET_TEST_SANDBOX").is_some(), "run tests with scripts/test.sh");
         let mut standin = StandIn::start();
         standin.say("drive Stick Ventoy-1234");
         standin.say("fs sdb1 Stick Ventoy");
@@ -3041,43 +1790,28 @@ mod tests {
         assert!(v.formattable);
         standin.say("holder sdb1 dm-0");
         assert!(!udisks.snapshot().unwrap().volumes()[0].formattable);
-        assert_eq!(
-            udisks.look_to_format(&v),
-            Err(DiskError::Other(
-                "another device is built on it, as a live system's can be".into()
-            ))
-        );
+        assert_eq!(udisks.look_to_format(&v), Err(DiskError::Other("another device is built on it, as a live system's can be".into())));
         // With a /sys that doesn't know the stick's devices, it's refused rather than guessed at.
-        let blind = Udisks::connect(&standin.bus.address)
-            .unwrap()
-            .with_sysfs(standin.root.path().join("nowhere"));
+        let blind = Udisks::connect(&standin.bus.address).unwrap().with_sysfs(standin.root.path().join("nowhere"));
         assert!(!blind.snapshot().unwrap().volumes()[0].formattable);
     }
 
     #[test]
     fn something_else_mounting_it_first_still_says_where_it_is() {
-        assert!(
-            std::env::var_os("GANNET_TEST_SANDBOX").is_some(),
-            "run tests with scripts/test.sh"
-        );
+        assert!(std::env::var_os("GANNET_TEST_SANDBOX").is_some(), "run tests with scripts/test.sh");
         let mut standin = StandIn::start();
         standin.say("drive Stick Kingston-1234");
         standin.say("fs sdb1 Stick PHOTOS");
         let udisks = standin.udisks();
         // An automounter gets there between the look and the mount.
         standin.say("mount sdb1");
-        let at = udisks
-            .mount_block(&format!("{ROOT}/block_devices/sdb1"))
-            .unwrap();
+        let at = udisks.mount_block(&format!("{ROOT}/block_devices/sdb1")).unwrap();
         assert_eq!(at, standin.root.path().join("PHOTOS"));
     }
 
     #[test]
     fn a_different_stick_at_the_same_place_is_left_alone() {
-        assert!(
-            std::env::var_os("GANNET_TEST_SANDBOX").is_some(),
-            "run tests with scripts/test.sh"
-        );
+        assert!(std::env::var_os("GANNET_TEST_SANDBOX").is_some(), "run tests with scripts/test.sh");
         let mut standin = StandIn::start();
         standin.say("drive Stick Kingston-1234");
         standin.say("fs sdb1 Stick PHOTOS");
@@ -3089,9 +1823,6 @@ mod tests {
         standin.say("fs sdb1 Stick OTHER");
         assert_eq!(udisks.mount(&picked), Err(DiskError::Changed));
         assert_eq!(udisks.eject(&picked), Err(DiskError::Changed));
-        assert!(
-            udisks.snapshot().unwrap().volumes()[0].mount.is_none(),
-            "nothing was done to the other stick"
-        );
+        assert!(udisks.snapshot().unwrap().volumes()[0].mount.is_none(), "nothing was done to the other stick");
     }
 }

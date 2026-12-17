@@ -140,17 +140,7 @@ pub struct Thumbs {
 impl Thumbs {
     /// Nothing starts until a picture or a video is on screen.
     pub fn new(hub: Hub, cache_home: PathBuf, kinds: Arc<Kinds>) -> Self {
-        Self {
-            shared: Arc::default(),
-            started: false,
-            makers: 0,
-            hub,
-            cache_home,
-            kinds,
-            known: HashMap::new(),
-            order: VecDeque::new(),
-            side: 0,
-        }
+        Self { shared: Arc::default(), started: false, makers: 0, hub, cache_home, kinds, known: HashMap::new(), order: VecDeque::new(), side: 0 }
     }
 
     /// The rows on screen that could have a thumbnail, top first, with their modified times if
@@ -193,11 +183,7 @@ impl Thumbs {
             }
         }
         for path in dropped {
-            if self
-                .known
-                .get(&path)
-                .is_some_and(|k| matches!(k.state, State::Asked))
-            {
+            if self.known.get(&path).is_some_and(|k| matches!(k.state, State::Asked)) {
                 self.known.remove(&path);
             }
         }
@@ -219,18 +205,8 @@ impl Thumbs {
                 // One stopped or dropped is forgotten but can still be in the order.
                 self.order.push_back(path.clone());
             }
-            self.known.insert(
-                path.clone(),
-                Known {
-                    asked_for: *mtime,
-                    state: State::Asked,
-                },
-            );
-            queue.reading.push_back(Job {
-                path: path.clone(),
-                media: *media,
-                side,
-            });
+            self.known.insert(path.clone(), Known { asked_for: *mtime, state: State::Asked });
+            queue.reading.push_back(Job { path: path.clone(), media: *media, side });
             queued = true;
         }
         drop(guard);
@@ -244,9 +220,7 @@ impl Thumbs {
             if self.known.len() <= KEEP {
                 break;
             }
-            let Some(path) = self.order.pop_front() else {
-                break;
-            };
+            let Some(path) = self.order.pop_front() else { break };
             match self.known.get(&path) {
                 Some(k) if matches!(k.state, State::Asked) => self.order.push_back(path),
                 Some(_) => {
@@ -263,9 +237,7 @@ impl Thumbs {
         if done.side != self.side {
             return false;
         }
-        let Some(k) = self.known.get_mut(&done.path) else {
-            return false;
-        };
+        let Some(k) = self.known.get_mut(&done.path) else { return false };
         if !matches!(k.state, State::Asked) {
             return false;
         }
@@ -291,50 +263,27 @@ impl Thumbs {
     /// How many are still being looked for or made.
     #[cfg(any(test, feature = "bench"))]
     pub fn waiting(&self) -> usize {
-        self.known
-            .values()
-            .filter(|k| matches!(k.state, State::Asked))
-            .count()
+        self.known.values().filter(|k| matches!(k.state, State::Asked)).count()
     }
 
     fn start(&mut self) {
         if self.started {
             return;
         }
-        let cx = Arc::new(Cx {
-            cache_home: self.cache_home.clone(),
-            kinds: self.kinds.clone(),
-        });
+        let cx = Arc::new(Cx { cache_home: self.cache_home.clone(), kinds: self.kinds.clone() });
         // Makers first: the reader passes them what isn't in the cache, so it needs one at least.
         while self.makers < MAKERS {
             let (shared, hub, cx) = (self.shared.clone(), self.hub.clone(), cx.clone());
-            if std::thread::Builder::new()
-                .name("gannet-thumbs".into())
-                .spawn(move || make_loop(&shared, &hub, &cx))
-                .is_err()
-            {
+            if std::thread::Builder::new().name("gannet-thumbs".into()).spawn(move || make_loop(&shared, &hub, &cx)).is_err() {
                 break;
             }
             self.makers += 1;
         }
         let (shared, hub, reader_cx) = (self.shared.clone(), self.hub.clone(), cx.clone());
-        if self.makers == 0
-            || std::thread::Builder::new()
-                .name("gannet-thumbs".into())
-                .spawn(move || read_loop(&shared, &hub, &reader_cx))
-                .is_err()
-        {
+        if self.makers == 0 || std::thread::Builder::new().name("gannet-thumbs".into()).spawn(move || read_loop(&shared, &hub, &reader_cx)).is_err() {
             // Out of threads: nothing would answer, so what was asked for is let go, to be asked
             // for again, and starting is tried again then.
-            let dropped: Vec<PathBuf> = self
-                .shared
-                .queue
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .reading
-                .drain(..)
-                .map(|job| job.path)
-                .collect();
+            let dropped: Vec<PathBuf> = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner()).reading.drain(..).map(|job| job.path).collect();
             for path in dropped {
                 self.known.remove(&path);
             }
@@ -359,12 +308,7 @@ fn lower_priority() {
     unsafe {
         let me = libc::gettid();
         libc::setpriority(libc::PRIO_PROCESS, me as libc::id_t, 19);
-        libc::syscall(
-            libc::SYS_ioprio_set,
-            IOPRIO_WHO_PROCESS,
-            me,
-            IOPRIO_CLASS_BE << 13 | 7,
-        );
+        libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, me, IOPRIO_CLASS_BE << 13 | 7);
     }
 }
 
@@ -389,11 +333,7 @@ fn read_loop(shared: &Shared, hub: &Hub, cx: &Cx) {
             None => Some(Outcome::Nothing),
         };
         match looked {
-            Some(outcome) => hub.send(Msg::Thumbnail(Done {
-                path: job.path,
-                side: job.side,
-                outcome,
-            })),
+            Some(outcome) => hub.send(Msg::Thumbnail(Done { path: job.path, side: job.side, outcome })),
             None => {
                 let mut queue = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
                 if queue.on_screen.contains(&job.path) {
@@ -403,11 +343,7 @@ fn read_loop(shared: &Shared, hub: &Hub, cx: &Cx) {
                 } else {
                     // Scrolled away while it was looked for: it's asked for again if it's back.
                     drop(queue);
-                    hub.send(Msg::Thumbnail(Done {
-                        path: job.path,
-                        side: job.side,
-                        outcome: Outcome::Stopped,
-                    }));
+                    hub.send(Msg::Thumbnail(Done { path: job.path, side: job.side, outcome: Outcome::Stopped }));
                 }
             }
         }
@@ -421,9 +357,7 @@ fn make_loop(shared: &Shared, hub: &Hub, cx: &Cx) {
             let mut queue = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if let Some(job) = queue.making.pop_front() {
-                    let stop = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
-                        .ok()
-                        .map(Arc::new);
+                    let stop = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).ok().map(Arc::new);
                     if let Some(stop) = &stop {
                         queue.running.push((job.path.clone(), stop.clone()));
                     }
@@ -434,34 +368,19 @@ fn make_loop(shared: &Shared, hub: &Hub, cx: &Cx) {
         };
         // Out of descriptors: answered anyway, so the row doesn't wait forever.
         let Some(stop) = stop else {
-            hub.send(Msg::Thumbnail(Done {
-                path: job.path,
-                side: job.side,
-                outcome: Outcome::Nothing,
-            }));
+            hub.send(Msg::Thumbnail(Done { path: job.path, side: job.side, outcome: Outcome::Nothing }));
             continue;
         };
         let outcome = make(&job, cx, &stop);
-        shared
-            .queue
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .running
-            .retain(|(_, s)| !Arc::ptr_eq(s, &stop));
-        hub.send(Msg::Thumbnail(Done {
-            path: job.path,
-            side: job.side,
-            outcome,
-        }));
+        shared.queue.lock().unwrap_or_else(|e| e.into_inner()).running.retain(|(_, s)| !Arc::ptr_eq(s, &stop));
+        hub.send(Msg::Thumbnail(Done { path: job.path, side: job.side, outcome }));
     }
 }
 
 /// The answer from the cache: a thumbnail of the file as it is now, or a note that one
 /// couldn't be made of it. `None` if it has to be made.
 fn look(job: &Job, cx: &Cx, cancel: &OwnedFd) -> Option<Outcome> {
-    let Ok(meta) = std::fs::metadata(&job.path) else {
-        return Some(Outcome::Nothing);
-    };
+    let Ok(meta) = std::fs::metadata(&job.path) else { return Some(Outcome::Nothing) };
     if !meta.is_file() {
         return Some(Outcome::Nothing);
     }
@@ -470,20 +389,13 @@ fn look(job: &Job, cx: &Cx, cancel: &OwnedFd) -> Option<Outcome> {
     }
     let mtime = meta.mtime();
     // The smallest first: it's quickest to read, and the row needs no more.
-    for candidate in thumbcache::candidates(&cx.cache_home, &job.path)
-        .iter()
-        .rev()
-    {
-        let Some(bytes) = read_small(candidate) else {
-            continue;
-        };
+    for candidate in thumbcache::candidates(&cx.cache_home, &job.path).iter().rev() {
+        let Some(bytes) = read_small(candidate) else { continue };
         if thumbcache::recorded_mtime(&bytes) != Some(mtime) {
             continue;
         }
         // From a copy, so it can't be swapped for something else between the check and the decode.
-        let Some(copy) = in_memory(&bytes) else {
-            continue;
-        };
+        let Some(copy) = in_memory(&bytes) else { continue };
         match decode(copy, cancel, READ_LIMIT) {
             Ok(image) => return Some(shown(&image, job.side)),
             // The computer is busy, or the decoder can't run: making one wouldn't do better, and
@@ -497,22 +409,12 @@ fn look(job: &Job, cx: &Cx, cancel: &OwnedFd) -> Option<Outcome> {
 
 /// A file from the cache, if it's a file and no bigger than a thumbnail could be.
 fn read_small(path: &Path) -> Option<Vec<u8>> {
-    let mut file = File::options()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-        .open(path)
-        .ok()?;
-    if !file
-        .metadata()
-        .is_ok_and(|m| m.is_file() && m.len() <= thumbcache::MAX_THUMBNAIL)
-    {
+    let mut file = File::options().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW).open(path).ok()?;
+    if !file.metadata().is_ok_and(|m| m.is_file() && m.len() <= thumbcache::MAX_THUMBNAIL) {
         return None;
     }
     let mut bytes = Vec::new();
-    Read::by_ref(&mut file)
-        .take(thumbcache::MAX_THUMBNAIL)
-        .read_to_end(&mut bytes)
-        .ok()?;
+    Read::by_ref(&mut file).take(thumbcache::MAX_THUMBNAIL).read_to_end(&mut bytes).ok()?;
     Some(bytes)
 }
 
@@ -525,10 +427,7 @@ fn in_memory(bytes: &[u8]) -> Option<File> {
 }
 
 fn failed_before(cx: &Cx, path: &Path, mtime: i64) -> bool {
-    read_small(&thumbcache::failure(&cx.cache_home, path)).is_some_and(|note| {
-        thumbcache::recorded_mtime(&note) == Some(mtime)
-            && thumbcache::text(&note, "Software") == Some(SOFTWARE.as_bytes())
-    })
+    read_small(&thumbcache::failure(&cx.cache_home, path)).is_some_and(|note| thumbcache::recorded_mtime(&note) == Some(mtime) && thumbcache::text(&note, "Software") == Some(SOFTWARE.as_bytes()))
 }
 
 /// Why there's no picture.
@@ -548,9 +447,7 @@ enum Why {
 fn decode(input: File, cancel: &OwnedFd, limit: Duration) -> Result<ImageBuf, Why> {
     let mut helper = Helper::spawn_thumbnail(input).map_err(|_| Why::CantRun)?;
     match helper.wait(cancel, limit) {
-        Waited::Exited(status) if status.success() => {
-            ImageBuf::from_memfd(&helper.output).ok_or(Why::Failed)
-        }
+        Waited::Exited(status) if status.success() => ImageBuf::from_memfd(&helper.output).ok_or(Why::Failed),
         Waited::Exited(status) => Err(match (status.code(), status.signal()) {
             (Some(decode::EXIT_UNSUPPORTED), _) => Why::Unsupported,
             (Some(decode::EXIT_NO_SANDBOX), _) | (None, Some(libc::SIGSYS)) => Why::CantRun,
@@ -566,9 +463,7 @@ fn decode(input: File, cancel: &OwnedFd, limit: Duration) -> Result<ImageBuf, Wh
 
 /// Makes a thumbnail, and keeps it in the cache, or notes that it can't be made.
 fn make(job: &Job, cx: &Cx, stop: &OwnedFd) -> Outcome {
-    let Ok(meta) = std::fs::metadata(&job.path) else {
-        return Outcome::Nothing;
-    };
+    let Ok(meta) = std::fs::metadata(&job.path) else { return Outcome::Nothing };
     let mtime = meta.mtime();
     let made = match job.media {
         Media::Image => match preview::reopen(&job.path) {
@@ -593,16 +488,7 @@ fn make(job: &Job, cx: &Cx, stop: &OwnedFd) -> Outcome {
             shown(&image, job.side)
         }
         Err(Why::Failed) => {
-            if keep
-                && let Some(note) = encode(
-                    1,
-                    1,
-                    &[0; 4],
-                    &thumbcache::thumbnail_uri(&job.path),
-                    mtime,
-                    SOFTWARE,
-                )
-            {
+            if keep && let Some(note) = encode(1, 1, &[0; 4], &thumbcache::thumbnail_uri(&job.path), mtime, SOFTWARE) {
                 let _ = write_new(&thumbcache::failure(&cx.cache_home, &job.path), &note);
             }
             Outcome::Nothing
@@ -613,17 +499,12 @@ fn make(job: &Job, cx: &Cx, stop: &OwnedFd) -> Outcome {
 }
 
 /// What happened to a jailed program, as far as a thumbnail goes.
-fn ran(
-    result: Result<(std::process::ExitStatus, OwnedFd), NotRun>,
-    stop: &OwnedFd,
-) -> Result<OwnedFd, Why> {
+fn ran(result: Result<(std::process::ExitStatus, OwnedFd), NotRun>, stop: &OwnedFd) -> Result<OwnedFd, Why> {
     match result {
         Ok((status, output)) if status.success() => Ok(output),
         Ok(_) => Err(Why::Failed),
         Err(NotRun::NoBubblewrap) => Err(Why::CantRun),
-        Err(NotRun::Stopped) if preview::cancelled_within(stop, Duration::ZERO) => {
-            Err(Why::Stopped)
-        }
+        Err(NotRun::Stopped) if preview::cancelled_within(stop, Duration::ZERO) => Err(Why::Stopped),
         // It couldn't start, or ran out of time on a busy computer: neither is the file's fault.
         Err(NotRun::Stopped) => Err(Why::CantRun),
     }
@@ -632,13 +513,7 @@ fn ran(
 /// Decodes the PNG a program wrote, which it might have got wrong.
 fn decode_output(output: OwnedFd, stop: &OwnedFd) -> Result<ImageBuf, Why> {
     seek(&output, SeekFrom::Start(0)).map_err(|_| Why::Failed)?;
-    decode(File::from(output), stop, MAKE_LIMIT).map_err(|why| {
-        if why == Why::Unsupported {
-            Why::Failed
-        } else {
-            why
-        }
-    })
+    decode(File::from(output), stop, MAKE_LIMIT).map_err(|why| if why == Why::Unsupported { Why::Failed } else { why })
 }
 
 /// A picture by the system's thumbnailer for the file's type, for pictures the decoder can't
@@ -652,18 +527,10 @@ fn by_thumbnailer(path: &Path, cx: &Cx, stop: &OwnedFd) -> Result<ImageBuf, Why>
     let ext = tools::extension(path);
     let mut tried = Err(Why::Unsupported);
     for thumbnailer in cx.kinds.thumbnailers().find_all(mime) {
-        let Some(program) = thumbnailer.program(&[PathBuf::from(tools::PROGRAMS)]) else {
-            continue;
-        };
-        let Some(argv) = tools::thumbnailer(
-            |input, output| thumbnailer.command(&program, input, output, thumbcache::NORMAL_PIXELS),
-            &ext,
-        ) else {
-            continue;
-        };
+        let Some(program) = thumbnailer.program(&[PathBuf::from(tools::PROGRAMS)]) else { continue };
+        let Some(argv) = tools::thumbnailer(|input, output| thumbnailer.command(&program, input, output, thumbcache::NORMAL_PIXELS), &ext) else { continue };
         let file = preview::reopen(path).ok_or(Why::CantRun)?;
-        tried = ran(preview::run_tool(&argv, file, Some(&ext), stop), stop)
-            .and_then(|out| decode_output(out, stop));
+        tried = ran(preview::run_tool(&argv, file, Some(&ext), stop), stop).and_then(|out| decode_output(out, stop));
         if matches!(tried, Ok(_) | Err(Why::Stopped)) {
             break;
         }
@@ -678,15 +545,7 @@ fn by_ffmpeg(path: &Path, stop: &OwnedFd) -> Result<ImageBuf, Why> {
     }
     let ext = tools::extension(path);
     let file = preview::reopen(path).ok_or(Why::CantRun)?;
-    let output = ran(
-        preview::run_tool(
-            &tools::video_frame(&ext, thumbcache::NORMAL_PIXELS),
-            file,
-            Some(&ext),
-            stop,
-        ),
-        stop,
-    )?;
+    let output = ran(preview::run_tool(&tools::video_frame(&ext, thumbcache::NORMAL_PIXELS), file, Some(&ext), stop), stop)?;
     decode_output(output, stop)
 }
 
@@ -694,24 +553,14 @@ fn by_ffmpeg(path: &Path, stop: &OwnedFd) -> Result<ImageBuf, Why> {
 fn encode(w: u32, h: u32, rgba: &[u8], uri: &str, mtime: i64, software: &str) -> Option<Vec<u8>> {
     use image::ImageEncoder;
     let mut plain = Vec::new();
-    image::codecs::png::PngEncoder::new_with_quality(
-        &mut plain,
-        image::codecs::png::CompressionType::Fast,
-        image::codecs::png::FilterType::Adaptive,
-    )
-    .write_image(rgba, w, h, image::ExtendedColorType::Rgba8)
-    .ok()?;
+    image::codecs::png::PngEncoder::new_with_quality(&mut plain, image::codecs::png::CompressionType::Fast, image::codecs::png::FilterType::Adaptive).write_image(rgba, w, h, image::ExtendedColorType::Rgba8).ok()?;
     // The encoder doesn't write text, so it goes in after the header, which always comes first.
     const IHDR_END: usize = 8 + 4 + 4 + 13 + 4;
     if plain.get(12..16) != Some(b"IHDR") || plain.len() < IHDR_END {
         return None;
     }
     let mut out = plain[..IHDR_END].to_vec();
-    for (key, value) in [
-        ("Thumb::URI", uri.to_string()),
-        ("Thumb::MTime", mtime.to_string()),
-        ("Software", software.to_string()),
-    ] {
+    for (key, value) in [("Thumb::URI", uri.to_string()), ("Thumb::MTime", mtime.to_string()), ("Software", software.to_string())] {
         let body = [key.as_bytes(), b"\0", value.as_bytes()].concat();
         out.extend_from_slice(&(body.len() as u32).to_be_bytes());
         let typed = [&b"tEXt"[..], &body].concat();
@@ -728,11 +577,7 @@ fn crc32(bytes: &[u8]) -> u32 {
     for &b in bytes {
         crc ^= b as u32;
         for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                0xedb8_8320 ^ (crc >> 1)
-            } else {
-                crc >> 1
-            };
+            crc = if crc & 1 != 0 { 0xedb8_8320 ^ (crc >> 1) } else { crc >> 1 };
         }
     }
     !crc
@@ -743,22 +588,9 @@ fn crc32(bytes: &[u8]) -> u32 {
 fn write_new(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let dir = target.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
-    let tmp = dir.join(format!(
-        ".gannet-{}-{}.png",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let written = File::options()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-        .and_then(|mut f| f.write_all(bytes))
-        .and_then(|()| std::fs::rename(&tmp, target));
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    let tmp = dir.join(format!(".gannet-{}-{}.png", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let written = File::options().write(true).create_new(true).mode(0o600).open(&tmp).and_then(|mut f| f.write_all(bytes)).and_then(|()| std::fs::rename(&tmp, target));
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -789,18 +621,10 @@ fn fit_pixels(w: u32, h: u32, rgba: &[u8], side: u32) -> Option<Pic> {
     }
     let side = (side as usize).max(1);
     if s <= side {
-        return Some(Pic {
-            w: s as u32,
-            h: s as u32,
-            rgba: square,
-        });
+        return Some(Pic { w: s as u32, h: s as u32, rgba: square });
     }
     let rgba = preview::box_scale(&square, s, s, side, side, &AtomicBool::new(false))?;
-    Some(Pic {
-        w: side as u32,
-        h: side as u32,
-        rgba,
-    })
+    Some(Pic { w: side as u32, h: side as u32, rgba })
 }
 
 #[cfg(test)]
@@ -812,8 +636,7 @@ mod tests {
 
     impl Scratch {
         fn new(tag: &str) -> Self {
-            let dir = std::env::temp_dir()
-                .join(format!("gannet-test-thumbs-{}-{tag}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("gannet-test-thumbs-{}-{tag}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             Self(dir)
@@ -832,21 +655,11 @@ mod tests {
 
     fn hub() -> (Hub, std::sync::mpsc::Receiver<Msg>) {
         let (tx, rx) = std::sync::mpsc::channel();
-        (
-            Hub {
-                tx,
-                wake: Arc::new(eventfd(0, EventfdFlags::CLOEXEC).unwrap()),
-            },
-            rx,
-        )
+        (Hub { tx, wake: Arc::new(eventfd(0, EventfdFlags::CLOEXEC).unwrap()) }, rx)
     }
 
     fn thumbs() -> Thumbs {
-        Thumbs::new(
-            hub().0,
-            PathBuf::from("/nowhere"),
-            Arc::new(Kinds::default()),
-        )
+        Thumbs::new(hub().0, PathBuf::from("/nowhere"), Arc::new(Kinds::default()))
     }
 
     fn row(name: &str, mtime: Option<i64>) -> (PathBuf, Media, Option<i64>) {
@@ -855,28 +668,16 @@ mod tests {
 
     fn queued(t: &Thumbs) -> (Vec<String>, Vec<String>) {
         let q = t.shared.queue.lock().unwrap();
-        let names = |lane: &VecDeque<Job>| {
-            lane.iter()
-                .map(|j| j.path.file_name().unwrap().to_string_lossy().into_owned())
-                .collect()
-        };
+        let names = |lane: &VecDeque<Job>| lane.iter().map(|j| j.path.file_name().unwrap().to_string_lossy().into_owned()).collect();
         (names(&q.reading), names(&q.making))
     }
 
     fn done(t: &mut Thumbs, name: &str, outcome: Outcome) -> bool {
-        t.on_done(Done {
-            path: PathBuf::from(format!("/f/{name}")),
-            side: t.side,
-            outcome,
-        })
+        t.on_done(Done { path: PathBuf::from(format!("/f/{name}")), side: t.side, outcome })
     }
 
     fn pic() -> Outcome {
-        Outcome::Shown(Arc::new(Pic {
-            w: 1,
-            h: 1,
-            rgba: vec![0; 4],
-        }))
+        Outcome::Shown(Arc::new(Pic { w: 1, h: 1, rgba: vec![0; 4] }))
     }
 
     #[test]
@@ -893,10 +694,7 @@ mod tests {
         let mut t = thumbs();
         assert!(t.plan(&[row("a", Some(1)), row("b", None)], 20));
         assert_eq!(queued(&t).0, ["a", "b"]);
-        assert!(
-            !t.plan(&[row("a", Some(1)), row("b", None)], 20),
-            "nothing new"
-        );
+        assert!(!t.plan(&[row("a", Some(1)), row("b", None)], 20), "nothing new");
         assert_eq!(queued(&t).0, ["a", "b"]);
         assert_eq!(t.waiting(), 2);
     }
@@ -905,34 +703,16 @@ mod tests {
     fn rows_scrolled_past_are_dropped_and_asked_again_when_back() {
         let mut t = thumbs();
         t.plan(&[row("a", None), row("b", None)], 20);
-        t.shared.queue.lock().unwrap().making.push_back(Job {
-            path: "/f/c".into(),
-            media: Media::Video,
-            side: 20,
-        });
+        t.shared.queue.lock().unwrap().making.push_back(Job { path: "/f/c".into(), media: Media::Video, side: 20 });
         t.plan(&[row("b", None), row("d", None)], 20);
-        assert_eq!(
-            queued(&t),
-            (vec!["b".to_string(), "d".to_string()], vec![]),
-            "a and c are gone from both queues"
-        );
+        assert_eq!(queued(&t), (vec!["b".to_string(), "d".to_string()], vec![]), "a and c are gone from both queues");
         assert_eq!(t.waiting(), 2, "and a is no longer waited on");
         t.plan(&[row("a", None)], 20);
         assert_eq!(queued(&t).0, ["a"], "back on screen, it's asked for again");
         // What the cache reader checks before passing one on to be made.
-        assert!(
-            t.shared
-                .queue
-                .lock()
-                .unwrap()
-                .on_screen
-                .contains(Path::new("/f/a"))
-        );
+        assert!(t.shared.queue.lock().unwrap().on_screen.contains(Path::new("/f/a")));
         t.plan(&[], 20);
-        assert!(
-            t.shared.queue.lock().unwrap().on_screen.is_empty() && queued(&t).0.is_empty(),
-            "a folder with none"
-        );
+        assert!(t.shared.queue.lock().unwrap().on_screen.is_empty() && queued(&t).0.is_empty(), "a folder with none");
     }
 
     #[test]
@@ -941,17 +721,9 @@ mod tests {
         let stop = Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).unwrap());
         t.plan(&[row("a", None)], 20);
         t.shared.queue.lock().unwrap().reading.clear();
-        t.shared
-            .queue
-            .lock()
-            .unwrap()
-            .running
-            .push(("/f/a".into(), stop.clone()));
+        t.shared.queue.lock().unwrap().running.push(("/f/a".into(), stop.clone()));
         t.plan(&[row("a", None)], 20);
-        assert!(
-            !preview::cancelled_within(&stop, Duration::ZERO),
-            "still on screen"
-        );
+        assert!(!preview::cancelled_within(&stop, Duration::ZERO), "still on screen");
         t.plan(&[row("b", None)], 20);
         assert!(preview::cancelled_within(&stop, Duration::ZERO));
         // It comes back stopped, and is asked for again when it's back.
@@ -968,16 +740,10 @@ mod tests {
         assert!(done(&mut t, "a", pic()));
         assert!(done(&mut t, "b", Outcome::Nothing));
         assert!(t.picture(Path::new("/f/a")).is_some() && t.picture(Path::new("/f/b")).is_none());
-        assert!(
-            !t.plan(&[row("a", Some(5)), row("b", Some(9))], 20),
-            "b's time is only now known: what came back is for it"
-        );
+        assert!(!t.plan(&[row("a", Some(5)), row("b", Some(9))], 20), "b's time is only now known: what came back is for it");
         assert!(t.plan(&[row("a", Some(6)), row("b", Some(9))], 20));
         assert_eq!(queued(&t).0, ["a"], "a has changed");
-        assert!(
-            t.picture(Path::new("/f/a")).is_none(),
-            "and its old picture isn't shown meanwhile"
-        );
+        assert!(t.picture(Path::new("/f/a")).is_none(), "and its old picture isn't shown meanwhile");
         assert!(!t.plan(&[row("a", Some(6))], 20));
         assert!(!done(&mut t, "zzz", pic()), "nothing asked for it");
     }
@@ -988,14 +754,7 @@ mod tests {
         t.plan(&[row("a", None)], 20);
         t.shared.queue.lock().unwrap().reading.clear();
         assert!(t.plan(&[row("a", None)], 40), "at another scale");
-        assert!(
-            !t.on_done(Done {
-                path: "/f/a".into(),
-                side: 20,
-                outcome: pic()
-            }),
-            "the old size's answer"
-        );
+        assert!(!t.on_done(Done { path: "/f/a".into(), side: 20, outcome: pic() }), "the old size's answer");
         assert!(t.picture(Path::new("/f/a")).is_none());
         assert_eq!(queued(&t).0, ["a"]);
     }
@@ -1006,11 +765,7 @@ mod tests {
         let rows: Vec<_> = (0..KEEP + 50).map(|i| row(&i.to_string(), None)).collect();
         for r in &rows[..KEEP] {
             t.plan(std::slice::from_ref(r), 20);
-            t.on_done(Done {
-                path: r.0.clone(),
-                side: 20,
-                outcome: pic(),
-            });
+            t.on_done(Done { path: r.0.clone(), side: 20, outcome: pic() });
         }
         t.plan(&rows[KEEP..], 20);
         assert_eq!(t.known.len(), KEEP);
@@ -1025,15 +780,7 @@ mod tests {
         // 4x2: left half red, right half blue, so the middle square is half of each.
         let mut px = Vec::new();
         for _ in 0..2 {
-            px.extend_from_slice(
-                &[
-                    [255, 0, 0, 255],
-                    [255, 0, 0, 255],
-                    [0, 0, 255, 255],
-                    [0, 0, 255, 255],
-                ]
-                .concat(),
-            );
+            px.extend_from_slice(&[[255, 0, 0, 255], [255, 0, 0, 255], [0, 0, 255, 255], [0, 0, 255, 255]].concat());
         }
         let p = fit_pixels(4, 2, &px, 4).unwrap();
         assert_eq!((p.w, p.h), (2, 2), "small ones aren't made bigger");
@@ -1043,16 +790,9 @@ mod tests {
         assert_eq!((p.w, p.h, p.rgba.len()), (20, 20, 20 * 20 * 4));
         assert_eq!(p.rgba[0], 200);
         let p = fit_pixels(10, 300, &vec![9u8; 10 * 300 * 4], 20).unwrap();
-        assert_eq!(
-            (p.w, p.h),
-            (10, 10),
-            "a thin strip is its middle, not stretched"
-        );
+        assert_eq!((p.w, p.h), (10, 10), "a thin strip is its middle, not stretched");
         // Less than half the size would be a dot where the icon was.
-        assert!(
-            fit_pixels(1000, 3, &vec![9u8; 1000 * 3 * 4], 20).is_none(),
-            "a banner"
-        );
+        assert!(fit_pixels(1000, 3, &vec![9u8; 1000 * 3 * 4], 20).is_none(), "a banner");
         assert!(fit_pixels(1, 1, &[9; 4], 20).is_none(), "a single pixel");
     }
 
@@ -1066,12 +806,7 @@ mod tests {
             assert!(!done(&mut t, "a", Outcome::Stopped));
         }
         t.plan(&[row("a", None)], 20);
-        assert_eq!(
-            t.order.iter().filter(|p| p.ends_with("a")).count(),
-            1,
-            "{:?}",
-            t.order
-        );
+        assert_eq!(t.order.iter().filter(|p| p.ends_with("a")).count(), 1, "{:?}", t.order);
     }
 
     #[test]
@@ -1085,42 +820,17 @@ mod tests {
     fn thumbnails_written_say_what_they_are_of() {
         let s = Scratch::new("written");
         let target = s.path().join("cache/thumbnails/normal/x.png");
-        let png = encode(
-            2,
-            1,
-            &[1, 2, 3, 255, 4, 5, 6, 128],
-            "file:///a%20b.png",
-            1234,
-            "Gannet",
-        )
-        .unwrap();
+        let png = encode(2, 1, &[1, 2, 3, 255, 4, 5, 6, 128], "file:///a%20b.png", 1234, "Gannet").unwrap();
         write_new(&target, &png).unwrap();
         let bytes = std::fs::read(&target).unwrap();
         assert_eq!(thumbcache::recorded_mtime(&bytes), Some(1234));
-        assert_eq!(
-            thumbcache::text(&bytes, "Thumb::URI"),
-            Some(&b"file:///a%20b.png"[..])
-        );
+        assert_eq!(thumbcache::text(&bytes, "Thumb::URI"), Some(&b"file:///a%20b.png"[..]));
         let decoded = image::load_from_memory(&bytes).unwrap().into_rgba8();
         assert_eq!(decoded.as_raw(), &[1, 2, 3, 255, 4, 5, 6, 128]);
         use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert_eq!(
-            std::fs::metadata(target.parent().unwrap())
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o700
-        );
-        assert_eq!(
-            std::fs::read_dir(target.parent().unwrap()).unwrap().count(),
-            1,
-            "nothing left over"
-        );
+        assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(target.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::read_dir(target.parent().unwrap()).unwrap().count(), 1, "nothing left over");
         // Replacing one is whole too.
         write_new(&target, b"second").unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"second");
@@ -1129,21 +839,10 @@ mod tests {
     #[test]
     fn failures_are_believed_only_for_the_same_file_and_version() {
         let s = Scratch::new("failures");
-        let cx = Cx {
-            cache_home: s.path().to_path_buf(),
-            kinds: Arc::new(Kinds::default()),
-        };
+        let cx = Cx { cache_home: s.path().to_path_buf(), kinds: Arc::new(Kinds::default()) };
         let file = s.path().join("broken.png");
         let note = |mtime, software| {
-            let png = encode(
-                1,
-                1,
-                &[0; 4],
-                &thumbcache::thumbnail_uri(&file),
-                mtime,
-                software,
-            )
-            .unwrap();
+            let png = encode(1, 1, &[0; 4], &thumbcache::thumbnail_uri(&file), mtime, software).unwrap();
             write_new(&thumbcache::failure(s.path(), &file), &png).unwrap();
         };
         assert!(!failed_before(&cx, &file, 10));

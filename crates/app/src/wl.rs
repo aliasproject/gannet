@@ -7,38 +7,20 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gannet_core::clipboard;
 use rustix::fs::{MemfdFlags, ftruncate, memfd_create};
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
-use rustix::time::{
-    Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, Timespec, timerfd_create,
-    timerfd_settime,
-};
+use rustix::time::{Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, Timespec, timerfd_create, timerfd_settime};
+use gannet_core::clipboard;
 use wayland_client::protocol::wl_data_device_manager::DndAction;
-use wayland_client::protocol::{
-    wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
-    wl_data_source, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
-};
-use wayland_client::{
-    Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, event_created_child,
-};
-use wayland_protocols::wp::cursor_shape::v1::client::{
-    wp_cursor_shape_device_v1 as cursor_dev, wp_cursor_shape_manager_v1 as cursor_mgr,
-};
-use wayland_protocols::wp::fractional_scale::v1::client::{
-    wp_fractional_scale_manager_v1 as frac_mgr, wp_fractional_scale_v1 as frac,
-};
-use wayland_protocols::wp::text_input::zv3::client::{
-    zwp_text_input_manager_v3 as input_mgr, zwp_text_input_v3 as text_input,
-};
+use wayland_client::protocol::{wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, event_created_child};
+use wayland_protocols::wp::cursor_shape::v1::client::{wp_cursor_shape_device_v1 as cursor_dev, wp_cursor_shape_manager_v1 as cursor_mgr};
+use wayland_protocols::wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1 as frac_mgr, wp_fractional_scale_v1 as frac};
+use wayland_protocols::wp::text_input::zv3::client::{zwp_text_input_manager_v3 as input_mgr, zwp_text_input_v3 as text_input};
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
-use wayland_protocols::xdg::decoration::zv1::client::{
-    zxdg_decoration_manager_v1 as deco_mgr, zxdg_toplevel_decoration_v1 as deco,
-};
+use wayland_protocols::xdg::decoration::zv1::client::{zxdg_decoration_manager_v1 as deco_mgr, zxdg_toplevel_decoration_v1 as deco};
 use wayland_protocols::xdg::dialog::v1::client::{xdg_dialog_v1, xdg_wm_dialog_v1};
-use wayland_protocols::xdg::foreign::zv2::client::{
-    zxdg_exported_v2, zxdg_exporter_v2, zxdg_imported_v2, zxdg_importer_v2,
-};
+use wayland_protocols::xdg::foreign::zv2::client::{zxdg_exported_v2, zxdg_exporter_v2, zxdg_imported_v2, zxdg_importer_v2};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use xkbcommon::xkb;
 
@@ -47,10 +29,7 @@ use crate::ime::{self, Composing, Fed, FieldId, Step, Typing};
 
 /// The smallest the window can be dragged, in logical pixels: the sidebar, a usable list
 /// and a few rows. A tiling layout can still make it smaller, so the app has to cope.
-const MIN_SIZE: (i32, i32) = (
-    gannet_core::tokens::size::MIN_WINDOW_WIDTH as i32,
-    gannet_core::tokens::size::MIN_WINDOW_HEIGHT as i32,
-);
+const MIN_SIZE: (i32, i32) = (gannet_core::tokens::size::MIN_WINDOW_WIDTH as i32, gannet_core::tokens::size::MIN_WINDOW_HEIGHT as i32);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Mods {
@@ -77,31 +56,17 @@ pub enum Cursor {
 pub enum Input {
     Mods(Mods),
     /// `repeat` if this comes from the key being held rather than pressed.
-    Key {
-        keysym: u32,
-        utf8: String,
-        mods: Mods,
-        repeat: bool,
-    },
+    Key { keysym: u32, utf8: String, mods: Mods, repeat: bool },
     /// An input method changed what it's composing, or put text in the field. An empty step
     /// means it has gone, and what it was composing with it. With the field it's for, as another
     /// may have the keyboard by the time this is read.
     Ime(FieldId, Step),
-    Move {
-        x: f64,
-        y: f64,
-    },
+    Move { x: f64, y: f64 },
     Leave,
     /// Linux button code, like BTN_LEFT.
-    Button {
-        button: u32,
-        pressed: bool,
-    },
+    Button { button: u32, pressed: bool },
     /// Positive scrolls down. `lines` for a wheel, `pixels` for a touchpad, in logical units.
-    Scroll {
-        lines: f64,
-        pixels: f64,
-    },
+    Scroll { lines: f64, pixels: f64 },
     Resized,
     Close,
     Focus(bool),
@@ -109,19 +74,8 @@ pub enum Input {
     ClipboardLost,
     /// A Wayland drag over this window, from any program, this one included.
     /// `picture`: it carries a picture, as a browser does, which is saved as a new file.
-    DragEnter {
-        x: f64,
-        y: f64,
-        files: bool,
-        picture: bool,
-        can_copy: bool,
-        can_move: bool,
-        marker: Option<clipboard::DragMarker>,
-    },
-    DragMove {
-        x: f64,
-        y: f64,
-    },
+    DragEnter { x: f64, y: f64, files: bool, picture: bool, can_copy: bool, can_move: bool, marker: Option<clipboard::DragMarker> },
+    DragMove { x: f64, y: f64 },
     DragLeave,
     DragDrop,
     /// The Wayland drag this window started was dropped. The receiver may still be reading.
@@ -208,9 +162,7 @@ struct Told {
 impl TextInput {
     /// Tells the input method about the field with the keyboard, if that's changed.
     fn tell(&mut self, now: Option<Typing>) {
-        let Some(proxy) = self.proxy.clone().filter(|_| self.here) else {
-            return;
-        };
+        let Some(proxy) = self.proxy.clone().filter(|_| self.here) else { return };
         let Some(t) = now else {
             if self.told.take().is_some() {
                 proxy.disable();
@@ -218,11 +170,7 @@ impl TextInput {
             }
             return;
         };
-        let (text, caret, anchor) = if t.secret {
-            ("", 0, 0)
-        } else {
-            ime::around(t.field)
-        };
+        let (text, caret, anchor) = if t.secret { ("", 0, 0) } else { ime::around(t.field) };
         let new = self.told.as_ref().is_none_or(|o| o.id != t.id);
         if new {
             // Off and on again, which drops what it was composing for the last field.
@@ -233,44 +181,24 @@ impl TextInput {
             self.behind = false;
             self.step = Step::default();
             let (hint, purpose) = if t.secret {
-                (
-                    text_input::ContentHint::SensitiveData | text_input::ContentHint::HiddenText,
-                    text_input::ContentPurpose::Password,
-                )
+                (text_input::ContentHint::SensitiveData | text_input::ContentHint::HiddenText, text_input::ContentPurpose::Password)
             } else {
-                (
-                    text_input::ContentHint::None,
-                    text_input::ContentPurpose::Normal,
-                )
+                (text_input::ContentHint::None, text_input::ContentPurpose::Normal)
             };
             proxy.set_content_type(hint, purpose);
-        } else if self.behind
-            || self.told.as_ref().is_some_and(|o| {
-                o.text == text && (o.caret, o.anchor, o.at) == (caret, anchor, t.caret)
-            })
-        {
+        } else if self.behind || self.told.as_ref().is_some_and(|o| o.text == text && (o.caret, o.anchor, o.at) == (caret, anchor, t.caret)) {
             self.its_own = false;
             return;
         }
         if !t.secret {
             proxy.set_surrounding_text(text.to_string(), caret, anchor);
-            proxy.set_text_change_cause(if self.its_own && !new {
-                text_input::ChangeCause::InputMethod
-            } else {
-                text_input::ChangeCause::Other
-            });
+            proxy.set_text_change_cause(if self.its_own && !new { text_input::ChangeCause::InputMethod } else { text_input::ChangeCause::Other });
         }
         if let Some(r) = t.caret {
             proxy.set_cursor_rectangle(r.x, r.y, r.w, r.h);
         }
         self.its_own = false;
-        self.told = Some(Told {
-            id: t.id,
-            text: text.to_string(),
-            caret,
-            anchor,
-            at: t.caret,
-        });
+        self.told = Some(Told { id: t.id, text: text.to_string(), caret, anchor, at: t.caret });
         self.commit(&proxy);
     }
 
@@ -279,11 +207,7 @@ impl TextInput {
     fn done(&mut self, serial: u32) -> Option<(FieldId, Step)> {
         let step = std::mem::take(&mut self.step);
         // The counts wrap, so which is older is told by the way round that's nearer.
-        let id = self
-            .told
-            .as_ref()
-            .filter(|_| serial.wrapping_sub(self.since) as i32 >= 0)?
-            .id;
+        let id = self.told.as_ref().filter(|_| serial.wrapping_sub(self.since) as i32 >= 0)?.id;
         self.behind = serial != self.commits;
         self.its_own = true;
         Some((id, step))
@@ -378,11 +302,7 @@ pub struct State {
     /// A dropped drag's source, kept until the receiver has read it. It's held apart so that
     /// a new drag can't destroy it, and its last events can't end a new drag.
     finishing_source: Option<(wl_data_source::WlDataSource, Arc<Offer>)>,
-    dnd_icon: Option<(
-        wl_surface::WlSurface,
-        Buffer,
-        Option<wp_viewport::WpViewport>,
-    )>,
+    dnd_icon: Option<(wl_surface::WlSurface, Buffer, Option<wp_viewport::WpViewport>)>,
     source: Option<wl_data_source::WlDataSource>,
     offer: Option<Arc<Offer>>,
     cursor_now: Cursor,
@@ -405,16 +325,8 @@ impl Wl {
     /// handle as the program exported it with xdg-foreign, and `modal` asks the compositor to
     /// keep that window from being used meanwhile. A compositor without either protocol just
     /// opens a window of its own.
-    pub fn connect_dialog(
-        title: &str,
-        app_id: &str,
-        w: i32,
-        h: i32,
-        parent: Option<&str>,
-        modal: bool,
-    ) -> Result<Self, String> {
-        let conn = Connection::connect_to_env()
-            .map_err(|e| format!("can't connect to a Wayland compositor: {e}"))?;
+    pub fn connect_dialog(title: &str, app_id: &str, w: i32, h: i32, parent: Option<&str>, modal: bool) -> Result<Self, String> {
+        let conn = Connection::connect_to_env().map_err(|e| format!("can't connect to a Wayland compositor: {e}"))?;
         let mut queue = conn.new_event_queue();
         let qh = queue.handle();
         let _registry = conn.display().get_registry(&qh, ());
@@ -463,11 +375,7 @@ impl Wl {
             repeat_delay: 400,
             repeat_rate: 30,
             repeat_key: None,
-            repeat_timer: timerfd_create(
-                TimerfdClockId::Monotonic,
-                TimerfdFlags::CLOEXEC | TimerfdFlags::NONBLOCK,
-            )
-            .ok(),
+            repeat_timer: timerfd_create(TimerfdClockId::Monotonic, TimerfdFlags::CLOEXEC | TimerfdFlags::NONBLOCK).ok(),
             pointer_serial: 0,
             input_serial: 0,
             axis_lines: 0.0,
@@ -488,17 +396,9 @@ impl Wl {
             offer: None,
             cursor_now: Cursor::Default,
         };
-        queue
-            .roundtrip(&mut state)
-            .map_err(|e| format!("Wayland: {e}"))?;
-        let compositor = state
-            .compositor
-            .clone()
-            .ok_or("the compositor lacks wl_compositor")?;
-        let wm_base = state
-            .wm_base
-            .clone()
-            .ok_or("the compositor lacks xdg_wm_base")?;
+        queue.roundtrip(&mut state).map_err(|e| format!("Wayland: {e}"))?;
+        let compositor = state.compositor.clone().ok_or("the compositor lacks wl_compositor")?;
+        let wm_base = state.wm_base.clone().ok_or("the compositor lacks xdg_wm_base")?;
         state.shm.as_ref().ok_or("the compositor lacks wl_shm")?;
         let surface = compositor.create_surface(&qh, ());
         let xs = wm_base.get_xdg_surface(&surface, &qh, ());
@@ -507,8 +407,7 @@ impl Wl {
         top.set_app_id(app_id.to_string());
         top.set_min_size(MIN_SIZE.0, MIN_SIZE.1);
         if let Some(m) = &state.deco_manager {
-            m.get_toplevel_decoration(&top, &qh, ())
-                .set_mode(deco::Mode::ServerSide);
+            m.get_toplevel_decoration(&top, &qh, ()).set_mode(deco::Mode::ServerSide);
         }
         if let (Some(v), Some(f)) = (&state.viewporter, &state.frac_manager) {
             state.viewport = Some(v.get_viewport(&surface, &qh, ()));
@@ -534,12 +433,7 @@ impl Wl {
         state.xdg_surface = Some(xs);
         state.toplevel = Some(top);
         conn.flush().map_err(|e| format!("Wayland: {e}"))?;
-        Ok(Self {
-            conn,
-            queue,
-            qh,
-            state,
-        })
+        Ok(Self { conn, queue, qh, state })
     }
 
     pub fn set_title(&self, title: &str) {
@@ -552,11 +446,7 @@ impl Wl {
     /// The handle comes with the compositor's next events. Nothing happens on a compositor
     /// without the protocol.
     pub fn export(&mut self) {
-        if let (Some(e), Some(surface), None) = (
-            &self.state.exporter,
-            &self.state.surface,
-            &self.state.exported,
-        ) {
+        if let (Some(e), Some(surface), None) = (&self.state.exporter, &self.state.surface, &self.state.exported) {
             self.state.exported = Some((e.export_toplevel(surface, &self.qh, ()), None));
         }
     }
@@ -599,11 +489,7 @@ impl Wl {
 
     /// Physical pixels per logical pixel.
     pub fn scale(&self) -> f64 {
-        if self.state.viewport.is_some() {
-            self.state.scale120 as f64 / 120.0
-        } else {
-            self.state.integer_scale as f64
-        }
+        if self.state.viewport.is_some() { self.state.scale120 as f64 / 120.0 } else { self.state.integer_scale as f64 }
     }
 
     /// True if a paint now would reach the screen soon. A pending frame means wait.
@@ -634,11 +520,7 @@ impl Wl {
         for b in self.state.buffers.iter_mut() {
             b.stale.extend(&damage);
         }
-        let surface = self
-            .state
-            .surface
-            .clone()
-            .expect("surface exists once connected");
+        let surface = self.state.surface.clone().expect("surface exists once connected");
         let b = &mut self.state.buffers[i];
         // SAFETY: ptr maps w*h u32s for this buffer's lifetime, and the compositor doesn't
         // read it: `busy` is false, so it has released the buffer.
@@ -688,9 +570,7 @@ impl Wl {
 
     /// Puts data on the clipboard. Needs a recent input serial, which it has after a key press.
     pub fn set_clipboard(&mut self, offer: Offer) {
-        let (Some(m), Some(d)) = (&self.state.data_manager, &self.state.data_device) else {
-            return;
-        };
+        let (Some(m), Some(d)) = (&self.state.data_manager, &self.state.data_device) else { return };
         let source = m.create_data_source(&self.qh, ());
         for (mime, _) in &offer.mimes {
             source.offer(mime.clone());
@@ -711,12 +591,7 @@ impl Wl {
 
     /// MIME types on the clipboard now.
     pub fn clipboard_mimes(&self) -> Vec<String> {
-        self.state
-            .selection
-            .as_ref()
-            .and_then(|o| o.data::<OfferData>())
-            .map(|d| d.mimes.lock().map(|m| m.clone()).unwrap_or_default())
-            .unwrap_or_default()
+        self.state.selection.as_ref().and_then(|o| o.data::<OfferData>()).map(|d| d.mimes.lock().map(|m| m.clone()).unwrap_or_default()).unwrap_or_default()
     }
 
     /// Asks for clipboard contents; the read end gets them, from a thread that's the
@@ -736,35 +611,19 @@ impl Wl {
     /// It offers one action, so whatever receives it does what the keys asked for.
     pub fn start_drag(&mut self, offer: Offer, move_only: bool, icon: Option<DragIcon>) {
         self.cancel_drag();
-        let (Some(m), Some(d), Some(surface)) = (
-            &self.state.data_manager,
-            &self.state.data_device,
-            &self.state.surface,
-        ) else {
+        let (Some(m), Some(d), Some(surface)) = (&self.state.data_manager, &self.state.data_device, &self.state.surface) else {
             self.state.inputs.push_back(Input::OutDragEnded);
             return;
         };
-        let icon_surface = icon
-            .as_ref()
-            .and(self.state.compositor.as_ref())
-            .map(|c| c.create_surface(&self.qh, ()));
+        let icon_surface = icon.as_ref().and(self.state.compositor.as_ref()).map(|c| c.create_surface(&self.qh, ()));
         let source = m.create_data_source(&self.qh, ());
         for (mime, _) in &offer.mimes {
             source.offer(mime.clone());
         }
         if source.version() >= 3 {
-            source.set_actions(if move_only {
-                DndAction::Move
-            } else {
-                DndAction::Copy
-            });
+            source.set_actions(if move_only { DndAction::Move } else { DndAction::Copy });
         }
-        d.start_drag(
-            Some(&source),
-            surface,
-            icon_surface.as_ref(),
-            self.state.press_serial,
-        );
+        d.start_drag(Some(&source), surface, icon_surface.as_ref(), self.state.press_serial);
         self.state.dnd_source = Some(source);
         self.state.dnd_payload = Some(Arc::new(offer));
         if let (Some(surface), Some(icon)) = (icon_surface, icon) {
@@ -774,19 +633,10 @@ impl Wl {
 
     fn show_drag_icon(&mut self, surface: wl_surface::WlSurface, icon: DragIcon) {
         let qh = self.qh.clone();
-        let viewport = self
-            .state
-            .viewporter
-            .as_ref()
-            .filter(|_| self.state.viewport.is_some())
-            .map(|v| v.get_viewport(&surface, &qh, ()));
+        let viewport = self.state.viewporter.as_ref().filter(|_| self.state.viewport.is_some()).map(|v| v.get_viewport(&surface, &qh, ()));
         // With a buffer scale, a buffer has to be a multiple of it, or the compositor closes
         // the connection. Whatever that adds is filled like the edge of the picture.
-        let multiple = if viewport.is_some() {
-            1
-        } else {
-            self.state.integer_scale.max(1)
-        };
+        let multiple = if viewport.is_some() { 1 } else { self.state.integer_scale.max(1) };
         let (bw, bh) = (round_up(icon.w, multiple), round_up(icon.h, multiple));
         let Some(buffer) = self.state.new_buffer(bw, bh, &qh) else {
             if let Some(v) = viewport {
@@ -800,10 +650,7 @@ impl Wl {
         copy_into_larger(&icon, px, bw);
         let scale = self.scale();
         match &viewport {
-            Some(v) => v.set_destination(
-                (bw as f64 / scale).ceil() as i32,
-                (bh as f64 / scale).ceil() as i32,
-            ),
+            Some(v) => v.set_destination((bw as f64 / scale).ceil() as i32, (bh as f64 / scale).ceil() as i32),
             None => surface.set_buffer_scale(multiple),
         }
         // Beside the pointer and just below it, in logical pixels. From version 5, a non-zero
@@ -832,10 +679,7 @@ impl Wl {
     pub fn accept_drop(&mut self, accept: bool) {
         self.state.drag_accepting = accept;
         if let Some(offer) = &self.state.drag_offer {
-            offer.accept(
-                self.state.drag_serial,
-                accept.then(|| drop_mime(offer)).flatten(),
-            );
+            offer.accept(self.state.drag_serial, accept.then(|| drop_mime(offer)).flatten());
         }
     }
 
@@ -849,30 +693,18 @@ impl Wl {
             offer.receive(mime.to_string(), w.as_fd());
             Some(r)
         };
-        let list = mimes
-            .iter()
-            .any(|m| m == clipboard::URI_LIST)
-            .then(|| ask(clipboard::URI_LIST))
-            .flatten();
+        let list = mimes.iter().any(|m| m == clipboard::URI_LIST).then(|| ask(clipboard::URI_LIST)).flatten();
         let image = gannet_core::webdrop::image_mime(&mimes).and_then(|m| Some((m, ask(m)?)));
         let _ = self.conn.flush();
         let (can_copy, can_move) = offer_allows(offer);
-        (list.is_some() || image.is_some()).then_some(DropRead {
-            list,
-            image,
-            can_copy,
-            can_move,
-        })
+        (list.is_some() || image.is_some()).then_some(DropRead { list, image, can_copy, can_move })
     }
 
     /// Tells the other program the drop has been dealt with. If it agreed to a move, it may
     /// then delete its side, so that's only safe to say once the files have arrived.
     pub fn finish_drop(&mut self) {
         if let Some(offer) = self.state.dropped_offer.take() {
-            let action = offer
-                .data::<OfferData>()
-                .and_then(|d| d.action.lock().ok().map(|a| *a))
-                .unwrap_or(0);
+            let action = offer.data::<OfferData>().and_then(|d| d.action.lock().ok().map(|a| *a)).unwrap_or(0);
             if self.state.dropped_accepted && action != 0 && offer.version() >= 3 {
                 offer.finish();
             }
@@ -903,19 +735,12 @@ fn copy_into_larger(icon: &DragIcon, px: &mut [u32], bw: i32) {
 
 /// What this window will agree to for a drop. Move stays out unless it's all that's on offer.
 fn allowed_actions(can_copy: bool) -> DndAction {
-    if can_copy {
-        DndAction::Copy
-    } else {
-        DndAction::Copy | DndAction::Move
-    }
+    if can_copy { DndAction::Copy } else { DndAction::Copy | DndAction::Move }
 }
 
 /// The formats an offer has.
 fn offer_mimes(offer: &wl_data_offer::WlDataOffer) -> Vec<String> {
-    offer
-        .data::<OfferData>()
-        .and_then(|d| d.mimes.lock().ok().map(|m| m.clone()))
-        .unwrap_or_default()
+    offer.data::<OfferData>().and_then(|d| d.mimes.lock().ok().map(|m| m.clone())).unwrap_or_default()
 }
 
 /// What a drop is asked for: a file list, or failing that a picture, as a browser offers.
@@ -936,14 +761,8 @@ pub struct DropRead {
 }
 
 fn offer_allows(offer: &wl_data_offer::WlDataOffer) -> (bool, bool) {
-    let bits = offer
-        .data::<OfferData>()
-        .and_then(|d| d.source_actions.lock().ok().map(|a| *a))
-        .unwrap_or(0);
-    (
-        bits & DndAction::Copy.bits() != 0,
-        bits & DndAction::Move.bits() != 0,
-    )
+    let bits = offer.data::<OfferData>().and_then(|d| d.source_actions.lock().ok().map(|a| *a)).unwrap_or(0);
+    (bits & DndAction::Copy.bits() != 0, bits & DndAction::Move.bits() != 0)
 }
 
 fn shape_of(c: Cursor) -> cursor_dev::Shape {
@@ -1002,43 +821,18 @@ impl State {
         let fd = memfd_create("gannet-buffer", MemfdFlags::CLOEXEC).ok()?;
         ftruncate(&fd, size as u64).ok()?;
         // SAFETY: fd is a new memfd of `size` bytes, mapped shared and unmapped only by Buffer::free.
-        let ptr = unsafe {
-            mmap(
-                std::ptr::null_mut(),
-                size,
-                ProtFlags::READ | ProtFlags::WRITE,
-                MapFlags::SHARED,
-                &fd,
-                0,
-            )
-            .ok()?
-        } as *mut u32;
-        let pool = self
-            .shm
-            .as_ref()?
-            .create_pool(fd.as_fd(), size as i32, qh, ());
+        let ptr = unsafe { mmap(std::ptr::null_mut(), size, ProtFlags::READ | ProtFlags::WRITE, MapFlags::SHARED, &fd, 0).ok()? } as *mut u32;
+        let pool = self.shm.as_ref()?.create_pool(fd.as_fd(), size as i32, qh, ());
         let id = self.next_buffer_id;
         self.next_buffer_id = id.wrapping_add(1);
         let wl = pool.create_buffer(0, w, h, w * 4, wl_shm::Format::Xrgb8888, qh, id);
         pool.destroy();
-        Some(Buffer {
-            wl,
-            ptr,
-            size,
-            w,
-            h,
-            busy: false,
-            stale: Region::all(),
-            retired: false,
-            id,
-        })
+        Some(Buffer { wl, ptr, size, w, h, busy: false, stale: Region::all(), retired: false, id })
     }
 
     /// After a quiet spell, frees buffers kept only for smooth scrolling.
     fn trim_spare_buffers(&mut self) {
-        let quiet = self
-            .last_frame
-            .is_none_or(|t| t.elapsed() > Duration::from_millis(500));
+        let quiet = self.last_frame.is_none_or(|t| t.elapsed() > Duration::from_millis(500));
         if !quiet {
             return;
         }
@@ -1053,24 +847,15 @@ impl State {
     }
 
     fn mods(&self) -> Mods {
-        let Some(s) = &self.xkb_state else {
-            return Mods::default();
-        };
+        let Some(s) = &self.xkb_state else { return Mods::default() };
         let on = |name: &str| s.mod_name_is_active(name, xkb::STATE_MODS_EFFECTIVE);
-        Mods {
-            ctrl: on(xkb::MOD_NAME_CTRL),
-            shift: on(xkb::MOD_NAME_SHIFT),
-            alt: on(xkb::MOD_NAME_ALT),
-            logo: on(xkb::MOD_NAME_LOGO),
-        }
+        Mods { ctrl: on(xkb::MOD_NAME_CTRL), shift: on(xkb::MOD_NAME_SHIFT), alt: on(xkb::MOD_NAME_ALT), logo: on(xkb::MOD_NAME_LOGO) }
     }
 
     /// Emits a key press for a Wayland key code. Returns whether the key was itself, rather
     /// than part of a dead key or Compose sequence, which holding it down doesn't repeat.
     fn key_event(&mut self, code: u32, repeat: bool) -> bool {
-        let Some(s) = &self.xkb_state else {
-            return false;
-        };
+        let Some(s) = &self.xkb_state else { return false };
         let kc = xkb::Keycode::new(code + 8);
         let mut keysym = s.key_get_one_sym(kc).raw();
         let mut utf8 = s.key_get_utf8(kc);
@@ -1083,37 +868,15 @@ impl State {
                 Fed::Made(sym, text) => (keysym, utf8, itself) = (sym, text, false),
             }
         }
-        self.inputs.push_back(Input::Key {
-            keysym,
-            utf8,
-            mods,
-            repeat,
-        });
+        self.inputs.push_back(Input::Key { keysym, utf8, mods, repeat });
         itself
     }
 
     fn arm_repeat(&self, on: bool) {
         let Some(fd) = &self.repeat_timer else { return };
-        let (first, every) = if on && self.repeat_rate > 0 {
-            (
-                (self.repeat_delay as i64).max(1) * 1_000_000,
-                1_000_000_000 / self.repeat_rate as i64,
-            )
-        } else {
-            (0, 0)
-        };
-        let split = |ns: i64| Timespec {
-            tv_sec: ns / 1_000_000_000,
-            tv_nsec: ns % 1_000_000_000,
-        };
-        let _ = timerfd_settime(
-            fd,
-            TimerfdTimerFlags::empty(),
-            &Itimerspec {
-                it_interval: split(every),
-                it_value: split(first),
-            },
-        );
+        let (first, every) = if on && self.repeat_rate > 0 { ((self.repeat_delay as i64).max(1) * 1_000_000, 1_000_000_000 / self.repeat_rate as i64) } else { (0, 0) };
+        let split = |ns: i64| Timespec { tv_sec: ns / 1_000_000_000, tv_nsec: ns % 1_000_000_000 };
+        let _ = timerfd_settime(fd, TimerfdTimerFlags::empty(), &Itimerspec { it_interval: split(every), it_value: split(first) });
     }
 
     fn apply_size(&mut self) {
@@ -1130,22 +893,8 @@ impl State {
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for State {
-    fn event(
-        s: &mut State,
-        r: &wl_registry::WlRegistry,
-        e: wl_registry::Event,
-        _: &(),
-        _: &Connection,
-        qh: &QueueHandle<State>,
-    ) {
-        let wl_registry::Event::Global {
-            name,
-            interface,
-            version,
-        } = e
-        else {
-            return;
-        };
+    fn event(s: &mut State, r: &wl_registry::WlRegistry, e: wl_registry::Event, _: &(), _: &Connection, qh: &QueueHandle<State>) {
+        let wl_registry::Event::Global { name, interface, version } = e else { return };
         match interface.as_str() {
             "wl_compositor" => s.compositor = Some(r.bind(name, version.min(6), qh, ())),
             "wl_shm" => s.shm = Some(r.bind(name, 1, qh, ())),
@@ -1155,8 +904,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
             "wp_fractional_scale_manager_v1" => s.frac_manager = Some(r.bind(name, 1, qh, ())),
             "wp_cursor_shape_manager_v1" => s.cursor_manager = Some(r.bind(name, 1, qh, ())),
             "wl_data_device_manager" => {
-                let m: wl_data_device_manager::WlDataDeviceManager =
-                    r.bind(name, version.min(3), qh, ());
+                let m: wl_data_device_manager::WlDataDeviceManager = r.bind(name, version.min(3), qh, ());
                 s.data_manager = Some(m);
             }
             "zxdg_decoration_manager_v1" => s.deco_manager = Some(r.bind(name, 1, qh, ())),
@@ -1204,14 +952,7 @@ ignore_events!(
 );
 
 impl Dispatch<zxdg_imported_v2::ZxdgImportedV2, ()> for State {
-    fn event(
-        s: &mut State,
-        i: &zxdg_imported_v2::ZxdgImportedV2,
-        e: zxdg_imported_v2::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<State>,
-    ) {
+    fn event(s: &mut State, i: &zxdg_imported_v2::ZxdgImportedV2, e: zxdg_imported_v2::Event, _: &(), _: &Connection, _: &QueueHandle<State>) {
         // The handle was wrong, or that window has gone: this one carries on by itself.
         if let zxdg_imported_v2::Event::Destroyed = e {
             i.destroy();
@@ -1221,30 +962,15 @@ impl Dispatch<zxdg_imported_v2::ZxdgImportedV2, ()> for State {
 }
 
 impl Dispatch<zxdg_exported_v2::ZxdgExportedV2, ()> for State {
-    fn event(
-        s: &mut State,
-        _: &zxdg_exported_v2::ZxdgExportedV2,
-        e: zxdg_exported_v2::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<State>,
-    ) {
-        if let (zxdg_exported_v2::Event::Handle { handle }, Some((_, h))) = (e, s.exported.as_mut())
-        {
+    fn event(s: &mut State, _: &zxdg_exported_v2::ZxdgExportedV2, e: zxdg_exported_v2::Event, _: &(), _: &Connection, _: &QueueHandle<State>) {
+        if let (zxdg_exported_v2::Event::Handle { handle }, Some((_, h))) = (e, s.exported.as_mut()) {
             *h = Some(handle);
         }
     }
 }
 
 impl Dispatch<wl_surface::WlSurface, ()> for State {
-    fn event(
-        s: &mut State,
-        surface: &wl_surface::WlSurface,
-        e: wl_surface::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<State>,
-    ) {
+    fn event(s: &mut State, surface: &wl_surface::WlSurface, e: wl_surface::Event, _: &(), _: &Connection, _: &QueueHandle<State>) {
         // A drag's picture is a surface too, but this is about the window.
         if let wl_surface::Event::PreferredBufferScale { factor } = e
             && s.surface.as_ref() == Some(surface)
@@ -1258,14 +984,7 @@ impl Dispatch<wl_surface::WlSurface, ()> for State {
 }
 
 impl Dispatch<frac::WpFractionalScaleV1, ()> for State {
-    fn event(
-        s: &mut State,
-        _: &frac::WpFractionalScaleV1,
-        e: frac::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<State>,
-    ) {
+    fn event(s: &mut State, _: &frac::WpFractionalScaleV1, e: frac::Event, _: &(), _: &Connection, _: &QueueHandle<State>) {
         if let frac::Event::PreferredScale { scale } = e
             && scale != s.scale120
         {
@@ -1276,14 +995,7 @@ impl Dispatch<frac::WpFractionalScaleV1, ()> for State {
 }
 
 impl Dispatch<xdg_wm_base::XdgWmBase, ()> for State {
-    fn event(
-        _: &mut State,
-        b: &xdg_wm_base::XdgWmBase,
-        e: xdg_wm_base::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<State>,
-    ) {
+    fn event(_: &mut State, b: &xdg_wm_base::XdgWmBase, e: xdg_wm_base::Event, _: &(), _: &Connection, _: &QueueHandle<State>) {
         if let xdg_wm_base::Event::Ping { serial } = e {
             b.pong(serial);
         }
@@ -1291,14 +1003,7 @@ impl Dispatch<xdg_wm_base::XdgWmBase, ()> for State {
 }
 
 impl Dispatch<xdg_surface::XdgSurface, ()> for State {
-    fn event(
-        s: &mut State,
-        x: &xdg_surface::XdgSurface,
-        e: xdg_surface::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<State>,
-    ) {
+    fn event(s: &mut State, x: &xdg_surface::XdgSurface, e: xdg_surface::Event, _: &(), _: &Connection, _: &QueueHandle<State>) {
         if let xdg_surface::Event::Configure { serial } = e {
             x.ack_configure(serial);
             s.apply_size();
@@ -1309,14 +1014,7 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for State {
 }
 
 impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
-    fn event(
-        s: &mut State,
-        _: &xdg_toplevel::XdgToplevel,
-        e: xdg_toplevel::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<State>,
-    ) {
+    fn event(s: &mut State, _: &xdg_toplevel::XdgToplevel, e: xdg_toplevel::Event, _: &(), _: &Connection, _: &QueueHandle<State>) {
         match e {
             xdg_toplevel::Event::Configure { width, height, .. } => {
                 if width > 0 && height > 0 {
@@ -1330,14 +1028,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
 }
 
 impl Dispatch<wl_callback::WlCallback, ()> for State {
-    fn event(
-        s: &mut State,
-        _: &wl_callback::WlCallback,
-        e: wl_callback::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<State>,
-    ) {
+    fn event(s: &mut State, _: &wl_callback::WlCallback, e: wl_callback::Event, _: &(), _: &Connection, _: &QueueHandle<State>) {
         if let wl_callback::Event::Done { .. } = e {
             s.frame_pending = false;
         }
@@ -1345,14 +1036,7 @@ impl Dispatch<wl_callback::WlCallback, ()> for State {
 }
 
 impl Dispatch<wl_buffer::WlBuffer, u32> for State {
-    fn event(
-        s: &mut State,
-        _: &wl_buffer::WlBuffer,
-        e: wl_buffer::Event,
-        id: &u32,
-        _: &Connection,
-        _: &QueueHandle<State>,
-    ) {
+    fn event(s: &mut State, _: &wl_buffer::WlBuffer, e: wl_buffer::Event, id: &u32, _: &Connection, _: &QueueHandle<State>) {
         if let wl_buffer::Event::Release = e
             && let Some(i) = s.buffers.iter().position(|b| b.id == *id)
         {
@@ -1366,18 +1050,8 @@ impl Dispatch<wl_buffer::WlBuffer, u32> for State {
 }
 
 impl Dispatch<wl_seat::WlSeat, ()> for State {
-    fn event(
-        s: &mut State,
-        seat: &wl_seat::WlSeat,
-        e: wl_seat::Event,
-        _: &(),
-        _: &Connection,
-        qh: &QueueHandle<State>,
-    ) {
-        if let wl_seat::Event::Capabilities {
-            capabilities: WEnum::Value(c),
-        } = e
-        {
+    fn event(s: &mut State, seat: &wl_seat::WlSeat, e: wl_seat::Event, _: &(), _: &Connection, qh: &QueueHandle<State>) {
+        if let wl_seat::Event::Capabilities { capabilities: WEnum::Value(c) } = e {
             // Devices come and go, say with a KVM switch or an unplugged keyboard. The old
             // objects stop working when they do, so each return needs fresh ones.
             if c.contains(wl_seat::Capability::Keyboard) {
@@ -1408,14 +1082,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
 }
 
 impl Dispatch<text_input::ZwpTextInputV3, ()> for State {
-    fn event(
-        s: &mut State,
-        _: &text_input::ZwpTextInputV3,
-        e: text_input::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<State>,
-    ) {
+    fn event(s: &mut State, _: &text_input::ZwpTextInputV3, e: text_input::Event, _: &(), _: &Connection, _: &QueueHandle<State>) {
         let t = &mut s.text_input;
         match e {
             text_input::Event::Enter { .. } => t.here = true,
@@ -1426,19 +1093,9 @@ impl Dispatch<text_input::ZwpTextInputV3, ()> for State {
                     s.inputs.push_back(Input::Ime(told.id, Step::default()));
                 }
             }
-            text_input::Event::PreeditString {
-                text,
-                cursor_begin,
-                cursor_end,
-            } => {
-                t.step.composing =
-                    Composing::new(text.unwrap_or_default(), cursor_begin, cursor_end)
-            }
+            text_input::Event::PreeditString { text, cursor_begin, cursor_end } => t.step.composing = Composing::new(text.unwrap_or_default(), cursor_begin, cursor_end),
             text_input::Event::CommitString { text } => t.step.commit = text.unwrap_or_default(),
-            text_input::Event::DeleteSurroundingText {
-                before_length,
-                after_length,
-            } => t.step.delete = (before_length as usize, after_length as usize),
+            text_input::Event::DeleteSurroundingText { before_length, after_length } => t.step.delete = (before_length as usize, after_length as usize),
             text_input::Event::Done { serial } => {
                 if let Some((id, step)) = t.done(serial) {
                     s.inputs.push_back(Input::Ime(id, step));
@@ -1450,43 +1107,19 @@ impl Dispatch<text_input::ZwpTextInputV3, ()> for State {
 }
 
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
-    fn event(
-        s: &mut State,
-        _: &wl_keyboard::WlKeyboard,
-        e: wl_keyboard::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<State>,
-    ) {
+    fn event(s: &mut State, _: &wl_keyboard::WlKeyboard, e: wl_keyboard::Event, _: &(), _: &Connection, _: &QueueHandle<State>) {
         match e {
-            wl_keyboard::Event::Keymap {
-                format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
-                fd,
-                size,
-            } => {
+            wl_keyboard::Event::Keymap { format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1), fd, size } => {
                 // Read by position: the fd's shared offset isn't ours to move.
                 let mut bytes = vec![0u8; size as usize];
-                if std::os::unix::fs::FileExt::read_exact_at(
-                    &std::fs::File::from(fd),
-                    &mut bytes,
-                    0,
-                )
-                .is_err()
-                {
+                if std::os::unix::fs::FileExt::read_exact_at(&std::fs::File::from(fd), &mut bytes, 0).is_err() {
                     return;
                 }
                 while bytes.last() == Some(&0) {
                     bytes.pop();
                 }
-                let Ok(text) = String::from_utf8(bytes) else {
-                    return;
-                };
-                if let Some(map) = xkb::Keymap::new_from_string(
-                    &s.xkb_ctx,
-                    text,
-                    xkb::KEYMAP_FORMAT_TEXT_V1,
-                    xkb::KEYMAP_COMPILE_NO_FLAGS,
-                ) {
+                let Ok(text) = String::from_utf8(bytes) else { return };
+                if let Some(map) = xkb::Keymap::new_from_string(&s.xkb_ctx, text, xkb::KEYMAP_FORMAT_TEXT_V1, xkb::KEYMAP_COMPILE_NO_FLAGS) {
                     s.xkb_state = Some(xkb::State::new(&map));
                 }
             }
@@ -1500,13 +1133,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 s.compose.reset();
                 s.inputs.push_back(Input::Focus(false));
             }
-            wl_keyboard::Event::Modifiers {
-                serial,
-                mods_depressed,
-                mods_latched,
-                mods_locked,
-                group,
-            } => {
+            wl_keyboard::Event::Modifiers { serial, mods_depressed, mods_latched, mods_locked, group } => {
                 s.input_serial = serial;
                 if let Some(st) = &mut s.xkb_state {
                     st.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
@@ -1518,20 +1145,12 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 s.repeat_rate = rate;
                 s.repeat_delay = delay;
             }
-            wl_keyboard::Event::Key {
-                serial,
-                key,
-                state: WEnum::Value(st),
-                ..
-            } => {
+            wl_keyboard::Event::Key { serial, key, state: WEnum::Value(st), .. } => {
                 s.input_serial = serial;
                 match st {
                     wl_keyboard::KeyState::Pressed => {
                         let itself = s.key_event(key, false);
-                        let repeats = itself
-                            && s.xkb_state.as_ref().is_some_and(|x| {
-                                x.get_keymap().key_repeats(xkb::Keycode::new(key + 8))
-                            });
+                        let repeats = itself && s.xkb_state.as_ref().is_some_and(|x| x.get_keymap().key_repeats(xkb::Keycode::new(key + 8)));
                         if repeats {
                             s.repeat_key = Some(key);
                             s.arm_repeat(true);
@@ -1554,77 +1173,33 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
 }
 
 impl Dispatch<wl_pointer::WlPointer, ()> for State {
-    fn event(
-        s: &mut State,
-        _: &wl_pointer::WlPointer,
-        e: wl_pointer::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<State>,
-    ) {
+    fn event(s: &mut State, _: &wl_pointer::WlPointer, e: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<State>) {
         match e {
-            wl_pointer::Event::Enter {
-                serial,
-                surface_x,
-                surface_y,
-                ..
-            } => {
+            wl_pointer::Event::Enter { serial, surface_x, surface_y, .. } => {
                 s.pointer_serial = serial;
                 if let Some(d) = &s.cursor_device {
                     d.set_shape(serial, shape_of(s.cursor_now));
                 }
                 s.px = (surface_x, surface_y);
-                s.inputs.push_back(Input::Move {
-                    x: surface_x,
-                    y: surface_y,
-                });
+                s.inputs.push_back(Input::Move { x: surface_x, y: surface_y });
             }
             wl_pointer::Event::Leave { .. } => s.inputs.push_back(Input::Leave),
-            wl_pointer::Event::Motion {
-                surface_x,
-                surface_y,
-                ..
-            } => {
+            wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
                 s.px = (surface_x, surface_y);
-                s.inputs.push_back(Input::Move {
-                    x: surface_x,
-                    y: surface_y,
-                });
+                s.inputs.push_back(Input::Move { x: surface_x, y: surface_y });
             }
-            wl_pointer::Event::Button {
-                serial,
-                button,
-                state: WEnum::Value(st),
-                ..
-            } => {
+            wl_pointer::Event::Button { serial, button, state: WEnum::Value(st), .. } => {
                 s.input_serial = serial;
                 if st == wl_pointer::ButtonState::Pressed {
                     s.press_serial = serial;
                 }
-                s.inputs.push_back(Input::Button {
-                    button,
-                    pressed: st == wl_pointer::ButtonState::Pressed,
-                });
+                s.inputs.push_back(Input::Button { button, pressed: st == wl_pointer::ButtonState::Pressed });
             }
-            wl_pointer::Event::Axis {
-                axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
-                value,
-                ..
-            } => s.axis_pixels += value,
-            wl_pointer::Event::AxisValue120 {
-                axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
-                value120,
-            } => s.axis_lines += value120 as f64 / 120.0,
+            wl_pointer::Event::Axis { axis: WEnum::Value(wl_pointer::Axis::VerticalScroll), value, .. } => s.axis_pixels += value,
+            wl_pointer::Event::AxisValue120 { axis: WEnum::Value(wl_pointer::Axis::VerticalScroll), value120 } => s.axis_lines += value120 as f64 / 120.0,
             wl_pointer::Event::Frame if s.axis_lines != 0.0 || s.axis_pixels != 0.0 => {
-                let (lines, pixels) = (
-                    std::mem::take(&mut s.axis_lines),
-                    std::mem::take(&mut s.axis_pixels),
-                );
-                s.inputs.push_back(if lines != 0.0 {
-                    Input::Scroll { lines, pixels: 0.0 }
-                } else {
-                    Input::Scroll { lines: 0.0, pixels }
-                });
+                let (lines, pixels) = (std::mem::take(&mut s.axis_lines), std::mem::take(&mut s.axis_pixels));
+                s.inputs.push_back(if lines != 0.0 { Input::Scroll { lines, pixels: 0.0 } } else { Input::Scroll { lines: 0.0, pixels } });
             }
             _ => {}
         }
@@ -1632,37 +1207,19 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
 }
 
 impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
-    fn event(
-        s: &mut State,
-        _: &wl_data_device::WlDataDevice,
-        e: wl_data_device::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<State>,
-    ) {
+    fn event(s: &mut State, _: &wl_data_device::WlDataDevice, e: wl_data_device::Event, _: &(), _: &Connection, _: &QueueHandle<State>) {
         match e {
             wl_data_device::Event::Selection { id } => {
                 if let Some(old) = std::mem::replace(&mut s.selection, id) {
                     old.destroy();
                 }
             }
-            wl_data_device::Event::Enter {
-                serial, x, y, id, ..
-            } => {
+            wl_data_device::Event::Enter { serial, x, y, id, .. } => {
                 s.drag_serial = serial;
                 // Files, or a picture from a browser, which is saved as a new file.
                 let files = id.as_ref().is_some_and(|o| drop_mime(o).is_some());
-                let picture = id
-                    .as_ref()
-                    .is_some_and(|o| gannet_core::webdrop::image_mime(&offer_mimes(o)).is_some());
-                let marker =
-                    id.as_ref()
-                        .and_then(|o| o.data::<OfferData>())
-                        .and_then(|d| {
-                            d.mimes.lock().ok().and_then(|m| {
-                                m.iter().find_map(|m| clipboard::DragMarker::parse(m))
-                            })
-                        });
+                let picture = id.as_ref().is_some_and(|o| gannet_core::webdrop::image_mime(&offer_mimes(o)).is_some());
+                let marker = id.as_ref().and_then(|o| o.data::<OfferData>()).and_then(|d| d.mimes.lock().ok().and_then(|m| m.iter().find_map(|m| clipboard::DragMarker::parse(m))));
                 let (can_copy, can_move) = id.as_ref().map_or((false, false), offer_allows);
                 if let Some(offer) = id.as_ref().filter(|o| o.version() >= 3) {
                     // Only a copy whenever the other program allows one, so that no compositor
@@ -1677,19 +1234,9 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
                 if let Some(old) = std::mem::replace(&mut s.drag_offer, id) {
                     old.destroy();
                 }
-                s.inputs.push_back(Input::DragEnter {
-                    x,
-                    y,
-                    files,
-                    picture,
-                    can_copy,
-                    can_move,
-                    marker,
-                });
+                s.inputs.push_back(Input::DragEnter { x, y, files, picture, can_copy, can_move, marker });
             }
-            wl_data_device::Event::Motion { x, y, .. } => {
-                s.inputs.push_back(Input::DragMove { x, y })
-            }
+            wl_data_device::Event::Motion { x, y, .. } => s.inputs.push_back(Input::DragMove { x, y }),
             wl_data_device::Event::Leave => {
                 if let Some(old) = s.drag_offer.take() {
                     old.destroy();
@@ -1720,30 +1267,19 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
 }
 
 impl Dispatch<wl_data_offer::WlDataOffer, OfferData> for State {
-    fn event(
-        _: &mut State,
-        _: &wl_data_offer::WlDataOffer,
-        e: wl_data_offer::Event,
-        d: &OfferData,
-        _: &Connection,
-        _: &QueueHandle<State>,
-    ) {
+    fn event(_: &mut State, _: &wl_data_offer::WlDataOffer, e: wl_data_offer::Event, d: &OfferData, _: &Connection, _: &QueueHandle<State>) {
         match e {
             wl_data_offer::Event::Offer { mime_type } => {
                 if let Ok(mut m) = d.mimes.lock() {
                     m.push(mime_type);
                 }
             }
-            wl_data_offer::Event::SourceActions {
-                source_actions: WEnum::Value(a),
-            } => {
+            wl_data_offer::Event::SourceActions { source_actions: WEnum::Value(a) } => {
                 if let Ok(mut bits) = d.source_actions.lock() {
                     *bits = a.bits();
                 }
             }
-            wl_data_offer::Event::Action {
-                dnd_action: WEnum::Value(a),
-            } => {
+            wl_data_offer::Event::Action { dnd_action: WEnum::Value(a) } => {
                 if let Ok(mut bits) = d.action.lock() {
                     *bits = a.bits();
                 }
@@ -1754,14 +1290,7 @@ impl Dispatch<wl_data_offer::WlDataOffer, OfferData> for State {
 }
 
 impl Dispatch<wl_data_source::WlDataSource, ()> for State {
-    fn event(
-        s: &mut State,
-        src: &wl_data_source::WlDataSource,
-        e: wl_data_source::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<State>,
-    ) {
+    fn event(s: &mut State, src: &wl_data_source::WlDataSource, e: wl_data_source::Event, _: &(), _: &Connection, _: &QueueHandle<State>) {
         match e {
             wl_data_source::Event::Send { mime_type, fd } => {
                 let from = match &s.finishing_source {
@@ -1769,28 +1298,18 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for State {
                     _ if s.dnd_source.as_ref() == Some(src) => s.dnd_payload.as_ref(),
                     _ => s.offer.as_ref(),
                 };
-                let Some(data) = from.and_then(|o| {
-                    o.mimes
-                        .iter()
-                        .find(|(m, _)| *m == mime_type)
-                        .map(|(_, d)| d.clone())
-                }) else {
-                    return;
-                };
+                let Some(data) = from.and_then(|o| o.mimes.iter().find(|(m, _)| *m == mime_type).map(|(_, d)| d.clone())) else { return };
                 // A separate thread: a reader that stalls mustn't stall the window.
-                let _ = std::thread::Builder::new()
-                    .name("gannet-clip".into())
-                    .spawn(move || {
-                        let mut f = std::fs::File::from(fd);
-                        let _ = std::io::Write::write_all(&mut f, &data);
-                    });
+                let _ = std::thread::Builder::new().name("gannet-clip".into()).spawn(move || {
+                    let mut f = std::fs::File::from(fd);
+                    let _ = std::io::Write::write_all(&mut f, &data);
+                });
             }
             // The drag is over for the user, but the source has to live until the receiver has
             // read from it, so clicking right after a drop can't lose the drop.
             wl_data_source::Event::DndDropPerformed => {
                 if s.dnd_source.as_ref() == Some(src)
-                    && let (Some(source), Some(payload)) =
-                        (s.dnd_source.take(), s.dnd_payload.take())
+                    && let (Some(source), Some(payload)) = (s.dnd_source.take(), s.dnd_payload.take())
                 {
                     if let Some((older, _)) = s.finishing_source.replace((source, payload)) {
                         older.destroy();
@@ -1840,33 +1359,14 @@ mod tests {
     fn a_drop_never_agrees_to_a_move_when_a_copy_is_on_offer() {
         // The drop is finished before the files arrive, so an agreed move could lose them.
         assert_eq!(allowed_actions(true), DndAction::Copy);
-        assert!(
-            allowed_actions(false).contains(DndAction::Move),
-            "or a move-only source has nothing to agree on"
-        );
+        assert!(allowed_actions(false).contains(DndAction::Move), "or a move-only source has nothing to agree on");
     }
 
     #[test]
     fn a_step_for_the_last_field_is_dropped_and_a_late_one_holds_back_what_we_say() {
-        let told = || {
-            Some(Told {
-                id: (0, 0, 7),
-                text: String::new(),
-                caret: 0,
-                anchor: 0,
-                at: None,
-            })
-        };
-        let step = || Step {
-            commit: "x".into(),
-            ..Step::default()
-        };
-        let mut t = TextInput {
-            step: step(),
-            commits: 5,
-            since: 5,
-            ..TextInput::default()
-        };
+        let told = || Some(Told { id: (0, 0, 7), text: String::new(), caret: 0, anchor: 0, at: None });
+        let step = || Step { commit: "x".into(), ..Step::default() };
+        let mut t = TextInput { step: step(), commits: 5, since: 5, ..TextInput::default() };
         assert_eq!(t.done(5), None, "no field open");
         assert_eq!(t.step, Step::default(), "and it isn't kept for the next");
         (t.told, t.step) = (told(), step());
@@ -1877,40 +1377,16 @@ mod tests {
         assert_eq!(t.done(6), Some(((0, 0, 7), Step::default())));
         assert!(!t.behind);
         // Across the wrap, 1 is newer than the last number there is.
-        let mut t = TextInput {
-            told: told(),
-            step: step(),
-            commits: 1,
-            since: u32::MAX,
-            ..TextInput::default()
-        };
+        let mut t = TextInput { told: told(), step: step(), commits: 1, since: u32::MAX, ..TextInput::default() };
         assert!(t.done(1).is_some());
-        let mut t = TextInput {
-            told: told(),
-            step: step(),
-            commits: 1,
-            since: 1,
-            ..TextInput::default()
-        };
+        let mut t = TextInput { told: told(), step: step(), commits: 1, since: 1, ..TextInput::default() };
         assert!(t.done(u32::MAX).is_none());
     }
 
     #[test]
     fn a_drag_picture_is_rounded_up_to_a_multiple_of_the_scale() {
-        assert_eq!(
-            (
-                round_up(121, 2),
-                round_up(120, 2),
-                round_up(121, 3),
-                round_up(7, 1)
-            ),
-            (122, 120, 123, 7)
-        );
-        let icon = DragIcon {
-            w: 3,
-            h: 1,
-            pixels: vec![1, 2, 3],
-        };
+        assert_eq!((round_up(121, 2), round_up(120, 2), round_up(121, 3), round_up(7, 1)), (122, 120, 123, 7));
+        let icon = DragIcon { w: 3, h: 1, pixels: vec![1, 2, 3] };
         let mut px = vec![0; 8];
         copy_into_larger(&icon, &mut px, 4);
         assert_eq!(px, [1, 2, 3, 1, 1, 1, 1, 1]);

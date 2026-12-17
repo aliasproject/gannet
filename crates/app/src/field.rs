@@ -13,12 +13,7 @@ pub struct Field {
 
 impl Field {
     pub fn new(text: &str) -> Self {
-        Self {
-            text: text.to_string(),
-            caret: text.len(),
-            anchor: text.len(),
-            error: None,
-        }
+        Self { text: text.to_string(), caret: text.len(), anchor: text.len(), error: None }
     }
 
     pub fn has_selection(&self) -> bool {
@@ -79,17 +74,11 @@ impl Field {
     }
 
     fn prev(&self, i: usize) -> usize {
-        self.text[..i]
-            .char_indices()
-            .next_back()
-            .map_or(0, |(p, _)| p)
+        self.text[..i].char_indices().next_back().map_or(0, |(p, _)| p)
     }
 
     fn next(&self, i: usize) -> usize {
-        self.text[i..]
-            .chars()
-            .next()
-            .map_or(i, |c| i + c.len_utf8())
+        self.text[i..].chars().next().map_or(i, |c| i + c.len_utf8())
     }
 
     fn word_left(&self, mut i: usize) -> usize {
@@ -116,22 +105,14 @@ impl Field {
 
     pub fn backspace(&mut self, word: bool) {
         if !self.has_selection() {
-            self.anchor = if word {
-                self.word_left(self.caret)
-            } else {
-                self.prev(self.caret)
-            };
+            self.anchor = if word { self.word_left(self.caret) } else { self.prev(self.caret) };
         }
         self.delete_selection();
     }
 
     pub fn delete(&mut self, word: bool) {
         if !self.has_selection() {
-            self.anchor = if word {
-                self.word_right(self.caret)
-            } else {
-                self.next(self.caret)
-            };
+            self.anchor = if word { self.word_right(self.caret) } else { self.next(self.caret) };
         }
         self.delete_selection();
     }
@@ -167,17 +148,12 @@ impl Field {
 
     /// How many characters there are before a byte offset. Screen readers count in characters.
     pub fn chars_before(&self, at: usize) -> usize {
-        self.text
-            .get(..at.min(self.text.len()))
-            .map_or(0, |t| t.chars().count())
+        self.text.get(..at.min(self.text.len())).map_or(0, |t| t.chars().count())
     }
 
     /// The byte offset of a character's place, or the end past the last one.
     pub fn byte_of(&self, chars: usize) -> usize {
-        self.text
-            .char_indices()
-            .nth(chars)
-            .map_or(self.text.len(), |(i, _)| i)
+        self.text.char_indices().nth(chars).map_or(self.text.len(), |(i, _)| i)
     }
 
     /// Selects from `anchor` to `caret`, both in characters.
@@ -263,10 +239,7 @@ mod tests {
     #[test]
     fn screen_readers_count_characters_not_bytes() {
         let mut f = Field::new("aé日b");
-        assert_eq!(
-            (f.chars_before(f.text.len()), f.byte_of(2), f.byte_of(9)),
-            (4, 3, 7)
-        );
+        assert_eq!((f.chars_before(f.text.len()), f.byte_of(2), f.byte_of(9)), (4, 3, 7));
         f.replace_chars(1, 3, "xy");
         assert_eq!((f.text.as_str(), f.caret, f.anchor), ("axyb", 3, 3));
         f.replace_chars(4, 0, "");
@@ -275,16 +248,9 @@ mod tests {
         f.select_chars(3, 1);
         assert_eq!((f.caret, f.anchor, f.selection()), (1, 6, (1, 6)));
         f.replace_chars(1, 1, "z\n");
-        assert_eq!(
-            f.text, "azé日b",
-            "inserting at a point leaves the rest, and control characters out"
-        );
+        assert_eq!(f.text, "azé日b", "inserting at a point leaves the rest, and control characters out");
         f.replace_chars(0, usize::MAX, "all");
-        assert_eq!(
-            (f.text.as_str(), f.caret),
-            ("all", 3),
-            "past the end means to the end"
-        );
+        assert_eq!((f.text.as_str(), f.caret), ("all", 3), "past the end means to the end");
     }
 
     #[test]

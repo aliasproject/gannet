@@ -35,13 +35,8 @@ impl Terminal {
     pub fn find(path: Option<&OsStr>, runtime_dir: Option<&Path>) -> Option<Terminal> {
         let path = path?;
         let launcher = on_path(path, LAUNCHER)?;
-        let manager =
-            runtime_dir.is_some_and(|d| d.is_absolute() && d.join("systemd/private").exists());
-        let scope = if manager {
-            on_path(path, "systemd-run")
-        } else {
-            None
-        };
+        let manager = runtime_dir.is_some_and(|d| d.is_absolute() && d.join("systemd/private").exists());
+        let scope = if manager { on_path(path, "systemd-run") } else { None };
         Some(Terminal { launcher, scope })
     }
 
@@ -51,15 +46,7 @@ impl Terminal {
             Some(run) => {
                 let mut c = Command::new(run);
                 // As app launchers start apps: a scope in app.slice, gone once the terminal is.
-                c.args([
-                    "--user",
-                    "--scope",
-                    "--slice=app.slice",
-                    "--collect",
-                    "--quiet",
-                    "--",
-                ])
-                .arg(&self.launcher);
+                c.args(["--user", "--scope", "--slice=app.slice", "--collect", "--quiet", "--"]).arg(&self.launcher);
                 c
             }
             None => Command::new(&self.launcher),
@@ -84,11 +71,7 @@ impl Terminal {
 }
 
 /// Starts `cmd` detached, and counts it as failed only if it ends badly within `starting`.
-fn open_within(
-    cmd: &mut Command,
-    starting: Duration,
-    on_fail: impl FnOnce(String) + Send + 'static,
-) {
+fn open_within(cmd: &mut Command, starting: Duration, on_fail: impl FnOnce(String) + Send + 'static) {
     let asked = Instant::now();
     crate::open::spawn_program(cmd, move |why| {
         if asked.elapsed() < starting {
@@ -100,13 +83,7 @@ fn open_within(
 /// The first executable file called `name` in the folders of `path`.
 fn on_path(path: &OsStr, name: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
-    std::env::split_paths(path)
-        .filter(|d| d.is_absolute())
-        .map(|d| d.join(name))
-        .find(|p| {
-            p.metadata()
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
+    std::env::split_paths(path).filter(|d| d.is_absolute()).map(|d| d.join(name)).find(|p| p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
 }
 
 #[cfg(test)]
@@ -121,22 +98,11 @@ mod tests {
     fn program(path: &Path, script: &str) {
         let draft = path.with_extension("draft");
         std::fs::write(&draft, format!("#!/bin/sh\n{script}\n")).unwrap();
-        assert!(
-            Command::new("install")
-                .arg("-m755")
-                .arg(&draft)
-                .arg(path)
-                .status()
-                .unwrap()
-                .success()
-        );
+        assert!(Command::new("install").arg("-m755").arg(&draft).arg(path).status().unwrap().success());
     }
 
     fn args(c: &Command) -> Vec<String> {
-        std::iter::once(c.get_program())
-            .chain(c.get_args())
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect()
+        std::iter::once(c.get_program()).chain(c.get_args()).map(|a| a.to_string_lossy().into_owned()).collect()
     }
 
     #[test]
@@ -150,13 +116,7 @@ mod tests {
         std::fs::write(bin.join(LAUNCHER), "").unwrap();
         assert_eq!(Terminal::find(Some(&path), None), None);
         program(&bin.join(LAUNCHER), "exit 0");
-        assert_eq!(
-            Terminal::find(Some(&path), None),
-            Some(Terminal {
-                launcher: bin.join(LAUNCHER),
-                scope: None
-            })
-        );
+        assert_eq!(Terminal::find(Some(&path), None), Some(Terminal { launcher: bin.join(LAUNCHER), scope: None }));
         // A relative folder on PATH would depend on where Gannet happens to be.
         assert_eq!(Terminal::find(Some(OsStr::new("bin")), None), None);
     }
@@ -168,64 +128,24 @@ mod tests {
         t.dir("run/systemd");
         program(&bin.join(LAUNCHER), "exit 0");
         let path = bin.clone().into_os_string();
-        assert_eq!(
-            Terminal::find(Some(&path), Some(&runtime)).unwrap().scope,
-            None,
-            "no systemd-run"
-        );
+        assert_eq!(Terminal::find(Some(&path), Some(&runtime)).unwrap().scope, None, "no systemd-run");
         program(&bin.join("systemd-run"), "exit 0");
-        assert_eq!(
-            Terminal::find(Some(&path), Some(&runtime)).unwrap().scope,
-            None,
-            "no user manager"
-        );
+        assert_eq!(Terminal::find(Some(&path), Some(&runtime)).unwrap().scope, None, "no user manager");
         std::fs::write(runtime.join("systemd/private"), "").unwrap();
-        assert_eq!(
-            Terminal::find(Some(&path), Some(&runtime)).unwrap().scope,
-            Some(bin.join("systemd-run"))
-        );
-        assert_eq!(
-            Terminal::find(Some(&path), None).unwrap().scope,
-            None,
-            "no runtime folder"
-        );
+        assert_eq!(Terminal::find(Some(&path), Some(&runtime)).unwrap().scope, Some(bin.join("systemd-run")));
+        assert_eq!(Terminal::find(Some(&path), None).unwrap().scope, None, "no runtime folder");
     }
 
     #[test]
     fn the_terminal_is_asked_for_the_folder_in_its_own_scope() {
         let dir = Path::new("/home/u/My Projects/a=b");
-        let plain = Terminal {
-            launcher: "/usr/bin/xdg-terminal-exec".into(),
-            scope: None,
-        };
+        let plain = Terminal { launcher: "/usr/bin/xdg-terminal-exec".into(), scope: None };
         let c = plain.command(dir);
-        assert_eq!(
-            args(&c),
-            [
-                "/usr/bin/xdg-terminal-exec",
-                "--dir=/home/u/My Projects/a=b"
-            ]
-        );
+        assert_eq!(args(&c), ["/usr/bin/xdg-terminal-exec", "--dir=/home/u/My Projects/a=b"]);
         assert_eq!(c.get_current_dir(), Some(dir));
-        let scoped = Terminal {
-            scope: Some("/usr/bin/systemd-run".into()),
-            ..plain
-        };
+        let scoped = Terminal { scope: Some("/usr/bin/systemd-run".into()), ..plain };
         let c = scoped.command(dir);
-        assert_eq!(
-            args(&c),
-            [
-                "/usr/bin/systemd-run",
-                "--user",
-                "--scope",
-                "--slice=app.slice",
-                "--collect",
-                "--quiet",
-                "--",
-                "/usr/bin/xdg-terminal-exec",
-                "--dir=/home/u/My Projects/a=b"
-            ]
-        );
+        assert_eq!(args(&c), ["/usr/bin/systemd-run", "--user", "--scope", "--slice=app.slice", "--collect", "--quiet", "--", "/usr/bin/xdg-terminal-exec", "--dir=/home/u/My Projects/a=b"]);
         assert_eq!(c.get_current_dir(), Some(dir));
     }
 
@@ -233,11 +153,7 @@ mod tests {
     fn a_folder_the_launcher_would_misread_is_left_to_the_starting_folder() {
         for dir in ["/tmp/two\nlines", "/tmp/a=", "/tmp/a=="] {
             let dir = Path::new(dir);
-            let c = Terminal {
-                launcher: "/usr/bin/xdg-terminal-exec".into(),
-                scope: None,
-            }
-            .command(dir);
+            let c = Terminal { launcher: "/usr/bin/xdg-terminal-exec".into(), scope: None }.command(dir);
             assert_eq!(args(&c), ["/usr/bin/xdg-terminal-exec"], "{dir:?}");
             assert_eq!(c.get_current_dir(), Some(dir));
         }
@@ -248,10 +164,7 @@ mod tests {
         let t = Scratch::new();
         let (bin, folder) = (t.dir("bin"), t.dir("a folder"));
         let log = t.path().join("log");
-        program(
-            &bin.join(LAUNCHER),
-            &format!("printf '%s|%s\\n' \"$PWD\" \"$*\" > '{}'", log.display()),
-        );
+        program(&bin.join(LAUNCHER), &format!("printf '%s|%s\\n' \"$PWD\" \"$*\" > '{}'", log.display()));
         let term = Terminal::find(Some(bin.as_os_str()), None).unwrap();
         let (tx, rx) = channel();
         term.open(&folder, move |why| tx.send(why).unwrap());
@@ -261,14 +174,8 @@ mod tests {
         }
         std::thread::sleep(Duration::from_millis(50));
         let f = folder.display();
-        assert_eq!(
-            std::fs::read_to_string(&log).unwrap(),
-            format!("{f}|--dir={f}\n")
-        );
-        assert!(
-            rx.recv_timeout(Duration::from_millis(300)).is_err(),
-            "it started"
-        );
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), format!("{f}|--dir={f}\n"));
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "it started");
     }
 
     #[test]
@@ -279,10 +186,7 @@ mod tests {
         let term = Terminal::find(Some(bin.as_os_str()), None).unwrap();
         let (tx, rx) = channel();
         term.open(t.path(), move |why| tx.send(why).unwrap());
-        assert_eq!(
-            rx.recv_timeout(Duration::from_secs(10)).unwrap(),
-            "it exited with code 1"
-        );
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), "it exited with code 1");
         // A folder that's gone can't be started in.
         let (tx, rx) = channel();
         term.open(&t.path().join("gone"), move |why| tx.send(why).unwrap());
@@ -292,11 +196,7 @@ mod tests {
     #[test]
     fn a_terminal_closed_later_isnt_a_failure() {
         let (tx, rx) = channel();
-        open_within(
-            Command::new("sh").args(["-c", "sleep 0.3; exit 1"]),
-            Duration::from_millis(100),
-            move |why| tx.send(why).unwrap(),
-        );
+        open_within(Command::new("sh").args(["-c", "sleep 0.3; exit 1"]), Duration::from_millis(100), move |why| tx.send(why).unwrap());
         assert!(rx.recv_timeout(Duration::from_secs(2)).is_err());
     }
 }

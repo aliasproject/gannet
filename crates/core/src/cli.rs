@@ -48,34 +48,15 @@ pub struct Env {
 }
 
 /// Runs `verb` with the arguments after it. Returns the exit code.
-pub fn run(
-    env: &mut Env,
-    verb: &str,
-    args: &[OsString],
-    out: &mut dyn Write,
-    err: &mut dyn Write,
-) -> i32 {
+pub fn run(env: &mut Env, verb: &str, args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let opts = match Opts::parse(verb, args) {
         Ok(o) => o,
         Err(message) => {
             // A script that asked for JSON still gets an object to read the error from.
-            let json = args
-                .iter()
-                .take_while(|a| *a != "--")
-                .any(|a| a == "--json");
+            let json = args.iter().take_while(|a| *a != "--").any(|a| a == "--json");
             let mut report = Report::default();
             report.fail(None, format!("{message}\nusage: {}", usage(verb)));
-            return finish(
-                verb,
-                json,
-                Doc {
-                    fields: Vec::new(),
-                    text: String::new(),
-                },
-                &report,
-                out,
-                err,
-            );
+            return finish(verb, json, Doc { fields: Vec::new(), text: String::new() }, &report, out, err);
         }
     };
     if opts.help {
@@ -93,36 +74,12 @@ pub fn run(
 }
 
 /// Prints a command's output and its errors. Returns the exit code.
-fn finish(
-    verb: &str,
-    json: bool,
-    doc: Doc,
-    report: &Report,
-    out: &mut dyn Write,
-    err: &mut dyn Write,
-) -> i32 {
+fn finish(verb: &str, json: bool, doc: Doc, report: &Report, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let text = match json {
         true => {
-            let mut fields = vec![
-                ("version", J::Int(JSON_VERSION as i64)),
-                ("command", J::str(verb)),
-            ];
+            let mut fields = vec![("version", J::Int(JSON_VERSION as i64)), ("command", J::str(verb))];
             fields.extend(doc.fields);
-            fields.push((
-                "errors",
-                J::Arr(
-                    report
-                        .errors
-                        .iter()
-                        .map(|(p, m)| {
-                            J::Obj(vec![
-                                ("path", p.as_ref().map_or(J::Null, |p| J::path(p))),
-                                ("message", J::str(m)),
-                            ])
-                        })
-                        .collect(),
-                ),
-            ));
+            fields.push(("errors", J::Arr(report.errors.iter().map(|(p, m)| J::Obj(vec![("path", p.as_ref().map_or(J::Null, |p| J::path(p))), ("message", J::str(m))])).collect())));
             let mut s = J::Obj(fields).to_string();
             s.push('\n');
             s
@@ -134,11 +91,7 @@ fn finish(
     if let Err(e) = out.write_all(text.as_bytes()).and_then(|()| out.flush())
         && e.kind() != std::io::ErrorKind::BrokenPipe
     {
-        let _ = writeln!(
-            err,
-            "gannet {verb}: couldn't write the output: {}",
-            crate::listing::describe(&e)
-        );
+        let _ = writeln!(err, "gannet {verb}: couldn't write the output: {}", crate::listing::describe(&e));
         failed = true;
     }
     for (path, message) in &report.errors {
@@ -152,9 +105,7 @@ fn finish(
 
 fn usage(verb: &str) -> &'static str {
     match verb {
-        "list" => {
-            "gannet list [--json] [--hidden] [--sort name|size|modified] [--reverse] [FOLDER]"
-        }
+        "list" => "gannet list [--json] [--hidden] [--sort name|size|modified] [--reverse] [FOLDER]",
         "info" => "gannet info [--json] PATH...",
         "trash" => "gannet trash [--json] PATH...",
         _ => "gannet restore [--json] [PATH...]",
@@ -170,12 +121,8 @@ fn help(verb: &str) -> String {
              \x20 --sort KEY  sort by name (A to Z), size (biggest first) or modified (newest first)\n\
              \x20 --reverse   the other way round"
         }
-        "info" => {
-            "Says what each PATH is: its kind, size, times and permissions, where a link leads, and for\nan item in the Trash, where it came from and when it was deleted. Links aren't followed."
-        }
-        "trash" => {
-            "Moves each PATH to the Trash, the one on its own disk if it isn't on the same disk as your home\nfolder's, as the window does. It can be put back with `gannet restore` or from the window."
-        }
+        "info" => "Says what each PATH is: its kind, size, times and permissions, where a link leads, and for\nan item in the Trash, where it came from and when it was deleted. Links aren't followed.",
+        "trash" => "Moves each PATH to the Trash, the one on its own disk if it isn't on the same disk as your home\nfolder's, as the window does. It can be put back with `gannet restore` or from the window.",
         _ => {
             "With no PATH, lists what's in the Trash on every disk, with where each item came from and when\n\
              it was deleted. With PATHs, puts each item back where it came from. A PATH is an item's original\n\
@@ -183,10 +130,7 @@ fn help(verb: &str) -> String {
              restored. Nothing is ever overwritten: an item whose place is taken stays in the Trash."
         }
     };
-    format!(
-        "usage: {}\n\n{what}\n\n  --json      print one JSON object (see the README)\n\nThe exit code is 0 on success and 1 if anything failed. Errors go to stderr.",
-        usage(verb)
-    )
+    format!("usage: {}\n\n{what}\n\n  --json      print one JSON object (see the README)\n\nThe exit code is 0 on success and 1 if anything failed. Errors go to stderr.", usage(verb))
 }
 
 #[derive(Default)]
@@ -226,12 +170,7 @@ impl Opts {
                 "--sort" if verb == "list" => {
                     let v = match value {
                         Some(v) => v,
-                        None => it
-                            .next()
-                            .filter(|n| !n.as_bytes().starts_with(b"-"))
-                            .ok_or("--sort needs name, size or modified")?
-                            .to_string_lossy()
-                            .into_owned(),
+                        None => it.next().filter(|n| !n.as_bytes().starts_with(b"-")).ok_or("--sort needs name, size or modified")?.to_string_lossy().into_owned(),
                     };
                     o.sort = Some(match v.as_str() {
                         "name" => SortKey::Name,
@@ -251,11 +190,7 @@ impl Opts {
         }
         // As rm does: trashing `.` or `..` is almost always a mistake in a script.
         // A `file://` URI is checked as it decodes: `%2E` is a dot too.
-        let decoded = |p: &OsString| {
-            p.to_str()
-                .and_then(from_file_uri)
-                .map_or_else(|| p.as_bytes().to_vec(), |d| d.into_os_string().into_vec())
-        };
+        let decoded = |p: &OsString| p.to_str().and_then(from_file_uri).map_or_else(|| p.as_bytes().to_vec(), |d| d.into_os_string().into_vec());
         if verb == "trash" && o.paths.iter().any(|p| is_dot(&decoded(p))) {
             return Err("refusing to move “.” or “..” to the Trash".into());
         }
@@ -285,8 +220,7 @@ struct Report {
 
 impl Report {
     fn fail(&mut self, path: Option<&Path>, message: impl Into<String>) {
-        self.errors
-            .push((path.map(Path::to_path_buf), message.into()));
+        self.errors.push((path.map(Path::to_path_buf), message.into()));
     }
 }
 
@@ -300,10 +234,7 @@ struct Doc {
 /// the current folder. `.` parts and trailing slashes go, so a link is never followed by
 /// accident; `..` stays for the kernel to resolve.
 fn path_arg(env: &Env, a: &OsStr) -> PathBuf {
-    let p = a
-        .to_str()
-        .and_then(from_file_uri)
-        .unwrap_or_else(|| PathBuf::from(a));
+    let p = a.to_str().and_then(from_file_uri).unwrap_or_else(|| PathBuf::from(a));
     env.cwd.join(p).components().collect()
 }
 
@@ -337,35 +268,12 @@ fn load(req: LoadRequest) -> Result<Loaded, String> {
     }
 }
 
-fn request(
-    dir: PathBuf,
-    sort: SortSpec,
-    show_hidden: bool,
-    trash: Option<TrashSpec>,
-) -> LoadRequest {
-    LoadRequest {
-        dir,
-        generation: 0,
-        sort,
-        show_hidden,
-        filter: String::new(),
-        first_row: 0,
-        row_count: 0,
-        slow_read: None,
-        slow_stat: None,
-        trash,
-        recent: false,
-        search: None,
-        search_skips_trash: None,
-        prior: None,
-    }
+fn request(dir: PathBuf, sort: SortSpec, show_hidden: bool, trash: Option<TrashSpec>) -> LoadRequest {
+    LoadRequest { dir, generation: 0, sort, show_hidden, filter: String::new(), first_row: 0, row_count: 0, slow_read: None, slow_stat: None, trash, recent: false, search: None, search_skips_trash: None, prior: None }
 }
 
 fn list(env: &mut Env, o: &Opts, report: &mut Report) -> Doc {
-    let dir = o
-        .paths
-        .first()
-        .map_or_else(|| env.cwd.clone(), |p| clean_arg(env, p));
+    let dir = o.paths.first().map_or_else(|| env.cwd.clone(), |p| clean_arg(env, p));
     // The order the window would show it in, unless one is asked for.
     let mut sort = match o.sort {
         Some(k) => k.first_order(),
@@ -376,17 +284,10 @@ fn list(env: &mut Env, o: &Opts, report: &mut Report) -> Doc {
     match load(request(dir.clone(), sort, o.hidden, None)) {
         Ok(l) => {
             if let Some(e) = &l.listing.read_error {
-                report.fail(
-                    Some(&dir),
-                    format!("Only part of the folder could be read: {e}"),
-                );
+                report.fail(Some(&dir), format!("Only part of the folder could be read: {e}"));
             }
             for &i in &l.rows {
-                items.push(Item::read(
-                    l.listing.path(i),
-                    l.listing.name(i).to_vec(),
-                    None,
-                ));
+                items.push(Item::read(l.listing.path(i), l.listing.name(i).to_vec(), None));
             }
         }
         Err(e) => report.fail(Some(&dir), e),
@@ -398,13 +299,7 @@ fn list(env: &mut Env, o: &Opts, report: &mut Report) -> Doc {
     let fields = vec![
         ("folder", J::path(&dir)),
         ("folder_uri", J::Str(to_file_uri(&dir))),
-        (
-            "sort",
-            J::Obj(vec![
-                ("key", J::str(key_word(sort.key))),
-                ("descending", J::Bool(sort.descending)),
-            ]),
-        ),
+        ("sort", J::Obj(vec![("key", J::str(key_word(sort.key))), ("descending", J::Bool(sort.descending))])),
         ("hidden", J::Bool(o.hidden)),
         ("items", J::Arr(items.iter().map(Item::json).collect())),
     ];
@@ -420,32 +315,18 @@ fn info(env: &mut Env, o: &Opts, report: &mut Report) -> Doc {
             continue;
         }
         let in_trash = trash_record(&env.trash, &path);
-        let name = path
-            .file_name()
-            .unwrap_or(path.as_os_str())
-            .as_bytes()
-            .to_vec();
+        let name = path.file_name().unwrap_or(path.as_os_str()).as_bytes().to_vec();
         items.push(Item::read(path, name, in_trash));
     }
     let text = items.iter().map(Item::block).collect::<Vec<_>>().join("\n");
-    Doc {
-        fields: vec![("items", J::Arr(items.iter().map(Item::json).collect()))],
-        text,
-    }
+    Doc { fields: vec![("items", J::Arr(items.iter().map(Item::json).collect()))], text }
 }
 
 /// For an item at the top of one of the Trash's `files` folders, what its info file says, or
 /// `Some(None)` if it can't be read. `None` for anything else.
 fn trash_record(cfg: &TrashConfig, path: &Path) -> Option<Option<Info>> {
-    let canon = path
-        .parent()
-        .and_then(|p| std::fs::canonicalize(p).ok())
-        .zip(path.file_name())
-        .map(|(p, n)| p.join(n));
-    let info = [Some(path.to_path_buf()), canon]
-        .into_iter()
-        .flatten()
-        .find_map(|p| trash::info_file_for(cfg, &p))?;
+    let canon = path.parent().and_then(|p| std::fs::canonicalize(p).ok()).zip(path.file_name()).map(|(p, n)| p.join(n));
+    let info = [Some(path.to_path_buf()), canon].into_iter().flatten().find_map(|p| trash::info_file_for(cfg, &p))?;
     let root = info.parent()?.parent()?;
     // `Path=` is relative to the disk's top: the folder above `.Trash-UID`, or above `.Trash/UID`.
     let relative_to = if root == cfg.home_trash {
@@ -455,22 +336,15 @@ fn trash_record(cfg: &TrashConfig, path: &Path) -> Option<Option<Info>> {
     } else {
         root.parent()?.parent()
     };
-    Some(
-        std::fs::read(&info)
-            .ok()
-            .and_then(|t| trash::parse_info(&t, relative_to)),
-    )
+    Some(std::fs::read(&info).ok().and_then(|t| trash::parse_info(&t, relative_to)))
 }
 
 /// Runs one job in the operations engine, as the window would, and waits for it.
 fn run_job(env: &Env, request: Request, report: &mut Report) -> Option<Outcome> {
     let (tx, rx) = mpsc::channel();
-    let mut engine = Engine::new(
-        env.trash.clone(),
-        Arc::new(move |e| {
-            let _ = tx.send(e);
-        }),
-    );
+    let mut engine = Engine::new(env.trash.clone(), Arc::new(move |e| {
+        let _ = tx.send(e);
+    }));
     // Each path given gets its own result, not one message for all that failed alike.
     engine.tell_each = true;
     engine.start(request);
@@ -481,19 +355,13 @@ fn run_job(env: &Env, request: Request, report: &mut Report) -> Option<Outcome> 
             Event::Progress(_) => {}
             // Neither trashing nor restoring asks, but nothing must wait on an answer forever.
             Event::Conflict(c) => {
-                let _ = c.reply.send(Answer {
-                    choice: Choice::Skip,
-                    apply_to_all: true,
-                });
+                let _ = c.reply.send(Answer { choice: Choice::Skip, apply_to_all: true });
             }
             Event::Expands(q) => {
                 let _ = q.reply.send(false);
             }
             // The window's advice about Shift+Delete means nothing here.
-            Event::Error { path, message, .. } => report.fail(
-                Some(path.as_path()).filter(|p| !p.as_os_str().is_empty()),
-                message.trim_end_matches(" Shift+Delete deletes for good."),
-            ),
+            Event::Error { path, message, .. } => report.fail(Some(path.as_path()).filter(|p| !p.as_os_str().is_empty()), message.trim_end_matches(" Shift+Delete deletes for good.")),
             Event::Finished(o) => return Some(o),
         }
     }
@@ -502,12 +370,7 @@ fn run_job(env: &Env, request: Request, report: &mut Report) -> Option<Outcome> 
 }
 
 fn moved_json(original: &Path, in_trash: &Path) -> J {
-    J::Obj(vec![
-        ("path", J::path(original)),
-        ("uri", J::Str(to_file_uri(original))),
-        ("trash_path", J::path(in_trash)),
-        ("trash_uri", J::Str(to_file_uri(in_trash))),
-    ])
+    J::Obj(vec![("path", J::path(original)), ("uri", J::Str(to_file_uri(original))), ("trash_path", J::path(in_trash)), ("trash_uri", J::Str(to_file_uri(in_trash)))])
 }
 
 fn trash_cmd(env: &mut Env, o: &Opts, report: &mut Report) -> Doc {
@@ -521,40 +384,15 @@ fn trash_cmd(env: &mut Env, o: &Opts, report: &mut Report) -> Doc {
             })
             .collect()
     });
-    let text = trashed
-        .iter()
-        .map(|t| {
-            format!(
-                "Moved {} to the Trash, as {}\n",
-                t.original.display(),
-                t.file.display()
-            )
-        })
-        .collect();
-    Doc {
-        fields: vec![(
-            "trashed",
-            J::Arr(
-                trashed
-                    .iter()
-                    .map(|t| moved_json(&t.original, &t.file))
-                    .collect(),
-            ),
-        )],
-        text,
-    }
+    let text = trashed.iter().map(|t| format!("Moved {} to the Trash, as {}\n", t.original.display(), t.file.display())).collect();
+    Doc { fields: vec![("trashed", J::Arr(trashed.iter().map(|t| moved_json(&t.original, &t.file)).collect()))], text }
 }
 
 /// Every item in the Trash, on every disk, in the window's order for the Trash.
 fn load_trash(env: &mut Env) -> Result<Loaded, String> {
     let files = env.trash.home_trash.join("files");
     let sort = env.sorts.for_dir(&files);
-    let spec = TrashSpec {
-        home_trash: env.trash.home_trash.clone(),
-        uid: env.trash.uid,
-        mounts: Some(env.mounts.clone()),
-        disks_give_up: env.disks_give_up,
-    };
+    let spec = TrashSpec { home_trash: env.trash.home_trash.clone(), uid: env.trash.uid, mounts: Some(env.mounts.clone()), disks_give_up: env.disks_give_up };
     load(request(files, sort, true, Some(spec)))
 }
 
@@ -563,41 +401,18 @@ fn restore(env: &mut Env, o: &Opts, report: &mut Report) -> Doc {
         Ok(l) => l,
         Err(e) => {
             report.fail(Some(&env.trash.home_trash), e);
-            let key = if o.paths.is_empty() {
-                "items"
-            } else {
-                "restored"
-            };
-            return Doc {
-                fields: vec![(key, J::Arr(Vec::new()))],
-                text: String::new(),
-            };
+            let key = if o.paths.is_empty() { "items" } else { "restored" };
+            return Doc { fields: vec![(key, J::Arr(Vec::new()))], text: String::new() };
         }
     };
     let l = &loaded.listing;
     if let Some(e) = &l.read_error {
-        report.fail(
-            Some(&env.trash.home_trash),
-            format!("Only part of the Trash could be read: {e}"),
-        );
+        report.fail(Some(&env.trash.home_trash), format!("Only part of the Trash could be read: {e}"));
     }
     if o.paths.is_empty() {
-        let items: Vec<Item> = loaded
-            .rows
-            .iter()
-            .map(|&i| {
-                Item::read(
-                    l.path(i),
-                    l.name(i).to_vec(),
-                    Some(l.trash_info(i).cloned()),
-                )
-            })
-            .collect();
+        let items: Vec<Item> = loaded.rows.iter().map(|&i| Item::read(l.path(i), l.name(i).to_vec(), Some(l.trash_info(i).cloned()))).collect();
         let text = items.iter().map(Item::trash_line).collect();
-        return Doc {
-            fields: vec![("items", J::Arr(items.iter().map(Item::json).collect()))],
-            text,
-        };
+        return Doc { fields: vec![("items", J::Arr(items.iter().map(Item::json).collect()))], text };
     }
     let mut picked: Vec<Trashed> = Vec::new();
     for a in &o.paths {
@@ -610,82 +425,35 @@ fn restore(env: &mut Env, o: &Opts, report: &mut Report) -> Doc {
     }
     let mut restored = Vec::new();
     if !picked.is_empty() {
-        let outcome = run_job(
-            env,
-            Request::Restore {
-                items: picked.clone(),
-            },
-            report,
-        );
+        let outcome = run_job(env, Request::Restore { items: picked.clone() }, report);
         let created = outcome.map(|o| o.created).unwrap_or_default();
         // Each item that's now where it came from and gone from the Trash. Two items from one
         // path can both be asked for, and only the first can come back.
-        restored = picked
-            .into_iter()
-            .filter(|t| {
-                created.contains(&t.original) && std::fs::symlink_metadata(&t.file).is_err()
-            })
-            .collect();
+        restored = picked.into_iter().filter(|t| created.contains(&t.original) && std::fs::symlink_metadata(&t.file).is_err()).collect();
     }
-    let text = restored
-        .iter()
-        .map(|t| format!("Restored {}\n", t.original.display()))
-        .collect();
-    Doc {
-        fields: vec![(
-            "restored",
-            J::Arr(
-                restored
-                    .iter()
-                    .map(|t| moved_json(&t.original, &t.file))
-                    .collect(),
-            ),
-        )],
-        text,
-    }
+    let text = restored.iter().map(|t| format!("Restored {}\n", t.original.display())).collect();
+    Doc { fields: vec![("restored", J::Arr(restored.iter().map(|t| moved_json(&t.original, &t.file)).collect()))], text }
 }
 
 /// The item `want` names: its path in the Trash, or the path it came from, the latest deleted
 /// if several did.
-fn find_in_trash(
-    l: &crate::listing::Listing,
-    rows: &[u32],
-    want: &Path,
-    home_trash: &Path,
-    uid: u32,
-) -> Result<Trashed, String> {
+fn find_in_trash(l: &crate::listing::Listing, rows: &[u32], want: &Path, home_trash: &Path, uid: u32) -> Result<Trashed, String> {
     let unreadable = "Its record in the Trash is missing or can't be read, so it can't be put back";
     if let Some(&i) = rows.iter().find(|&&i| l.path(i) == want) {
         return l.trashed(i).ok_or_else(|| unreadable.to_string());
     }
     // The same item by another path, through a link to the Trash folder or the disk. Only for a
     // path that really is in a Trash: a hard link elsewhere is the same inode, but not in it.
-    let id = |p: &Path| {
-        std::fs::symlink_metadata(p)
-            .ok()
-            .map(|m| (m.dev(), m.ino()))
-    };
-    let real = want
-        .parent()
-        .and_then(|p| std::fs::canonicalize(p).ok())
-        .zip(want.file_name())
-        .map(|(p, n)| p.join(n));
-    if real
-        .as_deref()
-        .is_some_and(|r| trash::is_inside_trash(home_trash, uid, r))
+    let id = |p: &Path| std::fs::symlink_metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    let real = want.parent().and_then(|p| std::fs::canonicalize(p).ok()).zip(want.file_name()).map(|(p, n)| p.join(n));
+    if real.as_deref().is_some_and(|r| trash::is_inside_trash(home_trash, uid, r))
         && let Some(key) = id(want)
         && let Some(&i) = rows.iter().find(|&&i| id(&l.path(i)) == Some(key))
     {
         return l.trashed(i).ok_or_else(|| unreadable.to_string());
     }
     // Where it came from. The record has the real folder, which a link in `want` would hide.
-    let latest = rows
-        .iter()
-        .filter(|&&i| {
-            l.original(i)
-                .is_some_and(|o| o == want || Some(o) == real.as_deref())
-        })
-        .max_by_key(|&&i| (l.trash_info(i).and_then(|t| t.deleted), i));
+    let latest = rows.iter().filter(|&&i| l.original(i).is_some_and(|o| o == want || Some(o) == real.as_deref())).max_by_key(|&&i| (l.trash_info(i).and_then(|t| t.deleted), i));
     match latest {
         Some(&i) => l.trashed(i).ok_or_else(|| unreadable.to_string()),
         None => Err("Not in the Trash".into()),
@@ -721,14 +489,7 @@ impl Item {
             Ok(m) => kind_word(&m),
             Err(_) => "missing",
         });
-        Item {
-            name,
-            path,
-            meta,
-            target,
-            target_kind,
-            trash,
-        }
+        Item { name, path, meta, target, target_kind, trash }
     }
 
     /// When it was made, in seconds since the epoch, where the filesystem records it.
@@ -751,39 +512,22 @@ impl Item {
         let trash = match &self.trash {
             None => J::Null,
             Some(info) => J::Obj(vec![
-                (
-                    "original",
-                    info.as_ref().map_or(J::Null, |i| J::path(&i.original)),
-                ),
-                (
-                    "original_uri",
-                    info.as_ref()
-                        .map_or(J::Null, |i| J::Str(to_file_uri(&i.original))),
-                ),
+                ("original", info.as_ref().map_or(J::Null, |i| J::path(&i.original))),
+                ("original_uri", info.as_ref().map_or(J::Null, |i| J::Str(to_file_uri(&i.original)))),
                 ("deleted", time(info.as_ref().and_then(|i| i.deleted))),
             ]),
         };
         J::Obj(vec![
-            (
-                "name",
-                J::Str(String::from_utf8_lossy(&self.name).into_owned()),
-            ),
+            ("name", J::Str(String::from_utf8_lossy(&self.name).into_owned())),
             ("path", J::path(&self.path)),
             ("uri", J::Str(to_file_uri(&self.path))),
             ("kind", J::str(self.kind())),
-            (
-                "size",
-                m.filter(|m| m.is_file())
-                    .map_or(J::Null, |m| J::Int(m.len() as i64)),
-            ),
+            ("size", m.filter(|m| m.is_file()).map_or(J::Null, |m| J::Int(m.len() as i64))),
             ("modified", time(m.map(MetadataExt::mtime))),
             ("accessed", time(m.map(MetadataExt::atime))),
             ("changed", time(m.map(MetadataExt::ctime))),
             ("created", time(created)),
-            (
-                "mode",
-                m.map_or(J::Null, |m| J::Str(format!("{:04o}", m.mode() & 0o7777))),
-            ),
+            ("mode", m.map_or(J::Null, |m| J::Str(format!("{:04o}", m.mode() & 0o7777)))),
             ("hidden", J::Bool(self.name.first() == Some(&b'.'))),
             ("target", self.target.as_deref().map_or(J::Null, J::path)),
             ("target_kind", self.target_kind.map_or(J::Null, J::str)),
@@ -807,31 +551,15 @@ impl Item {
     /// A row of `list`: size in bytes, modified, then the name.
     fn line(&self) -> String {
         let m = self.meta.as_ref();
-        let size = m
-            .filter(|m| m.is_file())
-            .map_or_else(|| "-".to_string(), |m| m.len().to_string());
-        format!(
-            "{size:>12}  {}  {}\n",
-            m.map_or_else(|| "-".repeat(16), |m| date(m.mtime())),
-            self.shown_name()
-        )
+        let size = m.filter(|m| m.is_file()).map_or_else(|| "-".to_string(), |m| m.len().to_string());
+        format!("{size:>12}  {}  {}\n", m.map_or_else(|| "-".repeat(16), |m| date(m.mtime())), self.shown_name())
     }
 
     /// A row of the Trash: when it was deleted, where from, and where it is now.
     fn trash_line(&self) -> String {
         let info = self.trash.as_ref().and_then(Option::as_ref);
-        let when = info
-            .and_then(|i| i.deleted)
-            .map_or_else(|| "-".repeat(16), date);
-        let from = info.map_or_else(
-            || {
-                format!(
-                    "{} (where from is unknown)",
-                    String::from_utf8_lossy(&self.name)
-                )
-            },
-            |i| i.original.display().to_string(),
-        );
+        let when = info.and_then(|i| i.deleted).map_or_else(|| "-".repeat(16), date);
+        let from = info.map_or_else(|| format!("{} (where from is unknown)", String::from_utf8_lossy(&self.name)), |i| i.original.display().to_string());
         format!("{when}  {from}  [{}]\n", self.path.display())
     }
 
@@ -841,14 +569,7 @@ impl Item {
         let mut row = |k: &str, v: String| s.push_str(&format!("  {k:<10}{v}\n"));
         row("kind", self.kind().to_string());
         if let Some(t) = &self.target {
-            row(
-                "leads to",
-                format!(
-                    "{} ({})",
-                    t.display(),
-                    self.target_kind.unwrap_or("missing")
-                ),
-            );
+            row("leads to", format!("{} ({})", t.display(), self.target_kind.unwrap_or("missing")));
         }
         if let Some(m) = &self.meta {
             if m.is_file() {
@@ -865,15 +586,9 @@ impl Item {
         match &self.trash {
             Some(Some(i)) => {
                 row("from", i.original.display().to_string());
-                row(
-                    "deleted",
-                    i.deleted.map_or_else(|| "unknown".to_string(), date),
-                );
+                row("deleted", i.deleted.map_or_else(|| "unknown".to_string(), date));
             }
-            Some(None) => row(
-                "from",
-                "unknown: its record in the Trash is missing or can't be read".to_string(),
-            ),
+            Some(None) => row("from", "unknown: its record in the Trash is missing or can't be read".to_string()),
             None => {}
         }
         s
@@ -896,10 +611,7 @@ fn kind_word(m: &std::fs::Metadata) -> &'static str {
 /// Local time, `YYYY-MM-DD hh:mm`.
 fn date(seconds: i64) -> String {
     let t = crate::time::local(seconds);
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}",
-        t.year, t.month, t.day, t.hour, t.minute
-    )
+    format!("{:04}-{:02}-{:02} {:02}:{:02}", t.year, t.month, t.day, t.hour, t.minute)
 }
 
 /// Just enough JSON to write: no reading, and objects keep their fields in order.
@@ -937,13 +649,7 @@ impl J {
                         '\n' => out.push_str("\\n"),
                         '\t' => out.push_str("\\t"),
                         '\r' => out.push_str("\\r"),
-                        c if (c as u32) < 0x20
-                            || c == '\u{7f}'
-                            || c == '\u{2028}'
-                            || c == '\u{2029}' =>
-                        {
-                            out.push_str(&format!("\\u{:04x}", c as u32))
-                        }
+                        c if (c as u32) < 0x20 || c == '\u{7f}' || c == '\u{2028}' || c == '\u{2029}' => out.push_str(&format!("\\u{:04x}", c as u32)),
                         c => out.push(c),
                     }
                 }
@@ -1005,22 +711,9 @@ mod tests {
         let mut trash = TrashConfig::new(&root.join("data"), rustix::process::geteuid().as_raw());
         let d = disk.clone();
         trash.mount_of = Arc::new(move |p| p.starts_with(&d).then(|| d.clone()));
-        let mounts = vec![Mount {
-            point: disk,
-            fs_type: "ext4".into(),
-            source: "/dev/standin".into(),
-        }];
+        let mounts = vec![Mount { point: disk, fs_type: "ext4".into(), source: "/dev/standin".into() }];
         let sorts = FolderSorts::new(root.join("state/sorts"), vec![root.join("Downloads")]);
-        T {
-            s,
-            env: Env {
-                cwd: work,
-                trash,
-                mounts,
-                sorts,
-                disks_give_up: Duration::from_secs(3),
-            },
-        }
+        T { s, env: Env { cwd: work, trash, mounts, sorts, disks_give_up: Duration::from_secs(3) } }
     }
 
     impl T {
@@ -1032,11 +725,7 @@ mod tests {
             let args: Vec<OsString> = args.iter().map(OsString::from).collect();
             let (mut out, mut err) = (Vec::new(), Vec::new());
             let code = run(&mut self.env, verb, &args, &mut out, &mut err);
-            (
-                code,
-                String::from_utf8(out).unwrap(),
-                String::from_utf8(err).unwrap(),
-            )
+            (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
         }
 
         /// Runs with `--json` and reads what it printed.
@@ -1044,20 +733,13 @@ mod tests {
             let mut all = vec!["--json"];
             all.extend_from_slice(args);
             let (code, out, _) = self.run(verb, &all);
-            assert!(
-                out.ends_with('\n') && out.matches('\n').count() == 1,
-                "one line: {out}"
-            );
+            assert!(out.ends_with('\n') && out.matches('\n').count() == 1, "one line: {out}");
             (code, parse(&out))
         }
     }
 
     fn names(v: &V, key: &str) -> Vec<String> {
-        v.get(key)
-            .arr()
-            .iter()
-            .map(|i| i.get("name").s().to_string())
-            .collect()
+        v.get(key).arr().iter().map(|i| i.get("name").s().to_string()).collect()
     }
 
     #[test]
@@ -1070,59 +752,29 @@ mod tests {
         std::fs::create_dir(w.join("zfolder")).unwrap();
         let (code, v) = t.json("list", &[]);
         assert_eq!(code, 0);
-        assert_eq!(
-            names(&v, "items"),
-            ["zfolder", "a.txt", "B9.txt", "b10.txt"],
-            "folders first, numbers as numbers, no hidden"
-        );
+        assert_eq!(names(&v, "items"), ["zfolder", "a.txt", "B9.txt", "b10.txt"], "folders first, numbers as numbers, no hidden");
         assert_eq!(v.get("sort").get("key").s(), "name");
         let (_, v) = t.json("list", &["--hidden", "--sort", "size"]);
-        assert_eq!(
-            names(&v, "items"),
-            ["zfolder", "b10.txt", "a.txt", "B9.txt", ".dot"],
-            "biggest first, as the window's first press"
-        );
+        assert_eq!(names(&v, "items"), ["zfolder", "b10.txt", "a.txt", "B9.txt", ".dot"], "biggest first, as the window's first press");
         assert!(v.get("sort").get("descending").b());
         let (_, v) = t.json("list", &["--sort=size", "--reverse"]);
-        assert_eq!(
-            names(&v, "items"),
-            ["zfolder", "B9.txt", "a.txt", "b10.txt"]
-        );
+        assert_eq!(names(&v, "items"), ["zfolder", "B9.txt", "a.txt", "b10.txt"]);
         // An order chosen in the window, for this folder or one above it, is the one used.
-        t.env.sorts.set(
-            &t.root(),
-            SortSpec {
-                key: SortKey::Size,
-                descending: false,
-            },
-        );
+        t.env.sorts.set(&t.root(), SortSpec { key: SortKey::Size, descending: false });
         let (_, v) = t.json("list", &[w.to_str().unwrap()]);
-        assert_eq!(
-            names(&v, "items"),
-            ["zfolder", "B9.txt", "a.txt", "b10.txt"]
-        );
+        assert_eq!(names(&v, "items"), ["zfolder", "B9.txt", "a.txt", "b10.txt"]);
         assert!(!v.get("sort").get("descending").b());
         // And a folder that starts newest first does.
         let dl = t.s.dir("Downloads");
         std::fs::write(dl.join("old"), b"").unwrap();
         std::fs::write(dl.join("new"), b"").unwrap();
-        let old = std::fs::File::options()
-            .write(true)
-            .open(dl.join("old"))
-            .unwrap();
-        old.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000))
-            .unwrap();
+        let old = std::fs::File::options().write(true).open(dl.join("old")).unwrap();
+        old.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000)).unwrap();
         let (_, v) = t.json("list", &["../Downloads"]);
         assert_eq!(names(&v, "items"), ["new", "old"]);
         assert_eq!(v.get("sort").get("key").s(), "modified");
         // Listing never changes what's saved.
-        assert_eq!(
-            t.env.sorts.for_dir(&t.root().join("Downloads")),
-            SortSpec {
-                key: SortKey::Modified,
-                descending: true
-            }
-        );
+        assert_eq!(t.env.sorts.for_dir(&t.root().join("Downloads")), SortSpec { key: SortKey::Modified, descending: true });
     }
 
     #[test]
@@ -1134,24 +786,15 @@ mod tests {
         let (code, out, err) = t.run("list", &[]);
         assert_eq!((code, err.as_str()), (0, ""));
         let lines: Vec<&str> = out.lines().collect();
-        assert!(
-            lines[0].trim_start().starts_with('-') && lines[0].ends_with("  ln -> sub/"),
-            "{out}"
-        );
+        assert!(lines[0].trim_start().starts_with('-') && lines[0].ends_with("  ln -> sub/"), "{out}");
         assert!(lines[1].ends_with("  sub/"), "{out}");
-        assert!(
-            lines[2].trim_start().starts_with("5  ") && lines[2].ends_with("  a.txt"),
-            "{out}"
-        );
+        assert!(lines[2].trim_start().starts_with("5  ") && lines[2].ends_with("  a.txt"), "{out}");
     }
 
     #[test]
     fn every_item_has_every_field_and_odd_names_keep_their_bytes() {
         let mut t = setup();
-        let odd = t
-            .env
-            .cwd
-            .join(std::ffi::OsString::from_vec(b"caf\xe9 \"q\"\n".to_vec()));
+        let odd = t.env.cwd.join(std::ffi::OsString::from_vec(b"caf\xe9 \"q\"\n".to_vec()));
         std::fs::write(&odd, b"abc").unwrap();
         let (code, v) = t.json("list", &[]);
         assert_eq!(code, 0);
@@ -1160,25 +803,7 @@ mod tests {
         assert_eq!(v.get("errors").arr().len(), 0);
         let item = &v.get("items").arr()[0];
         let keys: Vec<&str> = item.obj().iter().map(|(k, _)| k.as_str()).collect();
-        assert_eq!(
-            keys,
-            [
-                "name",
-                "path",
-                "uri",
-                "kind",
-                "size",
-                "modified",
-                "accessed",
-                "changed",
-                "created",
-                "mode",
-                "hidden",
-                "target",
-                "target_kind",
-                "trash"
-            ]
-        );
+        assert_eq!(keys, ["name", "path", "uri", "kind", "size", "modified", "accessed", "changed", "created", "mode", "hidden", "target", "target_kind", "trash"]);
         assert_eq!(item.get("name").s(), "caf\u{fffd} \"q\"\n");
         assert_eq!(item.get("kind").s(), "file");
         assert_eq!(item.get("size").n(), 3);
@@ -1199,17 +824,8 @@ mod tests {
         std::os::unix::fs::symlink("gone", t.env.cwd.join("broken")).unwrap();
         let (code, out, err) = t.run("info", &["nope", "here", "broken"]);
         assert_eq!(code, 1);
-        assert_eq!(
-            err,
-            format!(
-                "gannet info: {}: No such file or directory\n",
-                t.env.cwd.join("nope").display()
-            )
-        );
-        assert!(
-            out.contains("  kind      file\n") && out.contains("  leads to  gone (missing)\n"),
-            "{out}"
-        );
+        assert_eq!(err, format!("gannet info: {}: No such file or directory\n", t.env.cwd.join("nope").display()));
+        assert!(out.contains("  kind      file\n") && out.contains("  leads to  gone (missing)\n"), "{out}");
         let (code, v) = t.json("info", &["nope", "here", "broken"]);
         assert_eq!(code, 1);
         assert_eq!(names(&v, "items"), ["here", "broken"]);
@@ -1233,43 +849,21 @@ mod tests {
         assert_eq!(trashed.len(), 2);
         let in_trash = t.root().join("data/Trash/files/a.txt");
         assert_eq!(trashed[0].get("trash_path").s(), in_trash.to_str().unwrap());
-        assert_eq!(
-            trashed[0].get("path").s(),
-            t.env.cwd.join("a.txt").to_str().unwrap()
-        );
+        assert_eq!(trashed[0].get("path").s(), t.env.cwd.join("a.txt").to_str().unwrap());
         assert!(!t.env.cwd.join("a.txt").exists() && in_trash.exists());
         // Listed with where it came from, and described the same way.
         let (code, v) = t.json("restore", &[]);
         assert_eq!(code, 0);
         let items = v.get("items").arr();
         assert_eq!(names(&v, "items"), ["dir", "a.txt"]);
-        assert_eq!(
-            items[1].get("trash").get("original").s(),
-            t.env.cwd.join("a.txt").to_str().unwrap()
-        );
+        assert_eq!(items[1].get("trash").get("original").s(), t.env.cwd.join("a.txt").to_str().unwrap());
         assert!((items[1].get("trash").get("deleted").n() - crate::time::now()).abs() < 60);
         let (_, v) = t.json("info", &[in_trash.to_str().unwrap()]);
-        assert_eq!(
-            v.get("items").arr()[0].get("trash").get("original").s(),
-            t.env.cwd.join("a.txt").to_str().unwrap()
-        );
+        assert_eq!(v.get("items").arr()[0].get("trash").get("original").s(), t.env.cwd.join("a.txt").to_str().unwrap());
         // Back by its original path, and by its path in the Trash.
-        let (code, out, err) = t.run(
-            "restore",
-            &[
-                "a.txt",
-                t.root().join("data/Trash/files/dir").to_str().unwrap(),
-            ],
-        );
+        let (code, out, err) = t.run("restore", &["a.txt", t.root().join("data/Trash/files/dir").to_str().unwrap()]);
         assert_eq!((code, err.as_str()), (0, ""));
-        assert_eq!(
-            out,
-            format!(
-                "Restored {}\nRestored {}\n",
-                t.env.cwd.join("a.txt").display(),
-                t.env.cwd.join("dir").display()
-            )
-        );
+        assert_eq!(out, format!("Restored {}\nRestored {}\n", t.env.cwd.join("a.txt").display(), t.env.cwd.join("dir").display()));
         assert_eq!(std::fs::read(t.env.cwd.join("a.txt")).unwrap(), b"mine");
         assert!(t.env.cwd.join("dir").is_dir());
         let (_, v) = t.json("restore", &[]);
@@ -1285,17 +879,9 @@ mod tests {
         let (code, v) = t.json("restore", &["a.txt"]);
         assert_eq!(code, 1);
         assert_eq!(v.get("restored").arr().len(), 0);
-        assert!(
-            v.get("errors").arr()[0]
-                .get("message")
-                .s()
-                .starts_with("Something with this name is already in ")
-        );
+        assert!(v.get("errors").arr()[0].get("message").s().starts_with("Something with this name is already in "));
         assert_eq!(std::fs::read(t.env.cwd.join("a.txt")).unwrap(), b"new");
-        assert_eq!(
-            std::fs::read(t.root().join("data/Trash/files/a.txt")).unwrap(),
-            b"old"
-        );
+        assert_eq!(std::fs::read(t.root().join("data/Trash/files/a.txt")).unwrap(), b"old");
     }
 
     #[test]
@@ -1303,19 +889,10 @@ mod tests {
         let mut t = setup();
         let (code, out, err) = t.run("restore", &["never-trashed"]);
         assert_eq!((code, out.as_str()), (1, ""));
-        assert_eq!(
-            err,
-            format!(
-                "gannet restore: {}: Not in the Trash\n",
-                t.env.cwd.join("never-trashed").display()
-            )
-        );
+        assert_eq!(err, format!("gannet restore: {}: Not in the Trash\n", t.env.cwd.join("never-trashed").display()));
         let (code, _, err) = t.run("trash", &["nope"]);
         assert_eq!(code, 1);
-        assert!(
-            err.starts_with("gannet trash: ") && err.contains("nope"),
-            "{err}"
-        );
+        assert!(err.starts_with("gannet trash: ") && err.contains("nope"), "{err}");
     }
 
     #[test]
@@ -1329,24 +906,12 @@ mod tests {
         // Dated a day apart, as both were trashed within a second.
         let info = t.root().join("data/Trash/info/a.txt.trashinfo");
         let text = std::fs::read_to_string(&info).unwrap();
-        let date = text
-            .lines()
-            .find_map(|l| l.strip_prefix("DeletionDate="))
-            .unwrap()
-            .to_string();
-        let earlier = crate::time::local(
-            crate::time::from_local(crate::time::Local::parse_rfc3339_local(&date).unwrap())
-                .unwrap()
-                - 86400,
-        )
-        .rfc3339_local();
+        let date = text.lines().find_map(|l| l.strip_prefix("DeletionDate=")).unwrap().to_string();
+        let earlier = crate::time::local(crate::time::from_local(crate::time::Local::parse_rfc3339_local(&date).unwrap()).unwrap() - 86400).rfc3339_local();
         std::fs::write(&info, text.replace(&date, &earlier)).unwrap();
         assert_eq!(t.run("restore", &["a.txt"]).0, 0);
         assert_eq!(std::fs::read(&a).unwrap(), b"second");
-        assert_eq!(
-            std::fs::read(t.root().join("data/Trash/files/a.txt")).unwrap(),
-            b"first"
-        );
+        assert_eq!(std::fs::read(t.root().join("data/Trash/files/a.txt")).unwrap(), b"first");
     }
 
     #[test]
@@ -1356,35 +921,16 @@ mod tests {
         let f = t.s.file("disk/sub/x.txt", b"on the disk");
         let f = std::fs::canonicalize(f).unwrap();
         let (code, v) = t.json("trash", &[f.to_str().unwrap()]);
-        assert_eq!(
-            code,
-            0,
-            "{:?}",
-            v.get("errors")
-                .arr()
-                .iter()
-                .map(|e| e.get("message").s().to_string())
-                .collect::<Vec<_>>()
-        );
+        assert_eq!(code, 0, "{:?}", v.get("errors").arr().iter().map(|e| e.get("message").s().to_string()).collect::<Vec<_>>());
         let uid = t.env.trash.uid;
         let in_trash = t.root().join(format!("disk/.Trash-{uid}/files/x.txt"));
-        assert_eq!(
-            v.get("trashed").arr()[0].get("trash_path").s(),
-            in_trash.to_str().unwrap()
-        );
+        assert_eq!(v.get("trashed").arr()[0].get("trash_path").s(), in_trash.to_str().unwrap());
         let (_, v) = t.json("restore", &[]);
         let item = &v.get("items").arr()[0];
         assert_eq!(item.get("path").s(), in_trash.to_str().unwrap());
-        assert_eq!(
-            item.get("trash").get("original").s(),
-            f.to_str().unwrap(),
-            "relative to the disk's top"
-        );
+        assert_eq!(item.get("trash").get("original").s(), f.to_str().unwrap(), "relative to the disk's top");
         let (_, v) = t.json("info", &[in_trash.to_str().unwrap()]);
-        assert_eq!(
-            v.get("items").arr()[0].get("trash").get("original").s(),
-            f.to_str().unwrap()
-        );
+        assert_eq!(v.get("items").arr()[0].get("trash").get("original").s(), f.to_str().unwrap());
         assert_eq!(t.run("restore", &[f.to_str().unwrap()]).0, 0);
         assert_eq!(std::fs::read(&f).unwrap(), b"on the disk");
         assert!(!in_trash.exists());
@@ -1393,25 +939,14 @@ mod tests {
     #[test]
     fn bad_arguments_say_how_to_use_it() {
         let mut t = setup();
-        for (verb, args) in [
-            ("list", &["--sort", "--hidden"][..]),
-            ("list", &["--bogus"]),
-            ("info", &[]),
-            ("trash", &[]),
-            ("list", &["a", "b"]),
-            ("list", &["--sort", "colour"]),
-            ("trash", &["--json=yes", "x"]),
-            ("trash", &["--hidden", "x"]),
-        ] {
+        for (verb, args) in [("list", &["--sort", "--hidden"][..]), ("list", &["--bogus"]), ("info", &[]), ("trash", &[]), ("list", &["a", "b"]), ("list", &["--sort", "colour"]), ("trash", &["--json=yes", "x"]), ("trash", &["--hidden", "x"])] {
             let (code, out, err) = t.run(verb, args);
             assert_eq!((code, out.as_str()), (1, ""), "{verb} {args:?}");
             assert!(err.contains(&format!("usage: gannet {verb}")), "{err}");
         }
         let (code, out, _) = t.run("restore", &["--help"]);
         assert_eq!(code, 0);
-        assert!(
-            out.starts_with("usage: gannet restore") && out.contains("Nothing is ever overwritten")
-        );
+        assert!(out.starts_with("usage: gannet restore") && out.contains("Nothing is ever overwritten"));
         // After `--`, a name starting with a dash is a path.
         std::fs::write(t.env.cwd.join("-n"), b"").unwrap();
         assert_eq!(t.run("info", &["--", "-n"]).0, 0);
@@ -1431,10 +966,7 @@ mod tests {
         assert_eq!(t.run("info", &[""]).0, 1);
         assert_eq!(t.run("restore", &[""]).0, 1);
         assert!(t.env.cwd.join("keep").exists());
-        assert!(
-            std::fs::read_dir(t.root().join("data/Trash/files"))
-                .map_or(true, |mut d| d.next().is_none())
-        );
+        assert!(std::fs::read_dir(t.root().join("data/Trash/files")).map_or(true, |mut d| d.next().is_none()));
         // A name that only starts with dots is a name.
         std::fs::write(t.env.cwd.join("..x"), b"").unwrap();
         assert_eq!(t.run("trash", &["..x"]).0, 0);
@@ -1455,12 +987,7 @@ mod tests {
         let restored = v.get("restored").arr();
         assert_eq!(restored.len(), 1);
         assert_eq!(restored[0].get("trash_path").s(), one.to_str().unwrap());
-        assert!(
-            v.get("errors").arr()[0]
-                .get("path")
-                .s()
-                .ends_with("/work/a.txt")
-        );
+        assert!(v.get("errors").arr()[0].get("path").s().ends_with("/work/a.txt"));
         assert!(two.exists());
     }
 
@@ -1482,12 +1009,7 @@ mod tests {
         let (code, v) = t.json("list", &["--sort", "colour"]);
         assert_eq!(code, 1);
         assert!(matches!(v.get("errors").arr()[0].get("path"), V::Null));
-        assert!(
-            v.get("errors").arr()[0]
-                .get("message")
-                .s()
-                .starts_with("--sort takes name, size or modified")
-        );
+        assert!(v.get("errors").arr()[0].get("message").s().starts_with("--sort takes name, size or modified"));
         struct Full;
         impl Write for Full {
             fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
@@ -1500,20 +1022,12 @@ mod tests {
         std::fs::write(t.env.cwd.join("a"), b"").unwrap();
         let mut err = Vec::new();
         assert_eq!(run(&mut t.env, "list", &[], &mut Full, &mut err), 1);
-        assert!(
-            String::from_utf8(err)
-                .unwrap()
-                .starts_with("gannet list: couldn't write the output: ")
-        );
+        assert!(String::from_utf8(err).unwrap().starts_with("gannet list: couldn't write the output: "));
     }
 
     #[test]
     fn json_strings_are_escaped() {
-        let s = J::Obj(vec![
-            ("a", J::str("q\"\\\n\t\u{1}\u{2028}é")),
-            ("b", J::Arr(vec![J::Null, J::Bool(true), J::Int(-3)])),
-        ])
-        .to_string();
+        let s = J::Obj(vec![("a", J::str("q\"\\\n\t\u{1}\u{2028}é")), ("b", J::Arr(vec![J::Null, J::Bool(true), J::Int(-3)]))]).to_string();
         assert_eq!(s, r#"{"a":"q\"\\\n\t\u0001\u2028é","b":[null,true,-3]}"#);
         assert_eq!(parse(&s).get("a").s(), "q\"\\\n\t\u{1}\u{2028}é");
     }
@@ -1531,46 +1045,22 @@ mod tests {
 
     impl V {
         fn get(&self, k: &str) -> &V {
-            self.obj()
-                .iter()
-                .find(|(n, _)| n == k)
-                .map(|(_, v)| v)
-                .unwrap_or_else(|| panic!("no {k} in {self:?}"))
+            self.obj().iter().find(|(n, _)| n == k).map(|(_, v)| v).unwrap_or_else(|| panic!("no {k} in {self:?}"))
         }
         fn obj(&self) -> &[(String, V)] {
-            if let V::Obj(o) = self {
-                o
-            } else {
-                panic!("not an object: {self:?}")
-            }
+            if let V::Obj(o) = self { o } else { panic!("not an object: {self:?}") }
         }
         fn arr(&self) -> &[V] {
-            if let V::Arr(a) = self {
-                a
-            } else {
-                panic!("not an array: {self:?}")
-            }
+            if let V::Arr(a) = self { a } else { panic!("not an array: {self:?}") }
         }
         fn s(&self) -> &str {
-            if let V::Str(s) = self {
-                s
-            } else {
-                panic!("not a string: {self:?}")
-            }
+            if let V::Str(s) = self { s } else { panic!("not a string: {self:?}") }
         }
         fn n(&self) -> i64 {
-            if let V::Num(n) = self {
-                *n
-            } else {
-                panic!("not a number: {self:?}")
-            }
+            if let V::Num(n) = self { *n } else { panic!("not a number: {self:?}") }
         }
         fn b(&self) -> bool {
-            if let V::Bool(b) = self {
-                *b
-            } else {
-                panic!("not a bool: {self:?}")
-            }
+            if let V::Bool(b) = self { *b } else { panic!("not a bool: {self:?}") }
         }
     }
 
@@ -1578,11 +1068,7 @@ mod tests {
         let mut chars: Vec<char> = text.trim_end_matches('\n').chars().collect();
         chars.reverse();
         let v = value(&mut chars);
-        assert!(
-            chars.is_empty(),
-            "left over: {:?}",
-            chars.iter().rev().collect::<String>()
-        );
+        assert!(chars.is_empty(), "left over: {:?}", chars.iter().rev().collect::<String>());
         v
     }
 
@@ -1622,9 +1108,7 @@ mod tests {
                             '/' => s.push('/'),
                             'u' => {
                                 let hex: String = (0..4).map(|_| c.pop().unwrap()).collect();
-                                s.push(
-                                    char::from_u32(u32::from_str_radix(&hex, 16).unwrap()).unwrap(),
-                                );
+                                s.push(char::from_u32(u32::from_str_radix(&hex, 16).unwrap()).unwrap());
                             }
                             e => panic!("bad escape {e}"),
                         },
@@ -1655,9 +1139,7 @@ mod tests {
                     return V::Obj(o);
                 }
                 loop {
-                    let V::Str(k) = value(c) else {
-                        panic!("key isn't a string")
-                    };
+                    let V::Str(k) = value(c) else { panic!("key isn't a string") };
                     assert_eq!(c.pop(), Some(':'));
                     o.push((k, value(c)));
                     match c.pop() {

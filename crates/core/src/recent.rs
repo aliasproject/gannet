@@ -38,29 +38,11 @@ pub fn parse(xbel: &[u8]) -> Vec<(PathBuf, i64)> {
         let Some(end) = tag_end(rest) else { break };
         let tag = &rest[1..end];
         rest = &rest[end + 1..];
-        let Some(attrs) = tag
-            .strip_prefix("bookmark")
-            .filter(|a| a.starts_with(|c: char| c.is_ascii_whitespace()))
-        else {
-            continue;
-        };
+        let Some(attrs) = tag.strip_prefix("bookmark").filter(|a| a.starts_with(|c: char| c.is_ascii_whitespace())) else { continue };
         let attrs = attributes(attrs);
-        let get = |name: &str| {
-            attrs
-                .iter()
-                .find(|(n, _)| *n == name)
-                .map(|(_, v)| v.as_str())
-        };
-        let Some(path) = get("href").and_then(from_file_uri) else {
-            continue;
-        };
-        let Some(used) = ["visited", "modified", "added"]
-            .iter()
-            .filter_map(|n| get(n).and_then(parse_utc))
-            .max()
-        else {
-            continue;
-        };
+        let get = |name: &str| attrs.iter().find(|(n, _)| *n == name).map(|(_, v)| v.as_str());
+        let Some(path) = get("href").and_then(from_file_uri) else { continue };
+        let Some(used) = ["visited", "modified", "added"].iter().filter_map(|n| get(n).and_then(parse_utc)).max() else { continue };
         match seen.get(&path) {
             Some(&i) => out[i].1 = out[i].1.max(used),
             None => {
@@ -95,12 +77,8 @@ fn attributes(mut text: &str) -> Vec<(&str, String)> {
         let Some(eq) = text.find('=') else { return out };
         let name = text[..eq].trim();
         let after = text[eq + 1..].trim_start();
-        let Some(q) = after.chars().next().filter(|c| *c == '"' || *c == '\'') else {
-            return out;
-        };
-        let Some(close) = after[1..].find(q) else {
-            return out;
-        };
+        let Some(q) = after.chars().next().filter(|c| *c == '"' || *c == '\'') else { return out };
+        let Some(close) = after[1..].find(q) else { return out };
         out.push((name, unescape(&after[1..1 + close])));
         text = &after[close + 2..];
     }
@@ -121,14 +99,7 @@ fn unescape(text: &str) -> String {
             "gt" => Some('>'),
             "quot" => Some('"'),
             "apos" => Some('\''),
-            _ => entity
-                .strip_prefix("#x")
-                .or_else(|| entity.strip_prefix("#X"))
-                .map_or_else(
-                    || entity.strip_prefix('#').and_then(|n| n.parse().ok()),
-                    |h| u32::from_str_radix(h, 16).ok(),
-                )
-                .and_then(char::from_u32),
+            _ => entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X")).map_or_else(|| entity.strip_prefix('#').and_then(|n| n.parse().ok()), |h| u32::from_str_radix(h, 16).ok()).and_then(char::from_u32),
         };
         match c {
             Some(c) => {
@@ -149,28 +120,11 @@ fn unescape(text: &str) -> String {
 /// writes. A time with an offset, like `+02:00`, is moved to UTC.
 pub fn parse_utc(text: &str) -> Option<i64> {
     let b = text.as_bytes();
-    let num = |r: std::ops::Range<usize>| -> Option<i64> {
-        text.get(r.clone())
-            .filter(|s| s.bytes().all(|c| c.is_ascii_digit()))
-            .and_then(|s| s.parse().ok())
-    };
-    if b.len() < 19
-        || b[4] != b'-'
-        || b[7] != b'-'
-        || !matches!(b[10], b'T' | b't' | b' ')
-        || b[13] != b':'
-        || b[16] != b':'
-    {
+    let num = |r: std::ops::Range<usize>| -> Option<i64> { text.get(r.clone()).filter(|s| s.bytes().all(|c| c.is_ascii_digit())).and_then(|s| s.parse().ok()) };
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') || b[13] != b':' || b[16] != b':' {
         return None;
     }
-    let (y, mo, d, h, mi, s) = (
-        num(0..4)?,
-        num(5..7)?,
-        num(8..10)?,
-        num(11..13)?,
-        num(14..16)?,
-        num(17..19)?,
-    );
+    let (y, mo, d, h, mi, s) = (num(0..4)?, num(5..7)?, num(8..10)?, num(11..13)?, num(14..16)?, num(17..19)?);
     if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 {
         return None;
     }
@@ -181,11 +135,7 @@ pub fn parse_utc(text: &str) -> Option<i64> {
     let offset = match zone {
         "Z" | "z" | "" => 0,
         // ASCII first, so the cuts below fall between characters.
-        z if z.len() == 6
-            && z.is_ascii()
-            && (z.starts_with('+') || z.starts_with('-'))
-            && &z[3..4] == ":" =>
-        {
+        z if z.len() == 6 && z.is_ascii() && (z.starts_with('+') || z.starts_with('-')) && &z[3..4] == ":" => {
             let (oh, om) = (z[1..3].parse::<i64>().ok()?, z[4..6].parse::<i64>().ok()?);
             let o = oh * 3600 + om * 60;
             if z.starts_with('-') { -o } else { o }
@@ -216,11 +166,7 @@ mod tests {
         assert_eq!(parse_utc("2000-02-29T12:00:00+02:00"), Some(951818400));
         assert_eq!(parse_utc("2026-13-01T00:00:00Z"), None);
         assert_eq!(parse_utc("yesterday"), None);
-        assert_eq!(
-            parse_utc("2026-01-01T00:00:00+0é:0"),
-            None,
-            "a garbled zone is no time, not a panic"
-        );
+        assert_eq!(parse_utc("2026-01-01T00:00:00+0é:0"), None, "a garbled zone is no time, not a panic");
     }
 
     #[test]
@@ -239,40 +185,16 @@ mod tests {
 </xbel>"#;
         let got = parse(xbel);
         let names: Vec<_> = got.iter().map(|(p, _)| p.to_str().unwrap()).collect();
-        assert_eq!(
-            names,
-            [
-                "/home/a/old.txt",
-                "/home/a/my photo.png",
-                "/home/a/Tom&Jerry.odt"
-            ]
-        );
-        assert_eq!(
-            got[0].1,
-            parse_utc("2026-07-01T00:00:00Z").unwrap(),
-            "a file listed twice keeps its newer time"
-        );
-        assert_eq!(
-            got[1].1,
-            parse_utc("2026-05-01T10:00:00Z").unwrap(),
-            "the latest of its times counts"
-        );
+        assert_eq!(names, ["/home/a/old.txt", "/home/a/my photo.png", "/home/a/Tom&Jerry.odt"]);
+        assert_eq!(got[0].1, parse_utc("2026-07-01T00:00:00Z").unwrap(), "a file listed twice keeps its newer time");
+        assert_eq!(got[1].1, parse_utc("2026-05-01T10:00:00Z").unwrap(), "the latest of its times counts");
     }
 
     #[test]
     fn a_broken_list_gives_what_it_can() {
         assert!(parse(b"").is_empty());
-        assert!(
-            parse(b"<xbel><bookmark href=\"file:///a\" visited=\"2026-01-01T00:00:00Z\"")
-                .is_empty()
-        );
-        assert_eq!(
-            parse(b"<bookmark href=\"file:///a>b\" visited=\"2026-01-01T00:00:00Z\"/>").len(),
-            1,
-            "a > in a value doesn't end the tag"
-        );
-        assert!(
-            parse(b"<bookmarks href=\"file:///a\" visited=\"2026-01-01T00:00:00Z\"/>").is_empty()
-        );
+        assert!(parse(b"<xbel><bookmark href=\"file:///a\" visited=\"2026-01-01T00:00:00Z\"").is_empty());
+        assert_eq!(parse(b"<bookmark href=\"file:///a>b\" visited=\"2026-01-01T00:00:00Z\"/>").len(), 1, "a > in a value doesn't end the tag");
+        assert!(parse(b"<bookmarks href=\"file:///a\" visited=\"2026-01-01T00:00:00Z\"/>").is_empty());
     }
 }

@@ -10,8 +10,8 @@
 //! request, from the service file in `packaging/`.
 
 use std::collections::HashMap;
-use std::ffi::OsString;
 use std::future::poll_fn;
+use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -59,34 +59,23 @@ fn opt<T: TryFrom<OwnedValue>>(o: &Options, key: &str) -> Option<T> {
 
 /// Text from another program, kept to a sensible length, on one line.
 fn short(s: &str) -> String {
-    s.chars()
-        .filter(|c| !c.is_control())
-        .take(MAX_TEXT)
-        .collect()
+    s.chars().filter(|c| !c.is_control()).take(MAX_TEXT).collect()
 }
 
 /// A byte-string path as the portal sends it, ending in a NUL.
 fn byte_path(bytes: Vec<u8>) -> Option<PathBuf> {
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     let bytes = bytes[..end].to_vec();
-    (!bytes.is_empty()).then(|| {
-        PathBuf::from(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(bytes))
-    })
+    (!bytes.is_empty()).then(|| PathBuf::from(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(bytes)))
 }
 
 fn filter_from(w: WireFilter) -> Filter {
-    let patterns =
-        w.1.into_iter()
-            .take(MAX_PATTERNS)
-            .filter_map(|(kind, p)| match kind {
-                0 => Some(Pattern::Glob(short(&p))),
-                1 => Some(Pattern::Mime(short(&p))),
-                _ => None,
-            });
-    Filter {
-        label: short(&w.0),
-        patterns: patterns.collect(),
-    }
+    let patterns = w.1.into_iter().take(MAX_PATTERNS).filter_map(|(kind, p)| match kind {
+        0 => Some(Pattern::Glob(short(&p))),
+        1 => Some(Pattern::Mime(short(&p))),
+        _ => None,
+    });
+    Filter { label: short(&w.0), patterns: patterns.collect() }
 }
 
 fn filter_to_wire(f: &Filter) -> WireFilter {
@@ -106,12 +95,7 @@ pub fn spec_from(method: Method, parent_window: &str, title: &str, o: &Options) 
         Method::Save => Mode::Save,
         Method::SaveFiles => Mode::SaveFiles,
     };
-    let mut filters: Vec<Filter> = opt::<Vec<WireFilter>>(o, "filters")
-        .unwrap_or_default()
-        .into_iter()
-        .take(MAX_FILTERS)
-        .map(filter_from)
-        .collect();
+    let mut filters: Vec<Filter> = opt::<Vec<WireFilter>>(o, "filters").unwrap_or_default().into_iter().take(MAX_FILTERS).map(filter_from).collect();
     // The filter to start with is one of the list, or with no list, the only one there is.
     let mut current = None;
     if let Some(c) = opt::<WireFilter>(o, "current_filter").map(filter_from) {
@@ -127,22 +111,11 @@ pub fn spec_from(method: Method, parent_window: &str, title: &str, o: &Options) 
         multiple: mode != Mode::Save && opt::<bool>(o, "multiple").unwrap_or(false),
         title: short(title),
         accept: opt::<String>(o, "accept_label").map(|l| short(&l)),
-        folder: opt::<Vec<u8>>(o, "current_folder")
-            .and_then(byte_path)
-            .and_then(absolute),
-        name: opt::<String>(o, "current_name")
-            .map(|n| short(&n))
-            .filter(|n| !n.is_empty()),
-        file: opt::<Vec<u8>>(o, "current_file")
-            .and_then(byte_path)
-            .and_then(absolute),
+        folder: opt::<Vec<u8>>(o, "current_folder").and_then(byte_path).and_then(absolute),
+        name: opt::<String>(o, "current_name").map(|n| short(&n)).filter(|n| !n.is_empty()),
+        file: opt::<Vec<u8>>(o, "current_file").and_then(byte_path).and_then(absolute),
         // Names only: a name with a folder in it would save somewhere not chosen.
-        save_names: names
-            .into_iter()
-            .take(MAX_NAMES)
-            .filter_map(byte_path)
-            .filter_map(|p| p.file_name().map(PathBuf::from))
-            .collect(),
+        save_names: names.into_iter().take(MAX_NAMES).filter_map(byte_path).filter_map(|p| p.file_name().map(PathBuf::from)).collect(),
         filters,
         current,
         parent: Some(short(parent_window)).filter(|p| p.starts_with("wayland:")),
@@ -164,21 +137,15 @@ fn results(spec: &Spec, uris: Vec<String>, filter: Option<usize>, o: &Options) -
     }
     // Gannet doesn't show a request's extra choices, so it answers with each one's default.
     type Choice = (String, String, Vec<(String, String)>, String);
-    let choices: Vec<(String, String)> = opt::<Vec<Choice>>(o, "choices")
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(id, _, options, initial)| {
-            // A choice with no options is a checkbox, answered "true" or "false".
-            let value = if !initial.is_empty() {
-                initial
-            } else {
-                options
-                    .first()
-                    .map_or_else(|| "false".to_string(), |o| o.0.clone())
-            };
-            (id, value)
-        })
-        .collect();
+    let choices: Vec<(String, String)> = opt::<Vec<Choice>>(o, "choices").unwrap_or_default().into_iter().map(|(id, _, options, initial)| {
+        // A choice with no options is a checkbox, answered "true" or "false".
+        let value = if !initial.is_empty() {
+            initial
+        } else {
+            options.first().map_or_else(|| "false".to_string(), |o| o.0.clone())
+        };
+        (id, value)
+    }).collect();
     if !choices.is_empty() {
         put("choices", Value::from(choices));
     }
@@ -232,9 +199,7 @@ impl<T> Drop for Handing<T> {
 }
 
 pub(crate) fn hand_over<T>() -> (Handing<T>, Arc<Slot<T>>) {
-    let slot = Arc::new(Slot {
-        state: Mutex::new((None, None)),
-    });
+    let slot = Arc::new(Slot { state: Mutex::new((None, None)) });
     (Handing(slot.clone(), false), slot)
 }
 
@@ -314,28 +279,11 @@ impl Dialogs {
     /// Starts a window, `exe` with `args`, for the request at `handle`, and waits for what it
     /// says and whether it ended well. `None` if it didn't start, or the request was closed.
     /// With `input`, its standard input is kept for `tell`.
-    async fn show(
-        &self,
-        conn: &zbus::Connection,
-        handle: &OwnedObjectPath,
-        args: Vec<OsString>,
-        input: bool,
-    ) -> Option<(String, bool)> {
+    async fn show(&self, conn: &zbus::Connection, handle: &OwnedObjectPath, args: Vec<OsString>, input: bool) -> Option<(String, bool)> {
         let _open = Open::new(&self.busy);
         let (window, closed) = (Arc::new(Mutex::new(None)), Arc::new(AtomicBool::new(false)));
-        let served = conn
-            .object_server()
-            .at(
-                handle,
-                Request {
-                    window: window.clone(),
-                    closed: closed.clone(),
-                },
-            )
-            .await;
-        let outcome = self
-            .window(args, input.then(|| handle.to_string()), &window, &closed)
-            .await;
+        let served = conn.object_server().at(handle, Request { window: window.clone(), closed: closed.clone() }).await;
+        let outcome = self.window(args, input.then(|| handle.to_string()), &window, &closed).await;
         if served.is_ok() {
             let _ = conn.object_server().remove::<Request, _>(handle).await;
         }
@@ -348,31 +296,14 @@ impl Dialogs {
     /// there's no such window.
     fn tell(&self, handle: &str, line: &str) -> bool {
         let mut inputs = self.inputs.lock().unwrap();
-        let Some(input) = inputs.get_mut(handle) else {
-            return false;
-        };
-        writeln!(input, "{line}")
-            .and_then(|_| input.flush())
-            .is_ok()
+        let Some(input) = inputs.get_mut(handle) else { return false };
+        writeln!(input, "{line}").and_then(|_| input.flush()).is_ok()
     }
 
     /// Starts the window and waits for what it says, and whether it ended well.
-    async fn window(
-        &self,
-        args: Vec<OsString>,
-        input: Option<String>,
-        window: &Mutex<Option<OwnedFd>>,
-        closed: &AtomicBool,
-    ) -> Option<(String, bool)> {
+    async fn window(&self, args: Vec<OsString>, input: Option<String>, window: &Mutex<Option<OwnedFd>>, closed: &AtomicBool) -> Option<(String, bool)> {
         let mut command = Command::new(&self.exe);
-        command
-            .args(args)
-            .stdin(if input.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped());
+        command.args(args).stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped());
         // The window goes when the service does, even if it crashes, rather than staying on
         // with nowhere to send its answer.
         die_with_this_thread(&mut command);
@@ -385,8 +316,7 @@ impl Dialogs {
         };
         // A pidfd can't reach another process that later gets the same number.
         let pid = rustix::process::Pid::from_child(&child);
-        *window.lock().unwrap() =
-            rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).ok();
+        *window.lock().unwrap() = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).ok();
         // Closed before the window existed to be told.
         if closed.load(Ordering::SeqCst) {
             let _ = child.kill();
@@ -396,15 +326,13 @@ impl Dialogs {
         }
         let (tx, rx) = hand_over();
         let mut out = child.stdout.take()?;
-        let waiting = std::thread::Builder::new()
-            .name("gannet-chooser".into())
-            .spawn(move || {
-                let mut text = String::new();
-                let _ = (&mut out).take(MAX_OUTPUT).read_to_string(&mut text);
-                drop(out);
-                let ok = child.wait().is_ok_and(|s| s.success());
-                tx.send((text, ok));
-            });
+        let waiting = std::thread::Builder::new().name("gannet-chooser".into()).spawn(move || {
+            let mut text = String::new();
+            let _ = (&mut out).take(MAX_OUTPUT).read_to_string(&mut text);
+            drop(out);
+            let ok = child.wait().is_ok_and(|s| s.success());
+            tx.send((text, ok));
+        });
         if let Err(e) = waiting {
             eprintln!("gannet: couldn't wait for the dialog: {e}");
             return None;
@@ -421,13 +349,7 @@ pub(crate) fn die_with_this_thread(command: &mut Command) {
     // SAFETY: only async-signal-safe calls, on plain integers.
     unsafe {
         command.pre_exec(move || {
-            libc::prctl(
-                libc::PR_SET_PDEATHSIG,
-                libc::SIGTERM as libc::c_ulong,
-                0,
-                0,
-                0,
-            );
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong, 0, 0, 0);
             // Already gone before that took hold.
             if libc::getppid() != parent.as_raw_nonzero().get() {
                 libc::_exit(1);
@@ -442,20 +364,9 @@ struct FileChooser {
 }
 
 impl FileChooser {
-    async fn choose(
-        &self,
-        conn: &zbus::Connection,
-        handle: OwnedObjectPath,
-        method: Method,
-        parent_window: &str,
-        title: &str,
-        options: Options,
-    ) -> (u32, Results) {
+    async fn choose(&self, conn: &zbus::Connection, handle: OwnedObjectPath, method: Method, parent_window: &str, title: &str, options: Options) -> (u32, Results) {
         let spec = spec_from(method, parent_window, title, &options);
-        let Some((text, ended_well)) = self.dialogs.show(conn, &handle, spec.args(), false).await
-        else {
-            return (ENDED, Results::new());
-        };
+        let Some((text, ended_well)) = self.dialogs.show(conn, &handle, spec.args(), false).await else { return (ENDED, Results::new()) };
         match crate::chooser::read_outcome(&text) {
             Some((uris, filter)) => (PICKED, results(&spec, uris, filter, &options)),
             None if ended_well => (CANCELLED, Results::new()),
@@ -475,30 +386,12 @@ struct AppChooser {
 #[zbus::interface(name = "org.freedesktop.impl.portal.AppChooser")]
 impl AppChooser {
     #[zbus(out_args("response", "results"))]
-    async fn choose_application(
-        &self,
-        #[zbus(connection)] conn: &zbus::Connection,
-        handle: OwnedObjectPath,
-        _app_id: String,
-        parent_window: String,
-        choices: Vec<String>,
-        options: Options,
-    ) -> (u32, Results) {
+    async fn choose_application(&self, #[zbus(connection)] conn: &zbus::Connection, handle: OwnedObjectPath, _app_id: String, parent_window: String, choices: Vec<String>, options: Options) -> (u32, Results) {
         let spec = app_spec_from(&parent_window, choices, &options);
-        self.offered
-            .lock()
-            .unwrap()
-            .insert(handle.to_string(), spec.choices.clone().unwrap_or_default());
+        self.offered.lock().unwrap().insert(handle.to_string(), spec.choices.clone().unwrap_or_default());
         let shown = self.dialogs.show(conn, &handle, spec.args(), true).await;
-        let offered = self
-            .offered
-            .lock()
-            .unwrap()
-            .remove(handle.as_str())
-            .unwrap_or_default();
-        let Some((text, ended_well)) = shown else {
-            return (ENDED, Results::new());
-        };
+        let offered = self.offered.lock().unwrap().remove(handle.as_str()).unwrap_or_default();
+        let Some((text, ended_well)) = shown else { return (ENDED, Results::new()) };
         match crate::openwith::read_outcome(&text) {
             Some((id, _)) if offered.contains(&id) => {
                 let mut r = Results::new();
@@ -513,21 +406,12 @@ impl AppChooser {
     }
 
     /// The program found more apps while the window is open.
-    fn update_choices(
-        &self,
-        handle: OwnedObjectPath,
-        choices: Vec<String>,
-    ) -> zbus::fdo::Result<()> {
+    fn update_choices(&self, handle: OwnedObjectPath, choices: Vec<String>) -> zbus::fdo::Result<()> {
         let choices = clean_choices(choices);
         // Only what the window was shown can be answered with.
         let mut offered = self.offered.lock().unwrap();
-        let Some(all) = offered.get_mut(handle.as_str()).filter(|_| {
-            self.dialogs
-                .tell(handle.as_str(), &crate::openwith::choices_line(&choices))
-        }) else {
-            return Err(zbus::fdo::Error::Failed(
-                "no dialog is open for that request".into(),
-            ));
+        let Some(all) = offered.get_mut(handle.as_str()).filter(|_| self.dialogs.tell(handle.as_str(), &crate::openwith::choices_line(&choices))) else {
+            return Err(zbus::fdo::Error::Failed("no dialog is open for that request".into()));
         };
         for c in choices {
             if !all.contains(&c) && all.len() < MAX_NAMES {
@@ -540,55 +424,24 @@ impl AppChooser {
 
 /// App IDs from another program: plain names only, and not too many.
 fn clean_choices(choices: Vec<String>) -> Vec<String> {
-    choices
-        .into_iter()
-        .filter(|c| {
-            !c.is_empty()
-                && c.len() <= MAX_TEXT
-                && !c
-                    .chars()
-                    .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '/')
-        })
-        .take(MAX_NAMES)
-        .collect()
+    choices.into_iter().filter(|c| !c.is_empty() && c.len() <= MAX_TEXT && !c.chars().any(|ch| ch.is_whitespace() || ch.is_control() || ch == '/')).take(MAX_NAMES).collect()
 }
 
 /// What an app chooser request asks for, as an Open With window understands it.
-pub fn app_spec_from(
-    parent_window: &str,
-    choices: Vec<String>,
-    o: &Options,
-) -> crate::openwith::Spec {
+pub fn app_spec_from(parent_window: &str, choices: Vec<String>, o: &Options) -> crate::openwith::Spec {
     // The file's name, or the last part of the link, for the title.
-    let named = opt::<String>(o, "filename")
-        .filter(|f| !f.is_empty())
-        .or_else(|| {
-            let uri = opt::<String>(o, "uri")?;
-            let path = uri.split(['?', '#']).next().unwrap_or("");
-            let last = path
-                .trim_end_matches('/')
-                .rsplit('/')
-                .next()
-                .filter(|l| !l.is_empty() && !l.contains(':'))?;
-            Some(
-                gannet_core::uri::from_file_uri(&format!("file:///{last}")).map_or_else(
-                    || last.to_string(),
-                    |p| p.to_string_lossy().trim_start_matches('/').to_string(),
-                ),
-            )
-        });
-    let mime = opt::<String>(o, "content_type").filter(|m| {
-        m.len() <= MAX_TEXT
-            && m.contains('/')
-            && !m.chars().any(|c| c.is_whitespace() || c.is_control())
+    let named = opt::<String>(o, "filename").filter(|f| !f.is_empty()).or_else(|| {
+        let uri = opt::<String>(o, "uri")?;
+        let path = uri.split(['?', '#']).next().unwrap_or("");
+        let last = path.trim_end_matches('/').rsplit('/').next().filter(|l| !l.is_empty() && !l.contains(':'))?;
+        Some(gannet_core::uri::from_file_uri(&format!("file:///{last}")).map_or_else(|| last.to_string(), |p| p.to_string_lossy().trim_start_matches('/').to_string()))
     });
+    let mime = opt::<String>(o, "content_type").filter(|m| m.len() <= MAX_TEXT && m.contains('/') && !m.chars().any(|c| c.is_whitespace() || c.is_control()));
     crate::openwith::Spec {
         what: named.map(|n| format!("“{}”", short(&n))),
         types: mime.into_iter().collect(),
         choices: Some(clean_choices(choices)),
-        last: opt::<String>(o, "last_choice")
-            .map(|l| short(&l))
-            .filter(|l| !l.is_empty()),
+        last: opt::<String>(o, "last_choice").map(|l| short(&l)).filter(|l| !l.is_empty()),
         offer_always: false,
         parent: Some(short(parent_window)).filter(|p| p.starts_with("wayland:")),
         modal: opt::<bool>(o, "modal").unwrap_or(true),
@@ -598,80 +451,28 @@ pub fn app_spec_from(
 #[zbus::interface(name = "org.freedesktop.impl.portal.FileChooser")]
 impl FileChooser {
     #[zbus(out_args("response", "results"))]
-    async fn open_file(
-        &self,
-        #[zbus(connection)] conn: &zbus::Connection,
-        handle: OwnedObjectPath,
-        _app_id: String,
-        parent_window: String,
-        title: String,
-        options: Options,
-    ) -> (u32, Results) {
-        self.choose(conn, handle, Method::Open, &parent_window, &title, options)
-            .await
+    async fn open_file(&self, #[zbus(connection)] conn: &zbus::Connection, handle: OwnedObjectPath, _app_id: String, parent_window: String, title: String, options: Options) -> (u32, Results) {
+        self.choose(conn, handle, Method::Open, &parent_window, &title, options).await
     }
 
     #[zbus(out_args("response", "results"))]
-    async fn save_file(
-        &self,
-        #[zbus(connection)] conn: &zbus::Connection,
-        handle: OwnedObjectPath,
-        _app_id: String,
-        parent_window: String,
-        title: String,
-        options: Options,
-    ) -> (u32, Results) {
-        self.choose(conn, handle, Method::Save, &parent_window, &title, options)
-            .await
+    async fn save_file(&self, #[zbus(connection)] conn: &zbus::Connection, handle: OwnedObjectPath, _app_id: String, parent_window: String, title: String, options: Options) -> (u32, Results) {
+        self.choose(conn, handle, Method::Save, &parent_window, &title, options).await
     }
 
     #[zbus(out_args("response", "results"))]
-    async fn save_files(
-        &self,
-        #[zbus(connection)] conn: &zbus::Connection,
-        handle: OwnedObjectPath,
-        _app_id: String,
-        parent_window: String,
-        title: String,
-        options: Options,
-    ) -> (u32, Results) {
-        self.choose(
-            conn,
-            handle,
-            Method::SaveFiles,
-            &parent_window,
-            &title,
-            options,
-        )
-        .await
+    async fn save_files(&self, #[zbus(connection)] conn: &zbus::Connection, handle: OwnedObjectPath, _app_id: String, parent_window: String, title: String, options: Options) -> (u32, Results) {
+        self.choose(conn, handle, Method::SaveFiles, &parent_window, &title, options).await
     }
 }
 
 /// Serves on `bus` and owns the name. None if another program has the name already.
 fn start(bus: &Bus, exe: &Path) -> zbus::Result<Option<(Arc<Busy>, Receiver<()>)>> {
     let (tx, rx) = channel();
-    let busy = Arc::new(Busy {
-        open: AtomicUsize::new(0),
-        nudge: Mutex::new(Some(tx)),
-    });
-    let dialogs = Arc::new(Dialogs {
-        exe: exe.to_path_buf(),
-        busy: busy.clone(),
-        inputs: Mutex::new(HashMap::new()),
-    });
-    bus.serve(
-        PATH,
-        FileChooser {
-            dialogs: dialogs.clone(),
-        },
-    )?;
-    bus.serve(
-        PATH,
-        AppChooser {
-            dialogs,
-            offered: Mutex::new(HashMap::new()),
-        },
-    )?;
+    let busy = Arc::new(Busy { open: AtomicUsize::new(0), nudge: Mutex::new(Some(tx)) });
+    let dialogs = Arc::new(Dialogs { exe: exe.to_path_buf(), busy: busy.clone(), inputs: Mutex::new(HashMap::new()) });
+    bus.serve(PATH, FileChooser { dialogs: dialogs.clone() })?;
+    bus.serve(PATH, AppChooser { dialogs, offered: Mutex::new(HashMap::new()) })?;
     Ok(bus.own_name(NAME)?.then_some((busy, rx)))
 }
 
@@ -698,11 +499,7 @@ fn finish(bus: &Bus, busy: &Busy) {
     let mut quiet = 0;
     while quiet < 3 {
         std::thread::sleep(Duration::from_millis(100));
-        quiet = if busy.open.load(Ordering::SeqCst) == 0 {
-            quiet + 1
-        } else {
-            0
-        };
+        quiet = if busy.open.load(Ordering::SeqCst) == 0 { quiet + 1 } else { 0 };
     }
 }
 
@@ -710,10 +507,7 @@ fn finish(bus: &Bus, busy: &Busy) {
 pub fn main() -> ! {
     let env = |k: &str| std::env::var(k).ok();
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-    let Some(address) = bus::session_address(
-        env("DBUS_SESSION_BUS_ADDRESS").as_deref(),
-        runtime.as_deref(),
-    ) else {
+    let Some(address) = bus::session_address(env("DBUS_SESSION_BUS_ADDRESS").as_deref(), runtime.as_deref()) else {
         eprintln!("gannet: no session bus to serve Open and Save dialogs on");
         std::process::exit(1);
     };
@@ -736,9 +530,7 @@ pub fn main() -> ! {
         }
     };
     if std::env::var_os("WAYLAND_DISPLAY").is_none() {
-        eprintln!(
-            "gannet: WAYLAND_DISPLAY isn't set for D-Bus services, so dialogs may not open; see \"Open and Save dialogs\" in the README"
-        );
+        eprintln!("gannet: WAYLAND_DISPLAY isn't set for D-Bus services, so dialogs may not open; see \"Open and Save dialogs\" in the README");
     }
     run(&busy, &rx, IDLE);
     finish(&bus, &busy);
@@ -752,19 +544,11 @@ mod tests {
     use std::process::Child;
 
     fn options(pairs: Vec<(&str, Value<'_>)>) -> Options {
-        pairs
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), OwnedValue::try_from(v).unwrap()))
-            .collect()
+        pairs.into_iter().map(|(k, v)| (k.to_string(), OwnedValue::try_from(v).unwrap())).collect()
     }
 
     fn wire(label: &str, p: &[(u32, &str)]) -> Value<'static> {
-        Value::from((
-            label.to_string(),
-            p.iter()
-                .map(|(k, s)| (*k, s.to_string()))
-                .collect::<Vec<_>>(),
-        ))
+        Value::from((label.to_string(), p.iter().map(|(k, s)| (*k, s.to_string())).collect::<Vec<_>>()))
     }
 
     #[test]
@@ -772,16 +556,7 @@ mod tests {
         let o = options(vec![
             ("multiple", Value::from(true)),
             ("accept_label", Value::from("_Upload")),
-            (
-                "filters",
-                Value::from(vec![
-                    (
-                        "Images".to_string(),
-                        vec![(0u32, "*.png".to_string()), (1, "image/jpeg".to_string())],
-                    ),
-                    ("All".to_string(), vec![(0, "*".to_string())]),
-                ]),
-            ),
+            ("filters", Value::from(vec![("Images".to_string(), vec![(0u32, "*.png".to_string()), (1, "image/jpeg".to_string())]), ("All".to_string(), vec![(0, "*".to_string())])])),
             ("current_filter", wire("All", &[(0, "*")])),
             ("current_folder", Value::from(b"/tmp\0".to_vec())),
         ]);
@@ -792,108 +567,42 @@ mod tests {
         assert_eq!(s.accept.as_deref(), Some("_Upload"));
         assert_eq!(s.folder.as_deref(), Some(Path::new("/tmp")));
         assert_eq!(s.filters.len(), 2);
-        assert_eq!(
-            s.filters[0].patterns,
-            [
-                Pattern::Glob("*.png".into()),
-                Pattern::Mime("image/jpeg".into())
-            ]
-        );
+        assert_eq!(s.filters[0].patterns, [Pattern::Glob("*.png".into()), Pattern::Mime("image/jpeg".into())]);
         assert_eq!(s.current, Some(1));
         assert_eq!(s.parent.as_deref(), Some("wayland:xyz"));
         // X11 parents are no use to a Wayland window.
-        assert_eq!(
-            spec_from(Method::Open, "x11:12", "", &Options::new()).parent,
-            None
-        );
-        assert_eq!(
-            spec_from(
-                Method::Open,
-                "",
-                "",
-                &options(vec![("directory", Value::from(true))])
-            )
-            .mode,
-            Mode::Folder
-        );
+        assert_eq!(spec_from(Method::Open, "x11:12", "", &Options::new()).parent, None);
+        assert_eq!(spec_from(Method::Open, "", "", &options(vec![("directory", Value::from(true))])).mode, Mode::Folder);
     }
 
     #[test]
     fn a_filter_given_alone_is_used_and_returned() {
         let o = options(vec![("current_filter", wire("Text", &[(1, "text/plain")]))]);
         let s = spec_from(Method::Save, "", "", &o);
-        assert_eq!(
-            s.filters,
-            [Filter {
-                label: "Text".into(),
-                patterns: vec![Pattern::Mime("text/plain".into())]
-            }]
-        );
+        assert_eq!(s.filters, [Filter { label: "Text".into(), patterns: vec![Pattern::Mime("text/plain".into())] }]);
         assert_eq!(s.current, Some(0));
         let r = results(&s, vec!["file:///a".into()], Some(0), &o);
         let back: WireFilter = r["current_filter"].try_clone().unwrap().try_into().unwrap();
-        assert_eq!(
-            back,
-            ("Text".to_string(), vec![(1, "text/plain".to_string())])
-        );
+        assert_eq!(back, ("Text".to_string(), vec![(1, "text/plain".to_string())]));
     }
 
     #[test]
     fn saving_takes_a_name_or_a_file_and_names_only_for_several() {
-        let o = options(vec![
-            ("current_name", Value::from("photo.png")),
-            ("current_file", Value::from(b"relative/x\0".to_vec())),
-            ("multiple", Value::from(true)),
-        ]);
+        let o = options(vec![("current_name", Value::from("photo.png")), ("current_file", Value::from(b"relative/x\0".to_vec())), ("multiple", Value::from(true))]);
         let s = spec_from(Method::Save, "", "Save", &o);
-        assert_eq!(
-            (s.mode, s.name.as_deref(), s.file.as_deref(), s.multiple),
-            (Mode::Save, Some("photo.png"), None, false),
-            "a relative path is no use, and one file is saved"
-        );
-        let o = options(vec![(
-            "files",
-            Value::from(vec![
-                b"a.txt\0".to_vec(),
-                b"../../etc/b\0".to_vec(),
-                b"\0".to_vec(),
-            ]),
-        )]);
-        assert_eq!(
-            spec_from(Method::SaveFiles, "", "", &o).save_names,
-            [PathBuf::from("a.txt"), PathBuf::from("b")]
-        );
+        assert_eq!((s.mode, s.name.as_deref(), s.file.as_deref(), s.multiple), (Mode::Save, Some("photo.png"), None, false), "a relative path is no use, and one file is saved");
+        let o = options(vec![("files", Value::from(vec![b"a.txt\0".to_vec(), b"../../etc/b\0".to_vec(), b"\0".to_vec()]))]);
+        assert_eq!(spec_from(Method::SaveFiles, "", "", &o).save_names, [PathBuf::from("a.txt"), PathBuf::from("b")]);
     }
 
     #[test]
     fn choices_are_answered_with_their_defaults() {
         type Choice = (String, String, Vec<(String, String)>, String);
-        let c: Vec<Choice> = vec![
-            (
-                "enc".into(),
-                "Encoding".into(),
-                vec![("utf8".into(), "UTF-8".into())],
-                String::new(),
-            ),
-            ("ro".into(), "Read only".into(), vec![], "true".into()),
-            ("hidden".into(), "Hidden".into(), vec![], String::new()),
-        ];
+        let c: Vec<Choice> = vec![("enc".into(), "Encoding".into(), vec![("utf8".into(), "UTF-8".into())], String::new()), ("ro".into(), "Read only".into(), vec![], "true".into()), ("hidden".into(), "Hidden".into(), vec![], String::new())];
         let o = options(vec![("choices", Value::from(c))]);
-        let r = results(
-            &spec_from(Method::Open, "", "", &o),
-            vec!["file:///x".into()],
-            None,
-            &o,
-        );
+        let r = results(&spec_from(Method::Open, "", "", &o), vec!["file:///x".into()], None, &o);
         let got: Vec<(String, String)> = r["choices"].try_clone().unwrap().try_into().unwrap();
-        assert_eq!(
-            got,
-            [
-                ("enc".to_string(), "utf8".to_string()),
-                ("ro".to_string(), "true".to_string()),
-                ("hidden".to_string(), "false".to_string())
-            ]
-        );
+        assert_eq!(got, [("enc".to_string(), "utf8".to_string()), ("ro".to_string(), "true".to_string()), ("hidden".to_string(), "false".to_string())]);
         assert!(!r.contains_key("current_filter"));
     }
 
@@ -906,12 +615,8 @@ mod tests {
 
     impl PrivateBus {
         fn start(tag: &str) -> Self {
-            assert!(
-                std::env::var_os("GANNET_TEST_SANDBOX").is_some(),
-                "run tests with scripts/test.sh"
-            );
-            let dir = std::env::temp_dir()
-                .join(format!("gannet-test-portal-{}-{tag}", std::process::id()));
+            assert!(std::env::var_os("GANNET_TEST_SANDBOX").is_some(), "run tests with scripts/test.sh");
+            let dir = std::env::temp_dir().join(format!("gannet-test-portal-{}-{tag}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let config = dir.join("bus.conf");
@@ -928,25 +633,10 @@ mod tests {
                 dir.join("bus").display()
             ))
             .unwrap();
-            let daemon = Command::new("dbus-daemon")
-                .args([
-                    "--nofork",
-                    "--print-address=1",
-                    &format!("--config-file={}", config.display()),
-                ])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("dbus-daemon");
-            let mut bus = Self {
-                daemon,
-                address: String::new(),
-                dir,
-            };
+            let daemon = Command::new("dbus-daemon").args(["--nofork", "--print-address=1", &format!("--config-file={}", config.display())]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().expect("dbus-daemon");
+            let mut bus = Self { daemon, address: String::new(), dir };
             let mut line = String::new();
-            BufReader::new(bus.daemon.stdout.take().unwrap())
-                .read_line(&mut line)
-                .unwrap();
+            BufReader::new(bus.daemon.stdout.take().unwrap()).read_line(&mut line).unwrap();
             bus.address = line.trim().to_string();
             bus
         }
@@ -958,19 +648,8 @@ mod tests {
             let (args, said) = (self.dir.join("args"), self.dir.join("says"));
             std::fs::write(&said, text).unwrap();
             // A window that waits is the sleep itself, so a signal reaches it.
-            let end = if wait == "0" {
-                format!("cat '{}'", said.display())
-            } else {
-                format!("exec sleep {wait}")
-            };
-            std::fs::write(
-                &p,
-                format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n{end}\n",
-                    args.display()
-                ),
-            )
-            .unwrap();
+            let end = if wait == "0" { format!("cat '{}'", said.display()) } else { format!("exec sleep {wait}") };
+            std::fs::write(&p, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n{end}\n", args.display())).unwrap();
             Command::new("chmod").arg("755").arg(&p).status().unwrap();
             p
         }
@@ -995,60 +674,16 @@ mod tests {
     #[test]
     fn a_pick_is_answered_with_its_uris_and_filter() {
         let bus = PrivateBus::start("pick");
-        let exe = bus.window(
-            "accept\nfilter 0\nuri file:///tmp/a%20b.png\nuri file:///tmp/c.png\n",
-            "0",
-        );
+        let exe = bus.window("accept\nfilter 0\nuri file:///tmp/a%20b.png\nuri file:///tmp/c.png\n", "0");
         let gannet = Bus::connect(&bus.address).unwrap();
         start(&gannet, &exe).unwrap().expect("the name was free");
-        let out = busctl(
-            &bus.address,
-            &[
-                "--json=short",
-                "call",
-                NAME,
-                PATH,
-                IFACE,
-                "OpenFile",
-                "osssa{sv}",
-                "/org/freedesktop/portal/desktop/request/1_1/t",
-                "app",
-                "wayland:h1",
-                "Pick",
-                "2",
-                "multiple",
-                "b",
-                "true",
-                "filters",
-                "a(sa(us))",
-                "1",
-                "Images",
-                "1",
-                "0",
-                "*.png",
-            ],
-        );
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        let out = busctl(&bus.address, &["--json=short", "call", NAME, PATH, IFACE, "OpenFile", "osssa{sv}", "/org/freedesktop/portal/desktop/request/1_1/t", "app", "wayland:h1", "Pick", "2", "multiple", "b", "true", "filters", "a(sa(us))", "1", "Images", "1", "0", "*.png"]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(text.contains(r#""data":[0,"#), "{text}");
-        assert!(
-            text.contains("file:///tmp/a%20b.png")
-                && text.contains("file:///tmp/c.png")
-                && text.contains("current_filter"),
-            "{text}"
-        );
+        assert!(text.contains("file:///tmp/a%20b.png") && text.contains("file:///tmp/c.png") && text.contains("current_filter"), "{text}");
         let args = std::fs::read_to_string(bus.dir.join("args")).unwrap();
-        assert!(
-            args.starts_with("--choose\nopen\n")
-                && args.contains("--multiple")
-                && args.contains("--parent\nwayland:h1")
-                && args.contains("--glob\n*.png"),
-            "{args}"
-        );
+        assert!(args.starts_with("--choose\nopen\n") && args.contains("--multiple") && args.contains("--parent\nwayland:h1") && args.contains("--glob\n*.png"), "{args}");
     }
 
     #[test]
@@ -1057,43 +692,14 @@ mod tests {
         let gannet = Bus::connect(&bus.address).unwrap();
         let exe = bus.window("cancel\n", "0");
         start(&gannet, &exe).unwrap().expect("the name was free");
-        let call = |method: &str| {
-            busctl(
-                &bus.address,
-                &[
-                    "call",
-                    NAME,
-                    PATH,
-                    IFACE,
-                    method,
-                    "osssa{sv}",
-                    "/r/1",
-                    "",
-                    "",
-                    "",
-                    "0",
-                ],
-            )
-        };
+        let call = |method: &str| busctl(&bus.address, &["call", NAME, PATH, IFACE, method, "osssa{sv}", "/r/1", "", "", "", "0"]);
         let out = call("SaveFile");
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(
-            String::from_utf8_lossy(&out.stdout).starts_with("ua{sv} 1 0"),
-            "{}",
-            String::from_utf8_lossy(&out.stdout)
-        );
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stdout).starts_with("ua{sv} 1 0"), "{}", String::from_utf8_lossy(&out.stdout));
         // A window that dies says nothing, which isn't a cancel.
         std::fs::write(&exe, "#!/bin/sh\nkill -9 $$\n").unwrap();
         let out = call("OpenFile");
-        assert!(
-            String::from_utf8_lossy(&out.stdout).starts_with("ua{sv} 2 0"),
-            "{}",
-            String::from_utf8_lossy(&out.stdout)
-        );
+        assert!(String::from_utf8_lossy(&out.stdout).starts_with("ua{sv} 2 0"), "{}", String::from_utf8_lossy(&out.stdout));
     }
 
     #[test]
@@ -1103,74 +709,27 @@ mod tests {
         let exe = bus.window("accept\nuri file:///late\n", "30");
         let (busy, _rx) = start(&gannet, &exe).unwrap().expect("the name was free");
         let address = bus.address.clone();
-        let waiting = std::thread::spawn(move || {
-            busctl(
-                &address,
-                &[
-                    "call",
-                    NAME,
-                    PATH,
-                    IFACE,
-                    "OpenFile",
-                    "osssa{sv}",
-                    "/r/2",
-                    "",
-                    "",
-                    "",
-                    "0",
-                ],
-            )
-        });
+        let waiting = std::thread::spawn(move || busctl(&address, &["call", NAME, PATH, IFACE, "OpenFile", "osssa{sv}", "/r/2", "", "", "", "0"]));
         let t0 = std::time::Instant::now();
         while busy.open.load(Ordering::SeqCst) == 0 || !bus.dir.join("args").exists() {
-            assert!(
-                t0.elapsed() < Duration::from_secs(10),
-                "the window never started"
-            );
+            assert!(t0.elapsed() < Duration::from_secs(10), "the window never started");
             std::thread::sleep(Duration::from_millis(20));
         }
         // The first dialog is still open, and the service still answers.
         let intro = busctl(&bus.address, &["introspect", NAME, "/r/2"]);
-        assert!(
-            String::from_utf8_lossy(&intro.stdout).contains("org.freedesktop.impl.portal.Request"),
-            "{}",
-            String::from_utf8_lossy(&intro.stdout)
-        );
-        let closed = busctl(
-            &bus.address,
-            &[
-                "call",
-                NAME,
-                "/r/2",
-                "org.freedesktop.impl.portal.Request",
-                "Close",
-            ],
-        );
-        assert!(
-            closed.status.success(),
-            "{}",
-            String::from_utf8_lossy(&closed.stderr)
-        );
+        assert!(String::from_utf8_lossy(&intro.stdout).contains("org.freedesktop.impl.portal.Request"), "{}", String::from_utf8_lossy(&intro.stdout));
+        let closed = busctl(&bus.address, &["call", NAME, "/r/2", "org.freedesktop.impl.portal.Request", "Close"]);
+        assert!(closed.status.success(), "{}", String::from_utf8_lossy(&closed.stderr));
         let out = waiting.join().unwrap();
-        assert!(
-            String::from_utf8_lossy(&out.stdout).starts_with("ua{sv} 2 0"),
-            "{}",
-            String::from_utf8_lossy(&out.stdout)
-        );
-        assert!(
-            t0.elapsed() < Duration::from_secs(20),
-            "the window was stopped, not waited out"
-        );
+        assert!(String::from_utf8_lossy(&out.stdout).starts_with("ua{sv} 2 0"), "{}", String::from_utf8_lossy(&out.stdout));
+        assert!(t0.elapsed() < Duration::from_secs(20), "the window was stopped, not waited out");
         let t1 = std::time::Instant::now();
         while busy.open.load(Ordering::SeqCst) != 0 {
             assert!(t1.elapsed() < Duration::from_secs(5));
             std::thread::sleep(Duration::from_millis(20));
         }
         let gone = busctl(&bus.address, &["introspect", NAME, "/r/2"]);
-        assert!(
-            !String::from_utf8_lossy(&gone.stdout).contains("portal.Request"),
-            "the Request object goes with it"
-        );
+        assert!(!String::from_utf8_lossy(&gone.stdout).contains("portal.Request"), "the Request object goes with it");
     }
 
     #[test]
@@ -1192,60 +751,20 @@ mod tests {
 
     #[test]
     fn an_app_request_becomes_an_open_with_spec() {
-        let o = options(vec![
-            ("filename", Value::from("notes.txt")),
-            ("content_type", Value::from("text/plain")),
-            ("last_choice", Value::from("org.x.Edit")),
-            ("modal", Value::from(false)),
-        ]);
-        let s = app_spec_from(
-            "wayland:p1",
-            vec![
-                "org.x.Edit".into(),
-                "bad id".into(),
-                "../x".into(),
-                "".into(),
-                "org.x.View".into(),
-            ],
-            &o,
-        );
+        let o = options(vec![("filename", Value::from("notes.txt")), ("content_type", Value::from("text/plain")), ("last_choice", Value::from("org.x.Edit")), ("modal", Value::from(false))]);
+        let s = app_spec_from("wayland:p1", vec!["org.x.Edit".into(), "bad id".into(), "../x".into(), "".into(), "org.x.View".into()], &o);
         assert_eq!(s.what.as_deref(), Some("“notes.txt”"));
         assert_eq!(s.types, ["text/plain"]);
-        assert_eq!(
-            s.choices.as_deref(),
-            Some(&["org.x.Edit".to_string(), "org.x.View".to_string()][..]),
-            "plain IDs only"
-        );
+        assert_eq!(s.choices.as_deref(), Some(&["org.x.Edit".to_string(), "org.x.View".to_string()][..]), "plain IDs only");
         assert_eq!(s.last.as_deref(), Some("org.x.Edit"));
-        assert_eq!(
-            (s.parent.as_deref(), s.modal, s.offer_always),
-            (Some("wayland:p1"), false, false)
-        );
+        assert_eq!((s.parent.as_deref(), s.modal, s.offer_always), (Some("wayland:p1"), false, false));
         // A link names what's opened by its last part.
-        let o = options(vec![
-            (
-                "uri",
-                Value::from("https://example.com/docs/My%20Report.pdf?x=1"),
-            ),
-            ("content_type", Value::from("not a type")),
-        ]);
+        let o = options(vec![("uri", Value::from("https://example.com/docs/My%20Report.pdf?x=1")), ("content_type", Value::from("not a type"))]);
         let s = app_spec_from("x11:3", vec![], &o);
         assert_eq!(s.what.as_deref(), Some("“My Report.pdf”"));
         assert!(s.types.is_empty() && s.parent.is_none() && s.modal);
-        assert_eq!(
-            s.choices.as_deref(),
-            Some(&[][..]),
-            "an empty list is still the program's list"
-        );
-        assert_eq!(
-            app_spec_from(
-                "",
-                vec![],
-                &options(vec![("uri", Value::from("mailto:me@example.com"))])
-            )
-            .what,
-            None
-        );
+        assert_eq!(s.choices.as_deref(), Some(&[][..]), "an empty list is still the program's list");
+        assert_eq!(app_spec_from("", vec![], &options(vec![("uri", Value::from("mailto:me@example.com"))])).what, None);
     }
 
     const APPS: &str = "org.freedesktop.impl.portal.AppChooser";
@@ -1268,106 +787,31 @@ mod tests {
         start(&gannet, &exe).unwrap().expect("the name was free");
         let address = bus.address.clone();
         let handle = "/org/freedesktop/portal/desktop/request/1_1/a";
-        let asking = std::thread::spawn(move || {
-            busctl(
-                &address,
-                &[
-                    "--json=short",
-                    "call",
-                    NAME,
-                    PATH,
-                    APPS,
-                    "ChooseApplication",
-                    "ossasa{sv}",
-                    handle,
-                    "org.x.Caller",
-                    "wayland:h2",
-                    "1",
-                    "org.x.Edit",
-                    "2",
-                    "content_type",
-                    "s",
-                    "text/plain",
-                    "filename",
-                    "s",
-                    "a.txt",
-                ],
-            )
-        });
+        let asking = std::thread::spawn(move || busctl(&address, &["--json=short", "call", NAME, PATH, APPS, "ChooseApplication", "ossasa{sv}", handle, "org.x.Caller", "wayland:h2", "1", "org.x.Edit", "2", "content_type", "s", "text/plain", "filename", "s", "a.txt"]));
         let t0 = std::time::Instant::now();
         while !bus.dir.join("args").exists() {
-            assert!(
-                t0.elapsed() < Duration::from_secs(10),
-                "the window never started"
-            );
+            assert!(t0.elapsed() < Duration::from_secs(10), "the window never started");
             std::thread::sleep(Duration::from_millis(20));
         }
         let args = std::fs::read_to_string(bus.dir.join("args")).unwrap();
-        assert!(
-            args.starts_with("--open-with\n")
-                && args.contains("--what\n“a.txt”")
-                && args.contains("--type\ntext/plain")
-                && args.contains("--choices\n--choice\norg.x.Edit")
-                && args.contains("--parent\nwayland:h2"),
-            "{args}"
-        );
+        assert!(args.starts_with("--open-with\n") && args.contains("--what\n“a.txt”") && args.contains("--type\ntext/plain") && args.contains("--choices\n--choice\norg.x.Edit") && args.contains("--parent\nwayland:h2"), "{args}");
         // The window can start a moment before the service has its input to hand.
         let t0 = std::time::Instant::now();
         loop {
-            let updated = busctl(
-                &bus.address,
-                &[
-                    "call",
-                    NAME,
-                    PATH,
-                    APPS,
-                    "UpdateChoices",
-                    "oas",
-                    handle,
-                    "2",
-                    "org.x.Edit",
-                    "org.x.View",
-                ],
-            );
+            let updated = busctl(&bus.address, &["call", NAME, PATH, APPS, "UpdateChoices", "oas", handle, "2", "org.x.Edit", "org.x.View"]);
             if updated.status.success() {
                 break;
             }
-            assert!(
-                t0.elapsed() < Duration::from_secs(5),
-                "{}",
-                String::from_utf8_lossy(&updated.stderr)
-            );
+            assert!(t0.elapsed() < Duration::from_secs(5), "{}", String::from_utf8_lossy(&updated.stderr));
             std::thread::sleep(Duration::from_millis(20));
         }
         let out = asking.join().unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let text = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            text.contains(r#""data":[0,{"choice":{"type":"s","data":"org.x.View"}}]"#),
-            "{text}"
-        );
-        assert_eq!(
-            std::fs::read_to_string(bus.dir.join("got")).unwrap(),
-            "choices\torg.x.Edit\torg.x.View\n"
-        );
+        assert!(text.contains(r#""data":[0,{"choice":{"type":"s","data":"org.x.View"}}]"#), "{text}");
+        assert_eq!(std::fs::read_to_string(bus.dir.join("got")).unwrap(), "choices\torg.x.Edit\torg.x.View\n");
         // Updating a request that's done is an error, not a hang.
-        let late = busctl(
-            &bus.address,
-            &[
-                "call",
-                NAME,
-                PATH,
-                APPS,
-                "UpdateChoices",
-                "oas",
-                handle,
-                "0",
-            ],
-        );
+        let late = busctl(&bus.address, &["call", NAME, PATH, APPS, "UpdateChoices", "oas", handle, "0"]);
         assert!(!late.status.success());
     }
 
@@ -1377,44 +821,14 @@ mod tests {
         let gannet = Bus::connect(&bus.address).unwrap();
         let exe = app_window(&bus, "open org.x.Sneaky\\n", false);
         start(&gannet, &exe).unwrap().expect("the name was free");
-        let call = || {
-            busctl(
-                &bus.address,
-                &[
-                    "call",
-                    NAME,
-                    PATH,
-                    APPS,
-                    "ChooseApplication",
-                    "ossasa{sv}",
-                    "/r/3",
-                    "",
-                    "",
-                    "1",
-                    "org.x.Edit",
-                    "0",
-                ],
-            )
-        };
+        let call = || busctl(&bus.address, &["call", NAME, PATH, APPS, "ChooseApplication", "ossasa{sv}", "/r/3", "", "", "1", "org.x.Edit", "0"]);
         let out = call();
-        assert!(
-            String::from_utf8_lossy(&out.stdout).starts_with("ua{sv} 1 0"),
-            "{}",
-            String::from_utf8_lossy(&out.stdout)
-        );
+        assert!(String::from_utf8_lossy(&out.stdout).starts_with("ua{sv} 1 0"), "{}", String::from_utf8_lossy(&out.stdout));
         app_window(&bus, "cancel\\n", false);
         let out = call();
-        assert!(
-            String::from_utf8_lossy(&out.stdout).starts_with("ua{sv} 1 0"),
-            "{}",
-            String::from_utf8_lossy(&out.stdout)
-        );
+        assert!(String::from_utf8_lossy(&out.stdout).starts_with("ua{sv} 1 0"), "{}", String::from_utf8_lossy(&out.stdout));
         std::fs::write(&exe, "#!/bin/sh\nkill -9 $$\n").unwrap();
         let out = call();
-        assert!(
-            String::from_utf8_lossy(&out.stdout).starts_with("ua{sv} 2 0"),
-            "a window that dies: {}",
-            String::from_utf8_lossy(&out.stdout)
-        );
+        assert!(String::from_utf8_lossy(&out.stdout).starts_with("ua{sv} 2 0"), "a window that dies: {}", String::from_utf8_lossy(&out.stdout));
     }
 }

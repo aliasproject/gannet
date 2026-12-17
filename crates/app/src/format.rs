@@ -7,9 +7,7 @@ use gannet_core::time::{Local, local};
 /// Sizes in decimal units. Core has it, as its messages say sizes too.
 pub use gannet_core::listing::size;
 
-const MONTHS: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
+const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 /// `14:03` today, `Nov 3 14:03` this year, `Nov 3 2024` before that.
 pub fn date(seconds: i64, now: i64) -> String {
@@ -58,10 +56,7 @@ pub fn items(n: u32, more: bool) -> String {
 /// and for good for a folder on a network place.
 pub fn size_cell(l: &Listing, id: u32, show_hidden: bool) -> String {
     if l.kind(id).is_dirlike() {
-        return l
-            .items_more(id, show_hidden)
-            .map(|(n, more)| items(n, more))
-            .unwrap_or_default();
+        return l.items_more(id, show_hidden).map(|(n, more)| items(n, more)).unwrap_or_default();
     }
     match l.stat(id) {
         Stat::Known { size: bytes, .. } => size(bytes),
@@ -74,14 +69,7 @@ mod tests {
     use super::*;
 
     fn t(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> Local {
-        Local {
-            year,
-            month,
-            day,
-            hour,
-            minute,
-            second: 0,
-        }
+        Local { year, month, day, hour, minute, second: 0 }
     }
 
     #[test]

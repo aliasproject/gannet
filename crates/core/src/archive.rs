@@ -29,11 +29,11 @@
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Seek};
+use std::path::{Component, Path, PathBuf};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
-use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -44,24 +44,7 @@ use std::time::Duration;
 /// zip-based documents (`.docx`, `.jar`, `.apk`) belong to their own apps, so neither is here.
 /// Disk images and packages aren't either: those are usually written to a drive or installed.
 const ENDINGS: &[&str] = &[
-    ".tar.gz",
-    ".tar.bz2",
-    ".tar.xz",
-    ".tar.zst",
-    ".tar.lz",
-    ".tar.lzma",
-    ".tar.z",
-    ".tgz",
-    ".tbz2",
-    ".tbz",
-    ".txz",
-    ".tzst",
-    ".tlz",
-    ".tar",
-    ".zip",
-    ".7z",
-    ".rar",
-    ".cpio",
+    ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tar.lz", ".tar.lzma", ".tar.z", ".tgz", ".tbz2", ".tbz", ".txz", ".tzst", ".tlz", ".tar", ".zip", ".7z", ".rar", ".cpio",
 ];
 
 /// Where `bsdtar` is installed.
@@ -98,33 +81,18 @@ pub struct Limits {
 impl Limits {
     /// The free space to keep on a disk of `size` bytes.
     fn keep_for(&self, size: u64) -> u64 {
-        (size / 100)
-            .saturating_mul(self.keep_free_percent)
-            .min(self.keep_free_most)
-            .max(self.keep_free)
+        (size / 100).saturating_mul(self.keep_free_percent).min(self.keep_free_most).max(self.keep_free)
     }
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits {
-            keep_free: 1 << 30,
-            keep_free_percent: 5,
-            keep_free_most: 10 << 30,
-            ask_after: 1 << 30,
-            ask_ratio: 100,
-            memory: 2 << 30,
-        }
+        Limits { keep_free: 1 << 30, keep_free_percent: 5, keep_free_most: 10 << 30, ask_after: 1 << 30, ask_ratio: 100, memory: 2 << 30 }
     }
 }
 
 fn ending(name: &[u8]) -> Option<usize> {
-    ENDINGS
-        .iter()
-        .find(|e| {
-            name.len() > e.len() && name[name.len() - e.len()..].eq_ignore_ascii_case(e.as_bytes())
-        })
-        .map(|e| e.len())
+    ENDINGS.iter().find(|e| name.len() > e.len() && name[name.len() - e.len()..].eq_ignore_ascii_case(e.as_bytes())).map(|e| e.len())
 }
 
 /// The archives whose sizes can be read from an index without unpacking them: zip, 7z and rar.
@@ -137,9 +105,7 @@ pub const INDEX_TIME: Duration = Duration::from_secs(2);
 
 /// Whether a file called `name` is an archive with an index of its sizes that's quick to read.
 pub fn has_index(name: &[u8]) -> bool {
-    INDEXED.iter().any(|e| {
-        name.len() > e.len() && name[name.len() - e.len()..].eq_ignore_ascii_case(e.as_bytes())
-    })
+    INDEXED.iter().any(|e| name.len() > e.len() && name[name.len() - e.len()..].eq_ignore_ascii_case(e.as_bytes()))
 }
 
 /// Whether a file called `name` is an archive Gannet unpacks when it's opened.
@@ -151,11 +117,7 @@ pub fn is_archive(name: &[u8]) -> bool {
 pub fn folder_name(name: &[u8]) -> Vec<u8> {
     let stem = &name[..name.len() - ending(name).unwrap_or(0)];
     // Only dots would make a hidden folder, or `.` or `..`.
-    if stem.iter().all(|&c| c == b'.') {
-        b"Archive".to_vec()
-    } else {
-        stem.to_vec()
-    }
+    if stem.iter().all(|&c| c == b'.') { b"Archive".to_vec() } else { stem.to_vec() }
 }
 
 /// Why an archive didn't unpack.
@@ -175,17 +137,10 @@ pub enum Failed {
     NoSpace,
     /// Its index says it unpacks to `needs`, and with `keep` kept free that's more than the
     /// `free` there is on the disk, so it didn't start.
-    WontFit {
-        needs: u64,
-        keep: u64,
-        free: u64,
-    },
+    WontFit { needs: u64, keep: u64, free: u64 },
     /// Unpacking would leave less than `keep` free on the disk. `started` is false when there
     /// was less than that before it began.
-    Full {
-        keep: u64,
-        started: bool,
-    },
+    Full { keep: u64, started: bool },
     /// It needed more memory than bsdtar may have, which is this much.
     Memory(u64),
     /// Damaged, or not a kind `bsdtar` reads.
@@ -223,26 +178,12 @@ impl Failed {
     pub fn compress_message(&self) -> String {
         match self {
             Failed::Cancelled => "Stopped".into(),
-            Failed::NoTool => {
-                "Compressing needs bsdtar, from the libarchive package, which isn't installed"
-                    .into()
-            }
+            Failed::NoTool => "Compressing needs bsdtar, from the libarchive package, which isn't installed".into(),
             Failed::NoJail => "Compressing needs bubblewrap, which isn't installed".into(),
-            Failed::JailFailed => {
-                "Gannet couldn't start bsdtar in its jail, so nothing was compressed".into()
-            }
-            Failed::CantRead(name) => {
-                format!("Gannet couldn't read “{name}”, so nothing was compressed")
-            }
-            Failed::NoSpace => {
-                "There isn't enough space on the disk, so nothing was compressed".into()
-            }
-            Failed::Password
-            | Failed::Unsafe
-            | Failed::Unreadable
-            | Failed::WontFit { .. }
-            | Failed::Full { .. }
-            | Failed::Memory(_) => "bsdtar couldn't make the ZIP, so nothing was compressed".into(),
+            Failed::JailFailed => "Gannet couldn't start bsdtar in its jail, so nothing was compressed".into(),
+            Failed::CantRead(name) => format!("Gannet couldn't read “{name}”, so nothing was compressed"),
+            Failed::NoSpace => "There isn't enough space on the disk, so nothing was compressed".into(),
+            Failed::Password | Failed::Unsafe | Failed::Unreadable | Failed::WontFit { .. } | Failed::Full { .. } | Failed::Memory(_) => "bsdtar couldn't make the ZIP, so nothing was compressed".into(),
             Failed::Io(e) => crate::listing::describe(e),
         }
     }
@@ -259,27 +200,15 @@ impl Failed {
         // `Can't open `./a': …` for a file, `./d: Couldn't visit directory: …` or
         // `./x: Cannot stat: …` for the rest. The name keeps the `./` it was given.
         for l in lines {
-            let Some(l) = l.strip_prefix("bsdtar: ") else {
-                continue;
-            };
+            let Some(l) = l.strip_prefix("bsdtar: ") else { continue };
             let name = if let Some(rest) = l.strip_prefix("Can't open `") {
                 rest.rsplit_once("': ").map(|(n, _)| n)
             } else {
-                [
-                    ": Couldn't visit directory",
-                    ": Cannot stat",
-                    ": Couldn't open",
-                    ": Can't read",
-                ]
-                .iter()
-                .find_map(|m| l.find(m).map(|i| &l[..i]))
+                [": Couldn't visit directory", ": Cannot stat", ": Couldn't open", ": Can't read"].iter().find_map(|m| l.find(m).map(|i| &l[..i]))
             };
             if let Some(name) = name {
                 let name = unescape(name.strip_prefix("./").unwrap_or(name));
-                let last = Path::new(OsStr::from_bytes(&name)).file_name().map_or_else(
-                    || String::from_utf8_lossy(&name).into_owned(),
-                    |n| n.to_string_lossy().into_owned(),
-                );
+                let last = Path::new(OsStr::from_bytes(&name)).file_name().map_or_else(|| String::from_utf8_lossy(&name).into_owned(), |n| n.to_string_lossy().into_owned());
                 return Failed::CantRead(last);
             }
         }
@@ -292,22 +221,16 @@ impl Failed {
         // An entry that failed is listed as "x name: why", and only the why is bsdtar's: a file
         // called "Out of memory.txt" or "Encrypted notes" that failed for another reason isn't
         // short of memory or locked.
-        let said = |s: &str| {
-            lines.iter().any(|l| match l.strip_prefix("x ") {
-                Some(entry) => entry
-                    .split_once(": ")
-                    .is_some_and(|(_, why)| why.contains(s)),
-                None => l.contains(s),
-            })
-        };
+        let said = |s: &str| lines.iter().any(|l| match l.strip_prefix("x ") {
+            Some(entry) => entry.split_once(": ").is_some_and(|(_, why)| why.contains(s)),
+            None => l.contains(s),
+        });
         // Only bubblewrap's own messages start like this: bsdtar's start with "bsdtar:" or "x ".
         if lines.iter().any(|l| l.starts_with("bwrap: ")) {
             Failed::JailFailed
-        } else if said("passphrase") || said("Passphrase") || said("Encrypted") || said("encrypted")
-        {
+        } else if said("passphrase") || said("Passphrase") || said("Encrypted") || said("encrypted") {
             Failed::Password
-        } else if said("Path contains '..'") || said("through symlink") || said("Hard-link target")
-        {
+        } else if said("Path contains '..'") || said("through symlink") || said("Hard-link target") {
             Failed::Unsafe
         } else if said("No space left") || said("Disk quota") {
             Failed::NoSpace
@@ -373,18 +296,11 @@ pub fn unpack(
     // it is, as GVfs's folders for network shares say 0, isn't held to a reserve: nothing could
     // be extracted onto it otherwise.
     let disk = rustix::fs::fstatvfs(&out).ok().filter(|d| d.f_blocks > 0);
-    let keep = disk.as_ref().map_or(0, |d| {
-        limits.keep_for(d.f_blocks.saturating_mul(d.f_frsize))
-    });
-    let free_at_start = disk
-        .as_ref()
-        .map_or(u64::MAX, |d| d.f_bavail.saturating_mul(d.f_frsize));
+    let keep = disk.as_ref().map_or(0, |d| limits.keep_for(d.f_blocks.saturating_mul(d.f_frsize)));
+    let free_at_start = disk.as_ref().map_or(u64::MAX, |d| d.f_bavail.saturating_mul(d.f_frsize));
     let sized = disk.is_some();
     if free_at_start < keep {
-        return Err(Failed::Full {
-            keep,
-            started: false,
-        });
+        return Err(Failed::Full { keep, started: false });
     }
     // Only a hint: an archive can say anything about itself. The checks while it unpacks still
     // hold one that lies; this only says no sooner, and more clearly, to one that doesn't.
@@ -396,37 +312,14 @@ pub fn unpack(
         if let Some(needs) = needs
             && needs.saturating_add(keep) > free_at_start
         {
-            return Err(Failed::WontFit {
-                needs,
-                keep,
-                free: free_at_start,
-            });
+            return Err(Failed::WontFit { needs, keep, free: free_at_start });
         }
         // bsdtar reads from where the listing left off otherwise: the two share a position.
         reading.rewind().map_err(Failed::Io)?;
     }
     let watched = out.try_clone().map_err(Failed::Io)?;
-    let args = [
-        "-x",
-        "-v",
-        "--no-same-owner",
-        "--no-same-permissions",
-        "--passphrase",
-        "gannet",
-        "-f",
-        "-",
-        "-C",
-        JAILED_OUT,
-    ];
-    let jailed = Jailed {
-        tool,
-        folder: (out, false),
-        file: None,
-        args: &args,
-        stdin: Stdio::from(input),
-        feed: None,
-        memory: Some(limits.memory),
-    };
+    let args = ["-x", "-v", "--no-same-owner", "--no-same-permissions", "--passphrase", "gannet", "-f", "-", "-C", JAILED_OUT];
+    let jailed = Jailed { tool, folder: (out, false), file: None, args: &args, stdin: Stdio::from(input), feed: None, memory: Some(limits.memory) };
     let mut writer: Option<Writer> = None;
     // bsdtar is there within a tick or two of starting. If it can't be found by then, it isn't
     // looked for on every tick after: the ratio goes unchecked, and the space left still counts.
@@ -458,28 +351,15 @@ pub fn unpack(
             // btrfs counts what's written only once it's committed, up to 30 seconds later, and a
             // disk that compresses takes less than was written. So what was free at the start,
             // less what bsdtar has written, counts too, whichever is less.
-            let free = if !sized {
-                u64::MAX
-            } else {
-                rustix::fs::fstatvfs(&watched)
-                    .map_or(u64::MAX, |s| s.f_bavail.saturating_mul(s.f_frsize))
-            };
+            let free = if !sized { u64::MAX } else { rustix::fs::fstatvfs(&watched).map_or(u64::MAX, |s| s.f_bavail.saturating_mul(s.f_frsize)) };
             if free.min(free_at_start.saturating_sub(written.unwrap_or(0))) < keep {
-                stopped = Some(Failed::Full {
-                    keep,
-                    started: true,
-                });
+                stopped = Some(Failed::Full { keep, started: true });
                 return false;
             }
-            let (Some(w), Some(written)) = (&writer, written) else {
-                return true;
-            };
+            let (Some(w), Some(written)) = (&writer, written) else { return true };
             // Zip and 7z read their tables at the end first, so the furthest it has read can be
             // the whole archive from the start. That only makes it slower to ask.
-            if !asked
-                && written > limits.ask_after
-                && written > furthest.saturating_mul(limits.ask_ratio)
-            {
+            if !asked && written > limits.ask_after && written > furthest.saturating_mul(limits.ask_ratio) {
                 asked = true;
                 w.signal(rustix::process::Signal::STOP);
                 if !expands(written) {
@@ -495,9 +375,7 @@ pub fn unpack(
         Err(Failed::Cancelled) => return Err(stopped.unwrap_or(Failed::Cancelled)),
         ran => ran?,
     };
-    let Some(problems) = problems else {
-        return Ok(());
-    };
+    let Some(problems) = problems else { return Ok(()) };
     Err(match Failed::from_messages(&problems, limits.memory) {
         // A zip's old ZipCrypto lock checks a password against one byte, so about one archive
         // in 256 takes the made-up passphrase above, then fails to decompress, which reads as
@@ -516,50 +394,30 @@ pub fn unpack(
 /// bsdtar reads the archive on stdin as `unpack` has it, seeking to the index and from there to
 /// each entry's header, never decompressing one. `archive`'s read position is left wherever
 /// bsdtar left it.
-pub fn listed_size(
-    tool: &OsStr,
-    archive: &File,
-    memory: u64,
-    within: Duration,
-    mut keep_going: impl FnMut() -> bool,
-) -> Option<u64> {
+pub fn listed_size(tool: &OsStr, archive: &File, memory: u64, within: Duration, mut keep_going: impl FnMut() -> bool) -> Option<u64> {
     use std::hash::{BuildHasher, RandomState};
     let started = std::time::Instant::now();
     let mut input = archive.try_clone().ok()?;
     input.rewind().ok()?;
     let args = ["-t", "-v", "-f", "-"];
-    let mut child = spawn_jailed(
-        tool,
-        None,
-        None,
-        &args,
-        Stdio::from(input),
-        Stdio::piped(),
-        Stdio::null(),
-        Some(memory),
-    )
-    .ok()?;
+    let mut child = spawn_jailed(tool, None, None, &args, Stdio::from(input), Stdio::piped(), Stdio::null(), Some(memory)).ok()?;
     let stdout = child.stdout.take()?;
     let (tx, rx) = mpsc::channel();
     // Read on a thread of its own, so it can be given up on when it takes too long. Each path is
     // kept by its hash, not its name: a few bytes for each entry, however long the names are.
     // The hash's keys are random, so an archive can't be made with paths that collide on purpose
     // to hide what they hold.
-    let reader = std::thread::Builder::new()
-        .name("gannet-bsdtar-index".into())
-        .spawn(move || {
-            let hashes = RandomState::new();
-            let mut largest: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
-            for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
-                // A line that can't be read means the sizes can't be trusted, so there's no answer.
-                let Some((name, size)) = listed_entry(&line) else {
-                    return;
-                };
-                let at = largest.entry(hashes.hash_one(name)).or_default();
-                *at = (*at).max(size);
-            }
-            let _ = tx.send(largest.values().fold(0u64, |a, b| a.saturating_add(*b)));
-        });
+    let reader = std::thread::Builder::new().name("gannet-bsdtar-index".into()).spawn(move || {
+        let hashes = RandomState::new();
+        let mut largest: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+        for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
+            // A line that can't be read means the sizes can't be trusted, so there's no answer.
+            let Some((name, size)) = listed_entry(&line) else { return };
+            let at = largest.entry(hashes.hash_one(name)).or_default();
+            *at = (*at).max(size);
+        }
+        let _ = tx.send(largest.values().fold(0u64, |a, b| a.saturating_add(*b)));
+    });
     let Ok(reader) = reader else {
         let _ = child.kill();
         let _ = child.wait();
@@ -588,10 +446,7 @@ pub fn listed_size(
 /// that way, as when an owner or group has a space in its name and every part after it moves
 /// along one: the size read then would be the wrong one.
 fn listed_entry(line: &[u8]) -> Option<(&[u8], u64)> {
-    const MONTHS: [&[u8]; 12] = [
-        b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov",
-        b"Dec",
-    ];
+    const MONTHS: [&[u8]; 12] = [b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov", b"Dec"];
     let mut rest = line;
     let mut parts = [&b""[..]; 8];
     for part in &mut parts {
@@ -604,11 +459,7 @@ fn listed_entry(line: &[u8]) -> Option<(&[u8], u64)> {
         return None;
     }
     // A device lists its numbers where the size goes, as `8,1`, and takes no space.
-    let size = if matches!(parts[0].first(), Some(b'c' | b'b')) {
-        0
-    } else {
-        std::str::from_utf8(parts[4]).ok()?.parse().ok()?
-    };
+    let size = if matches!(parts[0].first(), Some(b'c' | b'b')) { 0 } else { std::str::from_utf8(parts[4]).ok()?.parse().ok()? };
     Some((rest.strip_prefix(b" ").unwrap_or(rest), size))
 }
 
@@ -622,14 +473,7 @@ fn listed_entry(line: &[u8]) -> Option<(&[u8], u64)> {
 /// the user's. The names go in on stdin,
 /// NUL-separated, each with `./` in front so none can read as an option or as bsdtar's
 /// `@archive`, which the zip's own names don't keep.
-pub fn pack(
-    tool: &OsStr,
-    from: &Path,
-    names: &[PathBuf],
-    out: &File,
-    mut on_entry: impl FnMut(&Path),
-    mut keep_going: impl FnMut() -> bool,
-) -> Result<(), Failed> {
+pub fn pack(tool: &OsStr, from: &Path, names: &[PathBuf], out: &File, mut on_entry: impl FnMut(&Path), mut keep_going: impl FnMut() -> bool) -> Result<(), Failed> {
     if !Path::new(tool).is_file() {
         return Err(Failed::NoTool);
     }
@@ -644,30 +488,8 @@ pub fn pack(
     // stdout, bsdtar pads the end out to a whole 10 KiB block.
     let zip = crate::jail::high(out).map_err(Failed::Io)?;
     // `S` leaves link targets as they are; only the names lose their `./`.
-    let args = [
-        "-c",
-        "-v",
-        "--format",
-        "zip",
-        "-f",
-        JAILED_ZIP,
-        "-C",
-        JAILED_OUT,
-        "-s",
-        ",^\\./,,S",
-        "--null",
-        "-T",
-        "-",
-    ];
-    let jailed = Jailed {
-        tool,
-        folder: (folder, true),
-        file: Some(zip),
-        args: &args,
-        stdin: Stdio::piped(),
-        feed: Some(feed),
-        memory: None,
-    };
+    let args = ["-c", "-v", "--format", "zip", "-f", JAILED_ZIP, "-C", JAILED_OUT, "-s", ",^\\./,,S", "--null", "-T", "-"];
+    let jailed = Jailed { tool, folder: (folder, true), file: Some(zip), args: &args, stdin: Stdio::piped(), feed: Some(feed), memory: None };
     let problems = jailed.run(
         // bsdtar ends an entry's line only as the next one starts, so an entry heard is done. A
         // failure partway through one is written straight after its name, on the same line.
@@ -688,11 +510,7 @@ pub fn pack(
         // A full disk reads only as a write error: bsdtar doesn't say why. The half-made zip is
         // still there, so the disk it's on is as full as it got.
         Some(problems) => Err(match Failed::from_pack_messages(&problems) {
-            Failed::Unreadable
-                if problems.iter().any(|l| l.contains("Write error")) && nearly_full(out) =>
-            {
-                Failed::NoSpace
-            }
+            Failed::Unreadable if problems.iter().any(|l| l.contains("Write error")) && nearly_full(out) => Failed::NoSpace,
             failed => failed,
         }),
     }
@@ -744,16 +562,8 @@ fn unescape(s: &str) -> Vec<u8> {
 /// folder extract makes is never a link, so a link there is refused. The folder a zip is made
 /// from is the one on screen, which can be reached through a link, as `~/Documents` -> `/data/docs`.
 fn open_folder(path: &Path, follow: bool) -> Result<OwnedFd, Failed> {
-    let flags = if follow {
-        libc::O_DIRECTORY
-    } else {
-        libc::O_DIRECTORY | libc::O_NOFOLLOW
-    };
-    let folder = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(flags)
-        .open(path)
-        .map_err(Failed::Io)?;
+    let flags = if follow { libc::O_DIRECTORY } else { libc::O_DIRECTORY | libc::O_NOFOLLOW };
+    let folder = std::fs::OpenOptions::new().read(true).custom_flags(flags).open(path).map_err(Failed::Io)?;
     crate::jail::high(&folder).map_err(Failed::Io)
 }
 
@@ -775,19 +585,10 @@ impl Writer {
     fn find(jail: u32) -> Option<Writer> {
         let mut pid = jail;
         for _ in 0..2 {
-            let children =
-                std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).ok()?;
+            let children = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).ok()?;
             pid = children.split_whitespace().next()?.parse().ok()?;
-            let pidfd = rustix::process::pidfd_open(
-                rustix::process::Pid::from_raw(pid as i32)?,
-                rustix::process::PidfdFlags::empty(),
-            )
-            .ok()?;
-            if std::fs::read(format!("/proc/{pid}/comm"))
-                .ok()?
-                .trim_ascii()
-                == b"bsdtar"
-            {
+            let pidfd = rustix::process::pidfd_open(rustix::process::Pid::from_raw(pid as i32)?, rustix::process::PidfdFlags::empty()).ok()?;
+            if std::fs::read(format!("/proc/{pid}/comm")).ok()?.trim_ascii() == b"bsdtar" {
                 let io = File::open(format!("/proc/{pid}/io")).ok()?;
                 return Some(Writer { pidfd, io });
             }
@@ -800,11 +601,7 @@ impl Writer {
         let mut buf = [0; 256];
         let n = self.io.read_at(&mut buf, 0).ok()?;
         let text = std::str::from_utf8(&buf[..n]).ok()?;
-        text.lines()
-            .find_map(|l| l.strip_prefix("wchar: "))?
-            .trim()
-            .parse()
-            .ok()
+        text.lines().find_map(|l| l.strip_prefix("wchar: "))?.trim().parse().ok()
     }
 
     fn signal(&self, signal: rustix::process::Signal) {
@@ -847,15 +644,7 @@ fn spawn_jailed(
         command.arg(option).args(*values);
     }
     if let Some((_, read_only)) = &folder {
-        command.args([
-            if *read_only {
-                "--ro-bind-fd"
-            } else {
-                "--bind-fd"
-            },
-            &FD_OUT.to_string(),
-            JAILED_OUT,
-        ]);
+        command.args([if *read_only { "--ro-bind-fd" } else { "--bind-fd" }, &FD_OUT.to_string(), JAILED_OUT]);
     }
     if file.is_some() {
         command.args(["--bind-fd", &FD_ZIP.to_string(), JAILED_ZIP]);
@@ -871,14 +660,7 @@ fn spawn_jailed(
         .arg("--ro-bind")
         .arg(tool)
         // UTF-8, or names that aren't ASCII fail to convert; C.UTF-8 keeps its messages in English.
-        .args([
-            JAILED_TOOL,
-            "--setenv",
-            "LC_ALL",
-            "C.UTF-8",
-            "--",
-            JAILED_TOOL,
-        ])
+        .args([JAILED_TOOL, "--setenv", "LC_ALL", "C.UTF-8", "--", JAILED_TOOL])
         .args(args)
         .stdin(stdin)
         .stdout(stdout)
@@ -901,29 +683,18 @@ fn spawn_jailed(
             {
                 return Err(io::Error::last_os_error());
             }
-            if libc::close_range(
-                first_free as libc::c_uint,
-                libc::c_uint::MAX,
-                libc::CLOSE_RANGE_CLOEXEC as libc::c_int,
-            ) != 0
-            {
+            if libc::close_range(first_free as libc::c_uint, libc::c_uint::MAX, libc::CLOSE_RANGE_CLOEXEC as libc::c_int) != 0 {
                 return Err(io::Error::last_os_error());
             }
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
             // Set here, for bubblewrap, so bsdtar inherits it, and Gannet never has it.
             if let Some(memory) = memory {
-                let mut l = libc::rlimit {
-                    rlim_cur: 0,
-                    rlim_max: 0,
-                };
+                let mut l = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
                 if libc::getrlimit(libc::RLIMIT_AS, &mut l) != 0 {
                     return Err(io::Error::last_os_error());
                 }
                 let value = (memory as libc::rlim_t).min(l.rlim_cur).min(l.rlim_max);
-                l = libc::rlimit {
-                    rlim_cur: value,
-                    rlim_max: value,
-                };
+                l = libc::rlimit { rlim_cur: value, rlim_max: value };
                 if libc::setrlimit(libc::RLIMIT_AS, &l) != 0 {
                     return Err(io::Error::last_os_error());
                 }
@@ -931,13 +702,7 @@ fn spawn_jailed(
             Ok(())
         });
     }
-    command.spawn().map_err(|e| {
-        if e.kind() == io::ErrorKind::NotFound {
-            Failed::NoJail
-        } else {
-            Failed::Io(e)
-        }
-    })
+    command.spawn().map_err(|e| if e.kind() == io::ErrorKind::NotFound { Failed::NoJail } else { Failed::Io(e) })
 }
 
 impl Jailed<'_> {
@@ -945,21 +710,8 @@ impl Jailed<'_> {
     /// that are problems. `keep_going` is asked about every 50ms, with bubblewrap's process ID,
     /// and stops it by answering false. Gives back None if it succeeded, or the problems it
     /// reported if not.
-    fn run(
-        self,
-        mut line: impl FnMut(String) -> Option<String>,
-        mut keep_going: impl FnMut(u32) -> bool,
-    ) -> Result<Option<Vec<String>>, Failed> {
-        let mut child = spawn_jailed(
-            self.tool,
-            Some(self.folder),
-            self.file,
-            self.args,
-            self.stdin,
-            Stdio::null(),
-            Stdio::piped(),
-            self.memory,
-        )?;
+    fn run(self, mut line: impl FnMut(String) -> Option<String>, mut keep_going: impl FnMut(u32) -> bool) -> Result<Option<Vec<String>>, Failed> {
+        let mut child = spawn_jailed(self.tool, Some(self.folder), self.file, self.args, self.stdin, Stdio::null(), Stdio::piped(), self.memory)?;
         // Written from its own thread, so a long list can't fill the pipe while this one waits.
         // A write that fails because bsdtar has gone is fine: its exit says why.
         let stop = |child: &mut std::process::Child| {
@@ -969,12 +721,10 @@ impl Jailed<'_> {
         // A thread that can't start ends the run: without the names, bsdtar would make an empty
         // zip and succeed.
         let writer = match (self.feed, child.stdin.take()) {
-            (Some(feed), Some(mut stdin)) => match std::thread::Builder::new()
-                .name("gannet-pack-names".into())
-                .spawn(move || {
-                    use std::io::Write;
-                    let _ = stdin.write_all(&feed);
-                }) {
+            (Some(feed), Some(mut stdin)) => match std::thread::Builder::new().name("gannet-pack-names".into()).spawn(move || {
+                use std::io::Write;
+                let _ = stdin.write_all(&feed);
+            }) {
                 Ok(w) => Some(w),
                 Err(e) => {
                     stop(&mut child);
@@ -986,18 +736,13 @@ impl Jailed<'_> {
         // Read on its own thread, so a long list of names can never fill the pipe and stall it.
         let (tx, rx) = mpsc::channel();
         let stderr = child.stderr.take().expect("stderr is piped");
-        let reader = match std::thread::Builder::new()
-            .name("gannet-bsdtar".into())
-            .spawn(move || {
-                for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
-                    if tx
-                        .send(String::from_utf8_lossy(&line).into_owned())
-                        .is_err()
-                    {
-                        break;
-                    }
+        let reader = match std::thread::Builder::new().name("gannet-bsdtar".into()).spawn(move || {
+            for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
+                if tx.send(String::from_utf8_lossy(&line).into_owned()).is_err() {
+                    break;
                 }
-            }) {
+            }
+        }) {
             Ok(r) => r,
             Err(e) => {
                 stop(&mut child);
@@ -1045,9 +790,7 @@ impl Jailed<'_> {
 /// of the file; a zip cut short has none, so then the first entry's own header decides.
 fn zip_is_locked(archive: &File) -> bool {
     const LIMIT: u64 = 64 << 20;
-    let Ok(len) = archive.metadata().map(|m| m.len()) else {
-        return false;
-    };
+    let Ok(len) = archive.metadata().map(|m| m.len()) else { return false };
     let read = |at: u64, n: u64| -> Option<Vec<u8>> {
         let mut buf = vec![0; usize::try_from(n).ok()?];
         archive.read_exact_at(&mut buf, at).ok().map(|()| buf)
@@ -1059,14 +802,8 @@ fn zip_is_locked(archive: &File) -> bool {
     let directory_says_locked = || -> Option<bool> {
         let tail_len = len.min(22 + 0xffff);
         let tail = read(len - tail_len, tail_len)?;
-        let end = tail
-            .windows(4)
-            .rposition(|w| w == b"PK\x05\x06")
-            .filter(|&i| i + 22 <= tail.len())?;
-        let (size, offset) = (
-            u64::from(u32_at(&tail, end + 12)),
-            u64::from(u32_at(&tail, end + 16)),
-        );
+        let end = tail.windows(4).rposition(|w| w == b"PK\x05\x06").filter(|&i| i + 22 <= tail.len())?;
+        let (size, offset) = (u64::from(u32_at(&tail, end + 12)), u64::from(u32_at(&tail, end + 16)));
         if size > LIMIT || offset.checked_add(size).is_none_or(|e| e > len) {
             return None;
         }
@@ -1076,19 +813,14 @@ fn zip_is_locked(archive: &File) -> bool {
             if u16_at(&dir, at + 8) & 1 == 1 {
                 return Some(true);
             }
-            at += 46
-                + usize::from(u16_at(&dir, at + 28))
-                + usize::from(u16_at(&dir, at + 30))
-                + usize::from(u16_at(&dir, at + 32));
+            at += 46 + usize::from(u16_at(&dir, at + 28)) + usize::from(u16_at(&dir, at + 30)) + usize::from(u16_at(&dir, at + 32));
         }
         Some(false)
     };
     if directory_says_locked() == Some(true) {
         return true;
     }
-    read(0, 30.min(len)).is_some_and(|head| {
-        head.len() == 30 && &head[..4] == b"PK\x03\x04" && u16_at(&head, 6) & 1 == 1
-    })
+    read(0, 30.min(len)).is_some_and(|head| head.len() == 30 && &head[..4] == b"PK\x03\x04" && u16_at(&head, 6) & 1 == 1)
 }
 
 /// The folders `check_links` had to open up, each with the mode it had, from the top down.
@@ -1105,8 +837,7 @@ pub type Opened = Vec<(PathBuf, u32)>;
 pub fn check_links(root: &Path, cancel: &AtomicBool) -> Result<Opened, Failed> {
     let root = root.canonicalize().map_err(Failed::Io)?;
     let mut opened = Vec::new();
-    let checked = open_up(&root, &root, cancel, &mut opened)
-        .and_then(|()| links_inside(&root, &root, cancel));
+    let checked = open_up(&root, &root, cancel, &mut opened).and_then(|()| links_inside(&root, &root, cancel));
     match checked {
         Ok(true) => Ok(opened),
         Ok(false) => {
@@ -1126,35 +857,16 @@ pub fn check_links(root: &Path, cancel: &AtomicBool) -> Result<Opened, Failed> {
 /// undo couldn't put it in the Trash.
 pub fn restore_modes(root: &Path, opened: &Opened) {
     for (rel, mode) in opened.iter().rev() {
-        let mode = if rel.as_os_str().is_empty() {
-            mode | 0o200
-        } else {
-            *mode
-        };
+        let mode = if rel.as_os_str().is_empty() { mode | 0o200 } else { *mode };
         let _ = std::fs::set_permissions(root.join(rel), std::fs::Permissions::from_mode(mode));
     }
 }
 
-fn open_up(
-    root: &Path,
-    dir: &Path,
-    cancel: &AtomicBool,
-    opened: &mut Opened,
-) -> Result<(), Failed> {
-    let mode = std::fs::symlink_metadata(dir)
-        .map_err(Failed::Io)?
-        .permissions()
-        .mode()
-        & 0o7777;
+fn open_up(root: &Path, dir: &Path, cancel: &AtomicBool, opened: &mut Opened) -> Result<(), Failed> {
+    let mode = std::fs::symlink_metadata(dir).map_err(Failed::Io)?.permissions().mode() & 0o7777;
     if mode & 0o700 != 0o700 {
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode | 0o700))
-            .map_err(Failed::Io)?;
-        opened.push((
-            dir.strip_prefix(root)
-                .unwrap_or(Path::new(""))
-                .to_path_buf(),
-            mode,
-        ));
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode | 0o700)).map_err(Failed::Io)?;
+        opened.push((dir.strip_prefix(root).unwrap_or(Path::new("")).to_path_buf(), mode));
     }
     for entry in std::fs::read_dir(dir).map_err(Failed::Io)? {
         if cancel.load(Ordering::Relaxed) {
@@ -1234,30 +946,10 @@ mod tests {
 
     #[test]
     fn archives_are_known_by_their_endings_in_any_case() {
-        for n in [
-            "a.zip",
-            "a.ZIP",
-            "a.tar.gz",
-            "b.tgz",
-            "c.tar.zst",
-            "d.7z",
-            "e.rar",
-            "f.tar",
-            "g.Tar.Xz",
-        ] {
+        for n in ["a.zip", "a.ZIP", "a.tar.gz", "b.tgz", "c.tar.zst", "d.7z", "e.rar", "f.tar", "g.Tar.Xz"] {
             assert!(is_archive(n.as_bytes()), "{n}");
         }
-        for n in [
-            "a.gz",
-            "report.docx",
-            "app.jar",
-            "disk.iso",
-            "pkg.deb",
-            "zip",
-            ".zip",
-            "a.zip.txt",
-            "notes",
-        ] {
+        for n in ["a.gz", "report.docx", "app.jar", "disk.iso", "pkg.deb", "zip", ".zip", "a.zip.txt", "notes"] {
             assert!(!is_archive(n.as_bytes()), "{n}");
         }
     }
@@ -1277,8 +969,7 @@ mod tests {
         // l0 -> l1/l1, l1 -> l2/l2 … l30 -> . takes twice the hops at each level: over 40 in all
         // from l25 down, as it would for the kernel, so l0 is refused, and quickly.
         for i in 0..30 {
-            std::os::unix::fs::symlink(format!("l{0}/l{0}", i + 1), root.join(format!("l{i}")))
-                .unwrap();
+            std::os::unix::fs::symlink(format!("l{0}/l{0}", i + 1), root.join(format!("l{i}"))).unwrap();
         }
         std::os::unix::fs::symlink(".", root.join("l30")).unwrap();
         let started = std::time::Instant::now();
@@ -1286,11 +977,7 @@ mod tests {
         assert_eq!(at("l26"), Some(root.clone()));
         assert_eq!(at("l25"), None);
         assert_eq!(at("l0"), None);
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "took {:?}",
-            started.elapsed()
-        );
+        assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
     }
 
     #[test]
@@ -1313,20 +1000,11 @@ mod tests {
             if !link_first {
                 link();
             }
-            std::fs::set_permissions(root.join("d"), std::fs::Permissions::from_mode(0o000))
-                .unwrap();
+            std::fs::set_permissions(root.join("d"), std::fs::Permissions::from_mode(0o000)).unwrap();
             let found = check_links(&root, &AtomicBool::new(false));
-            let mode = std::fs::symlink_metadata(root.join("d"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o7777;
-            std::fs::set_permissions(root.join("d"), std::fs::Permissions::from_mode(0o700))
-                .unwrap();
-            assert!(
-                matches!(found, Err(Failed::Unsafe)),
-                "{name}, link first {link_first}: {found:?}"
-            );
+            let mode = std::fs::symlink_metadata(root.join("d")).unwrap().permissions().mode() & 0o7777;
+            std::fs::set_permissions(root.join("d"), std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(matches!(found, Err(Failed::Unsafe)), "{name}, link first {link_first}: {found:?}");
             assert_eq!(mode, 0o000, "d gets its mode back");
         }
     }
@@ -1335,22 +1013,12 @@ mod tests {
     /// bsdtar gets as far as decompressing and says only that that failed (ALI-2187). About one
     /// newly made locked zip in 256 is like this, which made a test flaky. Its password is
     /// "secret".
-    const LOCKED_BUT_CHECK_BYTE_PASSES: &[u8] =
-        include_bytes!("../tests/data/locked-check-byte-passes.zip");
+    const LOCKED_BUT_CHECK_BYTE_PASSES: &[u8] = include_bytes!("../tests/data/locked-check-byte-passes.zip");
 
     fn unpack_bytes(bytes: &[u8]) -> Result<(), Failed> {
         let s = crate::testutil::Scratch::new();
         let archive = File::open(s.file("a.zip", bytes)).unwrap();
-        unpack(
-            OsStr::new(BSDTAR),
-            &archive,
-            &s.dir("out"),
-            &Limits::default(),
-            false,
-            |_| {},
-            |_| true,
-            |_| true,
-        )
+        unpack(OsStr::new(BSDTAR), &archive, &s.dir("out"), &Limits::default(), false, |_| {}, |_| true, |_| true)
     }
 
     #[test]
@@ -1365,19 +1033,10 @@ mod tests {
         let locked = |bytes: &[u8]| zip_is_locked(&File::open(s.file("z.zip", bytes)).unwrap());
         assert!(locked(LOCKED_BUT_CHECK_BYTE_PASSES));
         // Cut short, so there's no central directory: the first entry's header says so.
-        assert!(locked(
-            &LOCKED_BUT_CHECK_BYTE_PASSES[..LOCKED_BUT_CHECK_BYTE_PASSES.len() / 2]
-        ));
+        assert!(locked(&LOCKED_BUT_CHECK_BYTE_PASSES[..LOCKED_BUT_CHECK_BYTE_PASSES.len() / 2]));
         s.file("src/a.txt", b"plain");
         let plain = s.path().join("plain.zip");
-        let made = Command::new("bsdtar")
-            .args(["--format", "zip", "-cf"])
-            .arg(&plain)
-            .arg("-C")
-            .arg(s.path().join("src"))
-            .arg("a.txt")
-            .status()
-            .unwrap();
+        let made = Command::new("bsdtar").args(["--format", "zip", "-cf"]).arg(&plain).arg("-C").arg(s.path().join("src")).arg("a.txt").status().unwrap();
         assert!(made.success());
         assert!(!locked(&std::fs::read(&plain).unwrap()));
         assert!(!locked(b"this was never a zip file"));
@@ -1392,10 +1051,7 @@ mod tests {
 
     #[test]
     fn bsdtar_sees_only_the_archive_on_stdin_and_the_folder_it_writes_to() {
-        assert!(
-            std::env::var_os("GANNET_TEST_SANDBOX").is_some(),
-            "run tests with scripts/test.sh"
-        );
+        assert!(std::env::var_os("GANNET_TEST_SANDBOX").is_some(), "run tests with scripts/test.sh");
         let s = crate::testutil::Scratch::new();
         let archive = s.file("a.tar", b"the archive");
         let out = s.dir("out");
@@ -1414,29 +1070,14 @@ mod tests {
         );
         let tool = s.file("bin/bsdtar", script.as_bytes());
         std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let got = unpack(
-            tool.as_os_str(),
-            &File::open(&archive).unwrap(),
-            &out,
-            &Limits::default(),
-            false,
-            |_| {},
-            |_| true,
-            |_| true,
-        );
-        assert!(
-            got.is_ok(),
-            "the stand-in could reach more than it should: {got:?}"
-        );
+        let got = unpack(tool.as_os_str(), &File::open(&archive).unwrap(), &out, &Limits::default(), false, |_| {}, |_| true, |_| true);
+        assert!(got.is_ok(), "the stand-in could reach more than it should: {got:?}");
         assert_eq!(std::fs::read_to_string(out.join("made")).unwrap(), "made\n");
     }
 
     #[test]
     fn making_a_zip_bsdtar_reads_only_the_folder_and_writes_only_the_zip() {
-        assert!(
-            std::env::var_os("GANNET_TEST_SANDBOX").is_some(),
-            "run tests with scripts/test.sh"
-        );
+        assert!(std::env::var_os("GANNET_TEST_SANDBOX").is_some(), "run tests with scripts/test.sh");
         let s = crate::testutil::Scratch::new();
         let from = s.dir("from");
         s.file("from/a.txt", b"one");
@@ -1460,29 +1101,15 @@ mod tests {
         std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
         let out = File::create(&zip).unwrap();
         let mut entries = Vec::new();
-        let got = pack(
-            tool.as_os_str(),
-            &from,
-            &[PathBuf::from("a.txt")],
-            &out,
-            |n| entries.push(n.to_path_buf()),
-            || true,
-        );
-        assert!(
-            got.is_ok(),
-            "the stand-in could reach more than it should: {got:?}"
-        );
+        let got = pack(tool.as_os_str(), &from, &[PathBuf::from("a.txt")], &out, |n| entries.push(n.to_path_buf()), || true);
+        assert!(got.is_ok(), "the stand-in could reach more than it should: {got:?}");
         assert_eq!(std::fs::read_to_string(&zip).unwrap(), "zipped\n");
         assert_eq!(entries, [PathBuf::from("a.txt")]);
         assert_eq!(names_in(&from), ["a.txt"]);
     }
 
     fn names_in(dir: &Path) -> Vec<String> {
-        let mut v: Vec<String> = std::fs::read_dir(dir)
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect();
+        let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         v.sort();
         v
     }
@@ -1497,19 +1124,9 @@ mod tests {
         std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
         let out = File::create(s.path().join(".partial")).unwrap();
         let mut entries = Vec::new();
-        let got = pack(
-            tool.as_os_str(),
-            &from,
-            &[PathBuf::from("small"), PathBuf::from("big")],
-            &out,
-            |n| entries.push(n.to_path_buf()),
-            || true,
-        );
+        let got = pack(tool.as_os_str(), &from, &[PathBuf::from("small"), PathBuf::from("big")], &out, |n| entries.push(n.to_path_buf()), || true);
         assert_eq!(entries, [PathBuf::from("small")]);
-        assert!(
-            matches!(&got, Err(Failed::CantRead(n)) if n == "big"),
-            "{got:?}"
-        );
+        assert!(matches!(&got, Err(Failed::CantRead(n)) if n == "big"), "{got:?}");
     }
 
     #[test]
@@ -1525,50 +1142,20 @@ mod tests {
     #[test]
     fn what_bsdtar_says_making_a_zip_is_sorted_into_reasons() {
         let one = |s: &str| Failed::from_pack_messages(&[s.to_string()]).compress_message();
-        assert_eq!(
-            one("bsdtar: Can't open `./sub/locked.txt': Permission denied"),
-            "Gannet couldn't read “locked.txt”, so nothing was compressed"
-        );
-        assert_eq!(
-            one("bsdtar: ./shut: Couldn't visit directory: Permission denied"),
-            "Gannet couldn't read “shut”, so nothing was compressed"
-        );
-        assert_eq!(
-            one("bsdtar: ./gone: Cannot stat: No such file or directory"),
-            "Gannet couldn't read “gone”, so nothing was compressed"
-        );
-        assert_eq!(
-            one("bsdtar: Can't open `./a: b\\nc': Permission denied"),
-            "Gannet couldn't read “a: b\nc”, so nothing was compressed"
-        );
-        assert_eq!(
-            one("bsdtar: Write error: No space left on device"),
-            "There isn't enough space on the disk, so nothing was compressed"
-        );
-        assert_eq!(
-            one("bwrap: Creating new namespace failed: Operation not permitted"),
-            "Gannet couldn't start bsdtar in its jail, so nothing was compressed"
-        );
-        assert_eq!(
-            one("bsdtar: Something else"),
-            "bsdtar couldn't make the ZIP, so nothing was compressed"
-        );
+        assert_eq!(one("bsdtar: Can't open `./sub/locked.txt': Permission denied"), "Gannet couldn't read “locked.txt”, so nothing was compressed");
+        assert_eq!(one("bsdtar: ./shut: Couldn't visit directory: Permission denied"), "Gannet couldn't read “shut”, so nothing was compressed");
+        assert_eq!(one("bsdtar: ./gone: Cannot stat: No such file or directory"), "Gannet couldn't read “gone”, so nothing was compressed");
+        assert_eq!(one("bsdtar: Can't open `./a: b\\nc': Permission denied"), "Gannet couldn't read “a: b\nc”, so nothing was compressed");
+        assert_eq!(one("bsdtar: Write error: No space left on device"), "There isn't enough space on the disk, so nothing was compressed");
+        assert_eq!(one("bwrap: Creating new namespace failed: Operation not permitted"), "Gannet couldn't start bsdtar in its jail, so nothing was compressed");
+        assert_eq!(one("bsdtar: Something else"), "bsdtar couldn't make the ZIP, so nothing was compressed");
     }
 
     #[test]
     fn without_bsdtar_it_says_so() {
         let s = crate::testutil::Scratch::new();
         let archive = File::open(s.file("a.zip", b"PK")).unwrap();
-        let got = unpack(
-            s.path().join("no-such-bsdtar").as_os_str(),
-            &archive,
-            &s.dir("out"),
-            &Limits::default(),
-            false,
-            |_| {},
-            |_| true,
-            |_| true,
-        );
+        let got = unpack(s.path().join("no-such-bsdtar").as_os_str(), &archive, &s.dir("out"), &Limits::default(), false, |_| {}, |_| true, |_| true);
         assert!(matches!(got, Err(Failed::NoTool)), "{got:?}");
     }
 
@@ -1577,75 +1164,32 @@ mod tests {
         for n in ["a.zip", "B.ZIP", "c.7z", "d.rar"] {
             assert!(has_index(n.as_bytes()), "{n}");
         }
-        for n in [
-            "a.tar.gz",
-            "a.tar.zst",
-            "a.tar",
-            "a.cpio",
-            "zip",
-            ".7z",
-            "notes",
-        ] {
+        for n in ["a.tar.gz", "a.tar.zst", "a.tar", "a.cpio", "zip", ".7z", "notes"] {
             assert!(!has_index(n.as_bytes()), "{n}");
         }
     }
 
     #[test]
     fn a_listed_line_gives_its_path_and_size() {
-        assert_eq!(
-            listed_entry(b"-rw-r--r--  0 1000   1000     5000 Dec 10 22:12 ./a b/x y.txt"),
-            Some((&b"./a b/x y.txt"[..], 5000))
-        );
-        assert_eq!(
-            listed_entry(b"drwxr-xr-x  0 0      0           0 Dec  1  2025 d/"),
-            Some((&b"d/"[..], 0))
-        );
-        assert_eq!(
-            listed_entry(b"-rw-r--r--  0 0      0          12 Dec 10 22:12  leading space"),
-            Some((&b" leading space"[..], 12))
-        );
-        assert_eq!(
-            listed_entry(b"crw-r--r--  0 0      0         8,1 Dec 10 22:12 dev"),
-            Some((&b"dev"[..], 0))
-        );
+        assert_eq!(listed_entry(b"-rw-r--r--  0 1000   1000     5000 Dec 10 22:12 ./a b/x y.txt"), Some((&b"./a b/x y.txt"[..], 5000)));
+        assert_eq!(listed_entry(b"drwxr-xr-x  0 0      0           0 Dec  1  2025 d/"), Some((&b"d/"[..], 0)));
+        assert_eq!(listed_entry(b"-rw-r--r--  0 0      0          12 Dec 10 22:12  leading space"), Some((&b" leading space"[..], 12)));
+        assert_eq!(listed_entry(b"crw-r--r--  0 0      0         8,1 Dec 10 22:12 dev"), Some((&b"dev"[..], 0)));
         // An owner or group with a space moves every part after it along one, so nothing in the
         // line can be trusted, even when what lands in the size's place is a number.
-        assert_eq!(
-            listed_entry(b"-rw-r--r--  0 alice  Domain Users  5000 Dec 10 22:12 a.txt"),
-            None
-        );
-        assert_eq!(
-            listed_entry(b"-rw-r--r--  0 alice  Group 42   5000 Dec 10 22:12 a.txt"),
-            None
-        );
-        assert_eq!(
-            listed_entry(b"-rw-r--r--  0 0      0      lots Dec 10 22:12 a.txt"),
-            None
-        );
+        assert_eq!(listed_entry(b"-rw-r--r--  0 alice  Domain Users  5000 Dec 10 22:12 a.txt"), None);
+        assert_eq!(listed_entry(b"-rw-r--r--  0 alice  Group 42   5000 Dec 10 22:12 a.txt"), None);
+        assert_eq!(listed_entry(b"-rw-r--r--  0 0      0      lots Dec 10 22:12 a.txt"), None);
         assert_eq!(listed_entry(b"bsdtar: Error opening archive"), None);
         assert_eq!(listed_entry(b""), None);
     }
 
     fn bsdtar(args: &[&std::ffi::OsStr]) {
-        assert!(
-            Command::new("bsdtar")
-                .env("LC_ALL", "C.UTF-8")
-                .args(args)
-                .status()
-                .unwrap()
-                .success(),
-            "bsdtar {args:?}"
-        );
+        assert!(Command::new("bsdtar").env("LC_ALL", "C.UTF-8").args(args).status().unwrap().success(), "bsdtar {args:?}");
     }
 
     fn listed(tool: &OsStr, archive: &Path) -> Option<u64> {
-        listed_size(
-            tool,
-            &File::open(archive).unwrap(),
-            Limits::default().memory,
-            INDEX_TIME,
-            || true,
-        )
+        listed_size(tool, &File::open(archive).unwrap(), Limits::default().memory, INDEX_TIME, || true)
     }
 
     #[test]
@@ -1654,28 +1198,11 @@ mod tests {
         s.file("src/zeros", &vec![0; 8 << 20]);
         s.file("src/sub/small.txt", b"small");
         let zip = s.path().join("a.zip");
-        bsdtar(&[
-            "-a".as_ref(),
-            "-cf".as_ref(),
-            zip.as_os_str(),
-            "-C".as_ref(),
-            s.path().join("src").as_os_str(),
-            "zeros".as_ref(),
-            "sub".as_ref(),
-        ]);
-        assert!(
-            std::fs::metadata(&zip).unwrap().len() < 64 << 10,
-            "it's the listed size, not the zip's"
-        );
+        bsdtar(&["-a".as_ref(), "-cf".as_ref(), zip.as_os_str(), "-C".as_ref(), s.path().join("src").as_os_str(), "zeros".as_ref(), "sub".as_ref()]);
+        assert!(std::fs::metadata(&zip).unwrap().len() < 64 << 10, "it's the listed size, not the zip's");
         assert_eq!(listed(OsStr::new(BSDTAR), &zip), Some((8 << 20) + 5));
         // Not an archive, or not one bsdtar reads: no answer, so no check.
-        assert_eq!(
-            listed(
-                OsStr::new(BSDTAR),
-                &s.file("b.zip", b"PK\x03\x04 not really a zip")
-            ),
-            None
-        );
+        assert_eq!(listed(OsStr::new(BSDTAR), &s.file("b.zip", b"PK\x03\x04 not really a zip")), None);
     }
 
     #[test]
@@ -1685,68 +1212,26 @@ mod tests {
         s.file("src/b.txt", &[b'y'; 500]);
         let tar = s.path().join("t.tar");
         let src = s.path().join("src");
-        bsdtar(&[
-            "-cf".as_ref(),
-            tar.as_os_str(),
-            "-C".as_ref(),
-            src.as_os_str(),
-            "a.txt".as_ref(),
-            "b.txt".as_ref(),
-        ]);
+        bsdtar(&["-cf".as_ref(), tar.as_os_str(), "-C".as_ref(), src.as_os_str(), "a.txt".as_ref(), "b.txt".as_ref()]);
         // A smaller a.txt added after it, as a newer version is added to an archive.
         s.file("src/a.txt", &[b'z'; 100]);
-        bsdtar(&[
-            "-rf".as_ref(),
-            tar.as_os_str(),
-            "-C".as_ref(),
-            src.as_os_str(),
-            "a.txt".as_ref(),
-        ]);
+        bsdtar(&["-rf".as_ref(), tar.as_os_str(), "-C".as_ref(), src.as_os_str(), "a.txt".as_ref()]);
         assert_eq!(listed(OsStr::new(BSDTAR), &tar), Some(3500));
     }
 
     #[test]
     fn an_index_that_takes_too_long_is_given_up_on() {
         let s = crate::testutil::Scratch::new();
-        let tool = s.file(
-            "bin/bsdtar",
-            b"#!/bin/sh\necho '-rw-r--r--  0 0 0 99 Dec 10 22:12 a'\nexec sleep 30\n",
-        );
+        let tool = s.file("bin/bsdtar", b"#!/bin/sh\necho '-rw-r--r--  0 0 0 99 Dec 10 22:12 a'\nexec sleep 30\n");
         std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
         let archive = File::open(s.file("a.zip", b"PK")).unwrap();
         let started = std::time::Instant::now();
-        assert_eq!(
-            listed_size(
-                tool.as_os_str(),
-                &archive,
-                Limits::default().memory,
-                Duration::from_millis(300),
-                || true
-            ),
-            None
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "took {:?}",
-            started.elapsed()
-        );
+        assert_eq!(listed_size(tool.as_os_str(), &archive, Limits::default().memory, Duration::from_millis(300), || true), None);
+        assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
         // Nor does it wait out the time once told to stop.
         let started = std::time::Instant::now();
-        assert_eq!(
-            listed_size(
-                tool.as_os_str(),
-                &archive,
-                Limits::default().memory,
-                Duration::from_secs(20),
-                || false
-            ),
-            None
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "took {:?}",
-            started.elapsed()
-        );
+        assert_eq!(listed_size(tool.as_os_str(), &archive, Limits::default().memory, Duration::from_secs(20), || false), None);
+        assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
     }
 
     #[test]
@@ -1755,105 +1240,30 @@ mod tests {
         let gib = 1u64 << 30;
         assert_eq!(l.keep_for(8 * gib), gib, "a small disk keeps 1 GiB");
         assert_eq!(l.keep_for(100 * gib), 5 * gib, "in between, 5%");
-        assert_eq!(
-            l.keep_for(3_200_000_000_000),
-            10 * gib,
-            "a 3.2 TB disk keeps 10 GiB, not 160 GB"
-        );
+        assert_eq!(l.keep_for(3_200_000_000_000), 10 * gib, "a 3.2 TB disk keeps 10 GiB, not 160 GB");
         assert_eq!(l.keep_for(u64::MAX), 10 * gib);
     }
 
     #[test]
     fn what_bsdtar_says_is_sorted_into_reasons() {
         let one = |s: &str| Failed::from_messages(&[s.to_string()], 2 << 30);
-        assert!(matches!(
-            one("x a.txt: Incorrect passphrase: Unknown error -1"),
-            Failed::Password
-        ));
-        assert!(matches!(
-            one("x ../evil: Path contains '..': Unknown error -1"),
-            Failed::Unsafe
-        ));
-        assert!(matches!(
-            one("x ln/x: Cannot extract through symlink ln/x"),
-            Failed::Unsafe
-        ));
-        assert!(matches!(
-            one("x big: Write failed: No space left on device"),
-            Failed::NoSpace
-        ));
-        assert!(matches!(
-            one("bsdtar: Missing type keyword in mtree specification"),
-            Failed::Unreadable
-        ));
-        assert!(matches!(
-            one("bwrap: Creating new namespace failed: Operation not permitted"),
-            Failed::JailFailed
-        ));
-        assert!(
-            matches!(one("x bwrap: No space left on device"), Failed::NoSpace),
-            "an entry's name isn't bubblewrap"
-        );
-        assert!(
-            matches!(one("bsdtar: Error opening archive: Lzma library error: Cannot allocate memory"), Failed::Memory(m) if m == 2 << 30)
-        );
-        assert!(matches!(
-            one("x r.bin: Lzma library error: Cannot allocate memory: Cannot allocate memory"),
-            Failed::Memory(_)
-        ));
-        assert!(matches!(
-            one("bsdtar: Can't allocate data for gzip decompression"),
-            Failed::Memory(_)
-        ));
-        assert!(
-            matches!(
-                one("x Out of memory.txt: Damaged tar archive"),
-                Failed::Unreadable
-            ),
-            "an entry's name isn't why it failed"
-        );
-        assert!(matches!(
-            one("x Encrypted notes.txt: Damaged tar archive"),
-            Failed::Unreadable
-        ));
-        assert!(matches!(
-            one("x No space left.txt: Damaged tar archive"),
-            Failed::Unreadable
-        ));
-        assert!(matches!(
-            one(
-                "bsdtar: error while loading shared libraries: libicudata.so.78: failed to map segment from shared object"
-            ),
-            Failed::Memory(_)
-        ));
-        assert_eq!(
-            Failed::Memory(2 << 30).message(),
-            "Unpacking it needs more than 2.1 GB of memory, so nothing was extracted"
-        );
-        assert_eq!(
-            Failed::Full {
-                keep: 1 << 30,
-                started: true
-            }
-            .message(),
-            "Stopped: unpacking would leave less than 1.1 GB free on this disk, so nothing was extracted"
-        );
-        assert_eq!(
-            Failed::WontFit {
-                needs: 48 << 30,
-                keep: 1 << 30,
-                free: 12 << 30
-            }
-            .message(),
-            "It needs 51.5 GB, and 1.1 GB more kept free, but this disk only has 12.9 GB free, so nothing was extracted"
-        );
-        assert_eq!(
-            Failed::Full {
-                keep: 10 << 30,
-                started: false
-            }
-            .message(),
-            "Extracting keeps 10.7 GB free on this disk, and there's less than that, so nothing was extracted"
-        );
+        assert!(matches!(one("x a.txt: Incorrect passphrase: Unknown error -1"), Failed::Password));
+        assert!(matches!(one("x ../evil: Path contains '..': Unknown error -1"), Failed::Unsafe));
+        assert!(matches!(one("x ln/x: Cannot extract through symlink ln/x"), Failed::Unsafe));
+        assert!(matches!(one("x big: Write failed: No space left on device"), Failed::NoSpace));
+        assert!(matches!(one("bsdtar: Missing type keyword in mtree specification"), Failed::Unreadable));
+        assert!(matches!(one("bwrap: Creating new namespace failed: Operation not permitted"), Failed::JailFailed));
+        assert!(matches!(one("x bwrap: No space left on device"), Failed::NoSpace), "an entry's name isn't bubblewrap");
+        assert!(matches!(one("bsdtar: Error opening archive: Lzma library error: Cannot allocate memory"), Failed::Memory(m) if m == 2 << 30));
+        assert!(matches!(one("x r.bin: Lzma library error: Cannot allocate memory: Cannot allocate memory"), Failed::Memory(_)));
+        assert!(matches!(one("bsdtar: Can't allocate data for gzip decompression"), Failed::Memory(_)));
+        assert!(matches!(one("x Out of memory.txt: Damaged tar archive"), Failed::Unreadable), "an entry's name isn't why it failed");
+        assert!(matches!(one("x Encrypted notes.txt: Damaged tar archive"), Failed::Unreadable));
+        assert!(matches!(one("x No space left.txt: Damaged tar archive"), Failed::Unreadable));
+        assert!(matches!(one("bsdtar: error while loading shared libraries: libicudata.so.78: failed to map segment from shared object"), Failed::Memory(_)));
+        assert_eq!(Failed::Memory(2 << 30).message(), "Unpacking it needs more than 2.1 GB of memory, so nothing was extracted");
+        assert_eq!(Failed::Full { keep: 1 << 30, started: true }.message(), "Stopped: unpacking would leave less than 1.1 GB free on this disk, so nothing was extracted");
+        assert_eq!(Failed::WontFit { needs: 48 << 30, keep: 1 << 30, free: 12 << 30 }.message(), "It needs 51.5 GB, and 1.1 GB more kept free, but this disk only has 12.9 GB free, so nothing was extracted");
+        assert_eq!(Failed::Full { keep: 10 << 30, started: false }.message(), "Extracting keeps 10.7 GB free on this disk, and there's less than that, so nothing was extracted");
     }
 }

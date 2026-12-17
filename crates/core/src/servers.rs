@@ -32,32 +32,17 @@ pub struct Address {
 
 /// The schemes Gannet connects to. Each needs a GVfs backend, named by the package that has it
 /// on Arch and aliasOS. `ssh` is GVfs's other name for `sftp`.
-const SCHEMES: [(&str, &str); 8] = [
-    ("sftp", "gvfs"),
-    ("ssh", "gvfs"),
-    ("ftp", "gvfs"),
-    ("ftps", "gvfs"),
-    ("smb", "gvfs-smb"),
-    ("dav", "gvfs-dnssd"),
-    ("davs", "gvfs-dnssd"),
-    ("nfs", "gvfs-nfs"),
-];
+const SCHEMES: [(&str, &str); 8] = [("sftp", "gvfs"), ("ssh", "gvfs"), ("ftp", "gvfs"), ("ftps", "gvfs"), ("smb", "gvfs-smb"), ("dav", "gvfs-dnssd"), ("davs", "gvfs-dnssd"), ("nfs", "gvfs-nfs")];
 
 impl Address {
     /// The package with GVfs's backend for this kind of server.
     pub fn package(&self) -> &'static str {
-        SCHEMES
-            .iter()
-            .find(|(s, _)| *s == self.scheme)
-            .map_or("gvfs", |(_, p)| p)
+        SCHEMES.iter().find(|(s, _)| *s == self.scheme).map_or("gvfs", |(_, p)| p)
     }
 
     /// The kind of mount, as GVfs names it, like `sftp` or `smb-share`.
     pub fn kind(&self) -> &str {
-        self.spec
-            .iter()
-            .find(|(k, _)| k == "type")
-            .map_or("", |(_, v)| v.as_str())
+        self.spec.iter().find(|(k, _)| k == "type").map_or("", |(_, v)| v.as_str())
     }
 }
 
@@ -66,9 +51,7 @@ impl Address {
 pub fn scheme_of(text: &str) -> Option<&str> {
     let (scheme, _) = text.split_once("://")?;
     let mut chars = scheme.chars();
-    (chars.next()?.is_ascii_alphabetic()
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
-    .then_some(scheme)
+    (chars.next()?.is_ascii_alphabetic() && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))).then_some(scheme)
 }
 
 /// Decodes percent-escapes as GLib's `g_uri_unescape_segment` does: a broken escape, an escaped
@@ -132,11 +115,7 @@ fn split(text: &str, scheme: &str) -> Result<Parts, String> {
     // in `nas:2222/home/me@example.org.txt`, is a name in a path.
     let next = rest[authority_end.min(rest.len())..].get(1..).unwrap_or("");
     let next = &next[..next.find(['/', '?', '#']).unwrap_or(next.len())];
-    if !authority.contains('@')
-        && !authority.starts_with('[')
-        && authority.contains(':')
-        && next.contains('@')
-    {
+    if !authority.contains('@') && !authority.starts_with('[') && authority.contains(':') && next.contains('@') {
         return Err("A password in an address can't have /, ? or # in it. Leave the password out, and Gannet asks for it".into());
     }
     // The last `@`, so one in a user name that should have been escaped still works.
@@ -155,18 +134,13 @@ fn split(text: &str, scheme: &str) -> Result<Parts, String> {
             if let Some(c) = pw {
                 password = Some(start + c..start + u.len());
             }
-            Some(
-                utf8(unescape(name, b"").ok_or("The user name in that address isn't valid")?)
-                    .ok_or("The user name in that address isn't valid")?,
-            )
+            Some(utf8(unescape(name, b"").ok_or("The user name in that address isn't valid")?).ok_or("The user name in that address isn't valid")?)
         }
         None => None,
     };
     // A bracketed IPv6 address keeps its colons.
     let (host, port) = if hostport.starts_with('[') {
-        let close = hostport
-            .find(']')
-            .ok_or("That address has a `[` with no `]`")?;
+        let close = hostport.find(']').ok_or("That address has a `[` with no `]`")?;
         let after = &hostport[close + 1..];
         if !after.is_empty() && !after.starts_with(':') {
             return Err("The port in that address needs a : before it".into());
@@ -174,38 +148,16 @@ fn split(text: &str, scheme: &str) -> Result<Parts, String> {
         (hostport[..=close].to_string(), after.strip_prefix(':'))
     } else {
         match hostport.split_once(':') {
-            Some((h, p)) => (
-                utf8(unescape(h, b"").ok_or("The server name in that address isn't valid")?)
-                    .ok_or("The server name in that address isn't valid")?,
-                Some(p),
-            ),
-            None => (
-                utf8(unescape(hostport, b"").ok_or("The server name in that address isn't valid")?)
-                    .ok_or("The server name in that address isn't valid")?,
-                None,
-            ),
+            Some((h, p)) => (utf8(unescape(h, b"").ok_or("The server name in that address isn't valid")?).ok_or("The server name in that address isn't valid")?, Some(p)),
+            None => (utf8(unescape(hostport, b"").ok_or("The server name in that address isn't valid")?).ok_or("The server name in that address isn't valid")?, None),
         }
     };
     let port = match port {
-        Some(p) => Some(
-            p.parse::<u32>()
-                .ok()
-                .filter(|&n| n > 0 && n < 65536)
-                .ok_or("The port in that address isn't a number from 1 to 65535")?,
-        ),
+        Some(p) => Some(p.parse::<u32>().ok().filter(|&n| n > 0 && n < 65536).ok_or("The port in that address isn't a number from 1 to 65535")?),
         None => None,
     };
-    let path =
-        unescape(&hier[authority_end..], b"/").ok_or("The path in that address isn't valid")?;
-    Ok(Parts {
-        user: user.filter(|u| !u.is_empty()),
-        host,
-        port,
-        path,
-        query: query.map(String::from),
-        fragment: fragment.map(String::from),
-        password,
-    })
+    let path = unescape(&hier[authority_end..], b"/").ok_or("The path in that address isn't valid")?;
+    Ok(Parts { user: user.filter(|u| !u.is_empty()), host, port, path, query: query.map(String::from), fragment: fragment.map(String::from), password })
 }
 
 /// GVfs folds SMB names to one case, so `NAS` and `nas` are the same server.
@@ -227,9 +179,7 @@ pub fn parse(text: &str) -> Option<Result<Address, String>> {
 
 fn address(text: &str, scheme: &str) -> Result<Address, String> {
     if !SCHEMES.iter().any(|(s, _)| *s == scheme) {
-        return Err(format!(
-            "Gannet can't connect to {scheme}:// addresses. Try sftp://, smb://, ftp://, dav:// or nfs://"
-        ));
+        return Err(format!("Gannet can't connect to {scheme}:// addresses. Try sftp://, smb://, ftp://, dav:// or nfs://"));
     }
     let p = split(text, scheme)?;
     if p.host.is_empty() || p.host == "[]" {
@@ -245,15 +195,8 @@ fn address(text: &str, scheme: &str) -> Result<Address, String> {
     match scheme {
         "smb" => {
             // smb://server/share/path: a share and a path in it. smb://server alone lists its shares.
-            let trimmed = p
-                .path
-                .iter()
-                .position(|&b| b != b'/')
-                .map_or(&[][..], |i| &p.path[i..]);
-            let share_end = trimmed
-                .iter()
-                .position(|&b| b == b'/')
-                .unwrap_or(trimmed.len());
+            let trimmed = p.path.iter().position(|&b| b != b'/').map_or(&[][..], |i| &p.path[i..]);
+            let share_end = trimmed.iter().position(|&b| b == b'/').unwrap_or(trimmed.len());
             let (share, rest) = trimmed.split_at(share_end);
             let rest_start = rest.iter().position(|&b| b != b'/').unwrap_or(rest.len());
             let rest = &rest[rest_start..];
@@ -264,11 +207,7 @@ fn address(text: &str, scheme: &str) -> Result<Address, String> {
             } else if let Some(hidden) = share.strip_prefix(b"._").filter(|_| rest.is_empty()) {
                 // GVfs's way of naming a share as an item of the server.
                 set("type", "smb-server".into());
-                path = [
-                    b"/".as_slice(),
-                    fold(&String::from_utf8_lossy(hidden)).as_bytes(),
-                ]
-                .concat();
+                path = [b"/".as_slice(), fold(&String::from_utf8_lossy(hidden)).as_bytes()].concat();
             } else {
                 set("type", "smb-share".into());
                 set("share", fold(&String::from_utf8_lossy(share)));
@@ -314,15 +253,8 @@ fn address(text: &str, scheme: &str) -> Result<Address, String> {
                 _ => ("nfs", None, false),
             };
             set("type", kind.into());
-            let host = if inet {
-                p.host.to_lowercase()
-            } else {
-                p.host.clone()
-            };
-            let host = host
-                .strip_prefix('[')
-                .and_then(|h| h.strip_suffix(']'))
-                .map_or(host.clone(), String::from);
+            let host = if inet { p.host.to_lowercase() } else { p.host.clone() };
+            let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).map_or(host.clone(), String::from);
             set("host", host);
             if let Some(u) = &p.user {
                 set("user", u.clone());
@@ -342,25 +274,13 @@ fn address(text: &str, scheme: &str) -> Result<Address, String> {
         path = b"/".to_vec();
     }
     spec.sort();
-    let host = p
-        .host
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_string();
-    Ok(Address {
-        uri,
-        scheme: scheme.to_string(),
-        host,
-        spec,
-        path,
-    })
+    let host = p.host.trim_start_matches('[').trim_end_matches(']').to_string();
+    Ok(Address { uri, scheme: scheme.to_string(), host, spec, path })
 }
 
 /// The recent servers kept in `file`, newest first. A missing or unreadable file has none.
 pub fn read(file: &Path) -> Vec<String> {
-    let Ok(text) = std::fs::read_to_string(file) else {
-        return Vec::new();
-    };
+    let Ok(text) = std::fs::read_to_string(file) else { return Vec::new() };
     let mut out: Vec<String> = Vec::new();
     for line in text.lines().map(str::trim) {
         // Only addresses that still read as servers, and never one with a password in it.
@@ -432,25 +352,14 @@ mod tests {
     }
 
     fn kv(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
-        let mut v: Vec<(String, String)> = pairs
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
+        let mut v: Vec<(String, String)> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         v.sort();
         v
     }
 
     #[test]
     fn paths_and_file_uris_arent_addresses() {
-        for t in [
-            "/home/mike",
-            "~/Music",
-            "relative/path",
-            "file:///home/mike",
-            "FILE://localhost/tmp",
-            "",
-            "/a://b",
-        ] {
+        for t in ["/home/mike", "~/Music", "relative/path", "file:///home/mike", "FILE://localhost/tmp", "", "/a://b"] {
             assert_eq!(parse(t), None, "{t}");
         }
     }
@@ -458,45 +367,15 @@ mod tests {
     #[test]
     fn sftp_addresses_are_specs_as_gvfs_makes_them() {
         let a = parse("sftp://Mike@NAS.local/srv/photos").unwrap().unwrap();
-        assert_eq!(
-            a.spec,
-            kv(&[("type", "sftp"), ("host", "nas.local"), ("user", "Mike")]),
-            "the host in lower case, the user as typed"
-        );
+        assert_eq!(a.spec, kv(&[("type", "sftp"), ("host", "nas.local"), ("user", "Mike")]), "the host in lower case, the user as typed");
         assert_eq!(a.path, b"/srv/photos");
-        assert_eq!(
-            (a.scheme.as_str(), a.host.as_str(), a.kind(), a.package()),
-            ("sftp", "NAS.local", "sftp", "gvfs")
-        );
-        assert_eq!(
-            spec("ssh://nas:22"),
-            kv(&[("type", "sftp"), ("host", "nas")]),
-            "ssh is sftp, and the default port isn't said"
-        );
-        assert_eq!(
-            spec("sftp://nas:2222/x"),
-            kv(&[("type", "sftp"), ("host", "nas"), ("port", "2222")])
-        );
-        assert_eq!(
-            spec("sftp://[fe80::1]:2200/"),
-            kv(&[("type", "sftp"), ("host", "fe80::1"), ("port", "2200")]),
-            "IPv6 without its brackets"
-        );
-        assert_eq!(
-            parse("sftp://nas").unwrap().unwrap().path,
-            b"/",
-            "no path is the root"
-        );
-        assert_eq!(
-            parse("sftp://nas/a%20b/c%C3%A9").unwrap().unwrap().path,
-            "/a b/cé".as_bytes(),
-            "escapes decoded"
-        );
-        assert_eq!(
-            spec("SFTP://nas/"),
-            kv(&[("type", "sftp"), ("host", "nas")]),
-            "the scheme in any case"
-        );
+        assert_eq!((a.scheme.as_str(), a.host.as_str(), a.kind(), a.package()), ("sftp", "NAS.local", "sftp", "gvfs"));
+        assert_eq!(spec("ssh://nas:22"), kv(&[("type", "sftp"), ("host", "nas")]), "ssh is sftp, and the default port isn't said");
+        assert_eq!(spec("sftp://nas:2222/x"), kv(&[("type", "sftp"), ("host", "nas"), ("port", "2222")]));
+        assert_eq!(spec("sftp://[fe80::1]:2200/"), kv(&[("type", "sftp"), ("host", "fe80::1"), ("port", "2200")]), "IPv6 without its brackets");
+        assert_eq!(parse("sftp://nas").unwrap().unwrap().path, b"/", "no path is the root");
+        assert_eq!(parse("sftp://nas/a%20b/c%C3%A9").unwrap().unwrap().path, "/a b/cé".as_bytes(), "escapes decoded");
+        assert_eq!(spec("SFTP://nas/"), kv(&[("type", "sftp"), ("host", "nas")]), "the scheme in any case");
     }
 
     #[test]
@@ -504,178 +383,57 @@ mod tests {
         let a = parse("sftp://mike:hunter2@nas/srv").unwrap().unwrap();
         assert_eq!(a.uri, "sftp://mike@nas/srv");
         assert!(!format!("{a:?}").contains("hunter2"));
-        assert_eq!(
-            parse("  smb://dom;bob:pw@nas/photos ")
-                .unwrap()
-                .unwrap()
-                .uri,
-            "smb://dom;bob@nas/photos",
-            "trimmed too"
-        );
+        assert_eq!(parse("  smb://dom;bob:pw@nas/photos ").unwrap().unwrap().uri, "smb://dom;bob@nas/photos", "trimmed too");
     }
 
     #[test]
     fn smb_addresses_name_a_share_or_a_server() {
         let a = parse("smb://NAS/Photos/2026/june").unwrap().unwrap();
-        assert_eq!(
-            a.spec,
-            kv(&[
-                ("type", "smb-share"),
-                ("server", "nas"),
-                ("share", "photos")
-            ])
-        );
+        assert_eq!(a.spec, kv(&[("type", "smb-share"), ("server", "nas"), ("share", "photos")]));
         assert_eq!(a.path, b"/2026/june");
         assert_eq!(a.package(), "gvfs-smb");
         assert_eq!(parse("smb://nas/photos/").unwrap().unwrap().path, b"/");
         let server = parse("smb://nas").unwrap().unwrap();
-        assert_eq!(
-            (server.spec.clone(), server.path.clone()),
-            (
-                kv(&[("type", "smb-server"), ("server", "nas")]),
-                b"/".to_vec()
-            ),
-            "its shares"
-        );
-        assert_eq!(
-            spec("smb://WORK;bob@nas:1445/x"),
-            kv(&[
-                ("type", "smb-share"),
-                ("server", "nas"),
-                ("share", "x"),
-                ("domain", "WORK"),
-                ("user", "bob"),
-                ("port", "1445")
-            ])
-        );
-        assert_eq!(
-            spec("smb://nas:445/x"),
-            kv(&[("type", "smb-share"), ("server", "nas"), ("share", "x")])
-        );
-        assert_eq!(
-            parse("smb:///x"),
-            Some(Err("Add the server's name after smb://".into())),
-            "no network browsing"
-        );
+        assert_eq!((server.spec.clone(), server.path.clone()), (kv(&[("type", "smb-server"), ("server", "nas")]), b"/".to_vec()), "its shares");
+        assert_eq!(spec("smb://WORK;bob@nas:1445/x"), kv(&[("type", "smb-share"), ("server", "nas"), ("share", "x"), ("domain", "WORK"), ("user", "bob"), ("port", "1445")]));
+        assert_eq!(spec("smb://nas:445/x"), kv(&[("type", "smb-share"), ("server", "nas"), ("share", "x")]));
+        assert_eq!(parse("smb:///x"), Some(Err("Add the server's name after smb://".into())), "no network browsing");
     }
 
     #[test]
     fn dav_ftp_and_nfs_addresses() {
-        assert_eq!(
-            spec("davs://Cloud.example.org/remote.php/dav"),
-            kv(&[
-                ("type", "dav"),
-                ("ssl", "true"),
-                ("host", "Cloud.example.org")
-            ])
-        );
-        assert_eq!(
-            spec("dav://h:8080/"),
-            kv(&[
-                ("type", "dav"),
-                ("ssl", "false"),
-                ("host", "h"),
-                ("port", "8080")
-            ])
-        );
-        assert_eq!(
-            spec("davs://h:443/"),
-            kv(&[("type", "dav"), ("ssl", "true"), ("host", "h")])
-        );
+        assert_eq!(spec("davs://Cloud.example.org/remote.php/dav"), kv(&[("type", "dav"), ("ssl", "true"), ("host", "Cloud.example.org")]));
+        assert_eq!(spec("dav://h:8080/"), kv(&[("type", "dav"), ("ssl", "false"), ("host", "h"), ("port", "8080")]));
+        assert_eq!(spec("davs://h:443/"), kv(&[("type", "dav"), ("ssl", "true"), ("host", "h")]));
         assert_eq!(parse("dav://h/").unwrap().unwrap().package(), "gvfs-dnssd");
-        assert_eq!(
-            spec("ftp://anon@Files.example.org:21/pub"),
-            kv(&[
-                ("type", "ftp"),
-                ("host", "files.example.org"),
-                ("user", "anon")
-            ])
-        );
-        assert_eq!(
-            spec("ftps://h:990"),
-            kv(&[("type", "ftps"), ("host", "h"), ("port", "990")])
-        );
-        assert_eq!(
-            spec("nfs://NAS/export"),
-            kv(&[("type", "nfs"), ("host", "NAS")]),
-            "NFS names keep their case"
-        );
-        assert_eq!(
-            spec("nfs://nas:2049/export"),
-            kv(&[("type", "nfs"), ("host", "nas"), ("port", "2049")]),
-            "no default port"
-        );
+        assert_eq!(spec("ftp://anon@Files.example.org:21/pub"), kv(&[("type", "ftp"), ("host", "files.example.org"), ("user", "anon")]));
+        assert_eq!(spec("ftps://h:990"), kv(&[("type", "ftps"), ("host", "h"), ("port", "990")]));
+        assert_eq!(spec("nfs://NAS/export"), kv(&[("type", "nfs"), ("host", "NAS")]), "NFS names keep their case");
+        assert_eq!(spec("nfs://nas:2049/export"), kv(&[("type", "nfs"), ("host", "nas"), ("port", "2049")]), "no default port");
     }
 
     #[test]
     fn addresses_gannet_cant_use_say_why() {
         assert_eq!(parse("http://example.org"), Some(Err("Gannet can't connect to http:// addresses. Try sftp://, smb://, ftp://, dav:// or nfs://".into())));
-        assert_eq!(
-            parse("sftp://"),
-            Some(Err("Add the server's name after sftp://".into()))
-        );
-        assert_eq!(
-            parse("sftp://nas:abc/"),
-            Some(Err(
-                "The port in that address isn't a number from 1 to 65535".into()
-            ))
-        );
-        assert_eq!(
-            parse("sftp://nas:0/"),
-            Some(Err(
-                "The port in that address isn't a number from 1 to 65535".into()
-            ))
-        );
+        assert_eq!(parse("sftp://"), Some(Err("Add the server's name after sftp://".into())));
+        assert_eq!(parse("sftp://nas:abc/"), Some(Err("The port in that address isn't a number from 1 to 65535".into())));
+        assert_eq!(parse("sftp://nas:0/"), Some(Err("The port in that address isn't a number from 1 to 65535".into())));
         // A password with a `/`, `?` or `#` in it, unescaped, ends the server's name early: none
         // of it is said, and it isn't taken for a server called "mike".
-        for text in [
-            "sftp://mike:pa/ss@nas",
-            "sftp://mike:12345#abc@nas",
-            "sftp://mike:12?x@nas/srv",
-        ] {
-            let Some(Err(why)) = parse(text) else {
-                panic!("taken for an address: {text}")
-            };
-            assert!(
-                why.starts_with("A password in an address can't have"),
-                "{why}"
-            );
+        for text in ["sftp://mike:pa/ss@nas", "sftp://mike:12345#abc@nas", "sftp://mike:12?x@nas/srv"] {
+            let Some(Err(why)) = parse(text) else { panic!("taken for an address: {text}") };
+            assert!(why.starts_with("A password in an address can't have"), "{why}");
         }
-        assert!(
-            parse("sftp://mike@nas/srv/a@b").unwrap().is_ok(),
-            "an @ in a path is fine"
-        );
+        assert!(parse("sftp://mike@nas/srv/a@b").unwrap().is_ok(), "an @ in a path is fine");
         assert!(parse("sftp://nas/a@b").unwrap().is_ok());
-        for text in [
-            "sftp://nas:2222/home/mike/me@example.org.txt",
-            "ftp://files:21/pub/a@b",
-            "dav://host:8080/x?email=a@b",
-            "sftp://[::1]/a@b",
-            "sftp://[::1]:22/a@b",
-        ] {
-            assert!(
-                parse(text).unwrap().is_ok(),
-                "an @ in a path or query after a port: {text}"
-            );
+        for text in ["sftp://nas:2222/home/mike/me@example.org.txt", "ftp://files:21/pub/a@b", "dav://host:8080/x?email=a@b", "sftp://[::1]/a@b", "sftp://[::1]:22/a@b"] {
+            assert!(parse(text).unwrap().is_ok(), "an @ in a path or query after a port: {text}");
         }
-        assert_eq!(
-            parse("sftp://[::1]2222/"),
-            Some(Err("The port in that address needs a : before it".into()))
-        );
+        assert_eq!(parse("sftp://[::1]2222/"), Some(Err("The port in that address needs a : before it".into())));
         assert!(parse("sftp://[::1]:2222/").unwrap().is_ok());
-        assert_eq!(
-            parse("sftp://nas/a%2Fb"),
-            Some(Err("The path in that address isn't valid".into())),
-            "an escaped slash"
-        );
-        assert_eq!(
-            parse("sftp://nas/a%zz"),
-            Some(Err("The path in that address isn't valid".into()))
-        );
-        assert_eq!(
-            parse("sftp://[fe80::1/"),
-            Some(Err("That address has a `[` with no `]`".into()))
-        );
+        assert_eq!(parse("sftp://nas/a%2Fb"), Some(Err("The path in that address isn't valid".into())), "an escaped slash");
+        assert_eq!(parse("sftp://nas/a%zz"), Some(Err("The path in that address isn't valid".into())));
+        assert_eq!(parse("sftp://[fe80::1/"), Some(Err("That address has a `[` with no `]`".into())));
     }
 
     #[test]
@@ -687,60 +445,30 @@ mod tests {
         remember(&file, &a("sftp://mike:pw@nas/srv")).unwrap();
         remember(&file, &a("smb://nas/photos")).unwrap();
         remember(&file, &a("sftp://mike@nas/srv")).unwrap();
-        assert_eq!(
-            read(&file),
-            ["sftp://mike@nas/srv", "smb://nas/photos"],
-            "again moves it to the top, once"
-        );
+        assert_eq!(read(&file), ["sftp://mike@nas/srv", "smb://nas/photos"], "again moves it to the top, once");
         assert!(!std::fs::read_to_string(&file).unwrap().contains("pw"));
         for i in 0..12 {
             remember(&file, &a(&format!("sftp://h{i}"))).unwrap();
         }
         let list = read(&file);
-        assert_eq!(
-            (list.len(), list[0].as_str(), list[9].as_str()),
-            (LIMIT, "sftp://h11", "sftp://h2")
-        );
+        assert_eq!((list.len(), list[0].as_str(), list[9].as_str()), (LIMIT, "sftp://h11", "sftp://h2"));
         forget(&file, "sftp://h5").unwrap();
         assert!(!read(&file).contains(&"sftp://h5".to_string()));
         // Anything that isn't a server address, or has a password, is left out.
-        std::fs::write(
-            &file,
-            "/home/mike\nsftp://a:pw@b\nhttp://x\n\nsmb://nas/x\nsmb://nas/x\n",
-        )
-        .unwrap();
+        std::fs::write(&file, "/home/mike\nsftp://a:pw@b\nhttp://x\n\nsmb://nas/x\nsmb://nas/x\n").unwrap();
         assert_eq!(read(&file), ["smb://nas/x"]);
     }
 
     #[test]
     fn suggestions_follow_what_is_typed() {
-        let recent: Vec<String> = [
-            "sftp://mike@nas/srv",
-            "smb://nas/photos",
-            "sftp://web.example.org",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        assert_eq!(
-            suggestions(&recent, "sftp://"),
-            [0, 1, 2],
-            "a scheme alone offers them all"
-        );
+        let recent: Vec<String> = ["sftp://mike@nas/srv", "smb://nas/photos", "sftp://web.example.org"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(suggestions(&recent, "sftp://"), [0, 1, 2], "a scheme alone offers them all");
         assert_eq!(suggestions(&recent, "sftp://w"), [2]);
         assert_eq!(suggestions(&recent, "SMB://NAS"), [1], "in any case");
         assert_eq!(suggestions(&recent, "nas"), [1], "without the scheme");
         assert_eq!(suggestions(&recent, "mike@"), [0]);
-        assert_eq!(
-            suggestions(&recent, "smb://nas/photos"),
-            Vec::<usize>::new(),
-            "typed out in full"
-        );
-        assert_eq!(
-            suggestions(&recent, "/home/mike"),
-            Vec::<usize>::new(),
-            "a path"
-        );
+        assert_eq!(suggestions(&recent, "smb://nas/photos"), Vec::<usize>::new(), "typed out in full");
+        assert_eq!(suggestions(&recent, "/home/mike"), Vec::<usize>::new(), "a path");
         assert_eq!(suggestions(&recent, ""), Vec::<usize>::new());
     }
 }

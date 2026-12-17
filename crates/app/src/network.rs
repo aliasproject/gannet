@@ -15,14 +15,10 @@ use crate::portal::{Handing, hand_over, wait_for};
 /// Disconnects `share` on a thread of its own, as a backend can take a while to close its
 /// connection, then sends `Msg::ShareDone`.
 pub fn disconnect(hub: Hub, address: String, share: Share) {
-    let _ = std::thread::Builder::new()
-        .name("gannet-share".into())
-        .spawn(move || {
-            let result = Bus::connect(&address)
-                .map_err(|_| ShareError::NoService)
-                .and_then(|bus| gvfs::disconnect(&bus, &share));
-            hub.send(Msg::ShareDone { share, result });
-        });
+    let _ = std::thread::Builder::new().name("gannet-share".into()).spawn(move || {
+        let result = Bus::connect(&address).map_err(|_| ShareError::NoService).and_then(|bus| gvfs::disconnect(&bus, &share));
+        hub.send(Msg::ShareDone { share, result });
+    });
 }
 
 /// How long GVfs gives anyone to answer one of its questions, and so how long a connection can
@@ -38,28 +34,15 @@ pub enum Ask {
     /// A password, or a key's passphrase. `flags` are GIO's GAskPasswordFlags: which of a user
     /// name, domain and password it needs, and whether it can save the password or log in as a
     /// guest.
-    Password {
-        message: String,
-        user: String,
-        domain: String,
-        flags: u32,
-    },
+    Password { message: String, user: String, domain: String, flags: u32 },
     /// A question with a choice of answers, like whether to trust a server whose key isn't known.
-    Question {
-        message: String,
-        choices: Vec<String>,
-    },
+    Question { message: String, choices: Vec<String> },
 }
 
 /// An answer to one of GVfs's questions.
 #[derive(Clone, PartialEq)]
 pub enum Reply {
-    Login {
-        user: String,
-        domain: String,
-        password: String,
-        save: bool,
-    },
+    Login { user: String, domain: String, password: String, save: bool },
     Guest,
     Choice(u32),
     /// Cancelled.
@@ -70,12 +53,7 @@ impl std::fmt::Debug for Reply {
     // A password never shows in a log or a failed test.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Login {
-                user, domain, save, ..
-            } => write!(
-                f,
-                "Login {{ user: {user:?}, domain: {domain:?}, password: …, save: {save} }}"
-            ),
+            Self::Login { user, domain, save, .. } => write!(f, "Login {{ user: {user:?}, domain: {domain:?}, password: …, save: {save} }}"),
             Self::Guest => write!(f, "Guest"),
             Self::Choice(i) => write!(f, "Choice({i})"),
             Self::Abort => write!(f, "Abort"),
@@ -122,11 +100,7 @@ struct Asker {
 impl Asker {
     async fn ask(&self, ask: Ask) -> Reply {
         let (reply, slot) = hand_over();
-        self.hub.send(Msg::ServerAsks(Asked {
-            connect: self.connect,
-            ask,
-            reply: Replier(reply),
-        }));
+        self.hub.send(Msg::ServerAsks(Asked { connect: self.connect, ask, reply: Replier(reply) }));
         // A window that's gone drops the question, which cancels it.
         wait_for(slot).await.unwrap_or(Reply::Abort)
     }
@@ -136,54 +110,11 @@ impl Asker {
 impl Asker {
     /// Answers: handled, aborted, password, user name, domain, anonymous, and how to save the
     /// password (GPasswordSave: never, or permanently, in the keyring).
-    async fn ask_password(
-        &self,
-        message: String,
-        default_user: String,
-        default_domain: String,
-        flags: u32,
-    ) -> (bool, bool, String, String, String, bool, u32) {
-        match self
-            .ask(Ask::Password {
-                message,
-                user: default_user,
-                domain: default_domain,
-                flags,
-            })
-            .await
-        {
-            Reply::Login {
-                user,
-                domain,
-                password,
-                save,
-            } => (
-                true,
-                false,
-                password,
-                user,
-                domain,
-                false,
-                if save { 2 } else { 0 },
-            ),
-            Reply::Guest => (
-                true,
-                false,
-                String::new(),
-                String::new(),
-                String::new(),
-                true,
-                0,
-            ),
-            Reply::Choice(_) | Reply::Abort => (
-                true,
-                true,
-                String::new(),
-                String::new(),
-                String::new(),
-                false,
-                0,
-            ),
+    async fn ask_password(&self, message: String, default_user: String, default_domain: String, flags: u32) -> (bool, bool, String, String, String, bool, u32) {
+        match self.ask(Ask::Password { message, user: default_user, domain: default_domain, flags }).await {
+            Reply::Login { user, domain, password, save } => (true, false, password, user, domain, false, if save { 2 } else { 0 }),
+            Reply::Guest => (true, false, String::new(), String::new(), String::new(), true, 0),
+            Reply::Choice(_) | Reply::Abort => (true, true, String::new(), String::new(), String::new(), false, 0),
         }
     }
 
@@ -195,12 +126,7 @@ impl Asker {
     }
 
     /// Only asked when disconnecting, which this doesn't do.
-    fn show_processes(
-        &self,
-        _message: String,
-        _choices: Vec<String>,
-        _processes: Vec<i32>,
-    ) -> (bool, bool, u32) {
+    fn show_processes(&self, _message: String, _choices: Vec<String>, _processes: Vec<i32>) -> (bool, bool, u32) {
         (false, true, 0)
     }
 
@@ -208,9 +134,7 @@ impl Asker {
 
     /// GVfs gave up waiting for an answer, as when the server hung up meanwhile.
     fn aborted(&self) {
-        self.hub.send(Msg::ServerAskGone {
-            connect: self.connect,
-        });
+        self.hub.send(Msg::ServerAskGone { connect: self.connect });
     }
 }
 
@@ -223,38 +147,20 @@ static NEXT_ASKER: AtomicU64 = AtomicU64::new(1);
 /// Connects to `address` on a thread of its own, answering GVfs's questions through the window,
 /// then sends `Msg::Connected`. A server connected to is put first in the recent servers kept in
 /// `recent`.
-pub fn connect(
-    hub: Hub,
-    bus_address: String,
-    connect: u64,
-    address: Address,
-    recent: Option<PathBuf>,
-) {
-    let _ = std::thread::Builder::new()
-        .name("gannet-connect".into())
-        .spawn(move || {
-            let result = arrive(&hub, &bus_address, connect, &address);
-            if result.is_ok()
-                && let Some(file) = &recent
-            {
-                let _ = servers::remember(file, &address);
-            }
-            hub.send(Msg::Connected {
-                connect,
-                address,
-                result,
-            });
-        });
+pub fn connect(hub: Hub, bus_address: String, connect: u64, address: Address, recent: Option<PathBuf>) {
+    let _ = std::thread::Builder::new().name("gannet-connect".into()).spawn(move || {
+        let result = arrive(&hub, &bus_address, connect, &address);
+        if result.is_ok()
+            && let Some(file) = &recent
+        {
+            let _ = servers::remember(file, &address);
+        }
+        hub.send(Msg::Connected { connect, address, result });
+    });
 }
 
-fn arrive(
-    hub: &Hub,
-    bus_address: &str,
-    connect: u64,
-    address: &Address,
-) -> Result<Arrived, ConnectError> {
-    let bus = Bus::connect_with_limits(bus_address, gannet_core::bus::TIME_LIMIT, ANSWER_LIMIT)
-        .map_err(|_| ConnectError::Other("there's no session bus".into()))?;
+fn arrive(hub: &Hub, bus_address: &str, connect: u64, address: &Address) -> Result<Arrived, ConnectError> {
+    let bus = Bus::connect_with_limits(bus_address, gannet_core::bus::TIME_LIMIT, ANSWER_LIMIT).map_err(|_| ConnectError::Other("there's no session bus".into()))?;
     let (spec, path) = (&address.spec, &address.path);
     // Connected already, maybe by another app, and maybe with the user it logged in as added
     // to its spec, which GVfs's own lookup doesn't match.
@@ -265,30 +171,14 @@ fn arrive(
     let folder = match connected {
         Some(f) => f,
         None => {
-            let asker = format!(
-                "/com/aliasproject/Gannet/MountOperation/{}",
-                NEXT_ASKER.fetch_add(1, Ordering::Relaxed)
-            );
-            bus.serve(
-                &asker,
-                Asker {
-                    hub: hub.clone(),
-                    connect,
-                },
-            )
-            .map_err(|e| ConnectError::Other(e.to_string()))?;
-            let name = bus
-                .connection()
-                .unique_name()
-                .map(|n| n.to_string())
-                .unwrap_or_default();
+            let asker = format!("/com/aliasproject/Gannet/MountOperation/{}", NEXT_ASKER.fetch_add(1, Ordering::Relaxed));
+            bus.serve(&asker, Asker { hub: hub.clone(), connect }).map_err(|e| ConnectError::Other(e.to_string()))?;
+            let name = bus.connection().unique_name().map(|n| n.to_string()).unwrap_or_default();
             let mounted = gvfs::mount(&bus, spec, path, &name, &asker);
             mounted?;
             match gvfs::lookup(&bus, spec, path)? {
                 Some(f) => f,
-                None => gvfs::find(&bus, spec, path)?.ok_or_else(|| {
-                    ConnectError::Other("GVfs connected, but didn't say where".into())
-                })?,
+                None => gvfs::find(&bus, spec, path)?.ok_or_else(|| ConnectError::Other("GVfs connected, but didn't say where".into()))?,
             }
         }
     };
@@ -296,10 +186,7 @@ fn arrive(
     // An address can name a file: its folder is shown, with the file under the cursor.
     match std::fs::metadata(&folder) {
         Ok(m) if !m.is_dir() => match (folder.parent(), folder.file_name()) {
-            (Some(dir), Some(name)) => Ok((
-                dir.to_path_buf(),
-                Some(std::os::unix::ffi::OsStrExt::as_bytes(name).to_vec()),
-            )),
+            (Some(dir), Some(name)) => Ok((dir.to_path_buf(), Some(std::os::unix::ffi::OsStrExt::as_bytes(name).to_vec()))),
             _ => Ok((folder, None)),
         },
         _ => Ok((folder, None)),

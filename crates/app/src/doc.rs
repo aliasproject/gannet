@@ -41,10 +41,7 @@ pub enum Kind {
     Rule,
     /// One cell of a table. A table is a run of these, row by row, and its first row is the
     /// header.
-    Cell {
-        starts: Starts,
-        align: Align,
-    },
+    Cell { starts: Starts, align: Align },
 }
 
 /// What a table cell is the first of.
@@ -95,17 +92,7 @@ impl Doc {
     pub fn lines(&self) -> usize {
         match self.blocks.as_slice() {
             // The newline at the end of the last line doesn't start another.
-            [
-                Block {
-                    kind: Kind::Plain,
-                    spans,
-                    ..
-                },
-            ] => spans
-                .iter()
-                .map(|s| s.text.lines().count())
-                .sum::<usize>()
-                .max(1),
+            [Block { kind: Kind::Plain, spans, .. }] => spans.iter().map(|s| s.text.lines().count()).sum::<usize>().max(1),
             _ => 0,
         }
     }
@@ -155,23 +142,13 @@ pub fn excerpt(raw: &[u8]) -> Option<(String, bool)> {
 }
 
 pub fn plain(text: String, cut: bool) -> Doc {
-    Doc {
-        blocks: vec![Block {
-            kind: Kind::Plain,
-            quote: 0,
-            indent: 0,
-            spans: vec![Span { style: 0, text }],
-        }],
-        cut,
-        lang: None,
-    }
+    Doc { blocks: vec![Block { kind: Kind::Plain, quote: 0, indent: 0, spans: vec![Span { style: 0, text }] }], cut, lang: None }
 }
 
 /// Markdown as a document. HTML in it is left out, as there's no way to show it as it means.
 pub fn markdown(text: &str, cut: bool) -> Doc {
     let mut out = Builder::default();
-    let options =
-        Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_TABLES;
+    let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_TABLES;
     // Each list being in, with the next item's number for a numbered one.
     let mut lists: Vec<Option<u64>> = Vec::new();
     let mut quote = 0u8;
@@ -190,21 +167,12 @@ pub fn markdown(text: &str, cut: bool) -> Doc {
     let (mut cells, mut dropping, mut row_left_out) = (0usize, false, false);
     let mut cut = cut;
     for event in Parser::new_ext(text, options) {
-        if dropping
-            && matches!(
-                event,
-                Event::Text(_) | Event::Code(_) | Event::SoftBreak | Event::HardBreak
-            )
-        {
+        if dropping && matches!(event, Event::Text(_) | Event::Code(_) | Event::SoftBreak | Event::HardBreak) {
             continue;
         }
         match event {
             Event::Start(tag) => match tag {
-                Tag::Paragraph => out.open(
-                    item.take().map_or(Kind::Paragraph, Kind::Item),
-                    quote,
-                    indent(&lists),
-                ),
+                Tag::Paragraph => out.open(item.take().map_or(Kind::Paragraph, Kind::Item), quote, indent(&lists)),
                 Tag::Heading { .. } | Tag::CodeBlock(_) => {
                     // An item that starts with one of these has its bullet on a line of its own.
                     if let Some(marker) = item.take() {
@@ -213,9 +181,7 @@ pub fn markdown(text: &str, cut: bool) -> Doc {
                     }
                     let kind = match tag {
                         Tag::Heading { level, .. } => Kind::Heading(level as u8),
-                        Tag::CodeBlock(CodeBlockKind::Fenced(info)) => {
-                            Kind::Code(Lang::for_fence(&info))
-                        }
+                        Tag::CodeBlock(CodeBlockKind::Fenced(info)) => Kind::Code(Lang::for_fence(&info)),
                         _ => Kind::Code(None),
                     };
                     out.open(kind, quote, indent(&lists));
@@ -268,9 +234,7 @@ pub fn markdown(text: &str, cut: bool) -> Doc {
                         starts = Starts::Row;
                     }
                 }
-                Tag::TableCell if row_left_out || cells == MAX_CELLS => {
-                    (dropping, cut) = (true, true)
-                }
+                Tag::TableCell if row_left_out || cells == MAX_CELLS => (dropping, cut) = (true, true),
                 Tag::TableCell => {
                     cells += 1;
                     let align = aligns.get(column).copied().unwrap_or_default();
@@ -278,11 +242,7 @@ pub fn markdown(text: &str, cut: bool) -> Doc {
                     out.open(Kind::Cell { starts, align }, quote, indent(&lists));
                     starts = Starts::Nothing;
                 }
-                Tag::Emphasis
-                | Tag::Strong
-                | Tag::Strikethrough
-                | Tag::Link { .. }
-                | Tag::Image { .. } => {
+                Tag::Emphasis | Tag::Strong | Tag::Strikethrough | Tag::Link { .. } | Tag::Image { .. } => {
                     styles.push(style);
                     style |= match tag {
                         Tag::Emphasis | Tag::Image { .. } => ITALIC,
@@ -314,11 +274,7 @@ pub fn markdown(text: &str, cut: bool) -> Doc {
                     }
                     out.close();
                 }
-                TagEnd::Emphasis
-                | TagEnd::Strong
-                | TagEnd::Strikethrough
-                | TagEnd::Link
-                | TagEnd::Image => style = styles.pop().unwrap_or(0),
+                TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link | TagEnd::Image => style = styles.pop().unwrap_or(0),
                 _ => {}
             },
             Event::Text(words) => {
@@ -375,36 +331,24 @@ struct Builder {
 impl Builder {
     fn open(&mut self, kind: Kind, quote: u8, indent: u8) {
         self.close();
-        self.open = Some(Block {
-            kind,
-            quote,
-            indent,
-            spans: Vec::new(),
-        });
+        self.open = Some(Block { kind, quote, indent, spans: Vec::new() });
     }
 
     /// A block with nothing in it is dropped, unless it's a rule, a bullet or a table cell.
     fn close(&mut self) {
         if let Some(block) = self.open.take()
-            && (!block.spans.is_empty()
-                || matches!(block.kind, Kind::Rule | Kind::Item(_) | Kind::Cell { .. }))
+            && (!block.spans.is_empty() || matches!(block.kind, Kind::Rule | Kind::Item(_) | Kind::Cell { .. }))
         {
             self.doc.blocks.push(block);
         }
     }
 
     fn in_code(&self) -> bool {
-        self.open
-            .as_ref()
-            .is_some_and(|b| matches!(b.kind, Kind::Code(_)))
+        self.open.as_ref().is_some_and(|b| matches!(b.kind, Kind::Code(_)))
     }
 
     fn set_marker(&mut self, marker: String) {
-        if let Some(Block {
-            kind: Kind::Item(m),
-            ..
-        }) = &mut self.open
-        {
+        if let Some(Block { kind: Kind::Item(m), .. }) = &mut self.open {
             *m = marker;
         }
     }
@@ -414,18 +358,10 @@ impl Builder {
         if words.is_empty() {
             return;
         }
-        let block = self.open.get_or_insert_with(|| Block {
-            kind: Kind::Paragraph,
-            quote: 0,
-            indent: 0,
-            spans: Vec::new(),
-        });
+        let block = self.open.get_or_insert_with(|| Block { kind: Kind::Paragraph, quote: 0, indent: 0, spans: Vec::new() });
         match block.spans.last_mut() {
             Some(last) if last.style == style => last.text.push_str(words),
-            _ => block.spans.push(Span {
-                style,
-                text: words.to_string(),
-            }),
+            _ => block.spans.push(Span { style, text: words.to_string() }),
         }
     }
 }
@@ -509,23 +445,11 @@ pub fn decode(bytes: &[u8]) -> Option<Doc> {
             if style & !STYLES != 0 {
                 return None;
             }
-            spans.push(Span {
-                style,
-                text: r.text()?,
-            });
+            spans.push(Span { style, text: r.text()? });
         }
-        blocks.push(Block {
-            kind,
-            quote,
-            indent,
-            spans,
-        });
+        blocks.push(Block { kind, quote, indent, spans });
     }
-    (r.at == bytes.len()).then_some(Doc {
-        blocks,
-        cut,
-        lang: None,
-    })
+    (r.at == bytes.len()).then_some(Doc { blocks, cut, lang: None })
 }
 
 struct Reader<'a> {
@@ -562,53 +486,29 @@ mod tests {
     use super::*;
 
     fn span(style: u8, text: &str) -> Span {
-        Span {
-            style,
-            text: text.to_string(),
-        }
+        Span { style, text: text.to_string() }
     }
 
     fn block(kind: Kind, spans: Vec<Span>) -> Block {
-        Block {
-            kind,
-            quote: 0,
-            indent: 0,
-            spans,
-        }
+        Block { kind, quote: 0, indent: 0, spans }
     }
 
     #[test]
     fn text_is_cut_at_a_line_end_and_binary_is_refused() {
-        assert_eq!(
-            excerpt(b"hello\r\nthere\rold mac\n"),
-            Some(("hello\nthere\nold mac\n".to_string(), false))
-        );
-        assert_eq!(
-            excerpt(b"\xef\xbb\xbfbom"),
-            Some(("bom".to_string(), false)),
-            "the byte-order mark goes"
-        );
-        assert_eq!(
-            excerpt(b"bell\x07 and \xff"),
-            Some(("bell\u{fffd} and \u{fffd}".to_string(), false))
-        );
+        assert_eq!(excerpt(b"hello\r\nthere\rold mac\n"), Some(("hello\nthere\nold mac\n".to_string(), false)));
+        assert_eq!(excerpt(b"\xef\xbb\xbfbom"), Some(("bom".to_string(), false)), "the byte-order mark goes");
+        assert_eq!(excerpt(b"bell\x07 and \xff"), Some(("bell\u{fffd} and \u{fffd}".to_string(), false)));
         assert_eq!(excerpt(b"abc\0def"), None);
         let mut late_zero = vec![b'a'; BINARY_WITHIN + 10];
         late_zero.push(0);
-        assert!(
-            excerpt(&late_zero).is_some(),
-            "only a zero near the start counts"
-        );
+        assert!(excerpt(&late_zero).is_some(), "only a zero near the start counts");
         let mut long: Vec<u8> = Vec::new();
         while long.len() <= TEXT_LIMIT {
             long.extend_from_slice("line é\n".as_bytes());
         }
         let (text, cut) = excerpt(&long).unwrap();
         assert!(cut);
-        assert!(
-            text.len() <= TEXT_LIMIT && text.ends_with("line é"),
-            "whole lines only"
-        );
+        assert!(text.len() <= TEXT_LIMIT && text.ends_with("line é"), "whole lines only");
         // One enormous line, cut where a character starts.
         let one_line = "é".repeat(TEXT_LIMIT);
         let (text, cut) = excerpt(one_line.as_bytes()).unwrap();
@@ -617,55 +517,22 @@ mod tests {
 
     #[test]
     fn markdown_becomes_blocks_and_styled_words() {
-        let doc = markdown(
-            "# Title\n\nSome *soft* and **strong** `code`, [a link](http://x).\n\n---\n\n```rust\nfn main() {}\n```\n",
-            false,
-        );
+        let doc = markdown("# Title\n\nSome *soft* and **strong** `code`, [a link](http://x).\n\n---\n\n```rust\nfn main() {}\n```\n", false);
         assert_eq!(
             doc.blocks,
             [
                 block(Kind::Heading(1), vec![span(0, "Title")]),
-                block(
-                    Kind::Paragraph,
-                    vec![
-                        span(0, "Some "),
-                        span(ITALIC, "soft"),
-                        span(0, " and "),
-                        span(BOLD, "strong"),
-                        span(0, " "),
-                        span(CODE, "code"),
-                        span(0, ", "),
-                        span(LINK, "a link"),
-                        span(0, ".")
-                    ]
-                ),
+                block(Kind::Paragraph, vec![span(0, "Some "), span(ITALIC, "soft"), span(0, " and "), span(BOLD, "strong"), span(0, " "), span(CODE, "code"), span(0, ", "), span(LINK, "a link"), span(0, ".")]),
                 block(Kind::Rule, vec![]),
-                block(
-                    Kind::Code(Some(Lang::Rust)),
-                    vec![span(CODE, "fn main() {}")]
-                ),
+                block(Kind::Code(Some(Lang::Rust)), vec![span(CODE, "fn main() {}")]),
             ]
         );
     }
 
     #[test]
     fn lists_quotes_and_tasks() {
-        let doc = markdown(
-            "- one\n- two\n  1. inner\n  2. next\n\n> quoted\n\n- [x] done\n- [ ] not yet\n\n3. three\n4. four\n",
-            false,
-        );
-        let summary: Vec<(Kind, u8, u8, String)> = doc
-            .blocks
-            .iter()
-            .map(|b| {
-                (
-                    b.kind.clone(),
-                    b.quote,
-                    b.indent,
-                    b.spans.iter().map(|s| s.text.as_str()).collect(),
-                )
-            })
-            .collect();
+        let doc = markdown("- one\n- two\n  1. inner\n  2. next\n\n> quoted\n\n- [x] done\n- [ ] not yet\n\n3. three\n4. four\n", false);
+        let summary: Vec<(Kind, u8, u8, String)> = doc.blocks.iter().map(|b| (b.kind.clone(), b.quote, b.indent, b.spans.iter().map(|s| s.text.as_str()).collect())).collect();
         let item = |m: &str| Kind::Item(m.to_string());
         assert_eq!(
             summary,
@@ -686,21 +553,9 @@ mod tests {
     #[test]
     fn an_item_can_start_with_code_or_a_heading() {
         let doc = markdown("- ```\n  code\n  ```\n- # Title\n", false);
-        let kinds: Vec<(Kind, u8)> = doc
-            .blocks
-            .iter()
-            .map(|b| (b.kind.clone(), b.indent))
-            .collect();
+        let kinds: Vec<(Kind, u8)> = doc.blocks.iter().map(|b| (b.kind.clone(), b.indent)).collect();
         let bullet = Kind::Item("•".into());
-        assert_eq!(
-            kinds,
-            [
-                (bullet.clone(), 1),
-                (Kind::Code(None), 1),
-                (bullet, 1),
-                (Kind::Heading(1), 1)
-            ]
-        );
+        assert_eq!(kinds, [(bullet.clone(), 1), (Kind::Code(None), 1), (bullet, 1), (Kind::Heading(1), 1)]);
         assert_eq!(doc.blocks[1].spans, [span(CODE, "code")]);
     }
 
@@ -711,10 +566,7 @@ mod tests {
     #[test]
     fn a_table_becomes_cells_row_by_row() {
         // A menu as it's often written: an empty header over the second column.
-        let doc = markdown(
-            "# Dinner\n\n| Course | |\n|---|---|\n| Starter | Soup |\n| Main | Fish |\n\nAfter.\n",
-            false,
-        );
+        let doc = markdown("# Dinner\n\n| Course | |\n|---|---|\n| Starter | Soup |\n| Main | Fish |\n\nAfter.\n", false);
         use {Align::Left, Starts::*};
         assert_eq!(
             doc.blocks,
@@ -733,10 +585,7 @@ mod tests {
 
     #[test]
     fn table_cells_keep_their_alignment_and_styles() {
-        let doc = markdown(
-            "| a | b | c | d |\n|:--|:-:|--:|---|\n| **bold** *it* | `code` | [link](x) | ~~gone~~ |\n",
-            false,
-        );
+        let doc = markdown("| a | b | c | d |\n|:--|:-:|--:|---|\n| **bold** *it* | `code` | [link](x) | ~~gone~~ |\n", false);
         let aligns: Vec<Align> = doc
             .blocks
             .iter()
@@ -746,14 +595,8 @@ mod tests {
             })
             .collect();
         use Align::*;
-        assert_eq!(
-            aligns,
-            [Left, Center, Right, Left, Left, Center, Right, Left]
-        );
-        assert_eq!(
-            doc.blocks[4].spans,
-            [span(BOLD, "bold"), span(0, " "), span(ITALIC, "it")]
-        );
+        assert_eq!(aligns, [Left, Center, Right, Left, Left, Center, Right, Left]);
+        assert_eq!(doc.blocks[4].spans, [span(BOLD, "bold"), span(0, " "), span(ITALIC, "it")]);
         assert_eq!(doc.blocks[5].spans, [span(CODE, "code")]);
         assert_eq!(doc.blocks[6].spans, [span(LINK, "link")]);
         assert_eq!(doc.blocks[7].spans, [span(STRUCK, "gone")]);
@@ -762,39 +605,18 @@ mod tests {
     #[test]
     fn ragged_rows_are_squared_to_the_header() {
         // A short row gets empty cells, and a long one loses what's past the header's columns.
-        let doc = markdown(
-            "| a | b | c |\n|---|---|---|\n| 1 |\n| 1 | 2 | 3 | 4 |\n\n| next |\n|---|\n| x |\n",
-            false,
-        );
+        let doc = markdown("| a | b | c |\n|---|---|---|\n| 1 |\n| 1 | 2 | 3 | 4 |\n\n| next |\n|---|\n| x |\n", false);
         let summary: Vec<(Starts, String)> = doc
             .blocks
             .iter()
             .map(|b| match b.kind {
-                Kind::Cell { starts, .. } => {
-                    (starts, b.spans.iter().map(|s| s.text.as_str()).collect())
-                }
+                Kind::Cell { starts, .. } => (starts, b.spans.iter().map(|s| s.text.as_str()).collect()),
                 _ => panic!("not a cell: {b:?}"),
             })
             .collect();
         use Starts::*;
-        let want = [
-            (Table, "a"),
-            (Nothing, "b"),
-            (Nothing, "c"),
-            (Row, "1"),
-            (Nothing, ""),
-            (Nothing, ""),
-            (Row, "1"),
-            (Nothing, "2"),
-            (Nothing, "3"),
-            (Table, "next"),
-            (Row, "x"),
-        ];
-        assert_eq!(
-            summary,
-            want.map(|(s, t)| (s, t.to_string())),
-            "a second table starts its own"
-        );
+        let want = [(Table, "a"), (Nothing, "b"), (Nothing, "c"), (Row, "1"), (Nothing, ""), (Nothing, ""), (Row, "1"), (Nothing, "2"), (Nothing, "3"), (Table, "next"), (Row, "x")];
+        assert_eq!(summary, want.map(|(s, t)| (s, t.to_string())), "a second table starts its own");
     }
 
     #[test]
@@ -804,30 +626,16 @@ mod tests {
         while text.len() < TEXT_LIMIT - 10 {
             text.push_str("| x |\n");
         }
-        let cells = |doc: &Doc| {
-            doc.blocks
-                .iter()
-                .filter(|b| matches!(b.kind, Kind::Cell { .. }))
-                .count()
-        };
+        let cells = |doc: &Doc| doc.blocks.iter().filter(|b| matches!(b.kind, Kind::Cell { .. })).count();
         let doc = markdown(&text, false);
         // Whole rows, as many as fit.
         assert_eq!(cells(&doc), MAX_CELLS / 1000 * 1000);
         assert!(doc.cut, "said to go on past what's shown");
-        assert!(
-            encode(&doc).len() <= MAX_ENCODED,
-            "and it goes between the processes"
-        );
+        assert!(encode(&doc).len() <= MAX_ENCODED, "and it goes between the processes");
         // The words of cells left out don't turn up anywhere else, and what follows is still there.
         let doc = markdown(&format!("{text}\nafter\n"), false);
         assert_eq!(cells(&doc), MAX_CELLS / 1000 * 1000);
-        assert!(
-            doc.blocks.iter().all(|b| b.kind == Kind::Paragraph
-                || matches!(b.kind, Kind::Cell { .. })
-                    && b.spans.iter().all(|s| s.text == "h" || s.text == "x")),
-            "{:?}",
-            &doc.blocks[MAX_CELLS - 2..]
-        );
+        assert!(doc.blocks.iter().all(|b| b.kind == Kind::Paragraph || matches!(b.kind, Kind::Cell { .. }) && b.spans.iter().all(|s| s.text == "h" || s.text == "x")), "{:?}", &doc.blocks[MAX_CELLS - 2..]);
         assert_eq!(doc.blocks.last().unwrap().spans, [span(0, "after")]);
         // As many cells as can be, then the rest of the text as what writes out biggest for its
         // size: empty bullets.
@@ -840,82 +648,37 @@ mod tests {
         }
         let doc = markdown(&text, false);
         assert_eq!(cells(&doc), MAX_CELLS / 1000 * 1000);
-        assert!(
-            encode(&doc).len() <= MAX_ENCODED,
-            "{} bytes",
-            encode(&doc).len()
-        );
+        assert!(encode(&doc).len() <= MAX_ENCODED, "{} bytes", encode(&doc).len());
     }
 
     #[test]
     fn a_table_in_a_list_or_a_quote_is_in_it() {
         let doc = markdown("> | q |\n> |---|\n> | 1 |\n\n- | i |\n  |---|\n", false);
-        let summary: Vec<(Kind, u8, u8)> = doc
-            .blocks
-            .iter()
-            .map(|b| (b.kind.clone(), b.quote, b.indent))
-            .collect();
-        let cell = |starts| Kind::Cell {
-            starts,
-            align: Align::Left,
-        };
-        assert_eq!(
-            summary,
-            [
-                (cell(Starts::Table), 1, 0),
-                (cell(Starts::Row), 1, 0),
-                (Kind::Item("•".into()), 0, 1),
-                (cell(Starts::Table), 0, 1)
-            ]
-        );
+        let summary: Vec<(Kind, u8, u8)> = doc.blocks.iter().map(|b| (b.kind.clone(), b.quote, b.indent)).collect();
+        let cell = |starts| Kind::Cell { starts, align: Align::Left };
+        assert_eq!(summary, [(cell(Starts::Table), 1, 0), (cell(Starts::Row), 1, 0), (Kind::Item("•".into()), 0, 1), (cell(Starts::Table), 0, 1)]);
     }
 
     #[test]
     fn html_is_left_out_and_breaks_are_kept() {
-        let doc = markdown(
-            "<div align=\"center\">\n<img src=\"x\">\n</div>\n\nline one  \nline two\nsame line\n",
-            false,
-        );
-        assert_eq!(
-            doc.blocks,
-            [block(
-                Kind::Paragraph,
-                vec![span(0, "line one\nline two same line")]
-            )]
-        );
+        let doc = markdown("<div align=\"center\">\n<img src=\"x\">\n</div>\n\nline one  \nline two\nsame line\n", false);
+        assert_eq!(doc.blocks, [block(Kind::Paragraph, vec![span(0, "line one\nline two same line")])]);
     }
 
     #[test]
     fn a_document_goes_between_the_processes_whole() {
         let doc = Doc { blocks: markdown("# Hi\n\n- *a* `b`\n\n> c\n\n---\n\n| x | |\n|:-:|--:|\n| **1** | 2 |\n\n```php\n<?php\n```\n\n```mermaid\nx\n```\n", true).blocks, cut: true, lang: None };
         assert_eq!(decode(&encode(&doc)), Some(doc.clone()));
-        let kinds: Vec<&Kind> = doc
-            .blocks
-            .iter()
-            .map(|b| &b.kind)
-            .filter(|k| matches!(k, Kind::Code(_)))
-            .collect();
-        assert_eq!(
-            kinds,
-            [&Kind::Code(Some(Lang::Php)), &Kind::Code(None)],
-            "a fence's language comes across when Gannet colours it"
-        );
+        let kinds: Vec<&Kind> = doc.blocks.iter().map(|b| &b.kind).filter(|k| matches!(k, Kind::Code(_))).collect();
+        assert_eq!(kinds, [&Kind::Code(Some(Lang::Php)), &Kind::Code(None)], "a fence's language comes across when Gannet colours it");
         // A language the app doesn't know, from a decoder that's been taken over, is none.
-        let mut odd = encode(&Doc {
-            blocks: vec![block(Kind::Code(Some(Lang::Go)), vec![span(CODE, "x")])],
-            cut: false,
-            lang: None,
-        });
+        let mut odd = encode(&Doc { blocks: vec![block(Kind::Code(Some(Lang::Go)), vec![span(CODE, "x")])], cut: false, lang: None });
         let at = odd.windows(2).position(|w| w == b"go").unwrap();
         odd[at..at + 2].copy_from_slice(b"zz");
         assert_eq!(decode(&odd).unwrap().blocks[0].kind, Kind::Code(None));
         let text = plain("x\ny".to_string(), false);
         assert_eq!(decode(&encode(&text)).unwrap().lines(), 2);
-        assert_eq!(
-            plain("x\ny\n".to_string(), false).lines(),
-            2,
-            "a last newline ends a line"
-        );
+        assert_eq!(plain("x\ny\n".to_string(), false).lines(), 2, "a last newline ends a line");
         assert_eq!(plain("x\n\n".to_string(), false).lines(), 2);
         assert_eq!(plain(String::new(), false).lines(), 1);
     }
@@ -945,29 +708,13 @@ mod tests {
         odd_kind[9] = 99;
         assert!(decode(&odd_kind).is_none());
         // Every kind of cell there is reads back, and none past them.
-        let one = |kind: u8| {
-            [
-                MAGIC.as_slice(),
-                &[0],
-                &1u32.to_le_bytes(),
-                &[kind, 0, 0],
-                &0u32.to_le_bytes(),
-                &0u32.to_le_bytes(),
-            ]
-            .concat()
-        };
-        assert!((CELL..=CELL_LAST).all(|k| {
-            decode(&one(k)).is_some_and(|d| matches!(d.blocks[0].kind, Kind::Cell { .. }))
-        }));
+        let one = |kind: u8| [MAGIC.as_slice(), &[0], &1u32.to_le_bytes(), &[kind, 0, 0], &0u32.to_le_bytes(), &0u32.to_le_bytes()].concat();
+        assert!((CELL..=CELL_LAST).all(|k| decode(&one(k)).is_some_and(|d| matches!(d.blocks[0].kind, Kind::Cell { .. }))));
         assert!(decode(&one(CELL_LAST + 1)).is_none());
         // And each one is the cell it was.
         for starts in [Starts::Nothing, Starts::Row, Starts::Table] {
             for align in [Align::Left, Align::Center, Align::Right] {
-                let doc = Doc {
-                    blocks: vec![block(Kind::Cell { starts, align }, vec![])],
-                    cut: false,
-                    lang: None,
-                };
+                let doc = Doc { blocks: vec![block(Kind::Cell { starts, align }, vec![])], cut: false, lang: None };
                 assert_eq!(decode(&encode(&doc)), Some(doc));
             }
         }

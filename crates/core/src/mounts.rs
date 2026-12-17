@@ -12,9 +12,7 @@ pub struct Mount {
 }
 
 pub fn read_mounts() -> Vec<Mount> {
-    std::fs::read("/proc/self/mountinfo")
-        .map(|b| parse_mountinfo(&b))
-        .unwrap_or_default()
+    std::fs::read("/proc/self/mountinfo").map(|b| parse_mountinfo(&b)).unwrap_or_default()
 }
 
 /// Lines look like: `36 35 98:0 /root /mnt rw,noatime master:1 - ext3 /dev/root rw`.
@@ -22,9 +20,7 @@ pub fn parse_mountinfo(text: &[u8]) -> Vec<Mount> {
     let mut out = Vec::new();
     for line in text.split(|&b| b == b'\n') {
         let fields: Vec<&[u8]> = line.split(|&b| b == b' ').collect();
-        let Some(sep) = fields.iter().position(|f| *f == b"-") else {
-            continue;
-        };
+        let Some(sep) = fields.iter().position(|f| *f == b"-") else { continue };
         if fields.len() < 5 || sep + 2 >= fields.len() {
             continue;
         }
@@ -43,13 +39,7 @@ fn unescape(s: &[u8]) -> Vec<u8> {
     let mut rest = s;
     loop {
         match rest {
-            [
-                b'\\',
-                a @ b'0'..=b'7',
-                b @ b'0'..=b'7',
-                c @ b'0'..=b'7',
-                after @ ..,
-            ] => {
+            [b'\\', a @ b'0'..=b'7', b @ b'0'..=b'7', c @ b'0'..=b'7', after @ ..] => {
                 out.push(((a - b'0') << 6) | ((b - b'0') << 3) | (c - b'0'));
                 rest = after;
             }
@@ -66,19 +56,7 @@ fn unescape(s: &[u8]) -> Vec<u8> {
 /// to the next: a network share, or anything through FUSE, such as GVfs, sshfs or an NTFS
 /// drive through ntfs-3g (`fuseblk`).
 pub fn inodes_may_change(fs_type: &str) -> bool {
-    [
-        "nfs",
-        "nfs4",
-        "cifs",
-        "smb3",
-        "smbfs",
-        "9p",
-        "ceph",
-        "glusterfs",
-        "davfs",
-    ]
-    .contains(&fs_type)
-        || fs_type.starts_with("fuse")
+    ["nfs", "nfs4", "cifs", "smb3", "smbfs", "9p", "ceph", "glusterfs", "davfs"].contains(&fs_type) || fs_type.starts_with("fuse")
 }
 
 /// Whether a filesystem of this kind really gives a file another inode number from one look to
@@ -88,50 +66,19 @@ pub fn inodes_may_change(fs_type: &str) -> bool {
 pub fn inodes_renumbered(fs_type: &str) -> bool {
     // Plain `fuse` says nothing about what's behind it, so it's left out, and taken as stable.
     const NETWORK: [&str; 24] = [
-        "nfs",
-        "nfs4",
-        "cifs",
-        "smb3",
-        "smbfs",
-        "9p",
-        "ceph",
-        "glusterfs",
-        "davfs",
-        "afs",
-        "lustre",
-        "vboxsf",
-        "sshfs",
-        "fuse.sshfs",
-        "fuse.gvfsd-fuse",
-        "fuse.rclone",
-        "fuse.s3fs",
-        "fuse.curlftpfs",
-        "fuse.glusterfs",
-        "fuse.ceph-fuse",
-        "fuse.davfs",
-        "fuse.mtpfs",
-        "fuse.jmtpfs",
-        "fuse.simple-mtpfs",
+        "nfs", "nfs4", "cifs", "smb3", "smbfs", "9p", "ceph", "glusterfs", "davfs", "afs", "lustre", "vboxsf", "sshfs", "fuse.sshfs", "fuse.gvfsd-fuse", "fuse.rclone", "fuse.s3fs", "fuse.curlftpfs", "fuse.glusterfs", "fuse.ceph-fuse", "fuse.davfs", "fuse.mtpfs", "fuse.jmtpfs", "fuse.simple-mtpfs",
     ];
     NETWORK.contains(&fs_type)
 }
 
 /// The mount point holding `path`, which should already be canonical.
 pub fn mount_point_of(mounts: &[Mount], path: &Path) -> Option<PathBuf> {
-    mounts
-        .iter()
-        .filter(|m| path.starts_with(&m.point))
-        .max_by_key(|m| m.point.as_os_str().len())
-        .map(|m| m.point.clone())
+    mounts.iter().filter(|m| path.starts_with(&m.point)).max_by_key(|m| m.point.as_os_str().len()).map(|m| m.point.clone())
 }
 
 /// Whether `path`, which should already be canonical, is on a network share.
 pub fn on_network(mounts: &[Mount], path: &Path) -> bool {
-    mounts
-        .iter()
-        .filter(|m| path.starts_with(&m.point))
-        .max_by_key(|m| m.point.as_os_str().len())
-        .is_some_and(|m| inodes_renumbered(&m.fs_type))
+    mounts.iter().filter(|m| path.starts_with(&m.point)).max_by_key(|m| m.point.as_os_str().len()).is_some_and(|m| inodes_renumbered(&m.fs_type))
 }
 
 #[cfg(test)]
@@ -141,13 +88,7 @@ mod tests {
     #[test]
     fn a_share_is_on_the_network_and_a_drive_isnt() {
         let m = parse_mountinfo(b"1 0 0:1 / / rw - ext4 /dev/a rw\n2 1 0:2 / /mnt/nas rw - nfs4 nas:/x rw\n3 1 0:3 / /run/user/1000/gvfs rw - fuse.gvfsd-fuse gvfsd-fuse rw\n4 1 0:4 / /mnt/usb rw - fuseblk /dev/b rw\n");
-        for (path, network) in [
-            ("/home/a.jpg", false),
-            ("/mnt/nas/a.jpg", true),
-            ("/run/user/1000/gvfs/sftp/a.jpg", true),
-            ("/mnt/usb/a.jpg", false),
-            ("/mnt/nasty/a.jpg", false),
-        ] {
+        for (path, network) in [("/home/a.jpg", false), ("/mnt/nas/a.jpg", true), ("/run/user/1000/gvfs/sftp/a.jpg", true), ("/mnt/usb/a.jpg", false), ("/mnt/nasty/a.jpg", false)] {
             assert_eq!(on_network(&m, Path::new(path)), network, "{path}");
         }
     }
@@ -179,14 +120,8 @@ garbage line\n";
     #[test]
     fn finds_the_longest_matching_mount() {
         let m = parse_mountinfo(SAMPLE);
-        assert_eq!(
-            mount_point_of(&m, Path::new("/home/me/x")).unwrap(),
-            Path::new("/home")
-        );
-        assert_eq!(
-            mount_point_of(&m, Path::new("/homework")).unwrap(),
-            Path::new("/")
-        );
+        assert_eq!(mount_point_of(&m, Path::new("/home/me/x")).unwrap(), Path::new("/home"));
+        assert_eq!(mount_point_of(&m, Path::new("/homework")).unwrap(), Path::new("/"));
     }
 
     /// Why `place`, a real path, isn't an empty cover in these mounts, if it isn't: a lookup
@@ -195,45 +130,21 @@ garbage line\n";
     fn uncovered(mounts: &[Mount], place: &Path) -> Option<String> {
         let i = mounts.iter().rposition(|m| place.starts_with(&m.point))?;
         if (mounts[i].point.as_path(), mounts[i].fs_type.as_str()) != (place, "tmpfs") {
-            return Some(format!(
-                "{} isn't covered: it's on {} ({})",
-                place.display(),
-                mounts[i].point.display(),
-                mounts[i].fs_type
-            ));
+            return Some(format!("{} isn't covered: it's on {} ({})", place.display(), mounts[i].point.display(), mounts[i].fs_type));
         }
-        mounts[i + 1..]
-            .iter()
-            .find(|m| m.point.starts_with(place))
-            .map(|m| {
-                format!(
-                    "{} has {} mounted on its cover",
-                    place.display(),
-                    m.point.display()
-                )
-            })
+        mounts[i + 1..].iter().find(|m| m.point.starts_with(place)).map(|m| format!("{} has {} mounted on its cover", place.display(), m.point.display()))
     }
 
     #[test]
     fn a_cover_is_a_tmpfs_on_the_place_with_nothing_on_it() {
         let m = parse_mountinfo(b"1 0 0:1 / / rw - btrfs /dev/vda3 rw\n2 1 0:2 / /var rw - btrfs /dev/vda3 rw\n3 2 0:3 / /var/mnt/nas rw - cifs //nas/x rw\n");
         // As on Fedora Atomic, where /mnt is a symlink to /var/mnt: uncovered, a share on it.
-        assert!(
-            uncovered(&m, Path::new("/var/mnt"))
-                .unwrap()
-                .contains("isn't covered")
-        );
+        assert!(uncovered(&m, Path::new("/var/mnt")).unwrap().contains("isn't covered"));
         let mut covered = m.clone();
         covered.extend(parse_mountinfo(b"4 2 0:4 / /var/mnt rw - tmpfs tmpfs rw\n"));
         assert_eq!(uncovered(&covered, Path::new("/var/mnt")), None);
-        covered.extend(parse_mountinfo(
-            b"5 4 0:5 / /var/mnt/stick rw - vfat /dev/sdb1 rw\n",
-        ));
-        assert!(
-            uncovered(&covered, Path::new("/var/mnt"))
-                .unwrap()
-                .contains("mounted on its cover")
-        );
+        covered.extend(parse_mountinfo(b"5 4 0:5 / /var/mnt/stick rw - vfat /dev/sdb1 rw\n"));
+        assert!(uncovered(&covered, Path::new("/var/mnt")).unwrap().contains("mounted on its cover"));
     }
 
     /// scripts/sandbox-run.sh covers where drives and network shares mount with empty tmpfs,
@@ -244,24 +155,16 @@ garbage line\n";
     #[test]
     fn the_test_sandbox_hides_the_hosts_drives_and_system_bus() {
         use std::os::unix::fs::FileTypeExt;
-        assert!(
-            std::env::var_os("GANNET_TEST_SANDBOX").is_some(),
-            "run tests with scripts/test.sh"
-        );
+        assert!(std::env::var_os("GANNET_TEST_SANDBOX").is_some(), "run tests with scripts/test.sh");
         let mounts = read_mounts();
         for place in ["/mnt", "/media", "/run/media"].map(Path::new) {
-            let Ok(real) = place.canonicalize() else {
-                continue;
-            };
+            let Ok(real) = place.canonicalize() else { continue };
             if let Some(problem) = uncovered(&mounts, &real) {
                 panic!("{problem}");
             }
         }
         if let Ok(meta) = std::fs::symlink_metadata("/run/dbus/system_bus_socket") {
-            assert!(
-                !meta.file_type().is_socket(),
-                "the real system bus's socket is visible"
-            );
+            assert!(!meta.file_type().is_socket(), "the real system bus's socket is visible");
         }
     }
 }

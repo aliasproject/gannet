@@ -72,25 +72,11 @@ enum Lock {
 impl FolderSorts {
     /// Remembers sorts only while running, with no folders newest first.
     pub fn in_memory() -> Self {
-        Self {
-            file: None,
-            newest_first: Vec::new(),
-            saved: Vec::new(),
-            seen: None,
-            queue: Arc::default(),
-            saver: false,
-        }
+        Self { file: None, newest_first: Vec::new(), saved: Vec::new(), seen: None, queue: Arc::default(), saver: false }
     }
 
     pub fn new(file: PathBuf, newest_first: Vec<PathBuf>) -> Self {
-        let mut s = Self {
-            file: Some(file),
-            newest_first,
-            saved: Vec::new(),
-            seen: None,
-            queue: Arc::default(),
-            saver: false,
-        };
+        let mut s = Self { file: Some(file), newest_first, saved: Vec::new(), seen: None, queue: Arc::default(), saver: false };
         s.refresh();
         s
     }
@@ -110,11 +96,7 @@ impl FolderSorts {
     /// if it were saved.
     pub fn set(&mut self, dir: &Path, spec: SortSpec) {
         // Saves already queued go first, so this one can't land before them.
-        let lock = if self.file.is_some() && !queue(&self.queue).sets.is_empty() {
-            Lock::Busy
-        } else {
-            self.lock()
-        };
+        let lock = if self.file.is_some() && !queue(&self.queue).sets.is_empty() { Lock::Busy } else { self.lock() };
         // Another window may have saved since this one last looked.
         self.refresh();
         set(&mut self.saved, &self.newest_first, dir, spec);
@@ -128,9 +110,7 @@ impl FolderSorts {
     /// An exclusive lock on a file beside the sorts, released when it's dropped, if it can be had
     /// within [`LOCK_WAIT`].
     fn lock(&self) -> Lock {
-        let Some(f) = self.file.as_deref().and_then(lock_file) else {
-            return Lock::Unavailable;
-        };
+        let Some(f) = self.file.as_deref().and_then(lock_file) else { return Lock::Unavailable };
         let give_up = Instant::now() + LOCK_WAIT;
         // SAFETY: the descriptor is open for as long as `f` lives.
         while unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
@@ -153,13 +133,8 @@ impl FolderSorts {
     fn queue_save(&mut self, dir: &Path, spec: SortSpec) {
         let Some(file) = &self.file else { return };
         if !self.saver {
-            let (file, newest_first, q) =
-                (file.clone(), self.newest_first.clone(), self.queue.clone());
-            if std::thread::Builder::new()
-                .name("folder-sorts".into())
-                .spawn(move || save_when_free(&file, &newest_first, &q))
-                .is_err()
-            {
+            let (file, newest_first, q) = (file.clone(), self.newest_first.clone(), self.queue.clone());
+            if std::thread::Builder::new().name("folder-sorts".into()).spawn(move || save_when_free(&file, &newest_first, &q)).is_err() {
                 // No thread: save without the lock rather than not at all.
                 self.save();
                 return;
@@ -172,9 +147,7 @@ impl FolderSorts {
 
     /// Reads the file again if another window has changed it, keeping the queued saves on top.
     fn refresh(&mut self) {
-        let Some(file) = self.file.clone() else {
-            return;
-        };
+        let Some(file) = self.file.clone() else { return };
         loop {
             let saves = queue(&self.queue).saves;
             let stamp = self.stamp();
@@ -220,14 +193,7 @@ impl FolderSorts {
     /// Waits up to `limit` for the queued saves, and says whether they're all done.
     fn wait_for_saves(&self, limit: Duration) -> bool {
         let (q, cv) = &*self.queue;
-        let q = cv
-            .wait_timeout_while(
-                q.lock().unwrap_or_else(PoisonError::into_inner),
-                limit,
-                |q| !q.sets.is_empty(),
-            )
-            .unwrap_or_else(PoisonError::into_inner)
-            .0;
+        let q = cv.wait_timeout_while(q.lock().unwrap_or_else(PoisonError::into_inner), limit, |q| !q.sets.is_empty()).unwrap_or_else(PoisonError::into_inner).0;
         q.sets.is_empty()
     }
 }
@@ -250,12 +216,7 @@ fn queue(q: &(Mutex<Queue>, Condvar)) -> MutexGuard<'_, Queue> {
 fn lock_file(file: &Path) -> Option<std::fs::File> {
     let dir = file.parent()?;
     let _ = std::fs::create_dir_all(dir);
-    std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join(".sorts.lock"))
-        .ok()
+    std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(".sorts.lock")).ok()
 }
 
 /// The thread that saves the sorts queued behind a busy lock. It waits for the lock as long as it
@@ -263,9 +224,7 @@ fn lock_file(file: &Path) -> Option<std::fs::File> {
 fn save_when_free(file: &Path, newest_first: &[PathBuf], q: &(Mutex<Queue>, Condvar)) {
     loop {
         {
-            let guard =
-                q.1.wait_while(queue(q), |q| q.sets.is_empty() && !q.closed)
-                    .unwrap_or_else(PoisonError::into_inner);
+            let guard = q.1.wait_while(queue(q), |q| q.sets.is_empty() && !q.closed).unwrap_or_else(PoisonError::into_inner);
             if guard.sets.is_empty() {
                 return;
             }
@@ -273,10 +232,7 @@ fn save_when_free(file: &Path, newest_first: &[PathBuf], q: &(Mutex<Queue>, Cond
         let lock = lock_file(file);
         if let Some(f) = &lock {
             // SAFETY: the descriptor is open for as long as `f` lives.
-            while unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0
-                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
-            {
-            }
+            while unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {}
         }
         // Taken once the lock is held, so any queued while waiting go in this save too.
         let sets = queue(q).sets.clone();
@@ -320,10 +276,7 @@ fn lookup(saved: &[(PathBuf, SortSpec)], newest_first: &[PathBuf], dir: &Path) -
             return *s;
         }
         if newest_first.iter().any(|p| p == d) {
-            return SortSpec {
-                key: SortKey::Modified,
-                descending: true,
-            };
+            return SortSpec { key: SortKey::Modified, descending: true };
         }
     }
     SortSpec::default()
@@ -338,9 +291,7 @@ fn write(file: &Path, saved: &[(PathBuf, SortSpec)]) {
     // one save runs at a time, so the name only differs between processes; two saves made
     // without it, where locking doesn't work, can still trip over each other.
     let tmp = dir.join(format!(".sorts.{}", std::process::id()));
-    let ok = std::fs::File::create(&tmp)
-        .and_then(|mut f| f.write_all(&format(saved)).and_then(|()| f.sync_all()))
-        .and_then(|()| std::fs::rename(&tmp, file));
+    let ok = std::fs::File::create(&tmp).and_then(|mut f| f.write_all(&format(saved)).and_then(|()| f.sync_all())).and_then(|()| std::fs::rename(&tmp, file));
     if ok.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -376,9 +327,7 @@ fn parse(text: &[u8]) -> Vec<(PathBuf, SortSpec)> {
     let mut out: Vec<(PathBuf, SortSpec)> = Vec::new();
     for line in text.split(|&b| b == b'\n') {
         let mut parts = line.splitn(3, |&b| b == b' ');
-        let (Some(key), Some(dir), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
-            continue;
-        };
+        let (Some(key), Some(dir), Some(path)) = (parts.next(), parts.next(), parts.next()) else { continue };
         let key = match key {
             b"name" => SortKey::Name,
             b"size" => SortKey::Size,
@@ -424,18 +373,9 @@ mod tests {
     use super::*;
     use crate::testutil::Scratch;
 
-    const NAME: SortSpec = SortSpec {
-        key: SortKey::Name,
-        descending: false,
-    };
-    const NEWEST: SortSpec = SortSpec {
-        key: SortKey::Modified,
-        descending: true,
-    };
-    const BIGGEST: SortSpec = SortSpec {
-        key: SortKey::Size,
-        descending: true,
-    };
+    const NAME: SortSpec = SortSpec { key: SortKey::Name, descending: false };
+    const NEWEST: SortSpec = SortSpec { key: SortKey::Modified, descending: true };
+    const BIGGEST: SortSpec = SortSpec { key: SortKey::Size, descending: true };
 
     #[test]
     fn folders_take_the_nearest_order_above_them() {
@@ -488,9 +428,7 @@ mod tests {
 
     #[test]
     fn odd_paths_round_trip() {
-        let odd = PathBuf::from(std::ffi::OsString::from_vec(
-            b"/x/new\nline \\back\\n \xff\xfe".to_vec(),
-        ));
+        let odd = PathBuf::from(std::ffi::OsString::from_vec(b"/x/new\nline \\back\\n \xff\xfe".to_vec()));
         let saved = vec![(odd.clone(), BIGGEST), (PathBuf::from("/plain"), NEWEST)];
         assert_eq!(parse(&format(&saved)), saved);
         assert_eq!(format(&saved).iter().filter(|&&b| b == b'\n').count(), 3);
@@ -583,32 +521,16 @@ mod tests {
         f.set(Path::new("/b"), NEWEST);
         // Each keypress waits only for LOCK_WAIT, and the second doesn't wait at all. The bound is
         // loose for a busy machine, but still under the 2 s the two took when each waited 1 s.
-        assert!(
-            start.elapsed() < Duration::from_millis(1500),
-            "sorting took {:?}",
-            start.elapsed()
-        );
+        assert!(start.elapsed() < Duration::from_millis(1500), "sorting took {:?}", start.elapsed());
         assert_eq!(f.for_dir(Path::new("/a")), BIGGEST);
         assert!(!file.exists());
         // The other window saves its own folder, then lets go.
-        std::fs::write(
-            &file,
-            format(&[(PathBuf::from("/c"), NAME), (PathBuf::from("/d"), BIGGEST)]),
-        )
-        .unwrap();
+        std::fs::write(&file, format(&[(PathBuf::from("/c"), NAME), (PathBuf::from("/d"), BIGGEST)])).unwrap();
         assert_eq!(f.for_dir(Path::new("/b")), NEWEST);
         assert_eq!(f.for_dir(Path::new("/d")), BIGGEST);
         drop(other);
         assert!(f.wait_for_saves(Duration::from_secs(60)));
-        assert_eq!(
-            parse(&std::fs::read(&file).unwrap()),
-            vec![
-                (PathBuf::from("/c"), NAME),
-                (PathBuf::from("/d"), BIGGEST),
-                (PathBuf::from("/a"), BIGGEST),
-                (PathBuf::from("/b"), NEWEST)
-            ]
-        );
+        assert_eq!(parse(&std::fs::read(&file).unwrap()), vec![(PathBuf::from("/c"), NAME), (PathBuf::from("/d"), BIGGEST), (PathBuf::from("/a"), BIGGEST), (PathBuf::from("/b"), NEWEST)]);
         // And the next sort saves straight away again.
         f.set(Path::new("/e"), BIGGEST);
         assert_eq!(parse(&std::fs::read(&file).unwrap()).len(), 5);
@@ -634,10 +556,7 @@ mod tests {
         assert!(f.wait_for_saves(Duration::from_secs(60)));
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         if unreadable {
-            assert_eq!(
-                parse(&std::fs::read(&file).unwrap()),
-                vec![(PathBuf::from("/x"), BIGGEST)]
-            );
+            assert_eq!(parse(&std::fs::read(&file).unwrap()), vec![(PathBuf::from("/x"), BIGGEST)]);
         }
     }
 

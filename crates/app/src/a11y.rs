@@ -18,10 +18,10 @@ use std::sync::{Arc, Mutex};
 use gannet_core::listing::{Kind, Listing, SortKey, Stat};
 use gannet_core::tokens::{size, spacing};
 
+use crate::preview::pane::Stop as PaneStop;
 use crate::app::{App, Edit, GoneButton, Layout};
 use crate::canvas::Rect;
 use crate::field::Field;
-use crate::preview::pane::Stop as PaneStop;
 use crate::tooltip::Spot;
 
 /// Ids of the window's fixed parts. Places are by their place in the sidebar.
@@ -58,11 +58,7 @@ pub const TAB0: u64 = 1 << 23;
 pub const CLOSE_TAB0: u64 = 1 << 24;
 
 fn gone_id(b: GoneButton) -> u64 {
-    if b == GoneButton::Restore {
-        GONE_RESTORE
-    } else {
-        GONE_GO_TO
-    }
+    if b == GoneButton::Restore { GONE_RESTORE } else { GONE_GO_TO }
 }
 pub const PLACE0: u64 = 100;
 // The Open and Save dialog's bar. Its file types are by their place among the request's.
@@ -199,11 +195,7 @@ pub struct Action {
 
 impl Action {
     pub const fn new(name: &'static str, description: &'static str, keys: &'static str) -> Self {
-        Self {
-            name,
-            description,
-            keys,
-        }
+        Self { name, description, keys }
     }
 }
 
@@ -240,24 +232,7 @@ pub struct Node {
 impl Node {
     /// A part with nothing selected, checked or typed in, enabled and showing.
     pub fn new(id: u64, role: Role, name: impl Into<String>, rect: Rect, parent: u64) -> Self {
-        Node {
-            id,
-            role,
-            name: name.into(),
-            description: String::new(),
-            rect,
-            children: Vec::new(),
-            parent,
-            selected: false,
-            enabled: true,
-            showing: true,
-            action: None,
-            more: None,
-            checked: None,
-            expanded: None,
-            field: None,
-            value: None,
-        }
+        Node { id, role, name: name.into(), description: String::new(), rect, children: Vec::new(), parent, selected: false, enabled: true, showing: true, action: None, more: None, checked: None, expanded: None, field: None, value: None }
     }
 
     pub fn described(mut self, d: impl Into<String>) -> Self {
@@ -325,27 +300,15 @@ impl TextGeometry {
     /// character, as the caret is placed, takes time in proportion to the square of the length,
     /// so a longer text, such as a deep path, is measured a character at a time. That can be a
     /// pixel or two off where letters kern.
-    pub fn measure(
-        text: &mut crate::text::Text,
-        f: &Field,
-        x0: f32,
-        line: Rect,
-        prev: Option<&TextGeometry>,
-    ) -> Self {
+    pub fn measure(text: &mut crate::text::Text, f: &Field, x0: f32, line: Rect, prev: Option<&TextGeometry>) -> Self {
         let width = text.measure(&f.text);
-        let measured = match prev
-            .map(|g| &g.measured)
-            .filter(|m| m.0 == f.text && m.1 == width)
-        {
+        let measured = match prev.map(|g| &g.measured).filter(|m| m.0 == f.text && m.1 == width) {
             Some(m) => m.clone(),
             None => {
                 let s = &f.text;
                 let mut offsets = vec![0.0];
                 if s.len() <= 128 {
-                    offsets.extend(
-                        s.char_indices()
-                            .map(|(i, c)| text.measure(&s[..i + c.len_utf8()])),
-                    );
+                    offsets.extend(s.char_indices().map(|(i, c)| text.measure(&s[..i + c.len_utf8()])));
                 } else {
                     let mut x = 0.0;
                     for c in s.chars() {
@@ -357,20 +320,13 @@ impl TextGeometry {
             }
         };
         let edges = measured.2.iter().map(|o| (x0 + o).round() as i32).collect();
-        TextGeometry {
-            measured,
-            edges,
-            line,
-        }
+        TextGeometry { measured, edges, line }
     }
 
     /// A character's box, or an empty box at the end, past the last one.
     pub fn char_rect(&self, at: usize) -> Rect {
         let last = self.edges.len().saturating_sub(1);
-        let (a, b) = (
-            self.edges.get(at.min(last)).copied().unwrap_or(0),
-            self.edges.get((at + 1).min(last)).copied().unwrap_or(0),
-        );
+        let (a, b) = (self.edges.get(at.min(last)).copied().unwrap_or(0), self.edges.get((at + 1).min(last)).copied().unwrap_or(0));
         Rect::new(a, self.line.y, b - a, self.line.h)
     }
 
@@ -460,13 +416,7 @@ pub struct Col {
 
 impl std::fmt::Debug for Rows {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "Rows {{ era: {}, rows: {}, scroll: {} }}",
-            self.era,
-            self.order.len(),
-            self.scroll
-        )
+        write!(f, "Rows {{ era: {}, rows: {}, scroll: {} }}", self.era, self.order.len(), self.scroll)
     }
 }
 
@@ -477,17 +427,7 @@ impl PartialEq for Rows {
             (None, None) => true,
             _ => false,
         };
-        self.era == o.era
-            && same_listing
-            && Arc::ptr_eq(&self.order, &o.order)
-            && Arc::ptr_eq(&self.selected, &o.selected)
-            && Arc::ptr_eq(&self.cut, &o.cut)
-            && self.area == o.area
-            && self.row_h == o.row_h
-            && self.scroll == o.scroll
-            && self.columns == o.columns
-            && self.sort == o.sort
-            && self.show_hidden == o.show_hidden
+        self.era == o.era && same_listing && Arc::ptr_eq(&self.order, &o.order) && Arc::ptr_eq(&self.selected, &o.selected) && Arc::ptr_eq(&self.cut, &o.cut) && self.area == o.area && self.row_h == o.row_h && self.scroll == o.scroll && self.columns == o.columns && self.sort == o.sort && self.show_hidden == o.show_hidden
     }
 }
 
@@ -503,10 +443,7 @@ impl Rows {
 
     /// The file name of a listing entry, as it is on disk.
     pub fn raw_name(&self, entry: u32) -> &[u8] {
-        self.listing
-            .as_deref()
-            .filter(|l| (entry as usize) < l.len())
-            .map_or(&[], |l| l.name(entry))
+        self.listing.as_deref().filter(|l| (entry as usize) < l.len()).map_or(&[], |l| l.name(entry))
     }
 
     pub fn name(&self, entry: u32) -> String {
@@ -516,28 +453,15 @@ impl Rows {
     /// Where a row is, as the list's Location column says it, in the views whose rows come
     /// from many folders: Recent, the Trash and search results.
     pub fn location(&self, entry: u32) -> Option<String> {
-        let l = self
-            .listing
-            .as_deref()
-            .filter(|l| (entry as usize) < l.len())?;
+        let l = self.listing.as_deref().filter(|l| (entry as usize) < l.len())?;
         let folder = l.location(entry)?;
-        Some(if l.search().is_some() {
-            crate::app::search_location(folder, &self.here.dir, &self.here.title)
-        } else {
-            crate::app::home_location(folder, self.here.home.as_deref())
-        })
+        Some(if l.search().is_some() { crate::app::search_location(folder, &self.here.dir, &self.here.title) } else { crate::app::home_location(folder, self.here.home.as_deref()) })
     }
 
     /// What a row's cell in a column says, as the list shows it. A folder's size is how many
     /// items it holds, and a row not looked at yet has none of either.
     pub fn cell(&self, entry: u32, column: Column, now: i64) -> String {
-        let Some(l) = self
-            .listing
-            .as_deref()
-            .filter(|l| (entry as usize) < l.len())
-        else {
-            return String::new();
-        };
+        let Some(l) = self.listing.as_deref().filter(|l| (entry as usize) < l.len()) else { return String::new() };
         match (column, l.stat(entry)) {
             (Column::Name, _) => self.name(entry),
             (Column::Location, _) => self.location(entry).unwrap_or_default(),
@@ -552,45 +476,24 @@ impl Rows {
     /// out as the cursor moves to it sounds as it looks.
     /// A folder's icon says it's a folder, and so does its description, first.
     pub fn summary(&self, entry: u32, now: i64) -> String {
-        let listing = self
-            .listing
-            .as_deref()
-            .filter(|l| (entry as usize) < l.len());
+        let listing = self.listing.as_deref().filter(|l| (entry as usize) < l.len());
         let folder = listing.is_some_and(|l| matches!(l.kind(entry), Kind::Dir | Kind::LinkDir));
         // A cut file says so, as its scissors badge does.
-        let cut =
-            !self.cut.is_empty() && listing.is_some_and(|l| self.cut.contains(&l.path(entry)));
-        let cells = self
-            .columns
-            .iter()
-            .filter(|c| c.column != Column::Name)
-            .map(|c| self.cell(entry, c.column, now))
-            .filter(|t| !t.is_empty());
-        let cells: Vec<String> = folder
-            .then(|| "folder".to_string())
-            .into_iter()
-            .chain(cut.then(|| "cut".to_string()))
-            .chain(cells)
-            .collect();
+        let cut = !self.cut.is_empty() && listing.is_some_and(|l| self.cut.contains(&l.path(entry)));
+        let cells = self.columns.iter().filter(|c| c.column != Column::Name).map(|c| self.cell(entry, c.column, now)).filter(|t| !t.is_empty());
+        let cells: Vec<String> = folder.then(|| "folder".to_string()).into_iter().chain(cut.then(|| "cut".to_string())).chain(cells).collect();
         cells.join(", ")
     }
 
     /// Where a cell is: its column across the row's area.
     pub fn cell_rect(&self, at: usize, col: usize) -> Rect {
         let r = self.rect(at);
-        self.columns
-            .get(col)
-            .map_or(Rect::new(r.x, r.y, 0, r.h), |c| {
-                Rect::new(c.x, r.y, c.w, r.h)
-            })
+        self.columns.get(col).map_or(Rect::new(r.x, r.y, 0, r.h), |c| Rect::new(c.x, r.y, c.w, r.h))
     }
 
     /// What tells a listing entry's row apart from the others: `Listing::key`.
     pub fn key(&self, entry: u32) -> Cow<'_, [u8]> {
-        self.listing
-            .as_deref()
-            .filter(|l| (entry as usize) < l.len())
-            .map_or(Cow::Borrowed(&[]), |l| l.key(entry))
+        self.listing.as_deref().filter(|l| (entry as usize) < l.len()).map_or(Cow::Borrowed(&[]), |l| l.key(entry))
     }
 
     /// Where the row of that key is in the list, if it's shown.
@@ -600,14 +503,11 @@ impl Rows {
 
     /// Where a listing entry is in the list, if it's shown.
     pub fn position(&self, entry: u32) -> Option<usize> {
-        self.position_of(&self.key(entry))
-            .filter(|&at| self.entry(at) == Some(entry))
+        self.position_of(&self.key(entry)).filter(|&at| self.entry(at) == Some(entry))
     }
 
     pub fn is_selected(&self, entry: u32) -> bool {
-        self.selected
-            .get(entry as usize / 64)
-            .is_some_and(|w| w >> (entry % 64) & 1 == 1)
+        self.selected.get(entry as usize / 64).is_some_and(|w| w >> (entry % 64) & 1 == 1)
     }
 
     /// The keys of the selected rows.
@@ -727,39 +627,17 @@ impl Snapshot {
         if old.rows.era == self.rows.era && old.rows.sort != self.rows.sort {
             let (column, descending) = self.rows.sort;
             if let Some(c) = self.rows.columns.iter().find(|c| c.column == column) {
-                out.push((
-                    format!(
-                        "Sorted by {}, {}",
-                        c.name.to_lowercase(),
-                        if descending {
-                            "descending"
-                        } else {
-                            "ascending"
-                        }
-                    ),
-                    false,
-                ));
+                out.push((format!("Sorted by {}, {}", c.name.to_lowercase(), if descending { "descending" } else { "ascending" }), false));
             }
         }
         let (was, is) = (&old.news, &self.news);
         let clean = |id: u64| is.ended.iter().any(|&(e, ok)| e == id && ok);
-        for j in was
-            .jobs
-            .iter()
-            .filter(|j| !is.jobs.iter().any(|n| n.id == j.id) && clean(j.id))
-        {
+        for j in was.jobs.iter().filter(|j| !is.jobs.iter().any(|n| n.id == j.id) && clean(j.id)) {
             out.push((format!("Finished: {}", j.label), false));
         }
         // Notices are added at the end, so the new ones are the last.
-        let fresh = is
-            .posted
-            .saturating_sub(was.posted)
-            .min(is.notices.len() as u64) as usize;
-        out.extend(
-            is.notices[is.notices.len() - fresh..]
-                .iter()
-                .map(|t| (t.clone(), !is.info.contains(t))),
-        );
+        let fresh = is.posted.saturating_sub(was.posted).min(is.notices.len() as u64) as usize;
+        out.extend(is.notices[is.notices.len() - fresh..].iter().map(|t| (t.clone(), !is.info.contains(t))));
         // A name refused on Enter. The field keeps the keyboard, so nothing else would say so.
         if is.name_refused.0 > was.name_refused.0 {
             out.push((is.name_refused.1.clone(), true));
@@ -774,15 +652,7 @@ impl Snapshot {
         }
         // Caret mode going on or off, whatever turned it: F7, Escape, or another file.
         if is.caret_mode != was.caret_mode {
-            out.push((
-                if is.caret_mode {
-                    "Caret mode on"
-                } else {
-                    "Caret mode off"
-                }
-                .to_string(),
-                false,
-            ));
+            out.push((if is.caret_mode { "Caret mode on" } else { "Caret mode off" }.to_string(), false));
         }
         out
     }
@@ -795,11 +665,7 @@ impl Snapshot {
     /// The same, finding parts through `get`, which can be quicker than `Snapshot::get`.
     pub fn behind_in<'a>(&'a self, id: u64, get: impl Fn(u64) -> Option<&'a Node>) -> bool {
         let Some(m) = self.modal else { return false };
-        let up = |from: u64| {
-            std::iter::successors(Some(from), |&at| {
-                get(at).map(|n| n.parent).filter(|&p| p != 0)
-            })
-        };
+        let up = |from: u64| std::iter::successors(Some(from), |&at| get(at).map(|n| n.parent).filter(|&p| p != 0));
         !(up(id).any(|at| at == m.id) || up(m.id).any(|at| at == id))
     }
 
@@ -809,10 +675,7 @@ impl Snapshot {
     }
 
     pub fn geometry(&self, id: u64) -> Option<&TextGeometry> {
-        self.text_geometry
-            .iter()
-            .find(|(i, _)| *i == id)
-            .map(|(_, g)| &**g)
+        self.text_geometry.iter().find(|(i, _)| *i == id).map(|(_, g)| &**g)
     }
 }
 
@@ -947,40 +810,16 @@ impl Shared {
 /// The tab bar, its tabs, each with its close button in it, and New tab. Nothing with one tab, when
 /// there's no bar.
 fn tabs(app: &App, l: &Layout) -> Vec<Node> {
-    let Some(s) = app.tab_strip() else {
-        return Vec::new();
-    };
+    let Some(s) = app.tab_strip() else { return Vec::new() };
     let mut out = vec![Node::new(TABS, Role::TabList, "Tabs", l.tab_bar, FRAME)];
     for (i, label) in app.tab_labels().into_iter().enumerate() {
         let Some(id) = app.tabs.id(i) else { continue };
         let (front, shows) = (i == app.tabs.at(), s.tab(i).intersects(s.view));
         out[0].children.push(TAB0 + id);
-        out.push(
-            Node::new(
-                CLOSE_TAB0 + id,
-                Role::PushButton,
-                format!("Close {label}"),
-                s.close(i),
-                TAB0 + id,
-            )
-            .showing(shows)
-            .doing(click(
-                "Close the tab",
-                if front { "<Control>w" } else { "" },
-            )),
-        );
-        out.push(
-            Node::new(TAB0 + id, Role::Tab, label, s.tab(i), TABS)
-                .selected(front)
-                .showing(shows)
-                .with_children(vec![CLOSE_TAB0 + id])
-                .doing(click("Show the tab", "")),
-        );
+        out.push(Node::new(CLOSE_TAB0 + id, Role::PushButton, format!("Close {label}"), s.close(i), TAB0 + id).showing(shows).doing(click("Close the tab", if front { "<Control>w" } else { "" })));
+        out.push(Node::new(TAB0 + id, Role::Tab, label, s.tab(i), TABS).selected(front).showing(shows).with_children(vec![CLOSE_TAB0 + id]).doing(click("Show the tab", "")));
     }
-    out.push(
-        Node::new(NEW_TAB, Role::PushButton, "New tab", s.new, FRAME)
-            .doing(click("Open a tab on this folder", "<Control>t")),
-    );
+    out.push(Node::new(NEW_TAB, Role::PushButton, "New tab", s.new, FRAME).doing(click("Open a tab on this folder", "<Control>t")));
     out
 }
 
@@ -997,15 +836,7 @@ pub struct Link {
 
 impl Link {
     pub fn new() -> Self {
-        Self {
-            shared: Arc::default(),
-            last: None,
-            epoch: 0,
-            dir: Arc::default(),
-            era: 0,
-            here: Arc::default(),
-            no_rows: Rows::default(),
-        }
+        Self { shared: Arc::default(), last: None, epoch: 0, dir: Arc::default(), era: 0, here: Arc::default(), no_rows: Rows::default() }
     }
 
     /// Hands the server a snapshot of the app's window if anything changed. Costs nothing
@@ -1063,17 +894,9 @@ impl Link {
             self.dir = Arc::new(app.dir.clone());
             self.era += 1;
             // The same home as the Location column uses.
-            self.here = Arc::new(Here {
-                dir: app.dir.clone(),
-                title: app.crumb_label(&app.dir),
-                home: std::env::var_os("HOME").map(PathBuf::from),
-            });
+            self.here = Arc::new(Here { dir: app.dir.clone(), title: app.crumb_label(&app.dir), home: std::env::var_os("HOME").map(PathBuf::from) });
         }
-        let prev = self
-            .last
-            .as_ref()
-            .map(|s| &s.rows)
-            .filter(|r| r.era == self.era);
+        let prev = self.last.as_ref().map(|s| &s.rows).filter(|r| r.era == self.era);
         let same_listing = |r: &Rows| match (&r.listing, &app.listing) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             (None, None) => true,
@@ -1082,29 +905,15 @@ impl Link {
         // The row order and selection are shared with the last snapshot while they're the same,
         // which is what makes comparing snapshots cheap.
         let (order, index) = match prev {
-            Some(r) if same_listing(r) && r.order.as_slice() == app.rows.as_slice() => {
-                (r.order.clone(), r.index.clone())
-            }
+            Some(r) if same_listing(r) && r.order.as_slice() == app.rows.as_slice() => (r.order.clone(), r.index.clone()),
             _ => {
                 let names = app.listing.as_deref();
-                let index: HashMap<Box<[u8]>, u32> = app
-                    .rows
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(at, &e)| {
-                        Some((
-                            Box::from(&*names.filter(|l| (e as usize) < l.len())?.key(e)),
-                            at as u32,
-                        ))
-                    })
-                    .collect();
+                let index: HashMap<Box<[u8]>, u32> = app.rows.iter().enumerate().filter_map(|(at, &e)| Some((Box::from(&*names.filter(|l| (e as usize) < l.len())?.key(e)), at as u32))).collect();
                 (Arc::new(app.rows.clone()), Arc::new(index))
             }
         };
         let selected = match prev {
-            Some(r) if same_listing(r) && r.selected.as_slice() == app.selected_bits() => {
-                r.selected.clone()
-            }
+            Some(r) if same_listing(r) && r.selected.as_slice() == app.selected_bits() => r.selected.clone(),
             _ => Arc::new(app.selected_bits().to_vec()),
         };
         let l = app.layout();
@@ -1114,52 +923,21 @@ impl Link {
             SortKey::Size => Column::Size,
             SortKey::Modified => Column::Modified,
         };
-        let rows = Rows {
-            era: self.era,
-            listing: app.listing.clone(),
-            order,
-            index,
-            selected,
-            cut: app.cut_paths.clone(),
-            area: l.list,
-            row_h: l.row_h.max(1),
-            scroll: app.scroll,
-            here: self.here.clone(),
-            columns: columns(app, &l),
-            sort: (column, sort.descending),
-            show_hidden: app.show_hidden,
-        };
+        let rows = Rows { era: self.era, listing: app.listing.clone(), order, index, selected, cut: app.cut_paths.clone(), area: l.list, row_h: l.row_h.max(1), scroll: app.scroll, here: self.here.clone(), columns: columns(app, &l), sort: (column, sort.descending), show_hidden: app.show_hidden };
 
         let place_h = app.place_h();
-        let places: Vec<Node> = app
-            .places
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
+        let places: Vec<Node> = app.places.iter().enumerate().map(|(i, p)| {
                 // Placed as drawn, with the sidebar scrolled.
                 let rect = Rect::new(l.sidebar.x, app.place_top(i), l.sidebar.w, place_h);
                 let showing = rect.y + rect.h > l.sidebar.y && rect.y < l.sidebar.y + l.sidebar.h;
                 // The row for connecting says what it opens, as its label is short, and a share
                 // says which server it's on.
                 let what = match app.share_at(i) {
-                    _ if p.kind == gannet_core::places::PlaceKind::Connect => {
-                        "Connect to a server: type its address in the path bar".to_string()
-                    }
+                    _ if p.kind == gannet_core::places::PlaceKind::Connect => "Connect to a server: type its address in the path bar".to_string(),
                     Some(s) if s.name != s.label => s.name,
                     _ => String::new(),
                 };
-                Node::new(
-                    PLACE0 + i as u64,
-                    Role::ListItem,
-                    p.label.clone(),
-                    rect,
-                    SIDEBAR,
-                )
-                .described(what)
-                .selected(app.is_here(p))
-                .showing(showing)
-                .doing(Action::new("activate", "Open", ""))
-                .also(app.place_has_menu(i).then_some(SHOW_MENU))
+                Node::new(PLACE0 + i as u64, Role::ListItem, p.label.clone(), rect, SIDEBAR).described(what).selected(app.is_here(p)).showing(showing).doing(Action::new("activate", "Open", "")).also(app.place_has_menu(i).then_some(SHOW_MENU))
             })
             .collect();
         // As the window's title says it, so Recent and the Trash are called that.
@@ -1181,11 +959,7 @@ impl Link {
         frame_kids.push(PATH);
         frame_kids.extend(field(FILTER));
         frame_kids.extend(pane.iter().filter(|n| n.id == PANE_BUTTON).map(|n| n.id));
-        let empty_trash = app.empty_trash_rect().map(|r| {
-            Node::new(EMPTY_TRASH, Role::PushButton, "Empty Trash", r, FRAME)
-                .enabled(app.can_empty_trash())
-                .doing(click("Ask to empty the Trash", ""))
-        });
+        let empty_trash = app.empty_trash_rect().map(|r| Node::new(EMPTY_TRASH, Role::PushButton, "Empty Trash", r, FRAME).enabled(app.can_empty_trash()).doing(click("Ask to empty the Trash", "")));
         frame_kids.extend(empty_trash.as_ref().map(|n| n.id));
         frame_kids.push(SIDEBAR);
         let tabs = tabs(app, &l);
@@ -1197,47 +971,23 @@ impl Link {
             .gone_buttons()
             .into_iter()
             .map(|(b, label, r)| match b {
-                GoneButton::Restore => Node::new(GONE_RESTORE, Role::PushButton, label, r, FRAME)
-                    .doing(click("Move the folder back from the Trash", "")),
-                GoneButton::GoTo => Node::new(GONE_GO_TO, Role::PushButton, label, r, FRAME)
-                    .doing(click("Open the nearest folder above it", "")),
+                GoneButton::Restore => Node::new(GONE_RESTORE, Role::PushButton, label, r, FRAME).doing(click("Move the folder back from the Trash", "")),
+                GoneButton::GoTo => Node::new(GONE_GO_TO, Role::PushButton, label, r, FRAME).doing(click("Open the nearest folder above it", "")),
             })
             .collect();
         frame_kids.extend(gone.iter().map(|n| n.id));
-        frame_kids.extend(
-            pane.iter()
-                .filter(|n| n.parent == FRAME && n.id != PANE_BUTTON)
-                .map(|n| n.id),
-        );
+        frame_kids.extend(pane.iter().filter(|n| n.parent == FRAME && n.id != PANE_BUTTON).map(|n| n.id));
         frame_kids.push(NOTICES);
         frame_kids.extend(field(NAME_FIELD));
         let mut fixed = vec![
-            Node::new(
-                FRAME,
-                Role::Frame,
-                format!("{title} - Gannet"),
-                Rect::new(0, 0, app.w, app.h),
-                0,
-            )
-            .with_children(frame_kids),
-            Node::new(BACK, Role::PushButton, "Back", app.nav_rect(0), FRAME)
-                .enabled(app.history.can_go_back())
-                .doing(click("Go back", "<Alt>Left")),
-            Node::new(FORWARD, Role::PushButton, "Forward", app.nav_rect(1), FRAME)
-                .enabled(app.history.can_go_forward())
-                .doing(click("Go forward", "<Alt>Right")),
-            Node::new(UP, Role::PushButton, "Up", app.nav_rect(2), FRAME)
-                .enabled(app.up_target().is_some())
-                .doing(click("Go to the folder above", "<Alt>Up")),
+            Node::new(FRAME, Role::Frame, format!("{title} - Gannet"), Rect::new(0, 0, app.w, app.h), 0).with_children(frame_kids),
+            Node::new(BACK, Role::PushButton, "Back", app.nav_rect(0), FRAME).enabled(app.history.can_go_back()).doing(click("Go back", "<Alt>Left")),
+            Node::new(FORWARD, Role::PushButton, "Forward", app.nav_rect(1), FRAME).enabled(app.history.can_go_forward()).doing(click("Go forward", "<Alt>Right")),
+            Node::new(UP, Role::PushButton, "Up", app.nav_rect(2), FRAME).enabled(app.up_target().is_some()).doing(click("Go to the folder above", "<Alt>Up")),
             Node::new(SIDEBAR, Role::List, "Places", l.sidebar, FRAME).with_children(side),
             // What the list says when it has no rows: that the folder's empty, or why it can't be shown.
             // Not while a new folder is being named in it, which takes that message's place.
-            Node::new(LIST, Role::Table, title.clone(), l.list, FRAME).described(
-                app.list_message()
-                    .filter(|_| !matches!(app.edit, Edit::NewFolder(_)))
-                    .map(|m| m.0)
-                    .unwrap_or_default(),
-            ),
+            Node::new(LIST, Role::Table, title.clone(), l.list, FRAME).described(app.list_message().filter(|_| !matches!(app.edit, Edit::NewFolder(_))).map(|m| m.0).unwrap_or_default()),
             path,
             panel,
         ];
@@ -1251,31 +1001,16 @@ impl Link {
         fixed.extend(panel_parts);
         fixed.extend(pane);
         // The filter box can show what it filters by without being typed in.
-        let typing = fields
-            .iter()
-            .map(|n| n.id)
-            .find(|&id| id != FILTER || matches!(app.edit, Edit::Filter(_)));
+        let typing = fields.iter().map(|n| n.id).find(|&id| id != FILTER || matches!(app.edit, Edit::Filter(_)));
         fixed.extend(fields);
         let mut focus = match (typing, app.side_focus(), rows.entry(app.cursor)) {
             // A field being typed in has the keyboard.
             (Some(id), ..) => Focus::Node(id),
             (None, Some(i), _) => Focus::Node(PLACE0 + i as u64),
             (None, None, _) if app.pane.focus == Some(PaneStop::Line) => Focus::Node(PANE_LINE),
-            (None, None, _) if app.pane.focus.is_some() => Focus::Node(if pane_line.is_some() {
-                PREVIEW_CARET_LINE
-            } else {
-                PREVIEW
-            }),
+            (None, None, _) if app.pane.focus.is_some() => Focus::Node(if pane_line.is_some() { PREVIEW_CARET_LINE } else { PREVIEW }),
             // Only a button that's there: a search's results, for one, take their place.
-            (None, None, _)
-                if let Some(b) = app
-                    .gone
-                    .as_ref()
-                    .and_then(|g| g.focus)
-                    .filter(|b| fixed.iter().any(|n| n.id == gone_id(*b))) =>
-            {
-                Focus::Node(gone_id(b))
-            }
+            (None, None, _) if let Some(b) = app.gone.as_ref().and_then(|g| g.focus).filter(|b| fixed.iter().any(|n| n.id == gone_id(*b))) => Focus::Node(gone_id(b)),
             (None, None, Some(e)) if app.cursor_shown => Focus::Row(e),
             _ => Focus::Node(LIST),
         };
@@ -1284,14 +1019,8 @@ impl Link {
             fixed[0].role = Role::Dialog;
             fixed[0].name = format!("{} - {title}", c.spec.title());
             let parts = app.a11y_chooser_parts();
-            fixed[0]
-                .children
-                .extend(parts.iter().filter(|n| n.parent == FRAME).map(|n| n.id));
-            if parts
-                .iter()
-                .any(|n| n.id == CHOOSER_SAVE_NAME && n.field.is_some())
-                && app.a11y_name_has_keyboard()
-            {
+            fixed[0].children.extend(parts.iter().filter(|n| n.parent == FRAME).map(|n| n.id));
+            if parts.iter().any(|n| n.id == CHOOSER_SAVE_NAME && n.field.is_some()) && app.a11y_name_has_keyboard() {
                 focus = Focus::Node(CHOOSER_SAVE_NAME);
             }
             fixed.extend(parts);
@@ -1313,27 +1042,12 @@ impl Link {
             let prev = self.last.as_ref().and_then(|s| s.geometry(n.id));
             let x0 = app.field_text_x(n.rect, f);
             let line = app.field_line(n.rect);
-            text_geometry.push((
-                n.id,
-                Arc::new(TextGeometry::measure(&mut app.text, f, x0, line, prev)),
-            ));
+            text_geometry.push((n.id, Arc::new(TextGeometry::measure(&mut app.text, f, x0, line, prev))));
         }
         // As in the preview window, each line the caret goes to is a new one.
         news.caret_mode = focus == Focus::Node(PREVIEW_CARET_LINE);
-        let edit_gen = pane_line
-            .filter(|_| news.caret_mode)
-            .map_or(app.edit_gen(), |line| line.wrapping_add(1));
-        Snapshot {
-            fixed,
-            rows,
-            focus,
-            window_focused: app.has_keyboard,
-            dir: self.dir.clone(),
-            text_geometry,
-            edit_gen,
-            news,
-            modal,
-        }
+        let edit_gen = pane_line.filter(|_| news.caret_mode).map_or(app.edit_gen(), |line| line.wrapping_add(1));
+        Snapshot { fixed, rows, focus, window_focused: app.has_keyboard, dir: self.dir.clone(), text_geometry, edit_gen, news, modal }
     }
 
     /// The text fields of the file manager's own window showing.
@@ -1343,21 +1057,13 @@ impl Link {
         let mut add = |id, name: String, description: &str, rect: Rect, f: Field| {
             // The row being renamed can be scrolled out of view.
             let showing = id != NAME_FIELD || rect.intersects(list);
-            let mut n = Node::new(id, Role::Entry, name, rect, FRAME)
-                .described(description)
-                .showing(showing);
+            let mut n = Node::new(id, Role::Entry, name, rect, FRAME).described(description).showing(showing);
             n.field = Some(f);
             out.push(n);
         };
         if let Edit::Path(f) = &app.edit {
             let f = f.clone();
-            add(
-                PATH_FIELD,
-                "Path".into(),
-                "Enter a full path, starting with / or ~, or a server's address, like sftp://nas",
-                app.path_box(),
-                f,
-            );
+            add(PATH_FIELD, "Path".into(), "Enter a full path, starting with / or ~, or a server's address, like sftp://nas", app.path_box(), f);
         }
         if let Some(r) = app.filter_rect() {
             let f = match &app.edit {
@@ -1365,18 +1071,11 @@ impl Link {
                 _ => Field::new(&app.filter),
             };
             // Named for what it does, and described as its empty box says it.
-            let (name, hint) = if app.search_below {
-                ("Search", "Search here and below")
-            } else {
-                ("Filter", "Filter this folder")
-            };
+            let (name, hint) = if app.search_below { ("Search", "Search here and below") } else { ("Filter", "Filter this folder") };
             add(FILTER, name.into(), hint, r, f);
         }
         let named = match &app.edit {
-            Edit::Rename { field, name, .. } => Some((
-                field.clone(),
-                format!("Rename {}", String::from_utf8_lossy(name)),
-            )),
+            Edit::Rename { field, name, .. } => Some((field.clone(), format!("Rename {}", String::from_utf8_lossy(name)))),
             Edit::NewFolder(field) => Some((field.clone(), "New folder name".to_string())),
             _ => None,
         };
@@ -1400,76 +1099,23 @@ impl Link {
         let keys = |k: &'static str| if caret.is_some() { "" } else { k };
         let r = Rect::new(0, 0, app.w, app.h);
         let mut fixed = vec![
-            Node::new(
-                FRAME,
-                Role::Frame,
-                if s.name.is_empty() {
-                    "Preview".to_string()
-                } else {
-                    format!("{} - Preview", s.name)
-                },
-                r,
-                0,
-            )
-            .with_children(vec![
-                PREVIEW,
-                PREVIEW_PREVIOUS,
-                PREVIEW_NEXT,
-                PREVIEW_CLOSE,
-            ]),
+            Node::new(FRAME, Role::Frame, if s.name.is_empty() { "Preview".to_string() } else { format!("{} - Preview", s.name) }, r, 0).with_children(vec![PREVIEW, PREVIEW_PREVIOUS, PREVIEW_NEXT, PREVIEW_CLOSE]),
             // What has the keyboard, so moving to another file reads out its name, and the rest
             // is there to be read.
-            Node::new(PREVIEW, Role::Document, s.name.clone(), s.area, FRAME)
-                .described(
-                    [s.kind.as_str(), s.shows.as_str()]
-                        .into_iter()
-                        .filter(|t| !t.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                )
-                .with_children(vec![PREVIEW_NAME, PREVIEW_KIND, PREVIEW_SHOWS]),
+            Node::new(PREVIEW, Role::Document, s.name.clone(), s.area, FRAME).described([s.kind.as_str(), s.shows.as_str()].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(", ")).with_children(vec![PREVIEW_NAME, PREVIEW_KIND, PREVIEW_SHOWS]),
             Node::new(PREVIEW_NAME, Role::Label, s.name, s.title, PREVIEW),
             Node::new(PREVIEW_KIND, Role::Label, s.kind, s.area, PREVIEW),
             Node::new(PREVIEW_SHOWS, Role::Label, s.shows, s.foot, PREVIEW),
             // Placed as the keys that do the same: there are no buttons on screen.
-            Node::new(
-                PREVIEW_PREVIOUS,
-                Role::PushButton,
-                "Previous file",
-                Rect::default(),
-                FRAME,
-            )
-            .enabled(s.can_step.0)
-            .doing(click("Show the previous file in the folder", keys("Left"))),
-            Node::new(
-                PREVIEW_NEXT,
-                Role::PushButton,
-                "Next file",
-                Rect::default(),
-                FRAME,
-            )
-            .enabled(s.can_step.1)
-            .doing(click("Show the next file in the folder", keys("Right"))),
-            Node::new(
-                PREVIEW_CLOSE,
-                Role::PushButton,
-                "Close",
-                Rect::default(),
-                FRAME,
-            )
-            .doing(click("Close the preview", keys("Escape"))),
+            Node::new(PREVIEW_PREVIOUS, Role::PushButton, "Previous file", Rect::default(), FRAME).enabled(s.can_step.0).doing(click("Show the previous file in the folder", keys("Left"))),
+            Node::new(PREVIEW_NEXT, Role::PushButton, "Next file", Rect::default(), FRAME).enabled(s.can_step.1).doing(click("Show the next file in the folder", keys("Right"))),
+            Node::new(PREVIEW_CLOSE, Role::PushButton, "Close", Rect::default(), FRAME).doing(click("Close the preview", keys("Escape"))),
         ];
         // A video's or a sound's own, named for what they do now.
-        for (id, spot, what) in [
-            (PREVIEW_PLAY, Spot::Play, "Play or pause"),
-            (PREVIEW_MUTE, Spot::Mute, "Turn the sound off or on"),
-        ] {
+        for (id, spot, what) in [(PREVIEW_PLAY, Spot::Play, "Play or pause"), (PREVIEW_MUTE, Spot::Mute, "Turn the sound off or on")] {
             if let Some(b) = app.tip_button(spot) {
                 fixed[0].children.push(id);
-                fixed.push(
-                    Node::new(id, Role::PushButton, b.name, b.rect, FRAME)
-                        .doing(click(what, b.key)),
-                );
+                fixed.push(Node::new(id, Role::PushButton, b.name, b.rect, FRAME).doing(click(what, b.key)));
             }
         }
         // In caret mode the keyboard is on the caret's line, which a screen reader reads as the
@@ -1478,46 +1124,23 @@ impl Link {
         let (mut focus, mut edit_gen) = (Focus::Node(PREVIEW), 0);
         if let Some(c) = caret {
             fixed[1].children.push(PREVIEW_CARET_LINE);
-            let mut n = Node::new(
-                PREVIEW_CARET_LINE,
-                Role::Paragraph,
-                "",
-                c.rect.intersect(area),
-                PREVIEW,
-            );
+            let mut n = Node::new(PREVIEW_CARET_LINE, Role::Paragraph, "", c.rect.intersect(area), PREVIEW);
             n.field = Some(c.field);
             fixed.push(n);
             focus = Focus::Node(PREVIEW_CARET_LINE);
             edit_gen = c.line.wrapping_add(1);
         }
-        let news = News {
-            caret_mode: focus != Focus::Node(PREVIEW),
-            ..News::default()
-        };
-        Snapshot {
-            fixed,
-            rows: self.no_rows(),
-            focus,
-            window_focused: app.has_keyboard,
-            dir: self.dir.clone(),
-            text_geometry: Vec::new(),
-            edit_gen,
-            news,
-            modal: None,
-        }
+        let news = News { caret_mode: focus != Focus::Node(PREVIEW), ..News::default() };
+        Snapshot { fixed, rows: self.no_rows(), focus, window_focused: app.has_keyboard, dir: self.dir.clone(), text_geometry: Vec::new(), edit_gen, news, modal: None }
     }
 }
 
 /// The preview pane's button, and while it shows, the line that sizes it and what's in it. Then
 /// the line of a document its caret is on, in caret mode.
 fn pane(app: &App, l: &Layout) -> (Vec<Node>, Option<u64>) {
-    let Some(b) = app.pane_button() else {
-        return (Vec::new(), None);
-    };
+    let Some(b) = app.pane_button() else { return (Vec::new(), None) };
     let room = app.pane_has_room();
-    let mut button = Node::new(PANE_BUTTON, Role::ToggleButton, "Preview pane", b, FRAME)
-        .enabled(room)
-        .doing(click("Show or hide the preview pane", "<Alt>p"));
+    let mut button = Node::new(PANE_BUTTON, Role::ToggleButton, "Preview pane", b, FRAME).enabled(room).doing(click("Show or hide the preview pane", "<Alt>p"));
     button.checked = Some(app.pane_shows());
     if !room {
         button.description = "Make the window wider to see the preview pane".into();
@@ -1525,13 +1148,7 @@ fn pane(app: &App, l: &Layout) -> (Vec<Node>, Option<u64>) {
     if !app.pane_shows() {
         return (vec![button], None);
     }
-    let mut line = Node::new(
-        PANE_LINE,
-        Role::Separator,
-        "Preview pane size",
-        app.pane_grip().unwrap_or_default(),
-        FRAME,
-    );
+    let mut line = Node::new(PANE_LINE, Role::Separator, "Preview pane size", app.pane_grip().unwrap_or_default(), FRAME);
     line.value = Some(app.pane_range());
     let mut s = app.a11y_preview();
     let (name, details) = app.pane_text();
@@ -1545,38 +1162,17 @@ fn pane(app: &App, l: &Layout) -> (Vec<Node>, Option<u64>) {
     for (i, (what, value)) in details.into_iter().enumerate() {
         let id = PANE_DETAIL0 + i as u64;
         kids.push(id);
-        out.push(Node::new(
-            id,
-            Role::Label,
-            if what.is_empty() {
-                value
-            } else {
-                format!("{what}: {value}")
-            },
-            l.pane,
-            PANE,
-        ));
+        out.push(Node::new(id, Role::Label, if what.is_empty() { value } else { format!("{what}: {value}") }, l.pane, PANE));
     }
-    for (id, spot, what) in [
-        (PREVIEW_PLAY, Spot::Play, "Play or pause"),
-        (PREVIEW_MUTE, Spot::Mute, "Turn the sound off or on"),
-    ] {
+    for (id, spot, what) in [(PREVIEW_PLAY, Spot::Play, "Play or pause"), (PREVIEW_MUTE, Spot::Mute, "Turn the sound off or on")] {
         if let Some(b) = app.tip_button(spot) {
             kids.push(id);
-            out.push(
-                Node::new(id, Role::PushButton, b.name, b.rect, PANE).doing(click(what, b.key)),
-            );
+            out.push(Node::new(id, Role::PushButton, b.name, b.rect, PANE).doing(click(what, b.key)));
         }
     }
     let caret = s.caret.take().map(|c| {
         body.children.push(PREVIEW_CARET_LINE);
-        let mut n = Node::new(
-            PREVIEW_CARET_LINE,
-            Role::Paragraph,
-            "",
-            c.rect.intersect(s.area),
-            PREVIEW,
-        );
+        let mut n = Node::new(PREVIEW_CARET_LINE, Role::Paragraph, "", c.rect.intersect(s.area), PREVIEW);
         n.field = Some(c.field);
         out.push(n);
         c.line
@@ -1617,69 +1213,28 @@ pub struct CaretLine {
 /// is a menu of its own, expandable, with the submenu's items as its children while it's open.
 fn menu(app: &App) -> Option<(Vec<Node>, Modal, u64)> {
     let m = app.menu.as_ref()?;
-    let item_rect = |r: Rect, at: Rect| {
-        Rect::new(
-            r.x + app.px(spacing::SPACE_4),
-            at.y,
-            r.w - app.px(spacing::SPACE_8),
-            at.h,
-        )
-    };
+    let item_rect = |r: Rect, at: Rect| Rect::new(r.x + app.px(spacing::SPACE_4), at.y, r.w - app.px(spacing::SPACE_8), at.h);
     let sub = m.sub.as_deref().map(|s| {
         let (r, sc) = (app.menu_rect(s), app.menu_scroller(s));
         let current = crate::app::Action::SortBy(app.view_sort().key);
-        s.items
-            .iter()
-            .enumerate()
-            .map(|(i, item)| {
-                let mut n = Node::new(
-                    SUBMENU_ITEM0 + i as u64,
-                    Role::RadioMenuItem,
-                    item.label,
-                    item_rect(r, sc.item(i)),
-                    0,
-                )
-                .described(item.keys)
-                .enabled(item.enabled)
-                .selected(i == s.at && item.enabled)
-                .showing(sc.shows(i))
-                .doing(click("Choose it", ""));
+        s.items.iter().enumerate().map(|(i, item)| {
+                let mut n = Node::new(SUBMENU_ITEM0 + i as u64, Role::RadioMenuItem, item.label, item_rect(r, sc.item(i)), 0).described(item.keys).enabled(item.enabled).selected(i == s.at && item.enabled).showing(sc.shows(i)).doing(click("Choose it", ""));
                 n.checked = Some(item.action == current);
                 n
             })
             .collect::<Vec<_>>()
     });
-    let in_sub = m
-        .sub
-        .as_deref()
-        .filter(|s| s.items.get(s.at).is_some_and(|i| i.enabled))
-        .map(|s| SUBMENU_ITEM0 + s.at as u64);
+    let in_sub = m.sub.as_deref().filter(|s| s.items.get(s.at).is_some_and(|i| i.enabled)).map(|s| SUBMENU_ITEM0 + s.at as u64);
     let (r, sc) = (app.menu_rect(m), app.menu_scroller(m));
     let mut subs = Vec::new();
-    let items: Vec<Node> = m
-        .items
-        .iter()
-        .enumerate()
-        .map(|(i, item)| {
+    let items: Vec<Node> = m.items.iter().enumerate().map(|(i, item)| {
             let at = sc.item(i);
             if item.is_separator() {
-                return Node::new(
-                    MENU_ITEM0 + i as u64,
-                    Role::Separator,
-                    "",
-                    Rect::new(r.x, at.y, r.w, at.h),
-                    MENU,
-                )
-                .enabled(false)
-                .showing(sc.shows(i));
+                return Node::new(MENU_ITEM0 + i as u64, Role::Separator, "", Rect::new(r.x, at.y, r.w, at.h), MENU).enabled(false).showing(sc.shows(i));
             }
             if item.action == crate::app::Action::SortMenu {
                 let id = MENU_ITEM0 + i as u64;
-                let mut n = Node::new(id, Role::Menu, item.label, item_rect(r, at), MENU)
-                    .enabled(item.enabled)
-                    .selected(i == m.at && item.enabled && in_sub.is_none())
-                    .showing(sc.shows(i))
-                    .doing(click("Open it", "Right"));
+                let mut n = Node::new(id, Role::Menu, item.label, item_rect(r, at), MENU).enabled(item.enabled).selected(i == m.at && item.enabled && in_sub.is_none()).showing(sc.shows(i)).doing(click("Open it", "Right"));
                 n.expanded = Some(sub.is_some());
                 if let Some(sub) = &sub {
                     n.children = sub.iter().map(|c| c.id).collect();
@@ -1692,41 +1247,14 @@ fn menu(app: &App) -> Option<(Vec<Node>, Modal, u64)> {
             }
             // The shortcut is said after the name, as it's drawn after it. An item a long menu
             // has scrolled out of view keeps where it would be, and isn't showing.
-            Node::new(
-                MENU_ITEM0 + i as u64,
-                Role::MenuItem,
-                item.label,
-                item_rect(r, at),
-                MENU,
-            )
-            .described(item.keys)
-            .enabled(item.enabled)
-            .selected(i == m.at && item.enabled)
-            .showing(sc.shows(i))
-            .doing(click("Choose it", ""))
+            Node::new(MENU_ITEM0 + i as u64, Role::MenuItem, item.label, item_rect(r, at), MENU).described(item.keys).enabled(item.enabled).selected(i == m.at && item.enabled).showing(sc.shows(i)).doing(click("Choose it", ""))
         })
         .collect();
-    let picked = in_sub.unwrap_or_else(|| {
-        m.items
-            .get(m.at)
-            .filter(|i| i.enabled)
-            .map_or(MENU, |_| MENU_ITEM0 + m.at as u64)
-    });
-    let mut parts = vec![
-        Node::new(MENU, Role::Menu, "", r, FRAME)
-            .with_children(items.iter().map(|n| n.id).collect()),
-    ];
+    let picked = in_sub.unwrap_or_else(|| m.items.get(m.at).filter(|i| i.enabled).map_or(MENU, |_| MENU_ITEM0 + m.at as u64));
+    let mut parts = vec![Node::new(MENU, Role::Menu, "", r, FRAME).with_children(items.iter().map(|n| n.id).collect())];
     parts.extend(items);
     parts.extend(subs);
-    Some((
-        parts,
-        Modal {
-            id: MENU,
-            default: None,
-            asked: None,
-        },
-        picked,
-    ))
+    Some((parts, Modal { id: MENU, default: None, asked: None }, picked))
 }
 
 /// The dialog open, if one is: its parts, the dialog first, and the part with the keyboard.
@@ -1740,9 +1268,7 @@ fn dialog(app: &mut App) -> Option<(Vec<Node>, Modal, u64)> {
     let (title, message) = app.dialog_text(&d);
     let rects = app.dialog_button_rects(&d);
     // The format dialog has no default while the keyboard isn't on Cancel.
-    let default = Some(App::dialog_default(&d))
-        .filter(|&i| i < App::dialog_buttons(&d).len())
-        .map(|i| DIALOG_BUTTON0 + i as u64);
+    let default = Some(App::dialog_default(&d)).filter(|&i| i < App::dialog_buttons(&d).len()).map(|i| DIALOG_BUTTON0 + i as u64);
     // A question a job just asked, as a clash, takes no answer for a moment, as with the
     // keyboard and the pointer, but its buttons aren't drawn as unavailable meanwhile, and aren't
     // said to be: a screen reader would read "grayed" as the dialog opens, and never hear that
@@ -1751,14 +1277,7 @@ fn dialog(app: &mut App) -> Option<(Vec<Node>, Modal, u64)> {
     let mut has = default.unwrap_or(DIALOG);
     match &d {
         Dialog::Conflict { apply_to_all, .. } => {
-            let mut check = Node::new(
-                DIALOG_CHECK,
-                Role::CheckBox,
-                "Do the same for the rest",
-                app.dialog_check_rect_in(r),
-                DIALOG,
-            )
-            .doing(Action::new("toggle", "Answer the rest the same way", "a"));
+            let mut check = Node::new(DIALOG_CHECK, Role::CheckBox, "Do the same for the rest", app.dialog_check_rect_in(r), DIALOG).doing(Action::new("toggle", "Answer the rest the same way", "a"));
             check.checked = Some(*apply_to_all);
             parts.push(check);
         }
@@ -1767,14 +1286,7 @@ fn dialog(app: &mut App) -> Option<(Vec<Node>, Modal, u64)> {
             let dot = |b: usize| field.text[..b].chars().count() * '•'.len_utf8();
             let mut f = crate::field::Field::new(&"•".repeat(field.text.chars().count()));
             (f.caret, f.anchor) = (dot(field.caret), dot(field.anchor));
-            let mut n = Node::new(
-                PASSPHRASE,
-                Role::PasswordText,
-                "Passphrase",
-                app.dialog_check_rect_in(r),
-                DIALOG,
-            )
-            .enabled(!*waiting);
+            let mut n = Node::new(PASSPHRASE, Role::PasswordText, "Passphrase", app.dialog_check_rect_in(r), DIALOG).enabled(!*waiting);
             n.field = Some(f);
             parts.push(n);
             // Typing goes to it, whichever button Enter presses.
@@ -1796,18 +1308,7 @@ fn dialog(app: &mut App) -> Option<(Vec<Node>, Modal, u64)> {
                 parts.push(n);
             }
             if let Some(cr) = l.check {
-                let mut check = Node::new(
-                    DIALOG_CHECK,
-                    Role::CheckBox,
-                    "Remember password",
-                    cr,
-                    DIALOG,
-                )
-                .doing(Action::new(
-                    "toggle",
-                    "Keep the password in the keyring",
-                    "",
-                ));
+                let mut check = Node::new(DIALOG_CHECK, Role::CheckBox, "Remember password", cr, DIALOG).doing(Action::new("toggle", "Keep the password in the keyring", ""));
                 check.checked = Some(a.saving());
                 parts.push(check);
             }
@@ -1824,25 +1325,14 @@ fn dialog(app: &mut App) -> Option<(Vec<Node>, Modal, u64)> {
             let l = app.format_layout(a);
             // The name, described by why it can't be used or by the format's rule for names, so
             // the error is heard with the field it's about.
-            let mut name = Node::new(FORMAT_NAME, Role::Entry, "Name", l.name, DIALOG)
-                .described(a.name_line());
+            let mut name = Node::new(FORMAT_NAME, Role::Entry, "Name", l.name, DIALOG).described(a.name_line());
             name.field = Some(a.name.clone());
             let kinds: Vec<Node> = gannet_core::disks::FsKind::ALL
                 .into_iter()
                 .zip(&l.kinds)
                 .enumerate()
                 .map(|(i, (kind, rect))| {
-                    let mut n = Node::new(
-                        FORMAT_KIND0 + i as u64,
-                        Role::RadioButton,
-                        kind.name(),
-                        *rect,
-                        FORMAT_KINDS,
-                    )
-                    .described(a.note(kind))
-                    .enabled(a.missing(kind).is_none())
-                    .showing(l.kinds_view.shows(i))
-                    .doing(click("Choose it", ""));
+                    let mut n = Node::new(FORMAT_KIND0 + i as u64, Role::RadioButton, kind.name(), *rect, FORMAT_KINDS).described(a.note(kind)).enabled(a.missing(kind).is_none()).showing(l.kinds_view.shows(i)).doing(click("Choose it", ""));
                     n.checked = Some(a.kind == kind);
                     n
                 })
@@ -1850,27 +1340,12 @@ fn dialog(app: &mut App) -> Option<(Vec<Node>, Modal, u64)> {
             // Where the formats show, with their heading. One scrolled out of view keeps where
             // it would be, and isn't showing; choosing it, or moving to it, brings it into view.
             let view = l.kinds_view.view;
-            let group = Rect::new(
-                l.kinds_label.x,
-                view.y,
-                view.right() - l.kinds_label.x,
-                view.h,
-            );
-            parts.extend([
-                name,
-                Node::new(FORMAT_KINDS, Role::Panel, "Format", group, DIALOG)
-                    .with_children(kinds.iter().map(|n| n.id).collect()),
-            ]);
+            let group = Rect::new(l.kinds_label.x, view.y, view.right() - l.kinds_label.x, view.h);
+            parts.extend([name, Node::new(FORMAT_KINDS, Role::Panel, "Format", group, DIALOG).with_children(kinds.iter().map(|n| n.id).collect())]);
             parts.extend(kinds);
             has = match a.focus {
                 Stop::Name => FORMAT_NAME,
-                Stop::Kind => {
-                    FORMAT_KIND0
-                        + gannet_core::disks::FsKind::ALL
-                            .iter()
-                            .position(|k| *k == a.kind)
-                            .unwrap_or(0) as u64
-                }
+                Stop::Kind => FORMAT_KIND0 + gannet_core::disks::FsKind::ALL.iter().position(|k| *k == a.kind).unwrap_or(0) as u64,
                 Stop::Button(i) => DIALOG_BUTTON0 + i as u64,
             };
         }
@@ -1878,45 +1353,17 @@ fn dialog(app: &mut App) -> Option<(Vec<Node>, Modal, u64)> {
             let l = app.rename_layout(rm.names.len());
             let mut find = Node::new(RENAME_FIND, Role::Entry, "Find", l.find, DIALOG);
             find.field = Some(rm.find.clone());
-            let mut replace = Node::new(
-                RENAME_REPLACE,
-                Role::Entry,
-                "Replace with",
-                l.replace,
-                DIALOG,
-            );
+            let mut replace = Node::new(RENAME_REPLACE, Role::Entry, "Replace with", l.replace, DIALOG);
             replace.field = Some(rm.replace.clone());
             // Each old name, described by what it becomes. Those scrolled out of the list aren't
             // showing.
             let shown = rm.scroll..rm.scroll + (l.list.h / l.row_h).max(1) as usize;
-            let names: Vec<Node> = rm
-                .names
-                .iter()
-                .enumerate()
-                .map(|(i, old)| {
-                    let rect = Rect::new(
-                        l.list.x,
-                        l.list.y + (i as i32 - rm.scroll as i32) * l.row_h,
-                        l.list.w,
-                        l.row_h,
-                    );
-                    Node::new(
-                        RENAME_NAME0 + i as u64,
-                        Role::ListItem,
-                        String::from_utf8_lossy(old),
-                        rect,
-                        RENAME_NAMES,
-                    )
-                    .described(rm.outcome(i))
-                    .showing(shown.contains(&i))
+            let names: Vec<Node> = rm.names.iter().enumerate().map(|(i, old)| {
+                    let rect = Rect::new(l.list.x, l.list.y + (i as i32 - rm.scroll as i32) * l.row_h, l.list.w, l.row_h);
+                    Node::new(RENAME_NAME0 + i as u64, Role::ListItem, String::from_utf8_lossy(old), rect, RENAME_NAMES).described(rm.outcome(i)).showing(shown.contains(&i))
                 })
                 .collect();
-            parts.extend([
-                find,
-                replace,
-                Node::new(RENAME_NAMES, Role::List, "Names", l.list, DIALOG)
-                    .with_children(names.iter().map(|n| n.id).collect()),
-            ]);
+            parts.extend([find, replace, Node::new(RENAME_NAMES, Role::List, "Names", l.list, DIALOG).with_children(names.iter().map(|n| n.id).collect())]);
             parts.extend(names);
             has = match rm.focus {
                 RenameFocus::Find => RENAME_FIND,
@@ -1929,58 +1376,19 @@ fn dialog(app: &mut App) -> Option<(Vec<Node>, Modal, u64)> {
     for (i, (b, rect)) in App::dialog_buttons(&d).iter().zip(rects).enumerate() {
         // The rename dialog's Rename waits until something changes and nothing clashes, and the
         // format dialog's Erase and Format until the name fits the format.
-        let can = !matches!(&d, Dialog::RenameMany(rm) if i == 0 && !rm.can_rename())
-            && !matches!(&d, Dialog::Format(a) if i == 0 && a.ready().is_none());
+        let can = !matches!(&d, Dialog::RenameMany(rm) if i == 0 && !rm.can_rename()) && !matches!(&d, Dialog::Format(a) if i == 0 && a.ready().is_none());
         let keys = if b.key == "Esc" { "Escape" } else { b.key };
-        parts.push(
-            Node::new(
-                DIALOG_BUTTON0 + i as u64,
-                Role::PushButton,
-                b.label.as_ref(),
-                rect,
-                DIALOG,
-            )
-            .enabled(can)
-            .doing(click("Press it", keys)),
-        );
+        parts.push(Node::new(DIALOG_BUTTON0 + i as u64, Role::PushButton, b.label.as_ref(), rect, DIALOG).enabled(can).doing(click("Press it", keys)));
     }
     // A login is a form to fill in; a question that has to be answered first is an alert.
     // Formatting a drive asks before erasing it, so it's an alert, and its warning is heard.
-    let role = if matches!(&d, Dialog::Unlock { .. } | Dialog::RenameMany(_))
-        || matches!(&d, Dialog::Server(a) if a.is_login())
-    {
-        Role::Dialog
-    } else {
-        Role::Alert
-    };
-    let kids = parts
-        .iter()
-        .filter(|n| n.parent == DIALOG)
-        .map(|n| n.id)
-        .collect();
+    let role = if matches!(&d, Dialog::Unlock { .. } | Dialog::RenameMany(_)) || matches!(&d, Dialog::Server(a) if a.is_login()) { Role::Dialog } else { Role::Alert };
+    let kids = parts.iter().filter(|n| n.parent == DIALOG).map(|n| n.id).collect();
     // Lines drawn one under another are heard as one.
-    parts.insert(
-        0,
-        Node::new(DIALOG, role, title, r, FRAME)
-            .described(message.replace('\n', " "))
-            .with_children(kids),
-    );
-    let asked = matches!(
-        d,
-        Dialog::Conflict { .. } | Dialog::Expands { .. } | Dialog::Server(_)
-    )
-    .then(|| app.dialog_asked())
-    .flatten();
+    parts.insert(0, Node::new(DIALOG, role, title, r, FRAME).described(message.replace('\n', " ")).with_children(kids));
+    let asked = matches!(d, Dialog::Conflict { .. } | Dialog::Expands { .. } | Dialog::Server(_)).then(|| app.dialog_asked()).flatten();
     app.dialog = Some(d);
-    Some((
-        parts,
-        Modal {
-            id: DIALOG,
-            default,
-            asked,
-        },
-        has,
-    ))
+    Some((parts, Modal { id: DIALOG, default, asked }, has))
 }
 
 /// The list's columns, placed as `paint_header` draws them. Recent, the Trash and search
@@ -1997,24 +1405,10 @@ fn columns(app: &App, l: &Layout) -> Vec<Col> {
     let search = listing.is_some_and(|l| l.search().is_some());
     let origin = (trash || recent || search).then(|| app.origin_column(area, size_x));
     let name_end = origin.flatten().map_or(size_x, |(ox, _)| ox) - app.px(spacing::SPACE_10);
-    let mut out = vec![Col {
-        column: Column::Name,
-        name: "Name",
-        x: name_x,
-        w: (name_end - name_x).max(0),
-    }];
+    let mut out = vec![Col { column: Column::Name, name: "Name", x: name_x, w: (name_end - name_x).max(0) }];
     if let Some(o) = origin {
         let (x, w) = o.unwrap_or((size_x, 0));
-        out.push(Col {
-            column: Column::Location,
-            name: if trash {
-                "Original location"
-            } else {
-                "Location"
-            },
-            x,
-            w,
-        });
+        out.push(Col { column: Column::Location, name: if trash { "Original location" } else { "Location" }, x, w });
     }
     let date = if trash {
         "Deleted"
@@ -2023,18 +1417,8 @@ fn columns(app: &App, l: &Layout) -> Vec<Col> {
     } else {
         "Modified"
     };
-    out.push(Col {
-        column: Column::Size,
-        name: "Size",
-        x: size_x,
-        w: l.col_size,
-    });
-    out.push(Col {
-        column: Column::Modified,
-        name: date,
-        x: date_x,
-        w: l.col_date,
-    });
+    out.push(Col { column: Column::Size, name: "Size", x: size_x, w: l.col_size });
+    out.push(Col { column: Column::Modified, name: date, x: date_x, w: l.col_date });
     out
 }
 
@@ -2042,30 +1426,15 @@ fn columns(app: &App, l: &Layout) -> Vec<Col> {
 /// and nothing sorts by where a row is.
 fn heading(app: &App, l: &Layout, c: &Col) -> Node {
     // The Name heading starts left of the names, over their icons, as it's drawn.
-    let x = if c.column == Column::Name {
-        l.header.x + app.px(spacing::SPACE_14)
-    } else {
-        c.x
-    };
-    let n = Node::new(
-        c.column.heading(),
-        Role::ColumnHeader,
-        c.name,
-        Rect::new(x, l.header.y, c.x + c.w - x, l.header.h),
-        FRAME,
-    )
-    .showing(c.w > 0);
+    let x = if c.column == Column::Name { l.header.x + app.px(spacing::SPACE_14) } else { c.x };
+    let n = Node::new(c.column.heading(), Role::ColumnHeader, c.name, Rect::new(x, l.header.y, c.x + c.w - x, l.header.h), FRAME).showing(c.w > 0);
     let action = match c.column {
         Column::Name => click("Sort by name", "<Control>1"),
         Column::Size => click("Sort by size", "<Control>2"),
         Column::Modified => click("Sort by date", "<Control>3"),
         Column::Location => return n,
     };
-    if app.is_recent_view() {
-        n
-    } else {
-        n.doing(action)
-    }
+    if app.is_recent_view() { n } else { n.doing(action) }
 }
 
 /// The sidebar's children, its headings among its places, and the parts in it: the places,
@@ -2085,12 +1454,7 @@ fn sidebar(app: &App, l: &Layout, mut places: Vec<Node>) -> (Vec<u64>, Vec<Node>
                 "Network" => HEADING_NETWORK,
                 _ => HEADING_PLACES,
             };
-            let r = Rect::new(
-                l.sidebar.x,
-                app.place_top(i) - heading_h,
-                l.sidebar.w,
-                heading_h,
-            );
+            let r = Rect::new(l.sidebar.x, app.place_top(i) - heading_h, l.sidebar.w, heading_h);
             side.push(id);
             extra.push(Node::new(id, Role::Heading, label, r, SIDEBAR).showing(in_view(r)));
         }
@@ -2098,25 +1462,9 @@ fn sidebar(app: &App, l: &Layout, mut places: Vec<Node>) -> (Vec<u64>, Vec<Node>
         let Some(r) = app.eject_rect(i) else { continue };
         let id = EJECT0 + i as u64;
         let button = if let Some(v) = app.places.get(i).and_then(|p| p.volume.as_ref()) {
-            Node::new(
-                id,
-                Role::PushButton,
-                app.eject_label(i).unwrap_or_default(),
-                r,
-                n.id,
-            )
-            .enabled(!app.drive_busy(v))
-            .doing(click("Eject the drive", ""))
+            Node::new(id, Role::PushButton, app.eject_label(i).unwrap_or_default(), r, n.id).enabled(!app.drive_busy(v)).doing(click("Eject the drive", ""))
         } else if let Some(share) = app.share_at(i) {
-            Node::new(
-                id,
-                Role::PushButton,
-                app.eject_label(i).unwrap_or_default(),
-                r,
-                n.id,
-            )
-            .enabled(!app.shares_busy.contains(&share.path))
-            .doing(click("Disconnect the share", ""))
+            Node::new(id, Role::PushButton, app.eject_label(i).unwrap_or_default(), r, n.id).enabled(!app.shares_busy.contains(&share.path)).doing(click("Disconnect the share", ""))
         } else {
             continue;
         };
@@ -2131,48 +1479,22 @@ fn sidebar(app: &App, l: &Layout, mut places: Vec<Node>) -> (Vec<u64>, Vec<Node>
 /// each one in it, with the one picked by Up, Down or Tab selected. Picking one puts it in the
 /// field, which is what a screen reader hears; the list says what else there is.
 fn suggestions(app: &mut App) -> Vec<Node> {
-    let Some((r, _)) = app.suggestions_rect() else {
-        return Vec::new();
-    };
-    let Some(sc) = app.suggest_scroller() else {
-        return Vec::new();
-    };
-    let Some(s) = app.suggest.as_ref() else {
-        return Vec::new();
-    };
-    let action = if s.folders {
-        "Go to it"
-    } else {
-        "Connect to it"
-    };
+    let Some((r, _)) = app.suggestions_rect() else { return Vec::new() };
+    let Some(sc) = app.suggest_scroller() else { return Vec::new() };
+    let Some(s) = app.suggest.as_ref() else { return Vec::new() };
+    let action = if s.folders { "Go to it" } else { "Connect to it" };
     // One scrolled out of view keeps where it would be, and isn't showing.
     let items: Vec<Node> = (0..s.items.len())
         .map(|i| {
             let rect = sc.item(i);
-            Node::new(
-                SUGGESTION0 + i as u64,
-                Role::ListItem,
-                s.label(i).to_string(),
-                rect,
-                SUGGESTIONS,
-            )
-            .selected(s.at == Some(i))
-            .showing(sc.shows(i))
-            .doing(click(action, ""))
+            Node::new(SUGGESTION0 + i as u64, Role::ListItem, s.label(i).to_string(), rect, SUGGESTIONS).selected(s.at == Some(i)).showing(sc.shows(i)).doing(click(action, ""))
         })
         .collect();
     let list = if s.folders {
-        let more = if s.more > 0 {
-            format!("{}. ", crate::connect::more_label(s.more))
-        } else {
-            String::new()
-        };
-        Node::new(SUGGESTIONS, Role::List, "Folders", r, FRAME).described(format!(
-            "{more}Tab completes the name, Up and Down pick one"
-        ))
+        let more = if s.more > 0 { format!("{}. ", crate::connect::more_label(s.more)) } else { String::new() };
+        Node::new(SUGGESTIONS, Role::List, "Folders", r, FRAME).described(format!("{more}Tab completes the name, Up and Down pick one"))
     } else {
-        Node::new(SUGGESTIONS, Role::List, "Recent servers", r, FRAME)
-            .described("Up and Down pick one, Shift+Delete forgets it")
+        Node::new(SUGGESTIONS, Role::List, "Recent servers", r, FRAME).described("Up and Down pick one, Shift+Delete forgets it")
     };
     let mut out = vec![list.with_children(items.iter().map(|n| n.id).collect())];
     out.extend(items);
@@ -2184,39 +1506,15 @@ fn suggestions(app: &mut App) -> Vec<Node> {
 fn path_bar(app: &mut App, l: &Layout) -> (Node, Vec<Node>) {
     let typing = matches!(app.edit, Edit::Path(_));
     let laid = if typing { Vec::new() } else { app.crumbs() };
-    let crumbs: Vec<Node> = app
-        .crumb_parts()
-        .into_iter()
-        .enumerate()
-        .map(|(i, (_, path))| {
+    let crumbs: Vec<Node> = app.crumb_parts().into_iter().enumerate().map(|(i, (_, path))| {
             // As tall as the toolbar, which is how much of it takes the crumb's clicks.
-            let at = laid
-                .iter()
-                .find(|(_, _, p)| *p == path)
-                .map(|&(x, w, _)| Rect::new(x, l.toolbar.y, w, l.toolbar.h));
-            Node::new(
-                CRUMB0 + i as u64,
-                Role::Link,
-                app.crumb_label(&path),
-                at.unwrap_or_default(),
-                PATH,
-            )
-            .selected(path == app.dir)
-            .showing(at.is_some() && !typing)
-            .doing(Action::new("jump", "Go to this folder", ""))
+            let at = laid.iter().find(|(_, _, p)| *p == path).map(|&(x, w, _)| Rect::new(x, l.toolbar.y, w, l.toolbar.h));
+            Node::new(CRUMB0 + i as u64, Role::Link, app.crumb_label(&path), at.unwrap_or_default(), PATH).selected(path == app.dir).showing(at.is_some() && !typing).doing(Action::new("jump", "Go to this folder", ""))
         })
         .collect();
     let x = laid.first().map_or(l.toolbar.x, |c| c.0);
     let right = laid.last().map_or(x, |c| c.0 + c.1);
-    let bar = Node::new(
-        PATH,
-        Role::List,
-        "Path",
-        Rect::new(x, 0, right - x, l.toolbar.h),
-        FRAME,
-    )
-    .showing(!typing)
-    .with_children(crumbs.iter().map(|n| n.id).collect());
+    let bar = Node::new(PATH, Role::List, "Path", Rect::new(x, 0, right - x, l.toolbar.h), FRAME).showing(!typing).with_children(crumbs.iter().map(|n| n.id).collect());
     (bar, crumbs)
 }
 
@@ -2231,111 +1529,35 @@ fn panel(app: &App, l: &Layout) -> (Node, Vec<Node>, News) {
     let close = |k: usize| app.panel_close_rect(k);
     for (k, j) in app.visible_jobs().enumerate() {
         let p = &j.job.progress;
-        let (total, done) = (
-            p.total_bytes.load(Ordering::Relaxed),
-            p.done_bytes.load(Ordering::Relaxed),
-        );
-        let (items, done_items) = (
-            p.total_items.load(Ordering::Relaxed),
-            p.done_items.load(Ordering::Relaxed),
-        );
+        let (total, done) = (p.total_bytes.load(Ordering::Relaxed), p.done_bytes.load(Ordering::Relaxed));
+        let (items, done_items) = (p.total_items.load(Ordering::Relaxed), p.done_items.load(Ordering::Relaxed));
         let scanning = p.scanning.load(Ordering::Relaxed);
         let stopping = j.job.is_cancelled();
         // By bytes, or by items when there are no bytes to count.
-        let percent = if scanning {
-            None
-        } else {
-            (done.min(total) * 100)
-                .checked_div(total)
-                .or_else(|| (done_items.min(items) * 100).checked_div(items))
-                .map(|p| p as u8)
-        };
+        let percent = if scanning { None } else { (done.min(total) * 100).checked_div(total).or_else(|| (done_items.min(items) * 100).checked_div(items)).map(|p| p as u8) };
         // As the panel says it.
         let progress = if stopping {
             "stopping".to_string()
         } else if scanning {
             "measuring".to_string()
         } else if total > 0 {
-            format!(
-                "{} of {}",
-                crate::format::size(done),
-                crate::format::size(total)
-            )
+            format!("{} of {}", crate::format::size(done), crate::format::size(total))
         } else {
             String::new()
         };
         let shown = k < 4;
-        parts.push(
-            Node::new(
-                JOB0 + j.job.id,
-                Role::ProgressBar,
-                j.job.label.clone(),
-                place(k),
-                NOTICES,
-            )
-            .showing(shown),
-        );
-        parts.push(
-            Node::new(
-                STOP0 + j.job.id,
-                Role::PushButton,
-                "Stop",
-                close(k),
-                NOTICES,
-            )
-            .described(j.job.label.clone())
-            .showing(shown)
-            .enabled(!stopping)
-            .doing(click("Stop the job", "")),
-        );
-        jobs.push(JobNews {
-            id: j.job.id,
-            label: j.job.label.clone(),
-            percent,
-            progress,
-            stopping,
-        });
+        parts.push(Node::new(JOB0 + j.job.id, Role::ProgressBar, j.job.label.clone(), place(k), NOTICES).showing(shown));
+        parts.push(Node::new(STOP0 + j.job.id, Role::PushButton, "Stop", close(k), NOTICES).described(j.job.label.clone()).showing(shown).enabled(!stopping).doing(click("Stop the job", "")));
+        jobs.push(JobNews { id: j.job.id, label: j.job.label.clone(), percent, progress, stopping });
     }
     let first = jobs.len().min(4);
     for (i, text) in app.notices.iter().enumerate() {
         let shown = i < 4;
-        parts.push(
-            Node::new(
-                NOTICE0 + i as u64,
-                Role::Label,
-                text.clone(),
-                place(first + i),
-                NOTICES,
-            )
-            .showing(shown),
-        );
-        parts.push(
-            Node::new(
-                DISMISS0 + i as u64,
-                Role::PushButton,
-                "Dismiss",
-                close(first + i),
-                NOTICES,
-            )
-            .described(text.clone())
-            .showing(shown)
-            .doing(click("Dismiss the notice", "")),
-        );
+        parts.push(Node::new(NOTICE0 + i as u64, Role::Label, text.clone(), place(first + i), NOTICES).showing(shown));
+        parts.push(Node::new(DISMISS0 + i as u64, Role::PushButton, "Dismiss", close(first + i), NOTICES).described(text.clone()).showing(shown).doing(click("Dismiss the notice", "")));
     }
-    let panel = Node::new(NOTICES, Role::Panel, "Notices", l.notices, FRAME)
-        .showing(l.notices.h > 0)
-        .with_children(parts.iter().map(|n| n.id).collect());
-    let news = News {
-        posted: app.notices_posted,
-        notices: app.notices.clone(),
-        info: app.info_notices.clone(),
-        jobs,
-        ended: app.jobs_ended.clone(),
-        name_refused: app.name_refused.clone(),
-        gone_said: app.gone_said.clone(),
-        tabs_said: app.tabs.said.clone(),
-        caret_mode: false,
-    };
+    let panel = Node::new(NOTICES, Role::Panel, "Notices", l.notices, FRAME).showing(l.notices.h > 0).with_children(parts.iter().map(|n| n.id).collect());
+    let news = News { posted: app.notices_posted, notices: app.notices.clone(), info: app.info_notices.clone(), jobs, ended: app.jobs_ended.clone(), name_refused: app.name_refused.clone(), gone_said: app.gone_said.clone(), tabs_said: app.tabs.said.clone(), caret_mode: false };
     (panel, parts, news)
 }
 
@@ -2345,17 +1567,7 @@ mod tests {
 
     fn rows(n: usize, scroll: f64) -> Rows {
         let order: Vec<u32> = (0..n as u32).rev().collect();
-        Rows {
-            era: 1,
-            listing: None,
-            order: Arc::new(order),
-            index: Arc::default(),
-            selected: Arc::new(vec![0b100]),
-            area: Rect::new(10, 100, 300, 200),
-            row_h: 20,
-            scroll,
-            ..Rows::default()
-        }
+        Rows { era: 1, listing: None, order: Arc::new(order), index: Arc::default(), selected: Arc::new(vec![0b100]), area: Rect::new(10, 100, 300, 200), row_h: 20, scroll, ..Rows::default() }
     }
 
     #[test]
@@ -2372,57 +1584,23 @@ mod tests {
     #[test]
     fn only_whats_open_over_the_window_can_be_used() {
         let n = |id, parent| Node::new(id, Role::PushButton, "", Rect::default(), parent);
-        let fixed = vec![
-            n(FRAME, 0).with_children(vec![BACK, DIALOG]),
-            n(BACK, FRAME),
-            n(DIALOG, FRAME).with_children(vec![DIALOG_BUTTON0]),
-            n(DIALOG_BUTTON0, DIALOG),
-        ];
-        let mut s = Snapshot {
-            fixed,
-            rows: rows(3, 0.0),
-            focus: Focus::Node(BACK),
-            window_focused: true,
-            dir: Arc::default(),
-            text_geometry: Vec::new(),
-            edit_gen: 0,
-            news: News::default(),
-            modal: None,
-        };
+        let fixed = vec![n(FRAME, 0).with_children(vec![BACK, DIALOG]), n(BACK, FRAME), n(DIALOG, FRAME).with_children(vec![DIALOG_BUTTON0]), n(DIALOG_BUTTON0, DIALOG)];
+        let mut s = Snapshot { fixed, rows: rows(3, 0.0), focus: Focus::Node(BACK), window_focused: true, dir: Arc::default(), text_geometry: Vec::new(), edit_gen: 0, news: News::default(), modal: None };
         assert!(!s.behind(BACK) && !s.rows_behind(), "nothing's open");
-        s.modal = Some(Modal {
-            id: DIALOG,
-            default: Some(DIALOG_BUTTON0),
-            asked: None,
-        });
+        s.modal = Some(Modal { id: DIALOG, default: Some(DIALOG_BUTTON0), asked: None });
         assert!(s.behind(BACK) && s.rows_behind());
-        assert!(
-            !s.behind(DIALOG) && !s.behind(DIALOG_BUTTON0),
-            "the dialog and what's in it"
-        );
+        assert!(!s.behind(DIALOG) && !s.behind(DIALOG_BUTTON0), "the dialog and what's in it");
         assert!(!s.behind(FRAME), "nor the window around it");
     }
 
     #[test]
     fn a_fields_characters_are_found_by_place() {
-        let g = TextGeometry {
-            measured: Arc::default(),
-            edges: vec![10, 17, 25, 31],
-            line: Rect::new(0, 20, 100, 16),
-        };
+        let g = TextGeometry { measured: Arc::default(), edges: vec![10, 17, 25, 31], line: Rect::new(0, 20, 100, 16) };
         assert_eq!(g.char_rect(1), Rect::new(17, 20, 8, 16));
-        assert_eq!(
-            g.char_rect(3),
-            Rect::new(31, 20, 0, 16),
-            "past the end, an empty box"
-        );
+        assert_eq!(g.char_rect(3), Rect::new(31, 20, 0, 16), "past the end, an empty box");
         assert_eq!(g.char_at(17, 20), Some(1));
         assert_eq!(g.char_at(30, 35), Some(2));
-        assert_eq!(
-            (g.char_at(31, 25), g.char_at(9, 25), g.char_at(12, 36)),
-            (None, None, None),
-            "beside the text, or below the line"
-        );
+        assert_eq!((g.char_at(31, 25), g.char_at(9, 25), g.char_at(12, 36)), (None, None, None), "beside the text, or below the line");
     }
 
     #[test]
@@ -2431,10 +1609,7 @@ mod tests {
         let mut b = a.clone();
         assert_eq!(a, b);
         b.order = Arc::new(a.order.to_vec());
-        assert_ne!(
-            a, b,
-            "a new order is a change, even with the same contents: the link shares it while nothing changes"
-        );
+        assert_ne!(a, b, "a new order is a change, even with the same contents: the link shares it while nothing changes");
         let mut c = a.clone();
         c.era += 1;
         assert_ne!(a, c);

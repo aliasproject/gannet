@@ -71,10 +71,7 @@ pub fn parse(text: &[u8]) -> Vec<Pin> {
         if let Some(path) = line_path(line)
             && !out.iter().any(|p| p.path == path)
         {
-            out.push(Pin {
-                path,
-                label: line_label(line),
-            });
+            out.push(Pin { path, label: line_label(line) });
         }
     }
     out
@@ -101,12 +98,7 @@ fn insert(lines: &mut Vec<Vec<u8>>, new: Vec<Vec<u8>>, at: &Spot) {
         Spot::Before(p) => lines.iter().position(|l| line_path(l).as_ref() == Some(p)),
         Spot::End => None,
     };
-    let i = before.unwrap_or_else(|| {
-        lines
-            .iter()
-            .rposition(|l| line_path(l).is_some())
-            .map_or(lines.len(), |i| i + 1)
-    });
+    let i = before.unwrap_or_else(|| lines.iter().rposition(|l| line_path(l).is_some()).map_or(lines.len(), |i| i + 1));
     lines.splice(i..i, new);
 }
 
@@ -125,22 +117,14 @@ pub fn with_added(text: &[u8], paths: &[PathBuf], at: &Spot) -> Option<Vec<u8>> 
         return None;
     }
     let mut all: Vec<Vec<u8>> = lines(text).into_iter().map(<[u8]>::to_vec).collect();
-    insert(
-        &mut all,
-        new.iter().map(|p| to_file_uri(p).into_bytes()).collect(),
-        at,
-    );
+    insert(&mut all, new.iter().map(|p| to_file_uri(p).into_bytes()).collect(), at);
     Some(join(&all))
 }
 
 /// The file with `path` unpinned, wherever it's named. `None` if it wasn't pinned.
 pub fn without(text: &[u8], path: &Path) -> Option<Vec<u8>> {
     let all = lines(text);
-    let kept: Vec<Vec<u8>> = all
-        .iter()
-        .filter(|l| line_path(l).as_deref() != Some(path))
-        .map(|l| l.to_vec())
-        .collect();
+    let kept: Vec<Vec<u8>> = all.iter().filter(|l| line_path(l).as_deref() != Some(path)).map(|l| l.to_vec()).collect();
     (kept.len() != all.len()).then(|| join(&kept))
 }
 
@@ -151,15 +135,9 @@ pub fn with_moved(text: &[u8], path: &Path, at: &Spot) -> Option<Vec<u8>> {
         return None;
     }
     let all = lines(text);
-    let first = all
-        .iter()
-        .position(|l| line_path(l).as_deref() == Some(path))?;
+    let first = all.iter().position(|l| line_path(l).as_deref() == Some(path))?;
     let line = all[first].to_vec();
-    let mut kept: Vec<Vec<u8>> = all
-        .iter()
-        .filter(|l| line_path(l).as_deref() != Some(path))
-        .map(|l| l.to_vec())
-        .collect();
+    let mut kept: Vec<Vec<u8>> = all.iter().filter(|l| line_path(l).as_deref() != Some(path)).map(|l| l.to_vec()).collect();
     insert(&mut kept, vec![line], at);
     let out = join(&kept);
     (parse(&out) != parse(text)).then_some(out)
@@ -173,9 +151,7 @@ pub fn edit(file: &Path, change: impl FnOnce(&[u8]) -> Option<Vec<u8>>) -> std::
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e),
     };
-    let Some(new) = change(&text) else {
-        return Ok(false);
-    };
+    let Some(new) = change(&text) else { return Ok(false) };
     save(file, &new)?;
     Ok(true)
 }
@@ -188,9 +164,7 @@ pub fn save(file: &Path, text: &[u8]) -> std::io::Result<()> {
         Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(file)?,
         _ => file.to_path_buf(),
     };
-    let dir = file
-        .parent()
-        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let dir = file.parent().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
     std::fs::create_dir_all(dir)?;
     let mut name = b".".to_vec();
     name.extend_from_slice(file.file_name().map_or(&b"bookmarks"[..], |n| n.as_bytes()));
@@ -224,96 +198,40 @@ mod tests {
     const SAMPLE: &[u8] = b"file:///home/me/Projects\nsftp://server/srv Server\nfile:///home/me/My%20Music Tunes\nfile:///home/me/Projects/\n\nfile:///home/me/Notes\n";
 
     fn paths(text: &[u8]) -> Vec<String> {
-        parse(text)
-            .into_iter()
-            .map(|p| p.path.to_string_lossy().into_owned())
-            .collect()
+        parse(text).into_iter().map(|p| p.path.to_string_lossy().into_owned()).collect()
     }
 
     #[test]
     fn only_local_folders_are_pins_each_once_with_their_labels() {
         let pins = parse(SAMPLE);
-        assert_eq!(
-            paths(SAMPLE),
-            ["/home/me/Projects", "/home/me/My Music", "/home/me/Notes"]
-        );
+        assert_eq!(paths(SAMPLE), ["/home/me/Projects", "/home/me/My Music", "/home/me/Notes"]);
         assert_eq!(pins[1].label.as_deref(), Some("Tunes"));
-        assert_eq!(
-            pins.iter().map(Pin::name).collect::<Vec<_>>(),
-            ["Projects", "Tunes", "Notes"]
-        );
-        assert_eq!(
-            parse(b"file://localhost/srv/x\r\nfile:relative\n  \nnot a uri\n"),
-            [Pin {
-                path: "/srv/x".into(),
-                label: None
-            }]
-        );
+        assert_eq!(pins.iter().map(Pin::name).collect::<Vec<_>>(), ["Projects", "Tunes", "Notes"]);
+        assert_eq!(parse(b"file://localhost/srv/x\r\nfile:relative\n  \nnot a uri\n"), [Pin { path: "/srv/x".into(), label: None }]);
     }
 
     #[test]
     fn adding_keeps_every_other_line_as_it_was() {
-        let out = with_added(
-            SAMPLE,
-            &["/home/me/Work Stuff".into()],
-            &Spot::Before("/home/me/My Music".into()),
-        )
-        .unwrap();
+        let out = with_added(SAMPLE, &["/home/me/Work Stuff".into()], &Spot::Before("/home/me/My Music".into())).unwrap();
         assert_eq!(out, b"file:///home/me/Projects\nsftp://server/srv Server\nfile:///home/me/Work%20Stuff\nfile:///home/me/My%20Music Tunes\nfile:///home/me/Projects/\n\nfile:///home/me/Notes\n");
         // At the end, after the last pin, and a file with no newline at its end gets one.
         let out = with_added(b"file:///a\nsmb://host/share", &["/b".into()], &Spot::End).unwrap();
         assert_eq!(out, b"file:///a\nfile:///b\nsmb://host/share\n");
-        assert_eq!(
-            with_added(b"", &["/b".into(), "/c".into()], &Spot::End).unwrap(),
-            b"file:///b\nfile:///c\n"
-        );
+        assert_eq!(with_added(b"", &["/b".into(), "/c".into()], &Spot::End).unwrap(), b"file:///b\nfile:///c\n");
     }
 
     #[test]
     fn crlf_lines_stay_crlf() {
-        let out = with_added(
-            b"file:///a\r\nsftp://h/x Server\r\n",
-            &["/b".into()],
-            &Spot::Before("/a".into()),
-        )
-        .unwrap();
+        let out = with_added(b"file:///a\r\nsftp://h/x Server\r\n", &["/b".into()], &Spot::Before("/a".into())).unwrap();
         assert_eq!(out, b"file:///b\nfile:///a\r\nsftp://h/x Server\r\n");
-        assert_eq!(
-            parse(&out),
-            [
-                Pin {
-                    path: "/b".into(),
-                    label: None
-                },
-                Pin {
-                    path: "/a".into(),
-                    label: None
-                }
-            ]
-        );
+        assert_eq!(parse(&out), [Pin { path: "/b".into(), label: None }, Pin { path: "/a".into(), label: None }]);
     }
 
     #[test]
     fn a_folder_is_only_pinned_once() {
-        assert_eq!(
-            with_added(SAMPLE, &["/home/me/Projects/".into()], &Spot::End),
-            None
-        );
-        let out = with_added(
-            SAMPLE,
-            &["/home/me/Notes".into(), "/x".into(), "/x".into()],
-            &Spot::End,
-        )
-        .unwrap();
-        assert_eq!(
-            paths(&out),
-            [
-                "/home/me/Projects",
-                "/home/me/My Music",
-                "/home/me/Notes",
-                "/x"
-            ]
-        );
+        assert_eq!(with_added(SAMPLE, &["/home/me/Projects/".into()], &Spot::End), None);
+        let out = with_added(SAMPLE, &["/home/me/Notes".into(), "/x".into(), "/x".into()], &Spot::End).unwrap();
+        assert_eq!(paths(&out), ["/home/me/Projects", "/home/me/My Music", "/home/me/Notes", "/x"]);
     }
 
     #[test]
@@ -331,31 +249,13 @@ mod tests {
 
     #[test]
     fn moving_keeps_the_label_and_other_lines() {
-        let out = with_moved(
-            SAMPLE,
-            Path::new("/home/me/My Music"),
-            &Spot::Before("/home/me/Projects".into()),
-        )
-        .unwrap();
+        let out = with_moved(SAMPLE, Path::new("/home/me/My Music"), &Spot::Before("/home/me/Projects".into())).unwrap();
         assert_eq!(out, b"file:///home/me/My%20Music Tunes\nfile:///home/me/Projects\nsftp://server/srv Server\nfile:///home/me/Projects/\n\nfile:///home/me/Notes\n");
         let out = with_moved(SAMPLE, Path::new("/home/me/Projects"), &Spot::End).unwrap();
-        assert_eq!(
-            paths(&out),
-            ["/home/me/My Music", "/home/me/Notes", "/home/me/Projects"]
-        );
+        assert_eq!(paths(&out), ["/home/me/My Music", "/home/me/Notes", "/home/me/Projects"]);
         // Where it already is, or gone: nothing to write.
-        assert_eq!(
-            with_moved(
-                SAMPLE,
-                Path::new("/home/me/Projects"),
-                &Spot::Before("/home/me/My Music".into())
-            ),
-            None
-        );
-        assert_eq!(
-            with_moved(SAMPLE, Path::new("/home/me/Notes"), &Spot::End),
-            None
-        );
+        assert_eq!(with_moved(SAMPLE, Path::new("/home/me/Projects"), &Spot::Before("/home/me/My Music".into())), None);
+        assert_eq!(with_moved(SAMPLE, Path::new("/home/me/Notes"), &Spot::End), None);
         assert_eq!(with_moved(SAMPLE, Path::new("/gone"), &Spot::End), None);
     }
 
@@ -368,26 +268,10 @@ mod tests {
         assert_eq!(std::fs::read(&file).unwrap(), b"file:///a\n");
         // Another program adds a line between Gannet's read and its next edit.
         std::fs::write(&file, b"file:///a\nsftp://h/x\n").unwrap();
-        assert!(
-            edit(&file, |t| with_added(
-                t,
-                &["/b".into()],
-                &Spot::Before("/a".into())
-            ))
-            .unwrap()
-        );
-        assert_eq!(
-            std::fs::read(&file).unwrap(),
-            b"file:///b\nfile:///a\nsftp://h/x\n"
-        );
-        assert!(
-            !edit(&file, |t| without(t, Path::new("/nothing"))).unwrap(),
-            "nothing to write"
-        );
-        let left: Vec<_> = std::fs::read_dir(file.parent().unwrap())
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
+        assert!(edit(&file, |t| with_added(t, &["/b".into()], &Spot::Before("/a".into()))).unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), b"file:///b\nfile:///a\nsftp://h/x\n");
+        assert!(!edit(&file, |t| without(t, Path::new("/nothing"))).unwrap(), "nothing to write");
+        let left: Vec<_> = std::fs::read_dir(file.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(left, ["bookmarks"], "no temporary file is left behind");
     }
 
@@ -398,10 +282,7 @@ mod tests {
         let file = s.file("gtk-3.0/bookmarks", b"file:///a\n");
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(edit(&file, |t| with_added(t, &["/b".into()], &Spot::End)).unwrap());
-        assert_eq!(
-            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
     #[test]
@@ -412,12 +293,7 @@ mod tests {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&real, &file).unwrap();
         assert!(edit(&file, |t| with_added(t, &["/b".into()], &Spot::End)).unwrap());
-        assert!(
-            std::fs::symlink_metadata(&file)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
+        assert!(std::fs::symlink_metadata(&file).unwrap().file_type().is_symlink());
         assert_eq!(std::fs::read(&real).unwrap(), b"file:///a\nfile:///b\n");
     }
 
