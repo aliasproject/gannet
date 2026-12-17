@@ -1111,7 +1111,7 @@ pub mod size {
     /// The sidebar's width, at most a third of the window.
     pub const SIDEBAR: f32 = 190.0;
 
-    /// The preview pane's width until it's dragged to another (crates/app/src/pane.rs).
+    /// The preview pane's width until it's dragged to another (crates/app/src/preview/pane.rs).
     pub const PANE_WIDTH: f32 = 320.0;
 
     /// The narrowest the preview pane gets. With less room than this beside the list, it hides.
