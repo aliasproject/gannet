@@ -10,6 +10,7 @@ mod doc;
 mod drives;
 mod docview;
 mod syntax;
+mod tabs;
 mod field;
 mod format;
 mod format_drive;
@@ -948,7 +949,11 @@ mod bench {
             }
         };
         format!(
-            "{{\"name_field\":{},\"large\":{},\"nav\":{},\"crumbs\":{},\"row_h\":{},\"header\":{},\"places\":{},\"ejects\":{},\"closes\":{},\"menu\":{},\"submenu\":{},\"gone\":{},\"dialog_line\":{},\"empty_trash\":{},\"info_open\":{},\"dialog_ticked\":{},\"format\":{},\"dialog\":{},\"caret\":{}}}",
+            "{{\"tabs\":{},\"tab\":{},\"tab_rects\":{},\"new_tab\":{},\"name_field\":{},\"large\":{},\"nav\":{},\"crumbs\":{},\"row_h\":{},\"header\":{},\"places\":{},\"ejects\":{},\"closes\":{},\"menu\":{},\"submenu\":{},\"gone\":{},\"dialog_line\":{},\"empty_trash\":{},\"info_open\":{},\"dialog_ticked\":{},\"format\":{},\"dialog\":{},\"caret\":{}}}",
+            list(a.tab_labels().into_iter()),
+            a.tabs.at(),
+            rects(a.tab_strip().map(|s| (0..a.tabs.len()).map(|i| s.tab(i)).collect()).unwrap_or_default()),
+            optional(a.tab_strip().map(|s| s.new)),
             a.name_field_rect().map_or_else(|| "null".to_string(), rect),
             a.large_targets,
             rects((0..3).map(|i| a.nav_rect(i)).collect()),

@@ -1090,6 +1090,15 @@ pub mod size {
     /// The Trash's bar under the toolbar, with Empty Trash.
     pub const TRASH_BAR: f32 = 44.0;
 
+    /// The bar of tabs over the list, which shows from the second tab. A tab, its close button, the new tab button and the arrows are each this tall.
+    pub const TAB_BAR: f32 = 44.0;
+
+    /// The narrowest a tab gets. When all of them don't fit even so, the bar scrolls.
+    pub const TAB_MIN_WIDTH: f32 = 120.0;
+
+    /// How wide a tab is when there's room.
+    pub const TAB_MAX_WIDTH: f32 = 200.0;
+
     /// The status bar's height.
     pub const STATUS_BAR: f32 = 26.0;
 

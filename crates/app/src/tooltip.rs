@@ -108,7 +108,7 @@ impl App {
     }
 
     fn tip_spot(h: Hit) -> Option<Spot> {
-        matches!(h, Hit::Back | Hit::Forward | Hit::Up | Hit::Crumb(_) | Hit::Place(_) | Hit::Eject(_) | Hit::Row(_) | Hit::JobCancel(_) | Hit::NoticeClose(_)).then_some(Spot::At(h))
+        matches!(h, Hit::Back | Hit::Forward | Hit::Up | Hit::Tab(_) | Hit::CloseTab(_) | Hit::NewTab | Hit::EarlierTabs | Hit::LaterTabs | Hit::Crumb(_) | Hit::Place(_) | Hit::Eject(_) | Hit::Row(_) | Hit::JobCancel(_) | Hit::NoticeClose(_)).then_some(Spot::At(h))
     }
 
     /// Whether `x`, `y`, which would be `hit`, is on the tooltip and not on what it's about: what's
@@ -281,6 +281,18 @@ impl App {
             Hit::Back => about("Back (Alt+Left)".into(), self.nav_rect(0), Side::Below),
             Hit::Forward => about("Forward (Alt+Right)".into(), self.nav_rect(1), Side::Below),
             Hit::Up => about("Up (Alt+Up)".into(), self.nav_rect(2), Side::Below),
+            Hit::NewTab => about("New tab (Ctrl+T)".into(), self.tab_strip()?.new, Side::Below),
+            Hit::EarlierTabs => about("Earlier tabs".into(), self.tab_strip()?.arrows?.0, Side::Below),
+            Hit::LaterTabs => about("Later tabs".into(), self.tab_strip()?.arrows?.1, Side::Below),
+            Hit::CloseTab(i) if i < self.tabs.len() => {
+                let text = if i == self.tabs.at() { "Close tab (Ctrl+W)" } else { "Close tab" };
+                about(text.into(), self.tab_strip()?.close(i), Side::Below)
+            }
+            Hit::Tab(i) => {
+                let (s, label) = (self.tab_strip()?, self.tab_labels().into_iter().nth(i)?);
+                let room = s.close(i).x - s.tab(i).x - self.px(spacing::SPACE_12);
+                (self.text.measure(&label) > room as f32).then(|| About { text: label, anchor: s.tab(i).intersect(s.view), side: Side::Below })
+            }
             Hit::Eject(i) => about(self.eject_label(i)?, self.eject_rect(i)?, Side::Right),
             Hit::JobCancel(i) if i < self.visible_jobs().count().min(4) => about("Stop".into(), self.panel_close_rect(i), Side::Left),
             Hit::NoticeClose(i) if i < self.notices.len().min(4) => about("Dismiss".into(), self.panel_close_rect(self.visible_jobs().count().min(4) + i), Side::Left),

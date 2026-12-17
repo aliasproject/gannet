@@ -42,6 +42,12 @@ pub const GONE_RESTORE: u64 = 9;
 pub const GONE_GO_TO: u64 = 10;
 pub const FORWARD: u64 = 11;
 pub const UP: u64 = 12;
+/// The tab bar, while there are two tabs or more, and its New tab button. A tab and its close
+/// button are by the tab's own number, which it keeps as others come, go and move.
+pub const TABS: u64 = 13;
+pub const NEW_TAB: u64 = 14;
+pub const TAB0: u64 = 1 << 23;
+pub const CLOSE_TAB0: u64 = 1 << 24;
 
 fn gone_id(b: GoneButton) -> u64 {
     if b == GoneButton::Restore { GONE_RESTORE } else { GONE_GO_TO }
@@ -162,6 +168,9 @@ pub enum Role {
     Separator,
     /// One of a group of choices, of which one is picked: its `checked`.
     RadioButton,
+    /// The tab bar, and a tab in it. The one in front is `selected`.
+    TabList,
+    Tab,
 }
 
 /// A thing a part does when a screen reader asks: its name and description, as AT-SPI has
@@ -574,6 +583,8 @@ pub struct News {
     pub name_refused: (u64, String),
     /// How many times the folder showing has gone, and what was said the last time.
     pub gone_said: (u64, String),
+    /// How many times folders have opened in tabs behind this one, and what was said the last time.
+    pub tabs_said: (u64, String),
     /// Whether the preview window's caret mode is on.
     pub caret_mode: bool,
 }
@@ -622,6 +633,9 @@ impl Snapshot {
         // while the list has the keyboard, and isn't sent this time (see `a11y_atspi`).
         if is.gone_said.0 > was.gone_said.0 {
             out.push((is.gone_said.1.clone(), false));
+        }
+        if is.tabs_said.0 > was.tabs_said.0 {
+            out.push((is.tabs_said.1.clone(), false));
         }
         // Caret mode going on or off, whatever turned it: F7, Escape, or another file.
         if is.caret_mode != was.caret_mode {
@@ -778,6 +792,22 @@ impl Shared {
     }
 }
 
+/// The tab bar, its tabs, each with its close button in it, and New tab. Nothing with one tab, when
+/// there's no bar.
+fn tabs(app: &App, l: &Layout) -> Vec<Node> {
+    let Some(s) = app.tab_strip() else { return Vec::new() };
+    let mut out = vec![Node::new(TABS, Role::TabList, "Tabs", l.tab_bar, FRAME)];
+    for (i, label) in app.tab_labels().into_iter().enumerate() {
+        let Some(id) = app.tabs.id(i) else { continue };
+        let (front, shows) = (i == app.tabs.at(), s.tab(i).intersects(s.view));
+        out[0].children.push(TAB0 + id);
+        out.push(Node::new(CLOSE_TAB0 + id, Role::PushButton, format!("Close {label}"), s.close(i), TAB0 + id).showing(shows).doing(click("Close the tab", if front { "<Control>w" } else { "" })));
+        out.push(Node::new(TAB0 + id, Role::Tab, label, s.tab(i), TABS).selected(front).showing(shows).with_children(vec![CLOSE_TAB0 + id]).doing(click("Show the tab", "")));
+    }
+    out.push(Node::new(NEW_TAB, Role::PushButton, "New tab", s.new, FRAME).doing(click("Open a tab on this folder", "<Control>t")));
+    out
+}
+
 /// The UI thread's side: builds a snapshot after each change, while someone is listening.
 pub struct Link {
     pub shared: Arc<Shared>,
@@ -915,6 +945,8 @@ impl Link {
         let empty_trash = app.empty_trash_rect().map(|r| Node::new(EMPTY_TRASH, Role::PushButton, "Empty Trash", r, FRAME).enabled(app.can_empty_trash()).doing(click("Ask to empty the Trash", "")));
         frame_kids.extend(empty_trash.as_ref().map(|n| n.id));
         frame_kids.push(SIDEBAR);
+        let tabs = tabs(app, &l);
+        frame_kids.extend(tabs.iter().filter(|n| n.parent == FRAME).map(|n| n.id));
         frame_kids.extend(headings.iter().map(|n| n.id));
         frame_kids.push(LIST);
         // On the list, where its rows would be.
@@ -941,6 +973,7 @@ impl Link {
             path,
             panel,
         ];
+        fixed.extend(tabs);
         fixed.extend(empty_trash);
         fixed.extend(gone);
         fixed.extend(suggestions);
@@ -1453,7 +1486,7 @@ fn panel(app: &App, l: &Layout) -> (Node, Vec<Node>, News) {
         parts.push(Node::new(DISMISS0 + i as u64, Role::PushButton, "Dismiss", close(first + i), NOTICES).described(text.clone()).showing(shown).doing(click("Dismiss the notice", "")));
     }
     let panel = Node::new(NOTICES, Role::Panel, "Notices", l.notices, FRAME).showing(l.notices.h > 0).with_children(parts.iter().map(|n| n.id).collect());
-    let news = News { posted: app.notices_posted, notices: app.notices.clone(), info: app.info_notices.clone(), jobs, ended: app.jobs_ended.clone(), name_refused: app.name_refused.clone(), gone_said: app.gone_said.clone(), caret_mode: false };
+    let news = News { posted: app.notices_posted, notices: app.notices.clone(), info: app.info_notices.clone(), jobs, ended: app.jobs_ended.clone(), name_refused: app.name_refused.clone(), gone_said: app.gone_said.clone(), tabs_said: app.tabs.said.clone(), caret_mode: false };
     (panel, parts, news)
 }
 

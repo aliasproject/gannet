@@ -51,6 +51,9 @@ impl App {
         if clip.intersects(l.toolbar) {
             self.paint_toolbar(c);
         }
+        if clip.intersects(l.tab_bar) {
+            self.paint_tabs(c);
+        }
         if clip.intersects(l.trash_bar) {
             self.paint_trash_bar(c);
         }
@@ -81,7 +84,7 @@ impl App {
     }
 
     /// The target a drag is over, if it's this row or place.
-    fn is_drop_target(&self, hit: Hit) -> bool {
+    pub(crate) fn is_drop_target(&self, hit: Hit) -> bool {
         matches!(&self.file_drag, Some(FileDrag::Active(ActiveDrag { target: Some(t), .. })) if t.hit == hit) || self.incoming.as_ref().and_then(|i| i.target.as_ref()).is_some_and(|t| t.hit == hit)
     }
 

@@ -42,6 +42,7 @@ use crate::wl::{Cursor, Input, Mods};
 
 pub const BTN_LEFT: u32 = 0x110;
 pub const BTN_RIGHT: u32 = 0x111;
+pub const BTN_MIDDLE: u32 = 0x112;
 pub const BTN_SIDE: u32 = 0x113;
 pub const BTN_EXTRA: u32 = 0x114;
 
@@ -382,6 +383,12 @@ pub enum Hit {
     Place(usize),
     /// A drive's eject button in the sidebar.
     Eject(usize),
+    /// A tab, its close button, and the tab bar's other buttons.
+    Tab(usize),
+    CloseTab(usize),
+    NewTab,
+    EarlierTabs,
+    LaterTabs,
     /// Between pins, where a drag of folders would pin them: in front of the pin this far down
     /// the pins, or after the last. Only a drop target, never under the pointer otherwise.
     PinGap(usize),
@@ -419,7 +426,7 @@ pub enum Hit {
 }
 
 /// How far the pointer has to travel before a press on a row becomes a drag, in logical pixels.
-const DRAG_START: f64 = 6.0;
+pub(crate) const DRAG_START: f64 = 6.0;
 /// How long pointer events can keep arriving after a drag is handed to the compositor.
 const WAYLAND_DRAG_GRACE: Duration = Duration::from_millis(300);
 /// How near the top or bottom of a pin a dragged folder has to be to go between pins rather than
@@ -563,9 +570,9 @@ pub(crate) struct IncomingDrag {
 pub(crate) struct DropTarget {
     pub hit: Hit,
     pub dest: PathBuf,
-    trash: bool,
+    pub(crate) trash: bool,
     /// Where the folders would be pinned, for a drop between pins. `dest` means nothing then.
-    pin: Option<Spot>,
+    pub(crate) pin: Option<Spot>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -620,6 +627,17 @@ pub enum Action {
     Disconnect,
     /// In a chooser, shows the files of the filter at this place in its list.
     ChooseFilter(usize),
+    NewTab,
+    ReopenTab,
+    /// Opens the folders selected in tabs behind this one.
+    OpenInTab,
+    /// For the place whose menu it is.
+    PlaceInTab,
+    /// For the tab whose menu it is.
+    TabLeft,
+    TabRight,
+    CloseTab,
+    CloseOtherTabs,
     /// Opens "Sort by"'s submenu beside the item, rather than closing the menu.
     SortMenu,
     /// A line between two groups of a menu's items, which does nothing.
@@ -803,6 +821,8 @@ pub struct Layout {
     pub toolbar: Rect,
     /// The Trash's own strip under the toolbar, with its count and Empty Trash. Empty elsewhere.
     pub trash_bar: Rect,
+    /// Over the list, with no height until there are two tabs.
+    pub tab_bar: Rect,
     pub sidebar: Rect,
     pub header: Rect,
     pub list: Rect,
@@ -846,7 +866,7 @@ pub struct App {
     /// How many times that's been said, and what was, so a screen reader hears it once each time.
     pub gone_said: (u64, String),
     /// The folder being gone back or forward to, and when it last showed.
-    shown_before: Option<(PathBuf, i64)>,
+    pub(crate) shown_before: Option<(PathBuf, i64)>,
     /// When each folder read lately last showed, so one gone back to that's gone since says so,
     /// and is found in the Trash only among items trashed after it showed. The newest last.
     seen: Vec<(PathBuf, i64)>,
@@ -864,7 +884,7 @@ pub struct App {
     req_search: Option<String>,
     stater: Option<Stater>,
     stats_range: (usize, usize),
-    pending_cursor: Option<Vec<u8>>,
+    pub(crate) pending_cursor: Option<Vec<u8>>,
     pub hold_paint: Option<Instant>,
     pub reload_at: Option<Instant>,
     load_started: Instant,
@@ -876,7 +896,7 @@ pub struct App {
     /// and what it is (`place_identity`). Read through `side_focus`, as places can come and go
     /// while it's there.
     side_cursor: Option<(usize, String)>,
-    anchor: usize,
+    pub(crate) anchor: usize,
     selected: Vec<u64>,
     pub sel_count: usize,
     pub scroll: f64,
@@ -886,10 +906,13 @@ pub struct App {
     side_scroll_at: Option<Instant>,
 
     pub history: History,
+    pub(crate) tabs: crate::tabs::Tabs,
+    /// What to put back in the tab just brought to the front, once its folder's rows are there.
+    pub(crate) tab_view: Option<crate::tabs::View>,
     cache: Vec<Cached>,
     pub places: Vec<Place>,
     /// The places that aren't disks, which stay as they are when drives come and go.
-    standard_places: Vec<Place>,
+    pub(crate) standard_places: Vec<Place>,
     /// Where the system bus is, for udisks2. `None` until drives are being watched.
     pub system_bus: Option<String>,
     /// Where the session bus is, for the desktop portal. `None` until it's being watched.
@@ -999,7 +1022,7 @@ pub struct App {
     /// stays above the first file meanwhile, so the files don't move up and back.
     pub(crate) landing: Option<(String, u64)>,
     /// Goes up whenever the user changes the selection, so a finishing job can tell.
-    selection_epoch: u64,
+    pub(crate) selection_epoch: u64,
     /// Counts the changes started, each of which clears redo.
     change_epoch: u64,
     /// Which field is open: each one opened or closed, and each rename or new folder, is a new
@@ -1205,6 +1228,8 @@ impl App {
             side_scroll: 0.0,
             side_scroll_at: None,
             history: History::default(),
+            tabs: Default::default(),
+            tab_view: None,
             cache: Vec::new(),
             standard_places: places.iter().filter(|p| !matches!(p.kind, PlaceKind::Disk | PlaceKind::Network | PlaceKind::Connect)).cloned().collect(),
             places,
@@ -1386,6 +1411,7 @@ impl App {
         }
         self.clamp_scroll();
         self.clamp_side_scroll();
+        self.tab_reveal();
         // A menu or the suggestions keep the item picked in view, at the new size.
         self.menu_reveal();
         self.suggest_reveal();
@@ -1405,15 +1431,17 @@ impl App {
         let header = self.target(size::HEADER);
         let notice_h = self.panel_row_h() * self.panel_rows() as i32;
         let list_w = w - side;
+        let tab_bar = Rect::new(side, bar, list_w, self.tab_bar_h());
         let strip = if self.trash_bar_shows() { self.px(size::TRASH_BAR) } else { 0 };
-        let trash_bar = Rect::new(side, bar, list_w, strip);
-        let bar = bar + strip;
+        let trash_bar = Rect::new(side, tab_bar.bottom(), list_w, strip);
+        let bar = trash_bar.bottom();
         let top = bar + header;
         let bottom = h - status - notice_h;
         Layout {
-            toolbar: Rect::new(0, 0, w, trash_bar.y),
+            toolbar: Rect::new(0, 0, w, tab_bar.y),
+            tab_bar,
             trash_bar,
-            sidebar: Rect::new(0, trash_bar.y, side, h - trash_bar.y - status),
+            sidebar: Rect::new(0, tab_bar.y, side, h - tab_bar.y - status),
             header: Rect::new(side, bar, list_w, header),
             list: Rect::new(side, top, list_w, (bottom - top).max(0)),
             notices: Rect::new(side, bottom, list_w, notice_h),
@@ -1468,7 +1496,7 @@ impl App {
         self.go(Stop { dir, cursor_name, search: None });
     }
 
-    fn current_stop(&self) -> Stop {
+    pub(crate) fn current_stop(&self) -> Stop {
         // With no cursor showing there's nothing to come back to.
         let cursor_name = if self.cursor_shown { self.listing.as_ref().and_then(|l| self.rows.get(self.cursor).map(|&i| l.key(i).into_owned())) } else { None };
         Stop { dir: self.dir.clone(), cursor_name, search: self.search_query() }
@@ -1476,6 +1504,12 @@ impl App {
 
     /// Shows a folder now if it's cached, and reads it either way.
     pub fn go(&mut self, stop: Stop) {
+        self.show_stop(stop, String::new(), None);
+    }
+
+    /// The same, filtered by `filter` unless it's a search, and with what a tab had selected and
+    /// in view put back.
+    pub(crate) fn show_stop(&mut self, stop: Stop, filter: String, view: Option<crate::tabs::View>) {
         self.rows_changing();
         self.dir = stop.dir;
         // A preview window opened by the list is told the list's order instead.
@@ -1485,7 +1519,8 @@ impl App {
         self.pending_cursor = stop.cursor_name;
         // Back to a search searches again.
         self.search_below = stop.search.is_some();
-        self.filter = stop.search.unwrap_or_default();
+        self.filter = stop.search.unwrap_or(filter);
+        self.tab_view = view;
         self.edit = Edit::None;
         self.suggest = None;
         self.forget_path_folders();
@@ -1558,6 +1593,7 @@ impl App {
         c.listing.forget_watches();
         self.new_stater(c.listing);
         self.place_pending_cursor(true, false);
+        self.restore_tab_view();
         self.request_stats();
         if !same_sort {
             self.rederive(true);
@@ -1744,6 +1780,9 @@ impl App {
             self.clamp_scroll();
         }
         self.place_pending_cursor(true, l.settled);
+        if l.settled {
+            self.restore_tab_view();
+        }
         if !select.is_empty() {
             self.clear_selection();
             let first = select.first().cloned();
@@ -2481,6 +2520,14 @@ impl App {
             Act::Press(BACK) if !self.viewer => self.go_back(),
             Act::Press(crate::a11y::FORWARD) if !self.viewer => self.go_forward(),
             Act::Press(crate::a11y::UP) if !self.viewer => self.go_up(),
+            Act::Press(crate::a11y::NEW_TAB) if self.tabs.len() > 1 => self.new_tab(),
+            // By the tab's own number, so one that's closed since presses nothing.
+            Act::Press(id) if (crate::a11y::TAB0..crate::a11y::TAB0 * 4).contains(&id) => {
+                let close = id >= crate::a11y::CLOSE_TAB0;
+                if let Some(i) = self.tabs.find(id - if close { crate::a11y::CLOSE_TAB0 } else { crate::a11y::TAB0 }) {
+                    if close { self.close_tab(i) } else { self.switch_tab(i) }
+                }
+            }
             Act::Press(crate::a11y::PREVIEW_PLAY) if self.viewer => self.toggle_pause(),
             Act::Press(crate::a11y::PREVIEW_MUTE) if self.viewer => self.toggle_mute(),
             Act::Press(crate::a11y::EMPTY_TRASH) if !self.viewer => self.action(Action::EmptyTrash),
@@ -2754,7 +2801,7 @@ impl App {
         self.selected.get(id as usize / 64).is_some_and(|w| w >> (id % 64) & 1 == 1)
     }
 
-    fn set_selected(&mut self, id: u32, on: bool) {
+    pub(crate) fn set_selected(&mut self, id: u32, on: bool) {
         let Some(w) = self.selected.get_mut(id as usize / 64) else { return };
         let bit = 1u64 << (id % 64);
         if on && *w & bit == 0 {
@@ -2975,6 +3022,14 @@ impl App {
                 self.invalidate(self.layout().header);
             }
             Action::Reload => self.reload(),
+            Action::NewTab => self.new_tab(),
+            Action::ReopenTab => self.reopen_tab(),
+            Action::OpenInTab => self.open_rows_in_tabs(),
+            Action::PlaceInTab => {
+                let folder = self.tabs.place.take();
+                self.open_in_tabs(folder.into_iter().collect());
+            }
+            Action::TabLeft | Action::TabRight | Action::CloseTab | Action::CloseOtherTabs => self.tab_action(a),
             Action::NewWindow => {
                 let hub = self.hub.clone();
                 if let Ok(me) = std::env::current_exe() {
@@ -3093,7 +3148,11 @@ impl App {
 
     /// The Recent view, listing recently used files from wherever they are.
     pub fn is_recent_view(&self) -> bool {
-        self.dir == self.recent_file
+        self.is_recent_dir(&self.dir)
+    }
+
+    pub(crate) fn is_recent_dir(&self, dir: &Path) -> bool {
+        dir == self.recent_file
     }
 
     /// The order rows are in: the one chosen, except in Recent, which is always newest first.
@@ -3191,10 +3250,15 @@ impl App {
 
     /// Back or Forward: a folder that showed before, if it was read, so one gone since says so.
     fn go_again(&mut self, s: Stop) {
-        // Only a folder that was read: a path typed that never was is in the history too.
-        let seen = self.seen.iter().find(|(d, _)| *d == s.dir).cloned();
+        let seen = self.seen_before(&s.dir);
         self.go(s);
         self.shown_before = seen;
+    }
+
+    /// A folder and when it last showed, if it was read: a path typed that never was is in the
+    /// history too.
+    pub(crate) fn seen_before(&self, dir: &Path) -> Option<(PathBuf, i64)> {
+        self.seen.iter().find(|(d, _)| d == dir).cloned()
     }
 
     pub fn go_up(&mut self) {
@@ -4591,6 +4655,7 @@ impl App {
         if mounts.is_empty() {
             return;
         }
+        self.tabs_leave(mounts);
         let here = self.drop_held(mounts, true);
         // The preview window reads the folder of the file it shows, which can be on the drive
         // through a link from anywhere, and it can't be asked where that really is. It's quick to
@@ -4670,7 +4735,11 @@ impl App {
     /// pulled out can still be in the mount table for a moment, so that isn't asked.
     fn set_volumes(&mut self, volumes: Vec<Volume>, leave: bool) {
         let mounts = gannet_core::mounts::read_mounts();
-        let gone = self.volumes.iter().filter_map(|v| v.mount.clone()).filter(|_| leave).find(|m| self.dir.starts_with(m) && !volumes.iter().any(|v| v.mount.as_ref() == Some(m)));
+        let all_gone: Vec<PathBuf> = self.volumes.iter().filter_map(|v| v.mount.clone()).filter(|m| leave && !volumes.iter().any(|v| v.mount.as_ref() == Some(m))).collect();
+        if !all_gone.is_empty() {
+            self.tabs_leave(&all_gone);
+        }
+        let gone = all_gone.into_iter().find(|m| self.dir.starts_with(m));
         // The drive whose passphrase is being asked for has gone.
         if let Some(Dialog::Unlock { volume, waiting: false, .. }) = &self.dialog
             && !volumes.iter().any(|v| v.block == volume.block)
@@ -4708,6 +4777,7 @@ impl App {
 
     /// The window was on a drive that's gone: it goes home.
     fn leave_drive(&mut self, mount: &Path) {
+        self.tabs_leave(&[mount.to_path_buf()]);
         if !self.dir.starts_with(mount) {
             return;
         }
@@ -5093,6 +5163,9 @@ impl App {
             self.places = places;
             self.clamp_side_scroll();
             self.invalidate_all();
+        }
+        if !gone.is_empty() {
+            self.tabs_leave(&gone);
         }
         if !gone.is_empty() && self.drop_held(&gone, false) && let Some(home) = self.standard_places.first().map(|p| p.path.clone()) {
             self.navigate(home, None);
@@ -6085,6 +6158,11 @@ impl App {
                 groups.push(vec![item("Restore", "", Action::Restore), item("Delete for good", "Delete", Action::DeleteForGood)]);
             } else {
                 let mut open = vec![item(open_label, "Enter", Action::Open)];
+                match self.rows_for_tabs().len() {
+                    0 => {}
+                    1 => open.push(item("Open in new tab", "Ctrl+Enter", Action::OpenInTab)),
+                    _ => open.push(item("Open in new tabs", "Ctrl+Enter", Action::OpenInTab)),
+                }
                 if ok(Action::OpenWith) && self.open_with_files().is_some() {
                     open.push(item("Open with…", "", Action::OpenWith));
                 }
@@ -6125,6 +6203,9 @@ impl App {
             groups.push(if recent { vec![hidden] } else { vec![item("Sort by", "", Action::SortMenu), hidden] });
             let mut here: Vec<MenuItem> = ok(Action::OpenTerminal).then(|| self.terminal_folder()).flatten().map(|_| item("Open in terminal", "", Action::OpenTerminal)).into_iter().collect();
             here.push(item(if search { "Search again" } else { "Reload" }, "F5", Action::Reload));
+            if !chooser {
+                here.push(item("New tab", "Ctrl+T", Action::NewTab));
+            }
             here.push(item("New window", "Ctrl+N", Action::NewWindow));
             groups.push(here);
             // Undo and Redo don't apply in Recent or the Trash, as their keys don't there.
@@ -6184,7 +6265,7 @@ impl App {
     /// How wide a menu of `items` is, as a size at scale 1: `base`, its token, or wider where a
     /// row's name, Delete for good's alert icon, a gap and its shortcut wouldn't fit side by side,
     /// as in a wider font. A submenu's names are after the room for a check mark.
-    fn menu_fit(&mut self, items: &[MenuItem], base: f32, sub: bool) -> f32 {
+    pub(crate) fn menu_fit(&mut self, items: &[MenuItem], base: f32, sub: bool) -> f32 {
         let (inset, gap, icon, cue) = (self.px(spacing::SPACE_12), self.px(spacing::SPACE_16), self.px(size::ICON), self.px(spacing::SPACE_8));
         let mut most = 0;
         for it in items.iter().filter(|i| !i.is_separator()) {
@@ -6459,6 +6540,7 @@ impl App {
                     // Over a sidebar that all fits, the wheel goes on scrolling the list.
                     let row = self.place_h() as f64;
                     self.side_scroll_to(self.side_scroll + lines * 3.0 * row + pixels * self.scale);
+                } else if self.tab_wheel(lines, pixels) {
                 } else if self.menu.is_none() {
                     let row = self.layout().row_h as f64;
                     self.scroll_to(self.scroll + lines * 3.0 * row + pixels * self.scale);
@@ -6568,6 +6650,7 @@ impl App {
             self.menu_key(sym);
         } else if self.preview.is_some() {
             self.preview_key(sym, m);
+        } else if self.tab_key(sym, m) {
         } else if !matches!(self.edit, Edit::None) {
             self.field_key(sym, utf8, m);
         } else if self.side_focus().is_some() {
@@ -6575,6 +6658,23 @@ impl App {
         } else {
             self.list_or_chooser_key(sym, utf8, m);
         }
+    }
+
+    /// The keys for tabs, which work in a field and the sidebar too. Whether it was one.
+    fn tab_key(&mut self, sym: u32, m: Mods) -> bool {
+        if !self.has_tabs() || !m.ctrl || m.alt || m.logo {
+            return false;
+        }
+        match sym {
+            k::KEY_Tab | k::KEY_ISO_Left_Tab => self.step_tab(m.shift || sym == k::KEY_ISO_Left_Tab),
+            // Held, these would open or close one after another.
+            k::KEY_t | k::KEY_T | k::KEY_w if self.key_is_repeat => {}
+            k::KEY_t | k::KEY_T if m.shift => self.reopen_tab(),
+            k::KEY_t => self.new_tab(),
+            k::KEY_w if !m.shift => self.close_tab_or_window(),
+            _ => return false,
+        }
+        true
     }
 
     fn list_or_chooser_key(&mut self, sym: u32, utf8: &str, m: Mods) {
@@ -6690,7 +6790,7 @@ impl App {
 
     /// Whether a place has a menu: a pin, a drive udisks2 knows, or a network share.
     pub fn place_has_menu(&self, i: usize) -> bool {
-        self.places.get(i).is_some_and(|p| p.volume.is_some() || matches!(p.kind, PlaceKind::Pinned | PlaceKind::Network))
+        self.places.get(i).is_some_and(|p| p.volume.is_some() || matches!(p.kind, PlaceKind::Pinned | PlaceKind::Network)) || self.place_tab_folder(i).is_some()
     }
 
     /// Opens a place's menu at a point, if it has one.
@@ -6702,6 +6802,18 @@ impl App {
             self.open_share_menu(share, x, y);
         } else if p.kind == PlaceKind::Pinned {
             self.open_pin_menu(p.path.clone(), x, y);
+        } else if self.place_tab_folder(i).is_some() {
+            // A standard place opens as a pin does. There's nothing to unpin.
+            self.open_pin_menu(p.path.clone(), x, y);
+            if let Some(m) = self.menu.as_mut() {
+                m.items.retain(|i| i.action != Action::Unpin);
+            }
+        }
+        self.tabs.place = self.place_tab_folder(i);
+        if self.tabs.place.is_some()
+            && let Some(m) = self.menu.as_mut()
+        {
+            m.items.insert(1, MenuItem { label: "Open in new tab", keys: "", action: Action::PlaceInTab, enabled: true });
         }
     }
 
@@ -6845,7 +6957,7 @@ impl App {
     /// Ends an edit as a click elsewhere does. That commits a rename or new folder, as other
     /// file managers do, or drops a name that can't be used and says why; it drops a typed
     /// path, and keeps what was typed for a filter.
-    fn leave_field(&mut self) {
+    pub(crate) fn leave_field(&mut self) {
         match self.edit {
             Edit::None => {}
             Edit::Path(_) => self.field_cancel(),
@@ -6974,6 +7086,13 @@ impl App {
             (k::KEY_BackSpace, _, _) => self.go_up(),
             // Alt+Enter goes to where a search's match or a recent file is.
             (k::KEY_Return | k::KEY_KP_Enter, _, true) if self.search_query().is_some() || self.is_recent_view() => self.action(Action::ShowInFolder),
+            // Folders, in tabs. With none selected, it opens what is.
+            (k::KEY_Return | k::KEY_KP_Enter, true, _) if !self.rows_for_tabs().is_empty() => {
+                if !self.key_is_repeat {
+                    self.action(Action::OpenInTab);
+                }
+            }
+            (k::KEY_Left | k::KEY_Right, true, _) if m.shift && self.has_tabs() => self.shift_tab(sym == k::KEY_Left),
             (k::KEY_Return | k::KEY_KP_Enter, _, _) => self.action(Action::Open),
             // Holding either of these would flicker, and neither means anything repeated.
             (k::KEY_space, _, false) if self.key_is_repeat => {}
@@ -7148,6 +7267,9 @@ impl App {
             return h;
         }
         let l = self.layout();
+        if l.tab_bar.contains(x, y) {
+            return self.tab_hit(x, y);
+        }
         if l.trash_bar.contains(x, y) {
             // The button takes the strip's full height, so it's a 44 px target. While other disks
             // are still being read, it waits, with nothing to press.
@@ -7423,6 +7545,7 @@ impl App {
         }
         let l = self.layout();
         self.invalidate(l.toolbar);
+        self.invalidate(l.tab_bar);
         self.invalidate(l.trash_bar);
         self.invalidate(l.sidebar);
         self.invalidate(l.header);
@@ -7446,7 +7569,7 @@ impl App {
         let from = self.pointer;
         self.set_pointer(x, y);
         let (px, py) = self.pointer;
-        if self.preview_drag(px, py) || self.pin_drag_moved(px, py) {
+        if self.preview_drag(px, py) || self.pin_drag_moved(px, py) || self.tab_drag_moved(px) {
             return;
         }
         if let Some(FileDrag::Pressed { at, band, .. }) = &self.file_drag {
@@ -7525,6 +7648,7 @@ impl App {
                 self.drag_scroll = None;
                 self.preview_release();
                 self.pin_released();
+                self.tab_released();
                 self.finish_file_drag();
                 if let Some(key) = self.eject_pressed.take()
                     && let Hit::Eject(i) = self.hit(self.pointer.0, self.pointer.1)
@@ -7658,6 +7782,26 @@ impl App {
                 self.open_menu(x, y);
             } else if let Hit::Place(i) | Hit::Eject(i) = self.hit(x, y) {
                 self.open_place_menu(i, x, y);
+            } else if let Hit::Tab(i) | Hit::CloseTab(i) = self.hit(x, y) {
+                self.open_tab_menu(i, x, y);
+            }
+            return;
+        }
+        // A middle click opens a folder in a tab behind this one, and closes a tab.
+        if button == BTN_MIDDLE && self.menu.is_none() {
+            match self.hit(x, list_hit_y) {
+                Hit::Tab(i) | Hit::CloseTab(i) => self.close_tab(i),
+                Hit::Place(i) => match self.place_tab_folder(i) {
+                    Some(folder) => self.open_in_tabs(vec![folder]),
+                    // A drive has to be mounted before it has a folder to open.
+                    None if self.has_tabs() => self.open_place(i),
+                    None => {}
+                },
+                Hit::Row(row) => {
+                    let folder = self.listing.as_ref().and_then(|l| self.rows.get(row).filter(|&&i| l.kind(i).is_dirlike() && !l.is_trash()).map(|&i| l.path(i)));
+                    self.open_in_tabs(folder.into_iter().collect());
+                }
+                _ => {}
             }
             return;
         }
@@ -7690,6 +7834,14 @@ impl App {
             Hit::Back => self.go_back(),
             Hit::Forward => self.go_forward(),
             Hit::Up => self.go_up(),
+            Hit::Tab(i) => self.press_tab(i, x),
+            Hit::CloseTab(i) => self.close_tab(i),
+            Hit::NewTab => self.new_tab(),
+            Hit::EarlierTabs | Hit::LaterTabs => {
+                self.tab_arrow(hit == Hit::EarlierTabs);
+                let h = self.hit(x, y);
+                self.set_hover(h);
+            }
             Hit::EmptyTrash => self.action(Action::EmptyTrash),
             Hit::Gone(b) => self.press_gone(b),
             Hit::Crumb(i) => {
@@ -8063,6 +8215,7 @@ impl App {
                 }
                 Some(DropTarget { hit, dest: folder, trash, pin: None })
             }
+            Hit::Tab(i) | Hit::CloseTab(i) => self.tab_drop(i, Some(&d.paths), !self.copies_only() && !self.mods_now.ctrl),
             _ => None,
         }
     }
@@ -8231,6 +8384,7 @@ impl App {
         match hit {
             Hit::Row(r) => self.invalidate_row(r),
             Hit::None => {}
+            Hit::Tab(_) => self.invalidate(self.layout().tab_bar),
             _ => self.invalidate(self.layout().sidebar),
         }
     }
@@ -8409,6 +8563,7 @@ impl App {
                 }
                 Some(DropTarget { hit, dest: self.place_folder(place), trash, pin: None })
             }
+            Hit::Tab(i) | Hit::CloseTab(i) => self.tab_drop(i, None, can_trash),
             _ => None,
         }
     }
@@ -8748,7 +8903,7 @@ fn look_for_gone(home: &Path, uid: u32, dir: &Path, above: &Path, now_at: Option
 
 fn cursor_for(h: Hit) -> Cursor {
     match h {
-        Hit::Header(_) | Hit::Crumb(_) | Hit::Back | Hit::Forward | Hit::Up | Hit::EmptyTrash | Hit::Gone(_) | Hit::Place(_) | Hit::Eject(_) | Hit::MenuItem(_) | Hit::SubmenuItem(_) | Hit::NoticeClose(_) | Hit::JobCancel(_) | Hit::DialogButton(_) | Hit::DialogCheck | Hit::FormatKind(_) | Hit::ChooserFilter | Hit::ChooserAccept | Hit::ChooserCancel => Cursor::Pointer,
+        Hit::Header(_) | Hit::Crumb(_) | Hit::Back | Hit::Forward | Hit::Up | Hit::Tab(_) | Hit::CloseTab(_) | Hit::NewTab | Hit::EarlierTabs | Hit::LaterTabs | Hit::EmptyTrash | Hit::Gone(_) | Hit::Place(_) | Hit::Eject(_) | Hit::MenuItem(_) | Hit::SubmenuItem(_) | Hit::NoticeClose(_) | Hit::JobCancel(_) | Hit::DialogButton(_) | Hit::DialogCheck | Hit::FormatKind(_) | Hit::ChooserFilter | Hit::ChooserAccept | Hit::ChooserCancel => Cursor::Pointer,
         Hit::PathBar | Hit::FilterBox | Hit::ChooserName | Hit::DialogField(_) | Hit::FormatName => Cursor::Text,
         _ => Cursor::Default,
     }
@@ -13852,7 +14007,7 @@ mod tests {
         assert!(!menu_has_open_in_terminal(&mut r), "not without xdg-terminal-exec");
         stand_in_terminal(&mut r, 0);
         let labels: Vec<_> = r.app.context_items().iter().map(|m| m.label).collect();
-        assert_eq!(labels[labels.len() - 3..], ["Open in terminal", "Reload", "New window"], "with Reload, on the empty space");
+        assert_eq!(labels[labels.len() - 4..], ["Open in terminal", "Reload", "New tab", "New window"], "with Reload, on the empty space");
         for folder in ["src", "linked"] {
             r.select(folder);
             assert!(menu_has_open_in_terminal(&mut r), "{folder}");
@@ -14615,7 +14770,7 @@ mod tests {
         r.app.input(Input::Move { x, y });
         r.app.input(Input::Button { button: BTN_RIGHT, pressed: true });
         let items: Vec<&str> = r.app.menu.as_ref().unwrap().items.iter().map(|i| i.label).collect();
-        assert_eq!(items, ["Open", "Unpin"]);
+        assert_eq!(items, ["Open", "Open in new tab", "Unpin"]);
         r.app.action(Action::Unpin);
         assert_eq!(r.pinned(), ["Notes"]);
         assert!(r.bookmarks().contains("sftp://server/srv Server"), "a line Gannet doesn't show is kept: {}", r.bookmarks());
@@ -14631,9 +14786,10 @@ mod tests {
         // The folder showing isn't a place, so the keyboard starts on the first.
         r.key(k::KEY_F6, "");
         assert_eq!(r.app.side_focus(), Some(0));
-        // Home has no menu, and the list's isn't opened in its place.
+        // Home's, which has nothing to unpin.
         r.key(k::KEY_Menu, "");
-        assert!(r.app.menu.is_none());
+        assert_eq!(r.app.menu.as_ref().unwrap().items.iter().map(|i| i.label).collect::<Vec<_>>(), ["Open", "Open in new tab"]);
+        r.key(k::KEY_Escape, "");
         r.key(k::KEY_Down, "");
         assert_eq!(r.app.side_focus(), Some(1));
         // Keys meant for the list don't reach it while the sidebar has the keyboard.
@@ -14641,10 +14797,11 @@ mod tests {
         assert!(r.app.jobs.is_empty() && r.work().join("d").exists());
         r.app.key(k::KEY_F10, "", Mods { shift: true, ..Mods::default() });
         let m = r.app.menu.as_ref().expect("the pin's menu");
-        assert_eq!(m.items.iter().map(|i| i.label).collect::<Vec<_>>(), ["Open", "Unpin"]);
+        assert_eq!(m.items.iter().map(|i| i.label).collect::<Vec<_>>(), ["Open", "Open in new tab", "Unpin"]);
         assert_eq!(m.at, 0, "its first item picked, as the list's keyboard menu has");
         let side = r.app.layout().sidebar;
         assert!(side.contains(m.x, m.y) && m.y >= r.app.place_top(1), "under the pin: {}, {}", m.x, m.y);
+        r.key(k::KEY_Down, "");
         r.key(k::KEY_Down, "");
         r.key(k::KEY_Return, "");
         assert!(r.app.menu.is_none());
@@ -14746,8 +14903,9 @@ mod tests {
         assert_eq!(r.app.places[1].label, "PHOTOS");
         r.key(k::KEY_Menu, "");
         let m = r.app.menu.as_ref().expect("the drive's menu");
-        assert_eq!(m.items.iter().map(|i| i.label).collect::<Vec<_>>(), ["Open", "Unmount", "Eject", "Format…"]);
+        assert_eq!(m.items.iter().map(|i| i.label).collect::<Vec<_>>(), ["Open", "Open in new tab", "Unmount", "Eject", "Format…"]);
         // Its items do what they do from a right-click.
+        r.key(k::KEY_Down, "");
         r.key(k::KEY_Down, "");
         r.key(k::KEY_Down, "");
         r.key(k::KEY_Return, "");
@@ -14768,17 +14926,17 @@ mod tests {
         use crate::a11y::{Act, Focus as Has, MENU_ITEM0, PLACE0, SHOW_MENU};
         let mut r = pin_rig("pins-a11y-menu", &["Projects", "Notes"]);
         let s = snapshot(&mut r);
-        assert_eq!(s.get(PLACE0).unwrap().more, None, "Home has no menu");
+        assert_eq!(s.get(PLACE0).unwrap().more, Some(SHOW_MENU), "Home has one too");
         assert_eq!(s.get(PLACE0 + 1).unwrap().more, Some(SHOW_MENU));
         // A place that took the place of the one asked about doesn't open its menu.
         r.app.on_msg(Msg::A11y(Act::PlaceMenu(1, "Notes".into())));
         assert!(r.app.menu.is_none());
-        r.app.on_msg(Msg::A11y(Act::PlaceMenu(0, "Home".into())));
-        assert!(r.app.menu.is_none(), "nor does a place without one");
+        r.app.on_msg(Msg::A11y(Act::PlaceMenu(99, "Home".into())));
+        assert!(r.app.menu.is_none(), "nor does one that isn't there");
         r.app.on_msg(Msg::A11y(Act::PlaceMenu(1, "Projects".into())));
         assert_eq!(r.app.menu.as_ref().map(|m| m.at), Some(0));
         assert_eq!(snapshot(&mut r).focus, Has::Node(MENU_ITEM0), "read as it opens, from its first item");
-        r.app.on_msg(Msg::A11y(Act::Choose(MENU_ITEM0 + 1, "Unpin".into())));
+        r.app.on_msg(Msg::A11y(Act::Choose(MENU_ITEM0 + 2, "Unpin".into())));
         assert_eq!(r.pinned(), ["Notes"]);
         // The sidebar's keyboard is the place it's on.
         r.key(k::KEY_F6, "");
@@ -18136,23 +18294,23 @@ mod tests {
         r.select("b.zip");
         assert_eq!(menu_labels(&r)[..6], ["Open", "Open with…", "Preview", "Extract", "Compress to ZIP", "-"], "Extract when it applies");
         r.select("d");
-        assert_eq!(menu_labels(&r)[..4], ["Open", "Preview", "Compress to ZIP", "-"], "no Open with… for a folder");
+        assert_eq!(menu_labels(&r)[..5], ["Open", "Open in new tab", "Preview", "Compress to ZIP", "-"], "no Open with… for a folder");
         // Several, of which one is a folder: Rename renames them together.
         r.app.select_all();
-        assert_eq!(menu_labels(&r), ["Open", "Preview", "Compress to ZIP", "-", "Cut", "Copy", "Rename", "-", "Move to Trash", "Delete for good"]);
+        assert_eq!(menu_labels(&r), ["Open", "Open in new tab", "Preview", "Compress to ZIP", "-", "Cut", "Copy", "Rename", "-", "Move to Trash", "Delete for good"]);
         assert!(r.app.context_items().iter().all(|i| i.enabled || i.is_separator()), "nothing that can't be pressed");
         r.app.clear_selection();
-        assert_eq!(menu_labels(&r), ["Paste", "New folder", "-", "Sort by", "Show hidden files", "-", "Reload", "New window"]);
+        assert_eq!(menu_labels(&r), ["Paste", "New folder", "-", "Sort by", "Show hidden files", "-", "Reload", "New tab", "New window"]);
         // Undo once there's something to undo, and Redo once something's undone.
         r.select("a.txt");
         r.key(k::KEY_Delete, "");
         r.idle();
         r.app.clear_selection();
-        assert_eq!(menu_labels(&r)[8..], ["-", "Undo"]);
+        assert_eq!(menu_labels(&r)[9..], ["-", "Undo"]);
         r.ctrl(k::KEY_z);
         r.idle();
         r.app.clear_selection();
-        assert_eq!(menu_labels(&r)[8..], ["-", "Redo"]);
+        assert_eq!(menu_labels(&r)[9..], ["-", "Redo"]);
         r.app.show_hidden = true;
         assert!(menu_labels(&r).contains(&"Hide hidden files"));
     }
@@ -18170,9 +18328,9 @@ mod tests {
         fs::create_dir(r.work().join("d")).unwrap();
         r.open(r.work());
         r.select("d");
-        assert_eq!(menu_labels(&r)[..4], ["Open", "Preview", "Compress to ZIP", "Open in terminal"]);
+        assert_eq!(menu_labels(&r)[..5], ["Open", "Open in new tab", "Preview", "Compress to ZIP", "Open in terminal"]);
         r.app.clear_selection();
-        assert_eq!(menu_labels(&r)[5..], ["-", "Open in terminal", "Reload", "New window"]);
+        assert_eq!(menu_labels(&r)[5..], ["-", "Open in terminal", "Reload", "New tab", "New window"]);
     }
 
     #[test]
@@ -18183,7 +18341,7 @@ mod tests {
         r.select("n.txt");
         assert_eq!(menu_labels(&r), ["Open", "Open with…", "Preview", "Show in folder", "Compress to ZIP", "-", "Copy"]);
         r.app.clear_selection();
-        assert_eq!(menu_labels(&r), ["Show hidden files", "-", "Reload", "New window"]);
+        assert_eq!(menu_labels(&r), ["Show hidden files", "-", "Reload", "New tab", "New window"]);
         // A search: Show in folder with the opening, Rename only for one, and Search again.
         let mut r = search_rig("menu-split-search");
         r.search("notes");
@@ -18192,7 +18350,7 @@ mod tests {
         r.app.select_all();
         assert!(!menu_labels(&r).contains(&"Rename"), "matches are renamed one at a time");
         r.app.clear_selection();
-        assert_eq!(menu_labels(&r), ["Sort by", "Show hidden files", "-", "Search again", "New window"]);
+        assert_eq!(menu_labels(&r), ["Sort by", "Show hidden files", "-", "Search again", "New tab", "New window"]);
         // The Trash: restoring and deleting for good, or emptying it.
         let mut r = Rig::new("menu-split-trash");
         trash_names(&mut r, &["a.txt"]);
@@ -18200,7 +18358,7 @@ mod tests {
         r.select("a.txt");
         assert_eq!(menu_labels(&r), ["Open", "Preview", "Copy", "-", "Restore", "Delete for good"]);
         r.app.clear_selection();
-        assert_eq!(menu_labels(&r), ["Empty Trash", "-", "Sort by", "Show hidden files", "-", "Reload", "New window"]);
+        assert_eq!(menu_labels(&r), ["Empty Trash", "-", "Sort by", "Show hidden files", "-", "Reload", "New tab", "New window"]);
         assert_eq!(r.app.sort_menu_items().iter().map(|i| i.label).collect::<Vec<_>>(), ["Name", "Size", "Date deleted"]);
     }
 
@@ -18277,9 +18435,9 @@ mod tests {
         r.app.clear_selection();
         r.key(k::KEY_Menu, "");
         let folder = r.app.menu_rect(r.app.menu.as_ref().unwrap()).h;
-        // 9 items and 2 separators for a file, and 6 items and 2 separators for the folder,
+        // 9 items and 2 separators for a file, and 7 items and 2 separators for the folder,
         // against 17 items for either before.
-        assert_eq!((files, folder), (9 * 44 + 2 * 9 + 8, 6 * 44 + 2 * 9 + 8));
+        assert_eq!((files, folder), (9 * 44 + 2 * 9 + 8, 7 * 44 + 2 * 9 + 8));
         assert!(files < 17 * 44 + 8 - 300 && folder < (17 * 44 + 8) / 2, "{files} {folder}");
     }
 
@@ -18940,5 +19098,236 @@ mod tests {
         r.wait_for_tip();
         assert_eq!(tip(&r.app), Some("Dismiss"));
         painted(&mut r.app);
+    }
+
+    /// Folders `a`, with twelve files, and `b`, with one, in the work folder.
+    fn tab_rig(tag: &str) -> Rig {
+        let mut r = Rig::new(tag);
+        let w = r.work();
+        for d in ["a", "b"] {
+            fs::create_dir_all(w.join(d)).unwrap();
+        }
+        for i in 0..12 {
+            fs::write(w.join(format!("a/f{i:02}")), "x").unwrap();
+        }
+        fs::write(w.join("b/only"), "x").unwrap();
+        r.open(w.join("a"));
+        r
+    }
+
+    fn settle(r: &mut Rig) {
+        r.pump_until("the tab's folder", |a| !a.loading);
+    }
+
+    const CTRL: Mods = Mods { ctrl: true, shift: false, alt: false, logo: false };
+
+    #[test]
+    fn a_tab_comes_back_as_it_was_left() {
+        let mut r = tab_rig("tabs-back");
+        let w = r.work();
+        r.select("f03");
+        for _ in 0..2 {
+            r.app.key(k::KEY_Down, "", Mods { shift: true, ..Mods::default() });
+        }
+        r.ctrl(k::KEY_t);
+        assert_eq!((r.app.tabs.len(), r.app.tabs.at()), (2, 1));
+        assert_eq!(r.app.dir, w.join("a"), "a new tab is on the same folder");
+        settle(&mut r);
+        assert!(!r.app.history.can_go_back(), "with a history of its own");
+        assert!(r.selected_names().len() < 3, "and not the selection");
+        r.app.navigate(w.join("b"), None);
+        settle(&mut r);
+        assert!(r.app.history.can_go_back());
+        r.app.key(k::KEY_Tab, "", CTRL);
+        settle(&mut r);
+        assert_eq!(r.app.dir, w.join("a"));
+        assert_eq!(r.selected_names(), ["f03", "f04", "f05"]);
+        // Extending goes on from where the selection began.
+        r.app.key(k::KEY_Down, "", Mods { shift: true, ..Mods::default() });
+        assert_eq!(r.selected_names(), ["f03", "f04", "f05", "f06"]);
+        r.app.key(k::KEY_ISO_Left_Tab, "", CTRL_SHIFT);
+        settle(&mut r);
+        assert_eq!(r.app.dir, w.join("b"));
+        assert!(r.app.history.can_go_back(), "its history came back too");
+    }
+
+    #[test]
+    fn a_tab_keeps_its_filter_and_nothing_selected_stays_so() {
+        let mut r = tab_rig("tabs-filter");
+        r.ctrl(k::KEY_t);
+        settle(&mut r);
+        r.ctrl(k::KEY_f);
+        r.ctrl(k::KEY_f);
+        r.type_text("f1");
+        r.key(k::KEY_Return, "");
+        assert_eq!(r.row_names(), ["f10", "f11"]);
+        r.app.clear_selection();
+        r.app.switch_tab(0);
+        settle(&mut r);
+        assert_eq!(r.row_names().len(), 12);
+        r.app.switch_tab(1);
+        settle(&mut r);
+        assert_eq!(r.row_names(), ["f10", "f11"]);
+        assert!(r.selected_names().is_empty());
+    }
+
+    #[test]
+    fn a_tab_comes_back_when_the_window_forgot_its_folder() {
+        let mut r = tab_rig("tabs-uncached");
+        let w = r.work();
+        r.select("f07");
+        r.ctrl(k::KEY_t);
+        r.open(w.join("b"));
+        r.app.cache.clear();
+        // A file gone meanwhile is just not selected.
+        fs::remove_file(w.join("a/f00")).unwrap();
+        r.app.switch_tab(0);
+        // Left again before it was read, it still knows.
+        r.app.switch_tab(1);
+        r.app.switch_tab(0);
+        settle(&mut r);
+        assert_eq!(r.selected_names(), ["f07"]);
+        assert_eq!(r.row_names().len(), 11);
+    }
+
+    #[test]
+    fn a_tab_keeps_a_search() {
+        let mut r = search_rig("tabs-search");
+        r.search("notes");
+        let found = r.found();
+        r.ctrl(k::KEY_t);
+        settle(&mut r);
+        assert!(!r.app.search_below && r.app.filter.is_empty(), "the new tab isn't searching");
+        r.app.switch_tab(0);
+        r.settle_search("notes");
+        assert!(r.app.search_below);
+        assert_eq!(r.found(), found);
+    }
+
+    #[test]
+    fn closing_tabs_shows_a_neighbour_and_they_open_again() {
+        let mut r = tab_rig("tabs-close");
+        let w = r.work();
+        r.app.open_in_tabs(vec![w.join("b"), w.clone()]);
+        assert_eq!((r.app.tabs.len(), r.app.tabs.at()), (3, 0), "they open behind");
+        r.app.switch_tab(1);
+        r.ctrl(k::KEY_w);
+        assert_eq!((r.app.tabs.len(), r.app.tabs.at()), (2, 1));
+        assert_eq!(r.app.dir, w);
+        // The last in the bar goes to the one before it.
+        r.ctrl(k::KEY_w);
+        assert_eq!((r.app.tabs.len(), r.app.dir.clone()), (1, w.join("a")));
+        assert!(r.app.tab_strip().is_none());
+        r.app.key(k::KEY_T, "", CTRL_SHIFT);
+        assert_eq!((r.app.tabs.len(), r.app.tabs.at(), r.app.dir.clone()), (2, 1, w.clone()));
+        r.app.key(k::KEY_T, "", CTRL_SHIFT);
+        assert_eq!((r.app.tabs.len(), r.app.tabs.at(), r.app.dir.clone()), (3, 1, w.join("b")));
+        // One behind goes without changing what's in front.
+        r.app.close_tab(0);
+        assert_eq!((r.app.tabs.at(), r.app.dir.clone()), (0, w.join("b")));
+        settle(&mut r);
+    }
+
+    #[test]
+    fn tabs_of_one_name_say_where_each_is_and_move_along_the_bar() {
+        let mut r = tab_rig("tabs-names");
+        let w = r.work();
+        for d in ["a/photos", "b/photos"] {
+            fs::create_dir_all(w.join(d)).unwrap();
+        }
+        r.app.open_in_tabs(vec![w.join("a/photos"), w.join("b/photos")]);
+        assert_eq!(r.app.tab_labels(), ["a", "photos · a", "photos · b"]);
+        r.app.shift_tab(false);
+        assert_eq!(r.app.tab_labels(), ["photos · a", "a", "photos · b"]);
+        assert_eq!((r.app.tabs.at(), r.app.dir.clone()), (1, w.join("a")));
+        r.app.shift_tab(true);
+        r.app.shift_tab(true);
+        assert_eq!(r.app.tabs.at(), 0, "the first goes no further");
+        // Folders selected open together, and a file among them stays.
+        fs::write(w.join("z.txt"), "z").unwrap();
+        r.open(w.clone());
+        r.app.select_all();
+        assert_eq!(menu_labels(&r)[1], "Open in new tabs");
+        r.app.key(k::KEY_Return, "", CTRL);
+        assert_eq!(r.app.tab_labels()[3..], ["a", "b"]);
+    }
+
+    #[test]
+    fn files_dropped_on_a_tab_go_to_its_folder_under_a_places_rules() {
+        let mut r = tab_rig("tabs-drop");
+        let w = r.work();
+        let trash = r.app.trash_dir.clone();
+        r.app.open_in_tabs(vec![w.join("b"), trash, w.join("a")]);
+        let file = [w.join("a/f01")];
+        let dest = |t: Option<DropTarget>| t.map(|t| (t.dest, t.trash));
+        assert_eq!(dest(r.app.tab_drop(0, Some(&file), true)), None, "it's there already");
+        assert_eq!(dest(r.app.tab_drop(1, Some(&file), true)), Some((w.join("b"), false)));
+        assert!(dest(r.app.tab_drop(2, Some(&file), true)).is_some_and(|t| t.1), "the Trash");
+        assert_eq!(dest(r.app.tab_drop(2, Some(&file), false)), None, "copies can't go there");
+        assert_eq!(dest(r.app.tab_drop(3, Some(&file), true)), None, "another tab on its own folder");
+        assert_eq!(dest(r.app.tab_drop(1, Some(&[w.join("b")]), true)), None, "into itself");
+    }
+
+    #[test]
+    fn tabs_behind_leave_a_drive_that_goes() {
+        let mut r = tab_rig("tabs-drive");
+        let w = r.work();
+        r.app.standard_places = vec![Place { label: "Home".into(), path: w.clone(), kind: PlaceKind::Home, volume: None }];
+        r.app.open_in_tabs(vec![w.join("b")]);
+        r.app.tabs_leave(&[w.join("b")]);
+        assert_eq!(r.app.tab_dir(1), w);
+        r.app.switch_tab(1);
+        assert!(r.app.history.can_go_back(), "as going home from it would leave");
+        settle(&mut r);
+    }
+
+    #[test]
+    fn a_folder_gone_while_its_tab_was_behind_says_so() {
+        let mut r = tab_rig("tabs-gone");
+        let w = r.work();
+        r.ctrl(k::KEY_t);
+        r.open(w.join("b"));
+        fs::remove_dir_all(w.join("a")).unwrap();
+        r.app.switch_tab(0);
+        r.pump_until("told it's gone", |a| a.gone.is_some());
+        r.app.switch_tab(1);
+        settle(&mut r);
+        assert!(r.app.gone.is_none());
+        assert_eq!(r.row_names(), ["only"]);
+    }
+
+    #[test]
+    fn many_tabs_scroll_and_keep_the_one_in_front_in_view() {
+        let mut r = tab_rig("tabs-many");
+        let w = r.work();
+        r.app.open_in_tabs(vec![w.join("b"); 15]);
+        let s = r.app.tab_strip().unwrap();
+        assert!(s.arrows.is_some());
+        assert!(s.tab(0).w >= 120 && s.new.right() <= 1280, "{s:?}");
+        r.app.key(k::KEY_ISO_Left_Tab, "", CTRL_SHIFT);
+        let s = r.app.tab_strip().unwrap();
+        assert_eq!(r.app.tabs.at(), 15);
+        assert!(s.tab(15).x >= s.view.x && s.tab(15).right() <= s.view.right(), "{s:?}");
+        assert_eq!(r.app.tab_hit(s.arrows.unwrap().1.x + 5, s.view.y + 5), Hit::None, "there's nothing later");
+        r.app.open_in_tabs(vec![w.join("b"); 21]);
+        assert_eq!(r.app.tabs.len(), 16, "too many at once are refused");
+        assert!(!r.app.notices.is_empty());
+        settle(&mut r);
+    }
+
+    #[test]
+    fn a_tab_carried_along_the_bar_takes_the_place_it_is_over() {
+        let mut r = tab_rig("tabs-drag");
+        let w = r.work();
+        r.app.open_in_tabs(vec![w.join("b"), w.clone()]);
+        let s = r.app.tab_strip().unwrap();
+        let mid = |i: usize| s.tab(i).x + 30;
+        r.app.press_tab(0, mid(0));
+        assert!(!r.app.tab_drag_moved(mid(0) + 2), "a click isn't a drag");
+        assert!(r.app.tab_drag_moved(mid(2)));
+        r.app.tab_released();
+        assert_eq!(r.app.tab_labels(), ["b", "work", "a"]);
+        assert_eq!(r.app.tabs.at(), 2);
+        assert!(!r.app.tab_drag_moved(mid(0)), "let go");
     }
 }
