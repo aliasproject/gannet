@@ -812,7 +812,7 @@ impl App {
         let (dirty, list) = (std::mem::take(&mut self.dirty), std::mem::take(&mut self.list_dirty));
         let l = self.layout();
         // What's drawn elsewhere leaves the list as it was.
-        let before = if all || list || dirty.intersects(l.list) {
+        let before = if all || list || dirty.intersects(l.list) || dirty.intersects(l.status) {
             let drawn = if self.viewer { None } else { self.list_ink() };
             std::mem::replace(&mut self.list_drawn, drawn)
         } else {

@@ -13031,7 +13031,7 @@ mod tests {
         r.app.text.add_font(&font, index);
         r.app.resized(1600, 700, 1.0);
         r.app.reload();
-        r.pump_until("loaded", |a| !a.loading && a.rows.len() > 30);
+        r.pump_until("loaded", |a| !a.loading && a.rows.len() > if choosing { 30 } else { 300 });
         let mut px = vec![0u32; 1600 * 700];
         r.app.invalidate_all();
         paint_changes(&mut r, &mut px, "at first");
