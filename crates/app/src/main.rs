@@ -425,10 +425,11 @@ fn main() {
                     if manager {
                         app.session_bus = Some(address.clone());
                     }
+                    // The preview reads nothing ahead from a share.
+                    app.gvfs_root = runtime.as_ref().map(|r| r.join("gvfs"));
                     // Any window with a sidebar shows the network shares, a chooser's too.
                     if !app.viewer {
                         app.network_bus = Some(address.clone());
-                        app.gvfs_root = runtime.as_ref().map(|r| r.join("gvfs"));
                     }
                     session::watch(hub.clone(), address, manager, !app.viewer, a11y.shared.clone(), std::env::var("AT_SPI_BUS_ADDRESS").ok());
                 }

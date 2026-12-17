@@ -524,7 +524,8 @@ pub fn decode_to_fit<R: Read + Seek>(input: R, mut output: impl Write, area: (i3
     output.write_all(small.as_bytes()).map_err(|_| Failure::TooLarge)
 }
 
-/// Shrinks by averaging, to the same pixels as `preview::box_scale`.
+/// Shrinks by averaging, to the same pixels as `preview::box_scale` gives for the image as it's
+/// stored.
 fn shrink(image: DynamicImage, w: u32, h: u32) -> Option<RgbaImage> {
     let (sw, sh, dw, dh) = (image.width() as usize, image.height() as usize, w as usize, h as usize);
     let pixels = match &image {

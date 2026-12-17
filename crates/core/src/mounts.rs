@@ -76,9 +76,22 @@ pub fn mount_point_of(mounts: &[Mount], path: &Path) -> Option<PathBuf> {
     mounts.iter().filter(|m| path.starts_with(&m.point)).max_by_key(|m| m.point.as_os_str().len()).map(|m| m.point.clone())
 }
 
+/// Whether `path`, which should already be canonical, is on a network share.
+pub fn on_network(mounts: &[Mount], path: &Path) -> bool {
+    mounts.iter().filter(|m| path.starts_with(&m.point)).max_by_key(|m| m.point.as_os_str().len()).is_some_and(|m| inodes_renumbered(&m.fs_type))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_share_is_on_the_network_and_a_drive_isnt() {
+        let m = parse_mountinfo(b"1 0 0:1 / / rw - ext4 /dev/a rw\n2 1 0:2 / /mnt/nas rw - nfs4 nas:/x rw\n3 1 0:3 / /run/user/1000/gvfs rw - fuse.gvfsd-fuse gvfsd-fuse rw\n4 1 0:4 / /mnt/usb rw - fuseblk /dev/b rw\n");
+        for (path, network) in [("/home/a.jpg", false), ("/mnt/nas/a.jpg", true), ("/run/user/1000/gvfs/sftp/a.jpg", true), ("/mnt/usb/a.jpg", false), ("/mnt/nasty/a.jpg", false)] {
+            assert_eq!(on_network(&m, Path::new(path)), network, "{path}");
+        }
+    }
 
     const SAMPLE: &[u8] = b"36 35 98:0 / / rw - ext4 /dev/sda1 rw\n\
 37 36 98:1 / /home rw shared:1 - btrfs /dev/mapper/root rw\n\

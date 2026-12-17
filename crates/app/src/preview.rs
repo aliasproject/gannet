@@ -389,6 +389,11 @@ impl Job {
             let read = || {
                 let file = File::options().read(true).custom_flags(libc::O_NONBLOCK).open(&path).ok()?;
                 let meta = file.metadata().ok().filter(|m| m.is_file() && (m.len(), m.mtime()) == seen)?;
+                // Where it really is, links resolved. From the kernel's memory, so it can't hang.
+                let real = std::fs::read_link(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&file))).ok()?;
+                if gannet_core::mounts::on_network(&gannet_core::mounts::read_mounts(), &real) {
+                    return None;
+                }
                 let mut helper = Helper::spawn(file, Some(&format!("{}{},{}", decode::AHEAD_ARG, area.0, area.1))).ok()?;
                 match helper.wait(cancel, DECODE_LIMIT) {
                     Waited::Exited(status) => answer(status, &helper.output, meta.len()).filter(|f| matches!(f, Found::Full { .. })),
@@ -1107,7 +1112,8 @@ pub struct Preview {
     job: Option<Job>,
     /// When the job started, and whether it's only for more pixels of the picture showing.
     job_at: Instant,
-    job_area: (i32, i32),
+    /// The space the last job was to fit, and whether it was to shrink to it.
+    asked: ((i32, i32), bool),
     refetching: bool,
     start_at: Option<Instant>,
     /// When to read the picture again, to fit the window's new size.
@@ -1149,11 +1155,20 @@ pub struct ReadAhead {
     /// A key is being held, so most of what's passed won't be looked at.
     held: bool,
     back: bool,
+    /// The listing wasn't ready when there was last something to read, so look again when it is.
+    waiting: bool,
 }
 
-#[cfg(feature = "bench")]
+#[cfg(any(test, feature = "bench"))]
 impl ReadAhead {
+    /// The names of those being read, or read.
+    #[cfg(test)]
+    pub fn started(&self) -> Vec<String> {
+        self.items.iter().map(|a| display_name(&a.path)).collect()
+    }
+
     /// The names of the pictures that are ready.
+    #[cfg(feature = "bench")]
     pub fn ready(&self) -> impl Iterator<Item = String> {
         self.items.iter().filter(|a| a.image.is_some()).map(|a| display_name(&a.path))
     }
@@ -1280,7 +1295,7 @@ impl App {
         let old = self.preview_frame();
         // Only the cursor's row is this file, and only once the listing has caught up.
         let seen = if self.path_at_cursor().as_ref() == Some(&path) { self.stat_at_cursor() } else { None };
-        let held = settle && self.ahead.stepped_at.is_some_and(|t| now.duration_since(t) < HELD);
+        let held = settle && (self.key_is_repeat || self.ahead.stepped_at.is_some_and(|t| now.duration_since(t) < HELD));
         self.ahead.held = held;
         self.ahead.at = None;
         if settle {
@@ -1310,7 +1325,7 @@ impl App {
             scale_cancel: Arc::new(AtomicBool::new(false)),
             job: None,
             job_at: now,
-            job_area: (0, 0),
+            asked: ((0, 0), true),
             refetching: false,
             start_at: None,
             refit_at: None,
@@ -1325,17 +1340,18 @@ impl App {
         });
         let p = self.preview.as_mut().expect("just set");
         match ready {
-            Some(Ahead { image: Some((image, size)), .. }) => {
+            Some(Ahead { image: Some((image, size)), area, .. }) => {
                 p.content = Content::Image { image, thumbnail: false };
                 p.size = Some(size);
                 p.loading_at = None;
+                p.asked = (area, true);
                 self.read_ahead_soon(now);
             }
             // Nearly here, so it carries on as this file's own.
             Some(Ahead { job: Some(job), generation, area, .. }) => {
                 p.generation = generation;
                 p.job = Some(job);
-                p.job_area = area;
+                p.asked = (area, true);
             }
             _ if held => p.start_at = Some(now + MOVE_SETTLE),
             _ => self.preview_start_job(),
@@ -1357,8 +1373,9 @@ impl App {
         p.start_at = None;
         p.refit_at = None;
         p.job_at = Instant::now();
-        p.job_area = (area.w.max(1), area.h.max(1));
-        p.job = Job::start(hub, p.generation, p.path.clone(), kinds, cache_home, slow, Room { area: p.job_area, shrink: p.zoom.is_none() });
+        let room = Room { area: (area.w.max(1), area.h.max(1)), shrink: p.zoom.is_none() };
+        p.asked = (room.area, room.shrink);
+        p.job = Job::start(hub, p.generation, p.path.clone(), kinds, cache_home, slow, room);
         if p.job.is_none() && p.refetching {
             // What's showing can stay.
             p.refetching = false;
@@ -1437,17 +1454,35 @@ impl App {
     /// Starts reading one of the pictures either side, one at a time.
     fn read_ahead(&mut self) {
         self.ahead.at = None;
+        self.ahead.waiting = false;
+        // Only while looking through pictures: a video playing wants the processor more.
+        if !self.preview.as_ref().is_some_and(|p| p.job.is_none() && matches!(p.content, Content::Image { thumbnail: false, .. })) {
+            return;
+        }
         let area = self.fit_area();
         self.ahead.items.retain(|a| a.area == area);
         self.prune_ahead();
-        if self.loading || self.ahead.items.iter().any(|a| a.job.is_some()) || self.path_at_cursor().is_none_or(|path| self.preview.as_ref().is_none_or(|p| p.path != path)) {
+        if self.ahead.items.iter().any(|a| a.job.is_some()) {
+            return;
+        }
+        if self.loading || self.path_at_cursor().is_none_or(|path| self.preview.as_ref().is_none_or(|p| p.path != path)) {
+            self.ahead.waiting = true;
             return;
         }
         let Some(l) = self.listing.as_ref() else { return };
         for row in self.ahead_rows().into_iter().flatten() {
             let id = self.rows[row];
             let path = l.path(id);
-            let Stat::Known { size, mtime } = l.stat(id) else { continue };
+            let (size, mtime) = match l.stat(id) {
+                Stat::Known { size, mtime } => (size, mtime),
+                Stat::Unknown => {
+                    self.ahead.waiting = true;
+                    continue;
+                }
+                _ => continue,
+            };
+            // One that's been written to since is worth another go.
+            self.ahead.items.retain(|a| a.path != path || a.seen == (size, mtime));
             // A link's size and time aren't its file's, and over a network this would fetch
             // whole files nobody may look at.
             if l.kind(id) != gannet_core::listing::Kind::File || size > AHEAD_MAX || !worth_reading_ahead(l.name(id)) || self.over_network(&path) || self.ahead.items.iter().any(|a| a.path == path) {
@@ -1542,7 +1577,10 @@ impl App {
         // the start every time it grows.
         let overwritten = overwritten && !matches!(p.content, Content::Video(_));
         if p.path != path || overwritten {
-            self.preview_begin(path, false);
+            return self.preview_begin(path, false);
+        }
+        if self.ahead.waiting {
+            self.read_ahead();
         }
     }
 
@@ -1749,7 +1787,7 @@ impl App {
                 }
             }
         }
-        if self.ahead.at.is_none() && self.preview.as_ref().is_some_and(|p| p.job.is_none() && !matches!(p.content, Content::Waiting)) {
+        if self.ahead.at.is_none() && self.preview.as_ref().is_some_and(|p| p.job.is_none() && matches!(p.content, Content::Image { thumbnail: false, .. })) {
             self.read_ahead_soon(Instant::now());
         }
         self.invalidate_popup(old);
@@ -1842,7 +1880,7 @@ impl App {
         let fit = self.fit_area();
         // The window often gets its real size just after it opens: start again to fit that, while
         // little has been done.
-        if self.preview.as_ref().is_some_and(|p| p.job.is_some() && p.job_area != fit && p.job_at.elapsed() < MOVE_SETTLE && matches!(p.content, Content::Waiting | Content::Image { thumbnail: true, .. })) {
+        if self.preview.as_ref().is_some_and(|p| p.job.is_some() && p.asked.0 != fit && p.job_at.elapsed() < MOVE_SETTLE && matches!(p.content, Content::Waiting | Content::Image { thumbnail: true, .. })) {
             return self.preview_refetch();
         }
         let Some(view) = self.preview_view() else { return };
@@ -1854,13 +1892,14 @@ impl App {
             if (image.w as i32, image.h as i32) == wanted {
                 // Back to the size it was read for.
                 p.refit_at = None;
+                p.asked = (fit, true);
                 if std::mem::take(&mut p.refetching) {
                     p.job = None;
                 }
             } else if p.zoom.is_none() {
-                // Once the window stops changing size.
-                p.refit_at = Some(Instant::now() + MOVE_SETTLE);
-            } else if !p.refetching {
+                // Once the window stops changing size. Never twice for one size, whatever came.
+                p.refit_at = (p.asked != (fit, true)).then(|| Instant::now() + MOVE_SETTLE);
+            } else if p.asked.1 {
                 self.preview_refetch();
             }
             return;
