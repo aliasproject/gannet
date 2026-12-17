@@ -645,6 +645,11 @@ like; without one, it opens beside the list like any other window.
 Images are PNG, JPEG, WebP, GIF, BMP, TIFF and ICO. GIFs, animated WebPs and animated PNGs
 move. If another program has already made a thumbnail, it shows until the full image is ready.
 
+Photos come back from the decoder shrunk to fit the window, and zooming in reads the whole
+picture. While one is showing, the photos either side of it are read too, so going to one shows it
+at once. Only those two and the one showing are held, each no bigger than the window. Files on a
+network share, GIFs and files over 64 MB aren't read ahead.
+
 Videos and sound play using libmpv. P or Enter pauses, Shift+Left and Shift+Right seek,
 Shift+Up and Shift+Down set the volume, and M mutes. Clicking the picture pauses, and the
 footer has the same controls for the mouse. Sound shows what the file is while it plays. At the

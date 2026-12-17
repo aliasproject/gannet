@@ -5303,6 +5303,40 @@ def space_previews_images_and_walks_the_folder(h):
     a.close()
 
 
+@check
+def photos_either_side_are_ready_before_a_step(h):
+    fs = fresh_fs()
+    for i, name in enumerate("abcd"):
+        (fs / f"{name}.png").write_bytes(png_bytes(3000, 2000, (40 * i, 90, 160)))
+    (fs / "e.gif").write_bytes(png_bytes(64, 64))
+    a = App(h, fs)
+    a.wait(lambda s: s["count"] == 5, "listing")
+    go_to(a, "a.png")
+    a.key("space")
+    s = a.wait(lambda s: preview_of(s).get("state") == "image" and preview_of(s)["ahead"] == ["b.png"], "the next one ready")
+    p = preview_of(s)
+    assert (p["w"], p["h"]) == (3000, 2000) and p["pixels"][0] <= p["rect"][2], "only a copy to fit is held"
+    a.key("Down")
+    s = a.wait(lambda s: preview_of(s).get("name") == "b.png" and sorted(preview_of(s)["ahead"]) == ["a.png", "c.png"], "both sides ready")
+    assert preview_of(s)["state"] == "image" and preview_of(s)["size"] == (fs / "b.png").stat().st_size
+    a.shot("preview-ahead")
+    # One that's changed since is read again, never shown as it was.
+    (fs / "c.png").write_bytes(png_bytes(2400, 1800, (200, 30, 30)))
+    size = (fs / "c.png").stat().st_size
+    time.sleep(0.3)
+    a.key("Down")
+    a.wait(lambda s: preview_of(s).get("name") == "c.png" and preview_of(s)["state"] == "image" and preview_of(s)["size"] == size and preview_of(s)["w"] == 2400, "the new picture")
+    # A key held down stops on the right one, and zooming reads the whole picture.
+    for k in ("Up", "Up", "Down", "Down", "Down"):
+        a.key(k)
+    a.wait(lambda s: s["selected"] == ["d.png"] and preview_of(s).get("name") == "d.png" and preview_of(s)["state"] == "image", "where the keys stopped")
+    a.key("plus")
+    a.wait(lambda s: preview_of(s)["zoom"] and preview_of(s)["pixels"] == [3000, 2000], "every pixel, to zoom into")
+    a.key("0")
+    a.wait(lambda s: preview_of(s)["zoom"] is None and preview_of(s)["scaled"], "fitted again")
+    a.close()
+
+
 def preview_pid(a):
     for pid in hl_tree(a.proc.pid):
         try:
@@ -6099,7 +6133,7 @@ def zooming_and_panning_a_preview(h):
     for _ in range(9):
         a.key("plus")
     s = a.wait(lambda s: preview_of(s)["zoom"] >= 1, "past its own size")
-    a.wait(lambda s: not preview_of(s)["scaled"], "drawn from the real pixels at this size")
+    a.wait(lambda s: not preview_of(s)["scaled"] and preview_of(s)["pixels"] == [4000, 3000], "drawn from the real pixels at this size")
     a.shot("preview-zoomed")
     # Shift+arrows pan, and don't move to another file.
     a.key("Right", mods=["shift"])

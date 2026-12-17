@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Measure Gannet against its performance budgets, in a headless compositor.
 
-  python3 -B bench/run.py [--runs N] [--no-nautilus] [--only compress|dialog|listing|typing]
+  python3 -B bench/run.py [--runs N] [--no-nautilus] [--only compress|dialog|hover|listing|preview|scroll|tabs|typing]
 
 Prints every budget and exits non-zero if any is missed. The fixture is 100,000 empty
 files on the project's own disk (btrfs on Mike's desktop). Times are warm page cache,
@@ -57,6 +57,7 @@ BUDGETS = [
     ("move 5,000 files to Trash", 1000, "ms"),
     ("Space to the preview window", 25, "ms"),
     ("Space to a 1600x1200 photo in the preview", 100, "ms"),
+    ("step to the next 12 MP photo in the preview", 25, "ms"),
     ("Space to 128 kB of text in the preview", 100, "ms"),
     ("Space to 128 kB of Markdown in the preview", 150, "ms"),
     ("Space to the first page of a PDF in the preview", 200, "ms"),
@@ -399,7 +400,8 @@ def measure_dialog(h, results, runs):
 
 
 def measure_preview(h, results, runs):
-    """Space on a 1600x1200 photo: until the preview window is mapped, and until the photo is in it."""
+    """Space on a 1600x1200 photo: until the preview window is mapped, and until the photo is in it,
+    shrunk smoothly to fit."""
     folder = DATA / "fixture-preview"
     folder.mkdir(parents=True, exist_ok=True)
     photo = folder / "photo.png"
@@ -421,7 +423,8 @@ def measure_preview(h, results, runs):
         end = time.monotonic() + 10
         while time.monotonic() < end:
             try:
-                if (json.loads(shown.read_text()).get("preview") or {}).get("state") == "image":
+                p_now = json.loads(shown.read_text()).get("preview") or {}
+                if p_now.get("state") == "image" and p_now.get("scaled"):
                     break
             except (OSError, ValueError):
                 pass
@@ -431,6 +434,52 @@ def measure_preview(h, results, runs):
         time.sleep(0.3)
     results["Space to the preview window"] = median(window)
     results["Space to a 1600x1200 photo in the preview"] = median(image)
+
+
+def measure_preview_steps(h, results, runs):
+    """Down in the preview window, on 4000x3000 photos looked at for a moment each: until the next
+    one is shown, shrunk smoothly to fit."""
+    folder = DATA / "fixture-photo-steps"
+    if not (folder / "photo-7.png").exists():
+        folder.mkdir(parents=True, exist_ok=True)
+        one = png(4000, 3000)
+        for i in range(8):
+            (folder / f"photo-{i}.png").write_bytes(one)
+    state = Path("/tmp/gnbench-client/steps-state.json")
+    shown = Path(str(state) + ".preview")
+    log, env = log_env(h, "steps", {"GANNET_STATE": str(state)})
+
+    def until(name):
+        end = time.monotonic() + 10
+        while time.monotonic() < end:
+            try:
+                p = json.loads(shown.read_text()).get("preview") or {}
+                if p.get("name") == name and p.get("state") == "image" and p.get("scaled"):
+                    return
+            except (OSError, ValueError):
+                pass
+            time.sleep(0.0005)
+        raise AssertionError(f"{name} never showed")
+
+    steps = []
+    for _ in range(runs):
+        shown.unlink(missing_ok=True)
+        p = subprocess.Popen([str(BENCH), str(folder / "photo-0.png")], env=env, stderr=subprocess.DEVNULL)
+        h.wait_window(30)
+        wait_log(log, "rows")
+        time.sleep(0.2)
+        key(env, "space")
+        h.wait_window(30)
+        until("photo-0.png")
+        for i in range(1, 8):
+            time.sleep(0.5)
+            t0 = time.monotonic()
+            key(env, "Down")
+            until(f"photo-{i}.png")
+            steps.append((time.monotonic() - t0) * 1000)
+        stop(p)
+        time.sleep(0.3)
+    results["step to the next 12 MP photo in the preview"] = median(steps)
 
 
 def measure_preview_documents(h, results, runs):
@@ -883,7 +932,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--runs", type=int, default=7)
     ap.add_argument("--no-nautilus", action="store_true")
-    ap.add_argument("--only", choices=["compress", "dialog", "hover", "listing", "scroll", "tabs", "typing"], help="run just this measure and print it")
+    ap.add_argument("--only", choices=["compress", "dialog", "hover", "listing", "preview", "scroll", "tabs", "typing"], help="run just this measure and print it")
     a = ap.parse_args()
     if a.only:
         results = {}
@@ -897,6 +946,9 @@ def main():
                 measure(a.runs, results, h)
             elif a.only == "hover":
                 measure_hover(h, results)
+            elif a.only == "preview":
+                measure_preview(h, results, a.runs)
+                measure_preview_steps(h, results, a.runs)
             elif a.only == "scroll":
                 results["paint scrolling 100k p99, 1280x800"] = p99(scroll_paints(h, "scroll"))
             elif a.only == "tabs":
@@ -926,6 +978,7 @@ def main():
         measure_typing(h, results, a.runs)
         measure_dialog(h, results, a.runs)
         measure_preview(h, results, a.runs)
+        measure_preview_steps(h, results, a.runs)
         measure_preview_documents(h, results, a.runs)
         measure_preview_pdf(h, results, a.runs)
         measure_photos(h, results, a.runs)

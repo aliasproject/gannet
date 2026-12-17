@@ -1123,6 +1123,8 @@ pub struct App {
     /// Where other programs keep thumbnails.
     pub cache_home: Option<PathBuf>,
     pub slow_preview: Option<Duration>,
+    /// The preview window's pictures either side of the one showing.
+    pub ahead: crate::preview::ReadAhead,
     pub(crate) key_is_repeat: bool,
     /// Set when this window is an Open or Save dialog for another program.
     pub chooser: Option<crate::chooser::Chooser>,
@@ -1337,6 +1339,7 @@ impl App {
             title_bold_asked: false,
             cache_home: None,
             slow_preview: None,
+            ahead: Default::default(),
             key_is_repeat: false,
             chooser: None,
             thumbs: None,
