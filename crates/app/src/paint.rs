@@ -5,11 +5,12 @@ use gannet_core::places::PlaceKind;
 use gannet_core::time;
 use gannet_core::tokens::{radius, scale, size, spacing};
 
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 use crate::app::{Action, ActiveDrag, App, Dialog, DragGhost, Edit, FieldIn, FileDrag, GoneButton, HAIRLINE, Hit, Pane, icon_for};
-use crate::canvas::{Canvas, Rect};
+use crate::canvas::{Canvas, Rect, Region};
 use crate::field::Field;
 use crate::format;
 use crate::icons::Icon;
@@ -27,6 +28,39 @@ pub(crate) struct NameColumns {
     pub origin: Option<(i32, i32)>,
     /// How wide a name can be beside a short size.
     pub name_max: f32,
+}
+
+/// What the list had on it when it was last drawn: how far right its names reached and how far
+/// left its sizes did, the rows whose background isn't plain, and what the sizes and dates said.
+#[derive(Debug, PartialEq)]
+pub(crate) struct ListInk {
+    area: Rect,
+    row_h: i32,
+    left: i32,
+    right: i32,
+    /// Each such row's top, and whether it's selected, pointed at and the cursor's.
+    strips: Vec<(i32, [bool; 3])>,
+    words: u64,
+    status: String,
+}
+
+impl ListInk {
+    /// What has to be drawn again to go from this to `next`.
+    fn changes(&self, next: &ListInk, out: &mut Region, status: Rect) {
+        let a = self.area;
+        let (left, right) = (self.left.max(next.left), self.right.min(next.right));
+        if left >= right {
+            out.add(a);
+        } else {
+            out.add(Rect::new(a.x, a.y, left - a.x, a.h));
+            out.add(Rect::new(right, a.y, a.right() - right, a.h));
+            let only = |these: &ListInk, those: &ListInk| these.strips.iter().filter(|s| those.row_h != these.row_h || !those.strips.contains(s)).map(|&(y, _)| Rect::new(left, y, right - left, these.row_h).intersect(a)).collect::<Vec<_>>();
+            only(self, next).into_iter().chain(only(next, self)).for_each(|r| out.add(r));
+        }
+        if self.status != next.status {
+            out.add(status);
+        }
+    }
 }
 
 impl App {
@@ -688,7 +722,6 @@ impl App {
                 } else {
                     self.icons.draw(c, icon_for(kind, name), area.x + self.px(spacing::SPACE_14), y + (row_h - icon) / 2, icon, tint);
                 }
-                let shown = String::from_utf8_lossy(name);
                 let by = y + ((row_h as f32 + self.text.ascent - self.text.descent) / 2.0).round() as i32;
                 // A file's size, or how many items a folder holds. A long count, like "10,000+
                 // items", reaches left of its column, and the name beside it stops short of it.
@@ -727,14 +760,18 @@ impl App {
                     self.rename_room = Some(room);
                     covered = (name_x + room + self.px(spacing::SPACE_4)) as f32 > size_left;
                     self.paint_field(c, Rect::new(name_x - self.px(spacing::SPACE_4), y + 1, room + self.px(spacing::SPACE_8), box_h), &f, true, FieldIn::Window);
-                } else {
-                    self.text.draw_fitted(c, &shown, name_x as f32, by, row_name_max, if is_cut { dim } else { fg });
+                } else if clip.x < name_x + row_name_max.ceil() as i32 {
+                    self.text.draw_fitted(c, &String::from_utf8_lossy(name), name_x as f32, by, row_name_max, if is_cut { dim } else { fg });
                 }
                 if let Some((ox, ow)) = origin
                     && let Some(folder) = listing.location(id)
                 {
                     let shown = if listing.search().is_some() { self.search_location(folder) } else { crate::app::home_location(folder, home.as_deref()) };
                     self.text.draw_fitted(c, &shown, ox as f32, by, ow as f32, dim);
+                }
+                // Only the names are being drawn.
+                if clip.right() < size_left as i32 - self.px(spacing::SPACE_4) {
+                    continue;
                 }
                 if !size_text.is_empty() && !covered {
                     self.text.draw_str(c, &size_text, size_left, by, dim);
@@ -768,6 +805,73 @@ impl App {
                 self.paint_scrollbar(c, Pane::List, area.right());
             }
         });
+    }
+
+    /// What to draw again for the next frame, which is then taken as drawn.
+    pub fn take_damage(&mut self, all: bool) -> Region {
+        let drawn = if self.viewer { None } else { self.list_ink() };
+        let before = std::mem::replace(&mut self.list_drawn, drawn);
+        let (dirty, list) = (std::mem::take(&mut self.dirty), std::mem::take(&mut self.list_dirty));
+        if all {
+            return Region::all();
+        }
+        let mut out = Region::default();
+        out.add(dirty);
+        if list {
+            let l = self.layout();
+            match (&before, &self.list_drawn) {
+                (Some(a), Some(b)) if a.area == l.list && b.area == l.list => a.changes(b, &mut out, l.status),
+                _ => {
+                    out.add(l.list);
+                    out.add(l.status);
+                }
+            }
+        }
+        out
+    }
+
+    /// Where the list has anything drawn on it, or `None` if it isn't plain rows with a blank
+    /// between their names and sizes.
+    pub(crate) fn list_ink(&mut self) -> Option<ListInk> {
+        let area = self.layout().list;
+        let over = self.menu.is_some() || self.dialog.is_some() || self.suggest.is_some() || self.tip_shown() || self.file_drag.is_some() || self.incoming.is_some() || self.landing.is_some();
+        if over || matches!(self.edit, Edit::Rename { .. } | Edit::NewFolder(_)) || self.rows.is_empty() || self.list_message().is_some() {
+            return None;
+        }
+        let listing = self.listing.clone()?;
+        let cols = self.name_columns(&listing);
+        if cols.origin.is_some() {
+            return None;
+        }
+        let row_h = self.layout().row_h.max(1);
+        let first = (self.scroll / row_h as f64) as usize;
+        let offset = (self.scroll - first as f64 * row_h as f64) as i32;
+        let cursor_shown = self.cursor_shown && self.side_focus().is_none();
+        let now = time::now();
+        let mut words = std::hash::DefaultHasher::new();
+        let (mut left, mut right) = (cols.name_x as f32, cols.date_x as f32);
+        let mut strips = Vec::new();
+        for vis in 0..((area.h + offset) / row_h + 1) as usize {
+            let Some(&id) = self.rows.get(first + vis) else { break };
+            let size_text = format::size_cell(&listing, id, self.show_hidden);
+            let size_w = if size_text.is_empty() { 0.0 } else { self.text.measure(&size_text) };
+            let name = String::from_utf8_lossy(listing.name(id));
+            left = left.max(cols.name_x as f32 + self.text.measure(&name).min(self.name_room(&cols, size_w)));
+            right = right.min((cols.date_x - self.px(spacing::SPACE_16)) as f32 - size_w);
+            let (selected, hover, cursor) = (self.is_selected(id), self.hover == Hit::Row(first + vis), cursor_shown && first + vis == self.cursor);
+            if selected || hover || cursor {
+                strips.push((area.y + vis as i32 * row_h - offset, [selected, hover, cursor]));
+            }
+            (id, &size_text).hash(&mut words);
+            match listing.stat(id) {
+                Stat::Known { mtime, .. } => format::date(mtime, now).hash(&mut words),
+                Stat::Failed => 1.hash(&mut words),
+                Stat::Unknown => 0.hash(&mut words),
+            }
+        }
+        // A letter can lean a little past its width.
+        let pad = self.px(spacing::SPACE_4);
+        Some(ListInk { area, row_h, left: left.ceil() as i32 + pad, right: right as i32 - pad, strips, words: words.finish(), status: self.status_text() })
     }
 
     /// Where the Trash view's "Original location" column goes, between the names and sizes.

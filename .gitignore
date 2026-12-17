@@ -7,3 +7,4 @@ bench/bakeoff/rawshm/Cargo.lock
 /bench/harness/ime/Cargo.lock
 /.ci
 __pycache__/
+/bench/scroll/probe/Cargo.lock

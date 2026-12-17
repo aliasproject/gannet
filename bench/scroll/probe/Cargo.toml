@@ -1,0 +1,9 @@
+[package]
+name = "scrollprobe"
+version = "0.0.0"
+edition = "2024"
+[workspace]
+[dependencies]
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+libc = "0.2"

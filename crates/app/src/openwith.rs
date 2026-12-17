@@ -962,7 +962,7 @@ pub fn main() -> ! {
         }
         if wl.must_paint() || (win.dirty && wl.can_paint()) {
             win.dirty = false;
-            wl.paint(Rect::new(0, 0, i32::MAX / 2, i32::MAX / 2), |c| win.paint(c));
+            wl.paint(&crate::canvas::Region::all(), |c| win.paint(c));
             // Served to screen readers once it's up, as the other windows are.
             if std::mem::take(&mut first_frame) {
                 let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);

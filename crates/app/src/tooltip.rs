@@ -218,6 +218,10 @@ impl App {
         }
     }
 
+    pub(crate) fn tip_shown(&self) -> bool {
+        self.tips.shown.is_some()
+    }
+
     fn show_tip(&mut self, spot: Spot, keyboard: bool) {
         let Some(about) = self.tip_about(spot) else { return };
         // The keyboard's can still be up when the pointer's is due.
