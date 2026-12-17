@@ -551,6 +551,9 @@ fn by_ffmpeg(path: &Path, stop: &OwnedFd) -> Result<ImageBuf, Why> {
     let mut output = run(false)?;
     // A stream with no key frames marked gives nothing that way.
     if rustix::fs::fstat(&output).is_ok_and(|s| s.st_size == 0) {
+        if preview::cancelled_within(stop, Duration::ZERO) {
+            return Err(Why::Stopped);
+        }
         output = run(true)?;
     }
     decode_output(output, stop)

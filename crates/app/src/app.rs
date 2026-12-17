@@ -1405,8 +1405,8 @@ impl App {
         self.viewer && self.preview.is_some()
     }
 
-    /// What a row's Size column says: nothing while the pane has taken that column's place.
-    /// A row's size or count, while the Size column shows (`cols.sizes`).
+    /// What a row's Size column says: nothing while the pane has taken that column's place
+    /// (`cols.sizes`).
     pub(crate) fn size_text(&self, cols: &crate::paint::NameColumns, l: &Listing, id: u32) -> String {
         if cols.sizes { crate::format::size_cell(l, id, self.show_hidden) } else { String::new() }
     }
