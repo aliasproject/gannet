@@ -858,7 +858,7 @@ impl Ctx {
                         true
                     }
                     // Nor does it go to the tabs, but one moved to comes to the front.
-                    Target::Fixed(n) if n.role == Role::Tab && n.enabled => {
+                    Target::Fixed(n) if n.role == Role::Tab && n.enabled && snap.modal.is_none() => {
                         self.hub.send(Msg::A11y(Act::Press(n.id)));
                         true
                     }
