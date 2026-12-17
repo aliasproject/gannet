@@ -219,22 +219,35 @@ impl ServerAsk {
     }
 }
 
-/// Splits `text` into lines no wider than `max`, at spaces, keeping its own line breaks. A word
-/// too long for a line has one to itself.
+/// Splits `text` into lines no wider than `max`, at spaces, keeping its own line breaks and the
+/// spaces inside a line, as a file's name can have two in a row. A word too long for a line, such
+/// as a name without spaces, starts on one of its own and breaks between characters.
 pub fn wrap(text: &str, max: f32, mut measure: impl FnMut(&str) -> f32) -> Vec<String> {
     let mut out = Vec::new();
     for para in text.split('\n') {
         let mut line = String::new();
-        for word in para.split(' ').filter(|w| !w.is_empty()) {
-            let tried = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
-            if line.is_empty() || measure(&tried) <= max {
-                line = tried;
+        for word in para.split(' ') {
+            if line.is_empty() {
+                line = word.to_string();
             } else {
-                out.push(std::mem::take(&mut line));
+                let tried = format!("{line} {word}");
+                if measure(&tried) <= max {
+                    line = tried;
+                    continue;
+                }
+                out.push(line.trim_end().to_string());
                 line = word.to_string();
             }
+            while measure(&line) > max {
+                let end = crate::text::longest_start(&line, max, &mut measure);
+                if end >= line.len() {
+                    break;
+                }
+                let rest = line.split_off(end);
+                out.push(std::mem::replace(&mut line, rest));
+            }
         }
-        out.push(line);
+        out.push(line.trim_end().to_string());
     }
     out
 }
@@ -379,7 +392,12 @@ mod tests {
         let w = |s: &str| s.len() as f32;
         assert_eq!(wrap("one two three four", 9.0, w), ["one two", "three", "four"]);
         assert_eq!(wrap("a\n\nb", 9.0, w), ["a", "", "b"], "its own breaks kept");
-        assert_eq!(wrap("SHA256:abcdefghijklmnop x", 9.0, w), ["SHA256:abcdefghijklmnop", "x"], "a long word on its own");
+        assert_eq!(wrap("SHA256:abcdefghijklmnop x", 9.0, w), ["SHA256:ab", "cdefghijk", "lmnop x"], "a long word breaks inside");
+        assert_eq!(wrap("in abcdefghijkl", 9.0, w), ["in", "abcdefghi", "jkl"], "from a line of its own");
+        assert_eq!(wrap("a  b.txt", 9.0, w), ["a  b.txt"], "two spaces stay two");
+        assert_eq!(wrap("one two   three", 9.0, w), ["one two", "three"], "none are left at a line's ends");
+        assert_eq!(wrap("e\u{301}e\u{301}", 3.0, w), ["e\u{301}", "e\u{301}"], "never between a letter and its accent");
+        assert_eq!(wrap("ab", 0.0, w), ["a", "b"], "a character always fits");
     }
 
     #[test]

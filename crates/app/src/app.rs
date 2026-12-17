@@ -15997,13 +15997,15 @@ mod tests {
         assert!(r.app.text.add_font(&path, index));
         let file = r.work().join("Receipts and letters from the year we moved").join("a.txt");
         let replace = Dialog::ConfirmReplace { paths: vec![file.clone()], existing: vec![file], at: 1 };
+        let file = r.work().join("receipts_and_letters_".repeat(6)).join("a.txt");
+        let unspaced = Dialog::ConfirmReplace { paths: vec![file.clone()], existing: vec![file], at: 1 };
         r.app.load_error = Some("a disk".into());
         let empty = Dialog::ConfirmDelete { paths: vec!["/t/a".into(), "/t/b".into()], at: 1, empty: true };
         let volume = Volume { block: "/b/s".into(), drive: "/d/s".into(), label: Some("Backup".into()), size: 8_000_000_000, mount: None, locked: true, unlocked: false, removable: true, formattable: true, identity: gannet_core::disks::Identity { id: "s".into(), size: 1, media_detected: 1 } };
         let unlock = Dialog::Unlock { volume, field: crate::field::Field::new(""), at: 0, error: Some("The drive didn't answer, so it may have been pulled out. ".repeat(4).trim().to_string()), waiting: false };
         for scale in [1, 2] {
             r.app.text.set_size(crate::text::UI_PX * scale as f32, false);
-            for (d, lines) in [(&replace, 2..=2), (&empty, 1..=2), (&unlock, 3..=9)] {
+            for (d, lines) in [(&replace, 2..=2), (&empty, 1..=2), (&unspaced, 3..=6), (&unlock, 3..=9)] {
                 let whole = r.app.dialog_text(d).1;
                 for (w, h, short) in [(900, 700, false), (size::MIN_WINDOW_WIDTH as i32, 230, true)] {
                     r.app.resized(w * scale, h * scale, scale as f64);
@@ -16013,7 +16015,8 @@ mod tests {
                     let max = (rect.w - 2 * r.app.px(spacing::SPACE_16)) as f32;
                     assert!(message.iter().all(|l| r.app.text.measure(l) <= max), "{scale}x, {w}x{h}: {message:?}");
                     if !short {
-                        assert_eq!(message.join(" "), whole, "{scale}x: every word is there");
+                        let bare = |s: &str| s.replace(' ', "");
+                        assert_eq!(bare(&message.concat()), bare(&whole), "{scale}x: every letter is there");
                         assert!(lines.contains(&message.len()), "{scale}x: {message:?}");
                         assert_eq!(rect.h > r.app.dialog_rect_sized(line, 1).h, message.len() > 2, "{scale}x: only a longer one makes it taller");
                     } else if line {
