@@ -226,7 +226,7 @@ pub fn wrap(text: &str, max: f32, mut measure: impl FnMut(&str) -> f32) -> Vec<S
     let mut out = Vec::new();
     for para in text.split('\n') {
         let mut line = String::new();
-        for word in para.split(' ') {
+        for word in para.trim_end_matches(' ').split(' ') {
             if line.is_empty() {
                 line = word.to_string();
             } else {
@@ -397,6 +397,7 @@ mod tests {
         assert_eq!(wrap("a  b.txt", 9.0, w), ["a  b.txt"], "two spaces stay two");
         assert_eq!(wrap("one two   three", 9.0, w), ["one two", "three"], "none are left at a line's ends");
         assert_eq!(wrap("e\u{301}e\u{301}", 3.0, w), ["e\u{301}", "e\u{301}"], "never between a letter and its accent");
+        assert_eq!(wrap("abcd ", 2.0, w), ["ab", "cd"], "no empty line for a space at the end");
         assert_eq!(wrap("ab", 0.0, w), ["a", "b"], "a character always fits");
     }
 
