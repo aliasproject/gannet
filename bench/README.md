@@ -33,6 +33,23 @@ bubblewrap with the desktop's runtime folder covered, so Nautilus's `dbus-run-se
 start an accessibility bus over the desktop's (see "Keeping tests off the desktop's buses"
 in the main README).
 
+## Ordering right-to-left names
+
+`bench/bidi/run.py` compares ways of putting right-to-left names in order: Gannet's own
+(`crates/app/src/bidi.rs`) and the `unicode-bidi` crate, with its own Unicode data and with
+swash's. It checks each against Unicode's conformance tests, and measures how long a name takes
+and how much each adds to a program. Run `conformance` again after changing `bidi.rs`, with the
+files its help says to fetch:
+
+    python3 -B bench/bidi/run.py conformance FOLDER
+    python3 -B bench/bidi/run.py speed
+    python3 -B bench/bidi/run.py size
+    python3 -B bench/bidi/run.py app OLD NEW
+
+The last one times two builds of Gannet, such as main's and a branch's, scrolling 100,000 names.
+On 2026-12-19 all three passed every test. Gannet's own was the fastest and the smallest, and needs
+nothing Gannet didn't have; the figures are in ALI-3207.
+
 ## What scrolling costs the compositor
 
 `bench/run.py` counts only Gannet's own work. The compositor also has to copy what changed to the

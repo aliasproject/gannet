@@ -1,5 +1,5 @@
 //! `compare conformance FOLDER` runs Unicode's own tests, from a folder holding BidiTest.txt,
-//! BidiCharacterTest.txt and DerivedBidiClass.txt. `compare speed ROUNDS` times the options on
+//! BidiCharacterTest.txt, BidiBrackets.txt and DerivedBidiClass.txt. `compare speed ROUNDS` times the options on
 //! names, one after the other in each round, and prints a line of JSON for each option and set.
 use std::hint::black_box;
 use std::time::Instant;
@@ -132,15 +132,43 @@ fn derived(text: &str) -> Vec<(u32, u32, String)> {
         .collect()
 }
 
+/// How many openings and closings an option pairs, or fails to, against Unicode's list. Its other
+/// tests use only ten of the 128. In a line read from the right, a pair goes with the letter in
+/// it (N0), and a closing one with no partner goes with the line.
+fn brackets_wrong(f: fn(&str, Option<u8>) -> (u8, Vec<u8>), text: &str) -> (usize, usize) {
+    let hex = |s: &str| char::from_u32(u32::from_str_radix(s.trim(), 16).unwrap()).unwrap();
+    let open: Vec<(char, char)> = text
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+        .map(|l| l.split('#').next().unwrap().split(';').collect::<Vec<_>>())
+        .filter(|f| f[2].trim() == "o")
+        .map(|f| (hex(f[0]), hex(f[1])))
+        .collect();
+    // U+2329 and U+232A are canonically the same as U+3008 and U+3009.
+    let same = |c: char| if c == '\u{232a}' { '\u{3009}' } else { c };
+    let (mut wrong, mut total) = (0, 0);
+    for &(o, partner) in &open {
+        for &(_, c) in &open {
+            let (_, got) = f(&format!("a{o}b{c}\u{5d0}"), Some(1));
+            let pair = same(partner) == same(c);
+            total += 1;
+            wrong += (got != [2, 2, 2, if pair { 2 } else { 1 }, 1]) as usize;
+        }
+    }
+    (wrong, total)
+}
+
 fn conformance(folder: &str) {
     let read = |n: &str| std::fs::read_to_string(format!("{folder}/{n}")).unwrap();
     let characters = character_cases(&read("BidiCharacterTest.txt"));
     let classes = class_cases(&read("BidiTest.txt"));
+    let brackets = read("BidiBrackets.txt");
     println!("BidiCharacterTest: {} cases. BidiTest: {} cases.", characters.len(), classes.len());
     for (name, f) in OPTIONS.into_iter().chain([("(nothing: left to right)", never as fn(&str, Option<u8>) -> (u8, Vec<u8>))]) {
         let count = |cases: &[Case]| cases.iter().filter(|c| !right(f, c)).count();
         let digest = bidi_bench::digest::digest(|c, base| f(&c.iter().collect::<String>(), base));
-        println!("{name}: {} of BidiCharacterTest wrong, {} of BidiTest wrong, digest {digest:#x}", count(&characters), count(&classes));
+        let (wrong, pairs) = brackets_wrong(f, &brackets);
+        println!("{name}: {} of BidiCharacterTest wrong, {} of BidiTest wrong, {wrong} of {pairs} bracket pairings wrong, digest {digest:#x}", count(&characters), count(&classes));
     }
     let derived = derived(&read("DerivedBidiClass.txt"));
     let mut wrong = [(0, Vec::new()), (0, Vec::new()), (0, Vec::new())];
@@ -162,7 +190,7 @@ fn conformance(folder: &str) {
     for (name, (n, rtl)) in ["unicode-bidi's data", "swash's data", "ours, swash's data and what's been added since"].into_iter().zip(&wrong) {
         let mut blocks: Vec<String> = rtl.iter().map(|c| format!("{:X}xx", c >> 8)).collect();
         blocks.dedup();
-        println!("{name}: {n} of {total} assigned characters have another class in DerivedBidiClass, {} of them right-to-left: {}", rtl.len(), blocks.join(" "));
+        println!("{name}: {n} of the {total} characters DerivedBidiClass lists have another class there, {} of them right-to-left: {}", rtl.len(), blocks.join(" "));
     }
 }
 

@@ -853,9 +853,24 @@ language or your own `~/.XCompose`.
 Typing in the list to jump to a file goes straight to the keyboard, not through an input method.
 To find a name that needs one, use the filter.
 
+## Right-to-left names
+
+Arabic, Hebrew and other right-to-left names, and names that mix directions, are drawn in the order
+the Unicode bidirectional algorithm ([UAX #9](https://www.unicode.org/reports/tr9/)) gives. A name
+that starts with a right-to-left letter reads from the right, so its extension is on the left.
+In a message, each name keeps its own order. So does each folder in a path, with the outermost on
+the left. A name too long for its space loses its middle as it's read, so its start and its
+extension still show.
+
+Unicode also has invisible characters that change the order of the text around them, which can make
+`photo-gpj.exe` look like `photo-exe.jpg`. Gannet doesn't obey them in a name: it draws each as �
+(U+FFFD) where it is. Nothing on disk changes, and screen readers, copied paths and
+`--json` output are given the name as it is.
+
 ## Known gaps
 
-- No right-to-left text yet.
+- Right-to-left text inside a document in the preview isn't put in order, and in a text field
+  the Left and Right keys go through it in the order it's read. Names are shown in order everywhere.
 - Copies keep mode, times and extended attributes, but not ownership or hard links.
 - Wayland only, so there's no X11 support.
 

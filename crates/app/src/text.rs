@@ -690,7 +690,7 @@ fn place(mut pieces: Vec<Piece>, base: u8, _text: &str) -> Run {
 /// Text read from right to left has its brackets the other way round (L4).
 fn mirrored(s: &str) -> Cow<'_, str> {
     // All of them take as many bytes as what they stand for, but places in the text count on it.
-    let other = |c: char| c.mirror().filter(|m| m.len_utf8() == c.len_utf8());
+    let other = |c: char| crate::bidi::mirror(c).filter(|m| m.len_utf8() == c.len_utf8());
     if s.chars().any(|c| other(c).is_some()) { Cow::Owned(s.chars().map(|c| other(c).unwrap_or(c)).collect()) } else { Cow::Borrowed(s) }
 }
 
@@ -1176,5 +1176,23 @@ mod tests {
         assert_eq!(t.offset_at(s, mid - 0.6), 4);
         // Left to right, it's what it always was.
         assert_eq!((t.caret_x("abc", 2), t.spans("abc", 1, 3)), (t.measure("ab"), vec![(t.measure("a"), t.measure("abc"))]));
+    }
+
+    /// What text that only reads left to right costs. In a release build, beside main's:
+    /// `cargo test --release -p gannet --bin gannet shaping_time -- --ignored --nocapture`, with
+    /// `KIND=wide` for names that aren't ASCII.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn shaping_time() {
+        let Some(mut t) = text() else { return };
+        let wide = std::env::var("KIND").is_ok_and(|k| k == "wide");
+        let names: Vec<String> = (0..100_000).map(|i| if wide { format!("résumé-写真-{i:06}.txt") } else { format!("file-{i:06}.txt") }).collect();
+        let mut each = |names: &[String], times: usize| {
+            let start = std::time::Instant::now();
+            let width: f32 = (0..times).flat_map(|_| names).map(|n| t.shape(n).width).sum();
+            assert!(width > 0.0);
+            start.elapsed().as_nanos() as f64 / (names.len() * times) as f64
+        };
+        println!("a new name {:.0} ns, one drawn before {:.1} ns", each(&names, 1), each(&names[99_000..], 50));
     }
 }

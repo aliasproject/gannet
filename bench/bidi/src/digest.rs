@@ -3,10 +3,10 @@
 //! test in crates/app/src/bidi.rs holds Gannet's to it without needing Unicode's files.
 
 /// Characters of every class, and brackets of each kind, with the two that have a canonical
-/// equivalent. All have been in Unicode since before any of the data compared.
-const FROM: [char; 34] = [
+/// equivalent, and the ones swash's data gets wrong or doesn't have.
+const FROM: [char; 42] = [
     'a', 'b', '\u{5d0}', '\u{5d1}', '\u{627}', '\u{628}', '1', '2', '\u{661}', '+', '#', ',', '\u{300}', '\u{ad}', '\t', ' ', '!', '(', ')', '[', ']', '\u{2329}', '\u{232a}', '\u{3008}', '\u{3009}', '\u{202a}',
-    '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{298d}', '\u{2990}', '\u{298f}', '\u{298e}', '\u{2e55}', '\u{2e56}', '\u{2e5b}', '\u{2e5c}',
 ];
 
 pub fn digest(levels: impl Fn(&[char], Option<u8>) -> (u8, Vec<u8>)) -> u64 {

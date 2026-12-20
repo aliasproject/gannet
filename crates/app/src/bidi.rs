@@ -73,12 +73,25 @@ fn bracket(c: char) -> Option<(char, bool)> {
     let c = match c {
         '\u{2329}' => '\u{3008}',
         '\u{232a}' => '\u{3009}',
+        // swash doesn't find the openings of these two, or know the four pairs added since.
+        '\u{298e}' => return Some(('\u{298f}', false)),
+        '\u{2990}' => return Some(('\u{298d}', false)),
+        '\u{2e55}'..='\u{2e5c}' => return mirror(c).map(|other| (c.min(other), c < other)),
         c => c,
     };
     match c.bracket_type() {
         BracketType::Open(_) => Some((c, true)),
         BracketType::Close(open) => Some((open, false)),
         BracketType::None => None,
+    }
+}
+
+/// What `c` is drawn as in text read from right to left, if that's something else (L4).
+pub fn mirror(c: char) -> Option<char> {
+    match c {
+        // Added since swash's data: each opening one, then its closing one.
+        '\u{2e55}'..='\u{2e5c}' => char::from_u32(((c as u32 - 0x2e55) ^ 1) + 0x2e55),
+        c => c.mirror(),
     }
 }
 
@@ -532,14 +545,14 @@ mod tests {
     fn seen(text: &str, name: bool) -> String {
         let l = line(text, name);
         let (chars, levels): (Vec<char>, Vec<u8>) = l.text.chars().zip(l.levels).filter(|c| c.1 != REMOVED).unzip();
-        order(&levels).into_iter().map(|i| chars[i].mirror().filter(|_| levels[i] % 2 == 1).unwrap_or(chars[i])).collect()
+        order(&levels).into_iter().map(|i| mirror(chars[i]).filter(|_| levels[i] % 2 == 1).unwrap_or(chars[i])).collect()
     }
 
     #[test]
     fn it_agrees_with_unicodes_tests() {
         // What `bench/bidi/run.py conformance` prints for each option that passes every one of
         // Unicode's own tests, of which Gannet's was one.
-        assert_eq!(crate::bidi_digest::digest(levels), 0xf4a5e248fe2e2396);
+        assert_eq!(crate::bidi_digest::digest(levels), 0x844e40a9c110c0d6);
         // Some of the examples in UAX #9 itself: a pair of brackets goes with what's in it.
         let at = |s: &str, base| levels(&s.chars().collect::<Vec<_>>(), Some(base)).1;
         assert_eq!(at("אב(גד[&ef].)gh", 0), [1, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
@@ -558,6 +571,9 @@ mod tests {
             // An emoji newer than swash's data, and an Arabic letter newer still.
             ("🫠 שלום", "םולש 🫠"),
             ("\u{870}\u{8c8}", "\u{8c8}\u{870}"),
+            // Brackets swash gets wrong, or that are newer.
+            ("א \u{298d}a\u{2990}", "\u{298d}a\u{2990} א"),
+            ("א \u{2e55}ב\u{2e56}", "\u{2e55}ב\u{2e56} א"),
             // A line break in a name doesn't start another line.
             ("אב\nגד", "דג\nבא"),
         ] {

@@ -19,7 +19,7 @@ pub fn by_crate(text: &str, base: Option<u8>) -> (u8, Vec<u8>) {
     (p.paragraph_level.number(), p.reordered_levels_per_char(0..text.len()).iter().map(|l| l.number()).collect())
 }
 
-/// The `unicode-bidi` crate without its tables, on swash's, which Gannet already carries.
+/// The `unicode-bidi` crate on swash's classes, which Gannet already carries, and its own brackets.
 #[cfg(any(all(feature = "crate", feature = "ours"), feature = "crate-swash"))]
 pub fn by_crate_on_swash(text: &str, base: Option<u8>) -> (u8, Vec<u8>) {
     use unicode_bidi::{Level, ParagraphBidiInfo};
