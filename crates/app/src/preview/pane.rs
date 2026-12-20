@@ -679,7 +679,7 @@ impl App {
         let name_h = self.px(size::DIALOG_LINE).max(line);
         let mut y = r.y + self.px(spacing::SPACE_10);
         let by = self.baseline(y, name_h);
-        self.text.draw_fitted(c, &name, x as f32, by, max as f32, co.foreground);
+        self.text.draw_fitted(c, crate::text::name(&name), x as f32, by, max as f32, co.foreground);
         y += name_h;
         let label = self.px(size::PANE_LABEL);
         for (what, value) in &rows {

@@ -79,6 +79,7 @@ impl Fonts {
         let make = |px: f32, role: Option<Role>| {
             let mut t = Text::new(px * scale as f32, text::UI_HINTED && scale < 1.5);
             t.set_contrast(light_on_dark);
+            t.orders = false;
             for (path, index) in &fonts {
                 t.add_font(path, *index);
             }
@@ -719,7 +720,7 @@ fn stops(p: &Piece, fonts: &mut Fonts) -> Vec<(usize, f32)> {
             x += n as f32 * advance;
             used += n;
         } else {
-            x += t.measure(c.encode_utf8(&mut buf));
+            x += t.measure(&*c.encode_utf8(&mut buf));
             used += columns(c);
         }
     }
@@ -947,7 +948,7 @@ fn flow(block: &Block, left: i32, right: i32, mut y: i32, fonts: &mut Fonts, lin
                 let (mut part, mut part_w) = (String::new(), 0.0);
                 let mut buf = [0u8; 4];
                 for c in word.chars() {
-                    let cw = fonts.get(face).measure(c.encode_utf8(&mut buf));
+                    let cw = fonts.get(face).measure(&*c.encode_utf8(&mut buf));
                     if x + part_w + cw > right as f32 && !part.is_empty() {
                         line.push(Piece { x, face, style: span.style, text: std::mem::take(&mut part), col: 0, tabbed: false });
                         finish(&mut line, &mut y, fonts, &mut marker, lines, End::Wrap);

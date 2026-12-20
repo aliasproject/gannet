@@ -4,8 +4,10 @@
 //! A character no loaded font has gets looked up on a helper thread, shows blank for
 //! a moment, and appears on the next paint once the font is in.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -44,6 +46,57 @@ struct Glyph {
 pub struct Run {
     glyphs: Vec<Glyph>,
     pub width: f32,
+    /// How it's ordered, for one with right-to-left text. Without it, each character is to the
+    /// right of the one before.
+    order: Option<Box<Order>>,
+}
+
+impl Run {
+    fn ltr(glyphs: Vec<Glyph>, width: f32) -> Self {
+        Run { glyphs, width, order: None }
+    }
+}
+
+/// A line with right-to-left text in it: its pieces, as they're read.
+struct Order {
+    /// The level of the whole line: from the right if it's odd.
+    base: u8,
+    pieces: Vec<Piece>,
+    /// The pieces' text in the order they're drawn, left to right, for tests to check.
+    #[cfg(any(test, feature = "bench"))]
+    drawn: String,
+}
+
+/// What's shaped as one: a letter and its accents, or letters joined into one shape.
+#[derive(Clone, Debug)]
+struct Piece {
+    /// Its text's place in the line, in bytes.
+    text: Range<usize>,
+    level: u8,
+    /// Its left edge, once it has been put in its place.
+    x: f32,
+    advance: f32,
+    /// Its glyphs, from its left edge.
+    glyphs: Vec<Glyph>,
+}
+
+/// Text to draw on one line. A plain `&str` is words the app put together; [`name`] makes one
+/// of a file's name. They only differ where there's right-to-left text: see [`crate::bidi::line`].
+#[derive(Clone, Copy)]
+pub struct Line<'a> {
+    text: &'a str,
+    name: bool,
+}
+
+/// A name by itself, such as a file's, to draw in its own order.
+pub fn name(text: &str) -> Line<'_> {
+    Line { text, name: true }
+}
+
+impl<'a, T: AsRef<str> + ?Sized> From<&'a T> for Line<'a> {
+    fn from(text: &'a T) -> Self {
+        Line { text: text.as_ref(), name: false }
+    }
 }
 
 #[derive(PartialEq, Eq, Hash, Clone, Copy)]
@@ -77,6 +130,14 @@ pub struct Text {
     shape_ctx: ShapeContext,
     scale_ctx: ScaleContext,
     shaped: HashMap<String, Arc<Run>>,
+    /// Names with right-to-left text, which can be ordered another way than the same words.
+    shaped_names: HashMap<String, Arc<Run>>,
+    /// Whether right-to-left text is put in order. Not in a document, which is laid out a word
+    /// at a time from the left.
+    pub orders: bool,
+    /// What's been drawn that had right-to-left text in it, as it looks from left to right.
+    #[cfg(any(test, feature = "bench"))]
+    pub drawn: std::collections::BTreeSet<String>,
     glyphs: HashMap<GlyphKey, Cached>,
     arena: Vec<u8>,
     /// Characters needing a fallback font, for the app to look up.
@@ -99,6 +160,10 @@ impl Text {
             shape_ctx: ShapeContext::new(),
             scale_ctx: ScaleContext::new(),
             shaped: HashMap::new(),
+            shaped_names: HashMap::new(),
+            orders: true,
+            #[cfg(any(test, feature = "bench"))]
+            drawn: Default::default(),
             glyphs: HashMap::new(),
             arena: Vec::new(),
             missing: Vec::new(),
@@ -133,6 +198,7 @@ impl Text {
             self.update_metrics();
         }
         self.shaped.clear();
+        self.shaped_names.clear();
         self.generation += 1;
         true
     }
@@ -165,6 +231,7 @@ impl Text {
 
     fn reset_caches(&mut self) {
         self.shaped.clear();
+        self.shaped_names.clear();
         self.glyphs.clear();
         self.arena.clear();
         self.generation += 1;
@@ -200,7 +267,8 @@ impl Text {
         std::mem::take(&mut self.missing)
     }
 
-    /// Picks the first loaded face that has the character.
+    /// Picks the first loaded face that has the character. Inlined, as it's asked of each one.
+    #[inline(always)]
     fn face_for(&mut self, ch: char) -> u8 {
         for (i, f) in self.faces.iter().enumerate() {
             if f.font().charmap().map(ch) != 0 {
@@ -215,58 +283,43 @@ impl Text {
     }
 
     /// Shapes a line, reusing the last result for the same text.
-    pub fn shape(&mut self, s: &str) -> Arc<Run> {
-        if let Some(r) = self.shaped.get(s) {
-            return r.clone();
+    pub fn shape<'a>(&mut self, line: impl Into<Line<'a>>) -> Arc<Run> {
+        let Line { text: s, name } = line.into();
+        // Only right-to-left text can be shaped two ways, so there's nothing more to ask for the rest.
+        match self.shaped.get(s) {
+            Some(r) if !name || r.order.is_none() => return r.clone(),
+            _ if name && let Some(r) = self.shaped_names.get(s) => return r.clone(),
+            _ => {}
         }
-        let run = Arc::new(self.shape_uncached(s));
-        if self.shaped.len() >= SHAPE_CACHE_MAX {
-            self.shaped.clear();
+        let run = Arc::new(self.shape_uncached(s, name));
+        let cache = if name && run.order.is_some() { &mut self.shaped_names } else { &mut self.shaped };
+        if cache.len() >= SHAPE_CACHE_MAX {
+            cache.clear();
         }
-        self.shaped.insert(s.to_string(), run.clone());
+        cache.insert(s.to_string(), run.clone());
         run
     }
 
-    fn shape_uncached(&mut self, s: &str) -> Run {
+    fn shape_uncached(&mut self, s: &str, name: bool) -> Run {
+        if self.faces.is_empty() {
+            return Run::ltr(Vec::new(), 0.0);
+        }
+        if !self.orders {
+            return self.shape_ltr(s);
+        }
+        if !gannet_core::bidi::has_rtl(s) {
+            return self.shape_ltr(&gannet_core::bidi::unmask(s));
+        }
+        self.shape_ordered(&crate::bidi::line(s, name))
+    }
+
+    fn shape_ltr(&mut self, s: &str) -> Run {
         let mut glyphs = Vec::with_capacity(s.len());
         let mut x = 0.0f32;
-        if self.faces.is_empty() {
-            return Run { glyphs, width: 0.0 };
-        }
-        // Split where the font or script changes. Marks and joiners stay with what's
-        // before them, so accents and emoji sequences stay in one piece.
-        let mut start = 0;
-        let mut seg: Option<(u8, Script)> = None;
-        let mut segments = Vec::new();
-        for (i, ch) in s.char_indices() {
-            let joins = ch.is_ascii_control() || joins_previous(ch);
-            let script = ch.script();
-            let generic = matches!(script, Script::Common | Script::Inherited | Script::Unknown);
-            let face = match (&seg, joins) {
-                (Some((f, _)), true) => *f,
-                _ => self.face_for(ch),
-            };
-            match &mut seg {
-                None => seg = Some((face, script)),
-                Some((f, sc)) => {
-                    let script_differs = !generic && *sc != script && !matches!(*sc, Script::Common | Script::Inherited | Script::Unknown);
-                    if *f != face || script_differs {
-                        segments.push((start, i, *f, *sc));
-                        start = i;
-                        seg = Some((face, script));
-                    } else if !generic {
-                        *sc = script;
-                    }
-                }
-            }
-        }
-        if let Some((f, sc)) = seg {
-            segments.push((start, s.len(), f, sc));
-        }
-        for (a, b, face, script) in segments {
+        for (part, face, script, _) in self.segments(s, |_| 0) {
             let font = self.faces[face as usize].font();
             let mut shaper = self.shape_ctx.builder(font).script(script).direction(Direction::LeftToRight).size(self.px).build();
-            shaper.add_str(&s[a..b]);
+            shaper.add_str(&s[part]);
             let hinted = self.hinted;
             shaper.shape_with(|c| {
                 for g in c.glyphs {
@@ -275,11 +328,83 @@ impl Text {
                 }
             });
         }
-        Run { glyphs, width: x }
+        Run::ltr(glyphs, x)
     }
 
-    pub fn measure(&mut self, s: &str) -> f32 {
-        self.shape(s).width
+    /// Shapes a line with right-to-left text, each part in its own direction, and puts the
+    /// pieces in order.
+    #[cold]
+    fn shape_ordered(&mut self, line: &crate::bidi::Line) -> Run {
+        let s = &line.text;
+        let mut pieces = Vec::new();
+        for (part, face, script, level) in self.segments(s, |n| line.levels[n]) {
+            let rtl = level % 2 == 1;
+            let font = self.faces[face as usize].font();
+            let direction = if rtl { Direction::RightToLeft } else { Direction::LeftToRight };
+            let mut shaper = self.shape_ctx.builder(font).script(script).direction(direction).size(self.px).build();
+            if rtl {
+                shaper.add_str(&mirrored(&s[part.clone()]));
+            } else {
+                shaper.add_str(&s[part.clone()]);
+            }
+            let hinted = self.hinted;
+            shaper.shape_with(|c| {
+                let mut advance = 0.0;
+                let mut glyphs = Vec::with_capacity(c.glyphs.len());
+                for g in c.glyphs {
+                    glyphs.push(Glyph { face, id: g.id, x: advance + g.x, y: g.y });
+                    advance += if hinted { g.advance.round() } else { g.advance };
+                }
+                let text = part.start + c.source.start as usize..part.start + c.source.end as usize;
+                pieces.push(Piece { text, level, x: 0.0, advance, glyphs });
+            });
+        }
+        place(pieces, line.base, s)
+    }
+
+    /// Splits text where the font, the script or the level changes, leaving out what isn't
+    /// drawn. Marks and joiners stay with what's before them, so accents and emoji sequences
+    /// stay in one piece. Inlined, so text with no levels has nothing to ask.
+    #[inline(always)]
+    fn segments(&mut self, s: &str, levels: impl Fn(usize) -> u8) -> Vec<(Range<usize>, u8, Script, u8)> {
+        let mut segments = Vec::new();
+        let mut seg: Option<(usize, u8, Script, u8)> = None;
+        for (n, (i, ch)) in s.char_indices().enumerate() {
+            let level = levels(n);
+            if level == crate::bidi::REMOVED {
+                if let Some((start, f, sc, l)) = seg.take() {
+                    segments.push((start..i, f, sc, l));
+                }
+                continue;
+            }
+            let joins = ch.is_ascii_control() || joins_previous(ch);
+            let script = ch.script();
+            let generic = matches!(script, Script::Common | Script::Inherited | Script::Unknown);
+            let face = match (&seg, joins) {
+                (Some((_, f, _, _)), true) => *f,
+                _ => self.face_for(ch),
+            };
+            match &mut seg {
+                None => seg = Some((i, face, script, level)),
+                Some((start, f, sc, l)) => {
+                    let script_differs = !generic && *sc != script && !matches!(*sc, Script::Common | Script::Inherited | Script::Unknown);
+                    if *f != face || script_differs || *l != level {
+                        segments.push((*start..i, *f, *sc, *l));
+                        seg = Some((i, face, script, level));
+                    } else if !generic {
+                        *sc = script;
+                    }
+                }
+            }
+        }
+        if let Some((start, f, sc, l)) = seg {
+            segments.push((start..s.len(), f, sc, l));
+        }
+        segments
+    }
+
+    pub fn measure<'a>(&mut self, line: impl Into<Line<'a>>) -> f32 {
+        self.shape(line).width
     }
 
     fn glyph(&mut self, key: GlyphKey) -> Option<Cached> {
@@ -314,6 +439,10 @@ impl Text {
     /// Draws a run with its origin at `x`, baseline at `y`, cut at `max_x`.
     pub fn draw(&mut self, canvas: &mut Canvas, run: &Run, x: f32, y: i32, color: u32) {
         let clip = canvas.clip();
+        #[cfg(any(test, feature = "bench"))]
+        if let Some(o) = &run.order {
+            self.drawn.insert(o.drawn.clone());
+        }
         for g in &run.glyphs {
             let gx = x + g.x;
             if gx > clip.right() as f32 {
@@ -340,36 +469,42 @@ impl Text {
         }
     }
 
-    pub fn draw_str(&mut self, canvas: &mut Canvas, s: &str, x: f32, y: i32, color: u32) {
-        let run = self.shape(s);
+    pub fn draw_str<'a>(&mut self, canvas: &mut Canvas, line: impl Into<Line<'a>>, x: f32, y: i32, color: u32) {
+        let run = self.shape(line);
         self.draw(canvas, &run, x, y, color);
     }
 
     /// Draws text that must fit in `max_w`, cutting from the middle so the end of a
     /// file name (usually the extension or a number) stays visible. Says how wide it's drawn.
-    pub fn draw_fitted(&mut self, canvas: &mut Canvas, s: &str, x: f32, y: i32, max_w: f32, color: u32) -> f32 {
-        let run = self.fitted(s, max_w, Cut::Middle);
+    pub fn draw_fitted<'a>(&mut self, canvas: &mut Canvas, line: impl Into<Line<'a>>, x: f32, y: i32, max_w: f32, color: u32) -> f32 {
+        let run = self.fitted(line.into(), max_w, Cut::Middle);
         self.draw(canvas, &run, x, y, color);
         run.width
     }
 
     /// Draws text that must fit in `max_w`, cutting from the end, for words such as a column's
     /// heading, which read from their start. Says how wide it's drawn.
-    pub fn draw_fitted_end(&mut self, canvas: &mut Canvas, s: &str, x: f32, y: i32, max_w: f32, color: u32) -> f32 {
-        let run = self.fitted(s, max_w, Cut::End);
+    pub fn draw_fitted_end<'a>(&mut self, canvas: &mut Canvas, line: impl Into<Line<'a>>, x: f32, y: i32, max_w: f32, color: u32) -> f32 {
+        let run = self.fitted(line.into(), max_w, Cut::End);
         self.draw(canvas, &run, x, y, color);
         run.width
     }
 
     /// How wide `draw_fitted_end` draws `s` in `max_w`, to place it before drawing it.
     pub fn fitted_end_width(&mut self, s: &str, max_w: f32) -> f32 {
-        self.fitted(s, max_w, Cut::End).width
+        self.fitted(s.into(), max_w, Cut::End).width
     }
 
     /// `s` shaped, and cut to fit `max_w` if it's wider.
-    fn fitted(&mut self, s: &str, max_w: f32, cut: Cut) -> Arc<Run> {
-        let run = self.shape(s);
-        if run.width <= max_w { run } else { Arc::new(self.fit(&run, max_w, cut)) }
+    fn fitted(&mut self, line: Line, max_w: f32, cut: Cut) -> Arc<Run> {
+        let run = self.shape(line);
+        if run.width <= max_w {
+            return run;
+        }
+        Arc::new(match &run.order {
+            Some(order) => self.fit_ordered(order, line.text, max_w, cut),
+            None => self.fit(&run, max_w, cut),
+        })
     }
 
     /// A copy of `run` with the middle, or the end, replaced by an ellipsis, at most `max_w` wide.
@@ -377,7 +512,7 @@ impl Text {
         let ell = self.shape("…");
         // Too narrow even for the ellipsis: drawing nothing beats running into the next column.
         if max_w < ell.width {
-            return Run { glyphs: Vec::new(), width: 0.0 };
+            return Run::ltr(Vec::new(), 0.0);
         }
         let keep = (max_w - ell.width).max(0.0);
         let tail_w = match cut {
@@ -415,11 +550,101 @@ impl Text {
         // As wide as what's drawn, which can be a little short of `max_w`: whatever comes
         // after a cut text, like a sort arrow, then sits right after it.
         let width = shift.map_or(after_ell, |s| run.width + s);
-        Run { glyphs, width: width.min(max_w) }
+        Run::ltr(glyphs, width.min(max_w))
+    }
+
+    /// [`Text::fit`] for a line with right-to-left text. What's cut is in the middle, or at the
+    /// end, as it's read, not as it's drawn, so one stretch of the text goes and what's left is in
+    /// the order it was. The ellipsis goes where that stretch was.
+    fn fit_ordered(&mut self, order: &Order, text: &str, max_w: f32, cut: Cut) -> Run {
+        let ell = self.shape("…");
+        if max_w < ell.width {
+            return Run::ltr(Vec::new(), 0.0);
+        }
+        let keep = max_w - ell.width;
+        let tail_w = match cut {
+            Cut::Middle => keep * 0.33,
+            Cut::End => 0.0,
+        };
+        let fits = |pieces: &mut dyn Iterator<Item = &Piece>, room: f32| {
+            let mut w = 0.0;
+            pieces
+                .take_while(|p| {
+                    w += p.advance;
+                    w <= room
+                })
+                .count()
+        };
+        let all = &order.pieces;
+        let head = fits(&mut all.iter(), keep - tail_w);
+        let tail = all.len() - fits(&mut all[head..].iter().rev(), tail_w);
+        let cut_out = &all[head..tail];
+        // As deep as the shallowest of what it stands for and what's either side of it. With
+        // nothing after it, it's at the line's own end.
+        let beside = all[head.saturating_sub(1)..(tail + 1).min(all.len())].iter().map(|p| p.level);
+        let level = beside.chain((tail == all.len()).then_some(order.base)).min().unwrap_or(order.base);
+        let at = cut_out.first().map_or(text.len(), |p| p.text.start);
+        let ellipsis = Piece { text: at..at, level, x: 0.0, advance: ell.width, glyphs: ell.glyphs.clone() };
+        let pieces = all[..head].iter().cloned().chain([ellipsis]).chain(all[tail..].iter().cloned()).collect();
+        place(pieces, order.base, text)
     }
 
     fn next_x(&self, run: &Run, i: usize) -> f32 {
         run.glyphs.get(i + 1).map_or(run.width, |g| g.x)
+    }
+
+    /// Where the caret goes in a field's text for a place in it, from the text's left edge: on the
+    /// side of the next character that's read first, or past the last one.
+    pub fn caret_x(&mut self, s: &str, at: usize) -> f32 {
+        let run = self.shape(name(s));
+        let Some(order) = &run.order else { return self.measure(name(&s[..at])) };
+        match order.pieces.iter().find(|p| p.text.contains(&at)) {
+            Some(p) => p.edge(s, at),
+            None => order.pieces.last().map_or(0.0, |p| p.edge(s, p.text.end)),
+        }
+    }
+
+    /// Where each character of a field's text starts and ends, as it's read, so the first is on the
+    /// right of the second in right-to-left text. `None` if none of it is.
+    pub fn char_sides(&mut self, s: &str) -> Option<Vec<(f32, f32)>> {
+        let run = self.shape(name(s));
+        let order = run.order.as_ref()?;
+        let mut pieces = order.pieces.iter().peekable();
+        let mut last = 0.0;
+        let sides = s.char_indices().map(|(i, c)| {
+            while pieces.next_if(|p| p.text.end <= i).is_some() {}
+            // One that isn't drawn has no width, after the one before it.
+            let Some(p) = pieces.peek().filter(|p| p.text.contains(&i)) else { return (last, last) };
+            last = p.edge(s, i + c.len_utf8());
+            (p.edge(s, i), last)
+        });
+        Some(sides.collect())
+    }
+
+    /// Where a field's text from `a` to `b` is, as stretches from left to right. Right-to-left
+    /// text can split it into several.
+    pub fn spans(&mut self, s: &str, a: usize, b: usize) -> Vec<(f32, f32)> {
+        if a >= b {
+            return Vec::new();
+        }
+        let run = self.shape(name(s));
+        let Some(order) = &run.order else { return vec![(self.measure(name(&s[..a])), self.measure(name(&s[..b])))] };
+        let mut out: Vec<(f32, f32)> = order
+            .pieces
+            .iter()
+            .filter(|p| p.text.start < b && p.text.end > a)
+            .map(|p| (p.edge(s, a.max(p.text.start)), p.edge(s, b.min(p.text.end))))
+            .map(|(x, y)| (x.min(y), x.max(y)))
+            .collect();
+        out.sort_by(|x, y| x.0.total_cmp(&y.0));
+        out.dedup_by(|next, last| {
+            let touch = next.0 - last.1 < 0.01;
+            if touch {
+                last.1 = last.1.max(next.1);
+            }
+            touch
+        });
+        out
     }
 
     /// Byte offset in `s` nearest to `x` from the start of the text, for clicks in a field.
@@ -429,7 +654,7 @@ impl Text {
         let mut ends: Vec<usize> = s.char_indices().filter(|&(_, c)| !joins_previous(c)).map(|(i, _)| i).collect();
         ends.push(s.len());
         for i in ends {
-            let w = self.measure(&s[..i]);
+            let w = self.caret_x(s, i);
             let d = (w - x).abs();
             if d <= best.1 {
                 best = (i, d);
@@ -437,6 +662,51 @@ impl Text {
         }
         best.0
     }
+}
+
+impl Piece {
+    /// Where a place in this piece's text is: part of the way along it for one inside letters
+    /// joined into one shape.
+    fn edge(&self, s: &str, at: usize) -> f32 {
+        let chars = s[self.text.clone()].chars().count().max(1) as f32;
+        let before = s[self.text.start..at].chars().count() as f32 / chars;
+        self.x + self.advance * if self.level % 2 == 1 { 1.0 - before } else { before }
+    }
+}
+
+/// Puts pieces, given as they're read, side by side in the order they're drawn.
+fn place(mut pieces: Vec<Piece>, base: u8, _text: &str) -> Run {
+    let levels: Vec<u8> = pieces.iter().map(|p| p.level).collect();
+    let mut glyphs = Vec::with_capacity(pieces.len());
+    let mut x = 0.0;
+    #[cfg(any(test, feature = "bench"))]
+    let mut drawn = String::new();
+    for i in crate::bidi::order(&levels) {
+        let p = &mut pieces[i];
+        p.x = x;
+        glyphs.extend(p.glyphs.iter().map(|g| Glyph { x: x + g.x, ..*g }));
+        x += p.advance;
+        #[cfg(any(test, feature = "bench"))]
+        match &_text[p.text.clone()] {
+            "" => drawn.push('…'),
+            t if p.level % 2 == 1 => drawn.push_str(&mirrored(t)),
+            t => drawn.push_str(t),
+        }
+    }
+    let order = Order {
+        base,
+        pieces,
+        #[cfg(any(test, feature = "bench"))]
+        drawn,
+    };
+    Run { glyphs, width: x, order: Some(Box::new(order)) }
+}
+
+/// Text read from right to left has its brackets the other way round (L4).
+fn mirrored(s: &str) -> Cow<'_, str> {
+    // All of them take as many bytes as what they stand for, but places in the text count on it.
+    let other = |c: char| crate::bidi::mirror(c).filter(|m| m.len_utf8() == c.len_utf8());
+    if s.chars().any(|c| other(c).is_some()) { Cow::Owned(s.chars().map(|c| other(c).unwrap_or(c)).collect()) } else { Cow::Borrowed(s) }
 }
 
 /// A dialog's title as lines no wider than `max`: one where it fits, otherwise two. It breaks
@@ -786,5 +1056,173 @@ mod tests {
         assert_eq!(character_starts("🇨🇦🇨"), ["🇨🇦".len()]);
         // Too narrow for even a character: one still goes first, rather than an empty line.
         assert_eq!(title_lines("ab", 5.0, |t| t.chars().count() as f32 * 10.0), ["a", "b"]);
+    }
+
+    /// Fonts that have Hebrew and Arabic, when the machine does.
+    fn rtl_text() -> Option<Text> {
+        let mut t = text()?;
+        for ch in ['א', 'ب'] {
+            if t.faces.iter().any(|f| f.font().charmap().map(ch) != 0) {
+                continue;
+            }
+            let (path, index) = fc_match(&format!("sans:charset={:x}", ch as u32))?;
+            t.add_font(&path, index);
+            if t.faces.iter().all(|f| f.font().charmap().map(ch) == 0) {
+                eprintln!("no font here has {ch}, so this wasn't checked");
+                return None;
+            }
+        }
+        Some(t)
+    }
+
+    fn drawn(run: &Run) -> &str {
+        &run.order.as_ref().expect("right-to-left text").drawn
+    }
+
+    #[test]
+    fn right_to_left_names_are_drawn_in_order_and_others_take_the_old_way() {
+        // With or without a font for it, the order is the same.
+        let Some(mut t) = text() else { return };
+        for s in ["report.pdf", "日本語 é", "photo-\u{202e}gpj.exe"] {
+            assert!(t.shape(name(s)).order.is_none(), "{s:?}");
+            assert!(t.shaped_names.is_empty());
+        }
+        // Only the letters order it, and the control shows.
+        assert_eq!(t.measure(name("a\u{202e}b")), t.measure("a\u{fffd}b"));
+        assert_eq!(drawn(&t.shape(name("تقرير 2026.pdf"))), "pdf.2026 ريرقت");
+        assert_eq!(drawn(&t.shape(name("א (1).txt"))), "txt.(1) א");
+        // Brackets around right-to-left text are turned to face it.
+        assert_eq!(drawn(&t.shape(name("א (ב)"))), "(ב) א");
+        // The same text as words and as a name, in either order.
+        for _ in 0..2 {
+            assert_eq!(drawn(&t.shape("“אב”.txt")), "“בא”.txt");
+            assert_eq!(drawn(&t.shape(name("“אב”.txt"))), "txt.”בא“");
+        }
+        // Documents are laid out a word at a time, so they're left as they were.
+        t.orders = false;
+        t.reset_caches();
+        assert!(t.shape("שלום").order.is_none());
+    }
+
+    #[test]
+    fn right_to_left_glyphs_are_placed_left_to_right_and_as_wide_as_said() {
+        let Some(mut t) = rtl_text() else { return };
+        for s in ["שלום עולם.txt", "تقرير 2026.pdf", "a שלום b", "שָׁלוֹם"] {
+            let run = t.shape(name(s));
+            let order = run.order.as_ref().unwrap();
+            let mut at = 0.0;
+            let levels: Vec<u8> = order.pieces.iter().map(|p| p.level).collect();
+            for i in crate::bidi::order(&levels) {
+                let p = &order.pieces[i];
+                assert!((p.x - at).abs() < 0.01, "{s}: no gap and nothing over anything else");
+                at += p.advance;
+            }
+            assert!((at - run.width).abs() < 0.01);
+            // Every byte is in one piece.
+            let mut text: Vec<_> = order.pieces.iter().map(|p| p.text.clone()).collect();
+            text.sort_by_key(|r| r.start);
+            assert!(text.iter().zip(text.iter().skip(1)).all(|(a, b)| a.end == b.start) && text.last().unwrap().end == s.len(), "{s}: {text:?}");
+        }
+        // Arabic letters still join: four of one letter are narrower than four alone.
+        assert!(t.measure(name("بببب")) < 4.0 * t.measure(name("ب")));
+    }
+
+    #[test]
+    fn a_cut_right_to_left_name_keeps_its_start_and_end_in_order() {
+        let Some(mut t) = text() else { return };
+        // Cuts each as narrow as it goes, and says what's drawn at a few widths.
+        for (s, rtl) in [("אבגדהוזחטיכלמנסעפצקרשת אבגדהוזחטיכלמנסעפצקרשת 2026.pdf", true), ("Budget אבגדהוזחטיכלמנסעפצקרשת final version.xlsx", false), ("ابتثجحخدذرزسشصضطظعغفقكلمنهوي (3).docx", true)] {
+            let whole = t.shape(name(s));
+            let full = whole.width;
+            for cut in [Cut::Middle, Cut::End] {
+                for w in 0..full as i32 {
+                    let run = t.fitted(name(s), w as f32, cut);
+                    assert!(run.width <= w as f32 && run.glyphs.iter().all(|g| g.x <= w as f32), "{s} in {w}");
+                    let Some(o) = &run.order else {
+                        assert!(run.glyphs.is_empty(), "too narrow for the ellipsis");
+                        continue;
+                    };
+                    // One stretch of the text is gone, from where the ellipsis is.
+                    let e = o.pieces.iter().position(|p| p.text.is_empty()).unwrap();
+                    let (head, tail) = (o.pieces[..e].last().map_or(0, |p| p.text.end), o.pieces.get(e + 1).map_or(s.len(), |p| p.text.start));
+                    assert!(o.pieces[..e].windows(2).chain(o.pieces[e + 1..].windows(2)).all(|p| p[0].text.end == p[1].text.start), "{s} in {w}");
+                    assert!(head < tail && (e == 0 || o.pieces[0].text.start == 0) && (e + 1 == o.pieces.len() || o.pieces.last().unwrap().text.end == s.len()));
+                    // What's kept reads as it did, with the ellipsis between.
+                    let was = |p: &Piece| whole.order.as_ref().unwrap().pieces.iter().find(|q| q.text == p.text).unwrap().level;
+                    assert!(o.pieces.iter().filter(|p| !p.text.is_empty()).all(|p| p.level == was(p)), "{s} in {w}");
+                    if matches!(cut, Cut::End) {
+                        assert!(if rtl { o.drawn.starts_with('…') } else { o.drawn.ends_with('…') }, "{}", o.drawn);
+                    }
+                }
+            }
+        }
+        let width = |t: &mut Text, s: &str| t.measure(name(s)) + 0.5;
+        // From the right: the start is on the right, and the extension still shows, on the left.
+        let s = "אאאאאאאאאאאאאאאאאאאאאאאאאאאאאא.pdf";
+        let w = width(&mut t, s) * 0.5;
+        let cut = drawn(&t.fitted(name(s), w, Cut::Middle)).to_string();
+        assert!(cut.starts_with("pdf.") && cut.ends_with("אא") && cut.contains("…"), "{cut}");
+        // Where the cut takes the end of the Hebrew and the start of the Latin, what's left of the
+        // Hebrew is its start, not its end.
+        let s = "a אבגדהוזחט bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.txt";
+        let w = width(&mut t, "a אבגד…bbbbb.txt") * 1.1;
+        let cut = drawn(&t.fitted(name(s), w, Cut::Middle)).to_string();
+        assert!(cut.starts_with("a ") && cut.contains("גבא") && cut.ends_with(".txt") && !cut.contains('ט'), "{cut}");
+    }
+
+    #[test]
+    fn a_fields_caret_selection_and_clicks_are_where_its_text_is() {
+        let Some(mut t) = rtl_text() else { return };
+        // Drawn as "txt.cba" would be, if those were the Hebrew.
+        let s = "אבג.txt";
+        let (w, ext, stem) = (t.measure(name(s)), t.measure(name("txt")), "אבג".len());
+        let near = |a: f32, b: f32| (a - b).abs() < 2.0;
+        assert!(near(t.caret_x(s, 0), w), "it starts on the right");
+        assert!(near(t.caret_x(s, s.len()), ext), "and ends after the extension, which reads left to right");
+        assert!(t.caret_x(s, 2) < t.caret_x(s, 0) && t.caret_x(s, 4) < t.caret_x(s, 2));
+        let sel = t.spans(s, 0, stem);
+        assert!(sel.len() == 1 && sel[0].0 > ext && near(sel[0].1, w), "{sel:?}");
+        // A stretch across both directions is two.
+        assert_eq!(t.spans("ab אבג", 1, "ab א".len()).len(), 2);
+        assert_eq!(t.spans(s, 3, 3), []);
+        assert_eq!(t.offset_at(s, w + 50.0), 0);
+        let mid = (t.caret_x(s, 2) + t.caret_x(s, 4)) / 2.0;
+        assert_eq!(t.offset_at(s, mid + 0.6), 2);
+        assert_eq!(t.offset_at(s, mid - 0.6), 4);
+        // Left to right, it's what it always was.
+        assert_eq!((t.caret_x("abc", 2), t.spans("abc", 1, 3)), (t.measure("ab"), vec![(t.measure("a"), t.measure("abc"))]));
+    }
+
+    #[test]
+    fn a_fields_characters_start_where_the_caret_is() {
+        let Some(mut t) = text() else { return };
+        for s in ["אב cd.txt", "ab שלום \u{202e}x", "/home/אב/גד", "א\u{200d}ב", "شَاب"] {
+            let sides = t.char_sides(s).unwrap();
+            assert_eq!(sides.len(), s.chars().count(), "{s:?}");
+            for ((i, c), (from, to)) in s.char_indices().zip(sides) {
+                assert!((from - t.caret_x(s, i)).abs() < 0.01, "{s:?} at {i}: {from}");
+                let drawn = t.spans(s, i, i + c.len_utf8());
+                assert!((drawn.iter().map(|d| d.1 - d.0).sum::<f32>() - (to - from).abs()).abs() < 0.01, "{s:?} at {i}: {from} to {to}, {drawn:?}");
+            }
+        }
+        assert!(t.char_sides("plain.txt").is_none());
+    }
+
+    /// What text that only reads left to right costs. In a release build, beside main's:
+    /// `cargo test --release -p gannet --bin gannet shaping_time -- --ignored --nocapture`, with
+    /// `KIND=wide` for names that aren't ASCII.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn shaping_time() {
+        let Some(mut t) = text() else { return };
+        let wide = std::env::var("KIND").is_ok_and(|k| k == "wide");
+        let names: Vec<String> = (0..100_000).map(|i| if wide { format!("résumé-写真-{i:06}.txt") } else { format!("file-{i:06}.txt") }).collect();
+        let mut each = |names: &[String], times: usize| {
+            let start = std::time::Instant::now();
+            let width: f32 = (0..times).flat_map(|_| names).map(|n| t.shape(n).width).sum();
+            assert!(width > 0.0);
+            start.elapsed().as_nanos() as f64 / (names.len() * times) as f64
+        };
+        println!("a new name {:.0} ns, one drawn before {:.1} ns", each(&names, 1), each(&names[99_000..], 50));
     }
 }

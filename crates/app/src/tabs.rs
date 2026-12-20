@@ -8,6 +8,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use std::borrow::Cow;
+
+use gannet_core::bidi::isolate;
 use gannet_core::history::{History, Stop};
 use gannet_core::places::PlaceKind;
 use gannet_core::tokens::{radius, size, spacing};
@@ -204,14 +207,23 @@ impl App {
 
     /// What each tab says: its folder's name, and for two of one name, the folder each is in too.
     pub(crate) fn tab_labels(&self) -> Vec<String> {
+        self.tab_labels_of(|name| name.into())
+    }
+
+    /// The same to draw, with each name ordered by itself.
+    pub(crate) fn tab_labels_drawn(&self) -> Vec<String> {
+        self.tab_labels_of(isolate)
+    }
+
+    fn tab_labels_of(&self, shown: impl Fn(&str) -> Cow<'_, str>) -> Vec<String> {
         let names: Vec<String> = (0..self.tabs.len()).map(|i| self.crumb_label(self.tab_dir(i))).collect();
         (0..names.len())
             .map(|i| {
                 let dir = self.tab_dir(i);
                 let shared = (0..names.len()).any(|j| names[j] == names[i] && self.tab_dir(j) != dir);
                 match dir.parent().filter(|_| shared) {
-                    Some(up) => format!("{} · {}", names[i], self.crumb_label(up)),
-                    None => names[i].clone(),
+                    Some(up) => format!("{} · {}", shown(&names[i]), shown(&self.crumb_label(up))),
+                    None => shown(&names[i]).into_owned(),
                 }
             })
             .collect()
@@ -299,7 +311,7 @@ impl App {
             return self.invalidate_all();
         }
         self.tabs.said.1 = match dirs.as_slice() {
-            [one] => format!("Opened {} in a new tab", self.crumb_label(one)),
+            [one] => format!("Opened {} in a new tab", isolate(&self.crumb_label(one))),
             many => format!("Opened {} folders in new tabs", many.len()),
         };
         self.tabs.said.0 += 1;
@@ -561,7 +573,7 @@ impl App {
         let (icon, small) = (self.px(size::ICON), self.px(size::ICON_SMALL));
         c.fill(bar, co.surface);
         c.fill(Rect::new(bar.x, bar.bottom() - HAIRLINE, bar.w, HAIRLINE), co.border);
-        let labels = self.tab_labels();
+        let labels = self.tab_labels_drawn();
         Self::with_clip(c, s.view, |c| {
             for (i, label) in labels.iter().enumerate() {
                 let r = s.tab(i);

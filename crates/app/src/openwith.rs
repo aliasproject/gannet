@@ -653,7 +653,7 @@ impl Window {
         // Where the search's characters are, as `paint_search` places them.
         let f = &self.picker.search;
         let (r, line_h) = (l.search, self.text.line_height() as i32);
-        let shift = (self.text.measure(&f.text[..f.caret]) - (r.w - self.px(spacing::SPACE_16)) as f32 + 2.0).max(0.0);
+        let shift = (self.text.caret_x(&f.text, f.caret) - (r.w - self.px(spacing::SPACE_16)) as f32 + 2.0).max(0.0);
         let x0 = (r.x + self.px(spacing::SPACE_8)) as f32 - shift;
         let line = Rect::new(r.x, r.y + (r.h - line_h) / 2, r.w, line_h);
         let geometry = a11y::TextGeometry::measure(&mut self.text, f, x0, line, prev);
@@ -738,24 +738,24 @@ impl Window {
         });
         let line = self.text.line_height() as i32;
         let line_y = r.y + (r.h - line) / 2;
-        let caret_x = self.text.measure(&f.text[..f.caret]);
+        let caret_x = self.text.caret_x(&f.text, f.caret);
         let shift = (caret_x - inner.w as f32 + 2.0).max(0.0);
         let x0 = inner.x as f32 - shift;
         let (a, b) = f.selection();
-        let (sa, sb) = (self.text.measure(&f.text[..a]), self.text.measure(&f.text[..b]));
+        let selected = self.text.spans(&f.text, a, b);
         self.caret_drawn = Some(Rect::new(((x0 + caret_x) as i32).clamp(inner.x, inner.right().max(inner.x)), line_y, 1, line));
-        let underline = under.map(|(a, b)| (self.text.measure(&f.text[..a]), self.text.measure(&f.text[..b])));
+        let underline = under.map(|(a, b)| self.text.spans(&f.text, a, b)).unwrap_or_default();
         let old = c.clip();
         c.set_clip(old.intersect(inner));
-        if a != b {
+        for (sa, sb) in selected {
             c.fill(Rect::new((x0 + sa) as i32, line_y, (sb - sa) as i32, line), co.selection);
         }
         if f.text.is_empty() {
             self.text.draw_str(c, "Type to search apps", x0, y, co.muted);
         } else {
-            self.text.draw_str(c, &f.text, x0, y, co.foreground);
+            self.text.draw_str(c, crate::text::name(&f.text), x0, y, co.foreground);
         }
-        if let Some((ua, ub)) = underline {
+        for (ua, ub) in underline {
             let thick = self.px(HAIRLINE).max(1);
             c.fill(Rect::new((x0 + ua) as i32, line_y + line - thick, (ub - ua) as i32, thick), co.foreground);
         }
@@ -796,7 +796,7 @@ impl Window {
                     let fg = if picked { co.on_selection } else { co.foreground };
                     let by = self.baseline(y, h);
                     let note_w = if choice.default { self.text.measure("Default") as i32 + self.px(spacing::SPACE_12) } else { 0 };
-                    self.text.draw_fitted(c, &choice.name, pad as f32, by, (list.w - 2 * pad - note_w) as f32, fg);
+                    self.text.draw_fitted(c, crate::text::name(&choice.name), pad as f32, by, (list.w - 2 * pad - note_w) as f32, fg);
                     if choice.default {
                         let w = self.text.measure("Default");
                         self.text.draw_str(c, "Default", (list.w - pad) as f32 - w, by, if picked { co.on_selection } else { co.muted });
@@ -1080,7 +1080,7 @@ fn open_and_remember(app: &apps::App, paths: &[PathBuf], default_for: Option<&[S
     }
     let [mime] = default_for? else { return None };
     let e = apps::set_default(&apps::user_list(config, lists, mime), mime, &app.id).err()?;
-    Some(format!("Couldn't make {} the default: {}", app.name, gannet_core::listing::describe(&e).to_lowercase()))
+    Some(format!("Couldn't make {} the default: {}", gannet_core::bidi::isolate(&app.name), gannet_core::listing::describe(&e).to_lowercase()))
 }
 
 /// Starts the app on the files. A reason for the user if it couldn't start.
@@ -1095,9 +1095,9 @@ fn open_with(app: &apps::App, paths: &[PathBuf]) -> Option<String> {
         if let Err(e) = gannet_core::open::launch(&mut cmd) {
             let missing = e.kind() == std::io::ErrorKind::NotFound;
             return Some(if missing && app.terminal && program == TERMINAL {
-                format!("Couldn't open {}: it runs in a terminal, and {TERMINAL} isn't installed", app.name)
+                format!("Couldn't open {}: it runs in a terminal, and {TERMINAL} isn't installed", gannet_core::bidi::isolate(&app.name))
             } else {
-                format!("Couldn't open {}: {}", app.name, gannet_core::listing::describe(&e).to_lowercase())
+                format!("Couldn't open {}: {}", gannet_core::bidi::isolate(&app.name), gannet_core::listing::describe(&e).to_lowercase())
             });
         }
     }

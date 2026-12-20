@@ -732,7 +732,7 @@ impl App {
                 let Some(c) = self.chooser.as_ref() else { return };
                 let (text, caret) = (c.name.text.clone(), c.name.caret);
                 let inner = r.w - self.px(spacing::SPACE_16);
-                let shift = (self.text.measure(&text[..caret]) - inner as f32 + 2.0).max(0.0);
+                let shift = (self.text.caret_x(&text, caret) - inner as f32 + 2.0).max(0.0);
                 let at = self.text.offset_at(&text, (x - r.x - self.px(spacing::SPACE_8)) as f32 + shift);
                 if let Some(c) = self.chooser.as_mut() {
                     // The first click into it only gives it the keyboard, keeping its selection.

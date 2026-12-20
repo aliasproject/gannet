@@ -1161,9 +1161,8 @@ impl Ctx {
         let extents = |a: usize, b: usize| match geometry {
             // An empty range is where its place is, as wide as nothing.
             Some(g) => {
-                let (first, last) = (g.char_rect(a), g.char_rect(b.max(a + 1) - 1));
-                let right = if b > a { last.x + last.w } else { first.x };
-                (first.x, first.y, right - first.x, first.h)
+                let r = g.range_rect(a, b);
+                (r.x, r.y, r.w, r.h)
             }
             None => (0, 0, 0, 0),
         };

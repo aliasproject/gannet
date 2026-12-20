@@ -3276,7 +3276,7 @@ impl App {
         for &i in ids.iter().filter(|&&i| !l.kind(i).is_dirlike() && !is_archive(&l, i)) {
             let hub = self.hub.clone();
             gannet_core::open::open_with_default(&l.path(i), move |p, why| {
-                hub.send(Msg::Notice(format!("Couldn't open {}: {why}", p.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()))));
+                hub.send(Msg::Notice(format!("Couldn't open {}: {why}", p.file_name().map_or_else(String::new, |n| gannet_core::bidi::isolate(&n.to_string_lossy()).into_owned()))));
             });
         }
         if let Some(i) = first_dir {
@@ -3948,7 +3948,7 @@ impl App {
                     self.notice(message);
                 } else {
                     let name = path.file_name().map_or_else(|| path.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned());
-                    self.notice(format!("{name}: {message}"));
+                    self.notice(format!("{}: {message}", gannet_core::bidi::isolate(&name)));
                 }
             }
             ops::Event::Finished(o) => {
@@ -3976,7 +3976,7 @@ impl App {
                 {
                     let file = made.file_name().unwrap_or_default().to_string_lossy();
                     let folder = made.parent().map_or_else(String::new, |d| d.file_name().map_or_else(|| d.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned()));
-                    self.note(format!("Made “{file}” in {folder}"));
+                    self.note(format!("Made “{file}” in {}", gannet_core::bidi::isolate(&folder)));
                 }
                 let kind = view.as_ref().map(|v| v.kind);
                 let changed_since = view.as_ref().is_some_and(|v| v.change_epoch != self.change_epoch);
@@ -5799,7 +5799,7 @@ impl App {
     fn change_pins(&mut self, change: impl FnOnce(&[u8]) -> Option<Vec<u8>>) {
         let Some(file) = self.bookmarks.clone() else { return };
         if let Err(e) = bookmarks::edit(&file, change) {
-            self.notice(format!("Couldn't save the pins in {}: {}", file.display(), gannet_core::listing::describe(&e).to_lowercase()));
+            self.notice(format!("Couldn't save the pins in {}: {}", gannet_core::bidi::isolate_path(&file.to_string_lossy()), gannet_core::listing::describe(&e).to_lowercase()));
         }
         self.bookmarks_changed();
     }
@@ -6092,7 +6092,7 @@ impl App {
         Some(Rect::new(l.sidebar.right() - self.px(spacing::SPACE_7) - self.side_bar_room() - w, self.place_top(i), w, self.place_h()))
     }
 
-    /// What a place's eject or disconnect button does, as its tooltip and a screen reader say it.
+    /// What a place's eject or disconnect button does, as a screen reader says it.
     pub fn eject_label(&self, i: usize) -> Option<String> {
         let p = self.places.get(i)?;
         Some(format!("{} {}", if p.kind == PlaceKind::Network { "Disconnect" } else { "Eject" }, p.label))
@@ -7494,7 +7494,7 @@ impl App {
         let gap = self.px(spacing::SPACE_14) as f32;
         // A short name, like "/", is a narrow target, so larger targets make it wider.
         let least = self.target(0.0) as f32;
-        let widths: Vec<f32> = parts.iter().map(|(s, _)| (self.text.measure(s) + self.px(spacing::SPACE_12) as f32).max(least)).collect();
+        let widths: Vec<f32> = parts.iter().map(|(s, _)| (self.text.measure(crate::text::name(s)) + self.px(spacing::SPACE_12) as f32).max(least)).collect();
         let room = (end - start) as f32;
         let mut first = 0;
         let mut total: f32 = widths.iter().sum::<f32>() + gap * parts.len().saturating_sub(1) as f32;
@@ -7580,7 +7580,7 @@ impl App {
             return None;
         }
         let msg = if searching {
-            format!("Nothing found in {} or the folders in it", self.crumb_label(&self.dir))
+            format!("Nothing found in {} or the folders in it", gannet_core::bidi::isolate(&self.crumb_label(&self.dir)))
         } else if !self.filter.is_empty() && self.can_search() {
             "Nothing here matches. Ctrl+F searches the folders inside too".to_string()
         } else if !self.filter.is_empty() {
@@ -8091,7 +8091,7 @@ impl App {
         let l = self.layout();
         let name_x = l.list.x + self.px(size::NAME_INSET);
         let name_max = l.list.right() - self.px(spacing::SPACE_14) - l.col_date - l.col_size - self.px(spacing::SPACE_10) - name_x;
-        let width = (self.text.measure(&name).ceil() as i32).min(name_max);
+        let width = (self.text.measure(crate::text::name(&name)).ceil() as i32).min(name_max);
         x >= l.list.x + self.px(spacing::SPACE_10) && x < name_x + width + self.px(spacing::SPACE_6)
     }
 
@@ -8361,7 +8361,8 @@ impl App {
         if t.pin.is_some() {
             return if d.paths.len() == 1 { format!("Pin {what}") } else { format!("Pin {} folders", d.paths.len()) };
         }
-        let folder = t.dest.file_name().map_or_else(|| t.dest.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned());
+        let folder = t.dest.file_name().map_or_else(|| t.dest.to_string_lossy(), |n| n.to_string_lossy());
+        let folder = gannet_core::bidi::isolate(&folder);
         match self.drop_action(d, t) {
             DropAction::Move => format!("Move {what} to {folder}"),
             DropAction::Copy => format!("Copy {what} to {folder}"),
@@ -8393,7 +8394,7 @@ impl App {
     pub(crate) fn ghost_size(&mut self, g: &DragGhost) -> (i32, i32) {
         let name = String::from_utf8_lossy(&g.name);
         let badge = if g.count > 1 { self.text.measure(&g.count.to_string()).ceil() as i32 + self.px(spacing::SPACE_20) } else { 0 };
-        let w = self.text.measure(&name).ceil() as i32 + self.px(size::GHOST_ROOM) + badge;
+        let w = self.text.measure(crate::text::name(&name)).ceil() as i32 + self.px(size::GHOST_ROOM) + badge;
         let stack = if g.count > 1 { self.px(spacing::SPACE_4) } else { 0 };
         (w.clamp(self.px(size::GHOST_MIN_WIDTH), self.px(size::GHOST_MAX_WIDTH)).min(self.w.max(1)) + stack, self.px(size::DRAG_LABEL) + stack)
     }
@@ -8720,6 +8721,7 @@ impl App {
 
     pub(crate) fn incoming_label(&self, i: &IncomingDrag, t: &DropTarget) -> String {
         let folder = t.dest.file_name().map_or_else(|| t.dest.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned());
+        let folder = gannet_core::bidi::isolate(&folder);
         match self.incoming_action(i, t) {
             DropAction::Trash => "Move to Trash".to_string(),
             DropAction::Pin => "Pin to the sidebar".to_string(),
@@ -9920,7 +9922,7 @@ mod tests {
         assert_eq!(g.edges.len(), "notes.txt".len() + 1);
         let row = r.app.layout().list;
         assert!(n.rect.y >= row.y && n.rect.bottom() <= row.y + r.app.layout().row_h + 1, "{:?}", n.rect);
-        assert!(g.edges[0] >= n.rect.x && *g.edges.last().unwrap() <= n.rect.right());
+        assert!(g.edges[0].0 >= n.rect.x && g.edges.last().unwrap().1 <= n.rect.right());
         r.key(k::KEY_Escape, "");
 
         r.ctrl(k::KEY_l);
