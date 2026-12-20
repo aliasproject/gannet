@@ -47,7 +47,9 @@ files its help says to fetch:
     python3 -B bench/bidi/run.py app OLD NEW
 
 The last one times two builds of Gannet, such as main's and a branch's, scrolling 100,000 names.
-On 2026-12-19 all three passed every test. Gannet's own was the fastest and the smallest, and needs
+The `shaping_time` test in `crates/app/src/text.rs` times one name on its own, which shows less
+than the app's timings can tell apart.
+On 2026-12-19 all three ended up passing every test. Gannet's own was the fastest and the smallest, and needs
 nothing Gannet didn't have; the figures are in ALI-3207.
 
 ## What scrolling costs the compositor

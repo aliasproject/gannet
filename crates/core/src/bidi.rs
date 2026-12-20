@@ -19,7 +19,8 @@ pub const MARK: char = '\u{fffd}';
 /// ones added later too. The marks with no shape of their own don't count: a name of only Latin
 /// letters is never reordered, so nothing unseen can make `exe.jpg` of `jpg.exe`.
 pub fn has_rtl(s: &str) -> bool {
-    !s.is_ascii()
+    // First by the bytes those blocks' characters start with, which most names have none of.
+    s.bytes().any(|b| matches!(b, 0xd6..=0xe0 | 0xef | 0xf0))
         && s.chars().any(|c| {
             matches!(c, '\u{590}'..='\u{8ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{fefe}' | '\u{10800}'..='\u{10fff}' | '\u{1e800}'..='\u{1efff}')
                 && !matches!(c, '\u{61c}' | '\u{70f}')
@@ -35,7 +36,8 @@ pub fn is_control(c: char) -> bool {
 
 /// `s` with each control as [`MARK`], which takes as many bytes, so offsets stay the same.
 pub fn unmask(s: &str) -> Cow<'_, str> {
-    if s.is_ascii() || !s.contains(is_control) { Cow::Borrowed(s) } else { Cow::Owned(s.replace(is_control, "\u{fffd}")) }
+    // They all start with this byte.
+    if !s.as_bytes().contains(&0xe2) || !s.contains(is_control) { Cow::Borrowed(s) } else { Cow::Owned(s.replace(is_control, "\u{fffd}")) }
 }
 
 /// A name to put in a longer text, such as `Opened {name} in a new tab`, so each keeps its own

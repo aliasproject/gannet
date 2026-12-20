@@ -267,7 +267,8 @@ impl Text {
         std::mem::take(&mut self.missing)
     }
 
-    /// Picks the first loaded face that has the character.
+    /// Picks the first loaded face that has the character. Inlined, as it's asked of each one.
+    #[inline(always)]
     fn face_for(&mut self, ch: char) -> u8 {
         for (i, f) in self.faces.iter().enumerate() {
             if f.font().charmap().map(ch) != 0 {
@@ -315,7 +316,7 @@ impl Text {
     fn shape_ltr(&mut self, s: &str) -> Run {
         let mut glyphs = Vec::with_capacity(s.len());
         let mut x = 0.0f32;
-        for (part, face, script, _) in self.segments(s, None) {
+        for (part, face, script, _) in self.segments(s, |_| 0) {
             let font = self.faces[face as usize].font();
             let mut shaper = self.shape_ctx.builder(font).script(script).direction(Direction::LeftToRight).size(self.px).build();
             shaper.add_str(&s[part]);
@@ -332,10 +333,11 @@ impl Text {
 
     /// Shapes a line with right-to-left text, each part in its own direction, and puts the
     /// pieces in order.
+    #[cold]
     fn shape_ordered(&mut self, line: &crate::bidi::Line) -> Run {
         let s = &line.text;
         let mut pieces = Vec::new();
-        for (part, face, script, level) in self.segments(s, Some(&line.levels)) {
+        for (part, face, script, level) in self.segments(s, |n| line.levels[n]) {
             let rtl = level % 2 == 1;
             let font = self.faces[face as usize].font();
             let direction = if rtl { Direction::RightToLeft } else { Direction::LeftToRight };
@@ -362,12 +364,13 @@ impl Text {
 
     /// Splits text where the font, the script or the level changes, leaving out what isn't
     /// drawn. Marks and joiners stay with what's before them, so accents and emoji sequences
-    /// stay in one piece.
-    fn segments(&mut self, s: &str, levels: Option<&[u8]>) -> Vec<(Range<usize>, u8, Script, u8)> {
+    /// stay in one piece. Inlined, so text with no levels has nothing to ask.
+    #[inline(always)]
+    fn segments(&mut self, s: &str, levels: impl Fn(usize) -> u8) -> Vec<(Range<usize>, u8, Script, u8)> {
         let mut segments = Vec::new();
         let mut seg: Option<(usize, u8, Script, u8)> = None;
         for (n, (i, ch)) in s.char_indices().enumerate() {
-            let level = levels.map_or(0, |l| l[n]);
+            let level = levels(n);
             if level == crate::bidi::REMOVED {
                 if let Some((start, f, sc, l)) = seg.take() {
                     segments.push((start..i, f, sc, l));
