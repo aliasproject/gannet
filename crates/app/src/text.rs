@@ -593,11 +593,6 @@ impl Text {
         run.glyphs.get(i + 1).map_or(run.width, |g| g.x)
     }
 
-    /// Whether a field's text has right-to-left text in it, so it isn't just left to right.
-    pub fn is_ordered(&mut self, s: &str) -> bool {
-        self.shape(name(s)).order.is_some()
-    }
-
     /// Where the caret goes in a field's text for a place in it, from the text's left edge: on the
     /// side of the next character that's read first, or past the last one.
     pub fn caret_x(&mut self, s: &str, at: usize) -> f32 {
@@ -607,6 +602,23 @@ impl Text {
             Some(p) => p.edge(s, at),
             None => order.pieces.last().map_or(0.0, |p| p.edge(s, p.text.end)),
         }
+    }
+
+    /// Where each character of a field's text starts and ends, as it's read, so the first is on the
+    /// right of the second in right-to-left text. `None` if none of it is.
+    pub fn char_sides(&mut self, s: &str) -> Option<Vec<(f32, f32)>> {
+        let run = self.shape(name(s));
+        let order = run.order.as_ref()?;
+        let mut pieces = order.pieces.iter().peekable();
+        let mut last = 0.0;
+        let sides = s.char_indices().map(|(i, c)| {
+            while pieces.next_if(|p| p.text.end <= i).is_some() {}
+            // One that isn't drawn has no width, after the one before it.
+            let Some(p) = pieces.peek().filter(|p| p.text.contains(&i)) else { return (last, last) };
+            last = p.edge(s, i + c.len_utf8());
+            (p.edge(s, i), last)
+        });
+        Some(sides.collect())
     }
 
     /// Where a field's text from `a` to `b` is, as stretches from left to right. Right-to-left
@@ -1179,6 +1191,21 @@ mod tests {
         assert_eq!(t.offset_at(s, mid - 0.6), 4);
         // Left to right, it's what it always was.
         assert_eq!((t.caret_x("abc", 2), t.spans("abc", 1, 3)), (t.measure("ab"), vec![(t.measure("a"), t.measure("abc"))]));
+    }
+
+    #[test]
+    fn a_fields_characters_start_where_the_caret_is() {
+        let Some(mut t) = text() else { return };
+        for s in ["אב cd.txt", "ab שלום \u{202e}x", "/home/אב/גד", "א\u{200d}ב", "شَاب"] {
+            let sides = t.char_sides(s).unwrap();
+            assert_eq!(sides.len(), s.chars().count(), "{s:?}");
+            for ((i, c), (from, to)) in s.char_indices().zip(sides) {
+                assert!((from - t.caret_x(s, i)).abs() < 0.01, "{s:?} at {i}: {from}");
+                let drawn = t.spans(s, i, i + c.len_utf8());
+                assert!((drawn.iter().map(|d| d.1 - d.0).sum::<f32>() - (to - from).abs()).abs() < 0.01, "{s:?} at {i}: {from} to {to}, {drawn:?}");
+            }
+        }
+        assert!(t.char_sides("plain.txt").is_none());
     }
 
     /// What text that only reads left to right costs. In a release build, beside main's:

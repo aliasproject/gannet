@@ -302,11 +302,11 @@ impl App {
                 about(text.into(), self.tab_strip()?.close(i), Side::Below)
             }
             Hit::Tab(i) => {
-                let (s, label) = (self.tab_strip()?, self.tab_labels().into_iter().nth(i)?);
+                let (s, label) = (self.tab_strip()?, self.tab_labels_drawn().into_iter().nth(i)?);
                 let room = s.close(i).x - s.tab(i).x - self.px(spacing::SPACE_12);
                 (self.text.measure(&label) > room as f32).then(|| About { text: label, anchor: s.tab(i).intersect(s.view), side: Side::Below })
             }
-            Hit::Eject(i) => about(self.eject_label(i)?, self.eject_rect(i)?, Side::Right),
+            Hit::Eject(i) => about(self.eject_label(i)?.replacen(&self.places[i].label, &gannet_core::bidi::isolate(&self.places[i].label), 1), self.eject_rect(i)?, Side::Right),
             Hit::JobCancel(i) if i < self.visible_jobs().count().min(4) => about("Stop".into(), self.panel_close_rect(i), Side::Left),
             Hit::NoticeClose(i) if i < self.notices.len().min(4) => about("Dismiss".into(), self.panel_close_rect(self.visible_jobs().count().min(4) + i), Side::Left),
             Hit::Crumb(i) if !matches!(self.edit, Edit::Path(_)) => {

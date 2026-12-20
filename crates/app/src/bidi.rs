@@ -133,12 +133,18 @@ pub struct Line {
     pub levels: Vec<u8>,
 }
 
-/// Orders a line. A `name` is taken as it is. Anything else is words the app put together, where
+/// Orders a line. A `name` is taken as it is, but for a path, where each folder's is ordered by
+/// itself and the outermost is on the left: a name can't have a / in it. Anything else is words the app put together, where
 /// each name, in “” or marked by [`gannet_core::bidi::isolate`], is ordered by itself, so it
 /// looks as it does on its own and doesn't pull the words around it out of place.
 pub fn line(text: &str, name: bool) -> Line {
     let chars: Vec<char> = text.chars().collect();
-    let parts = if name { Vec::new() } else { parts(&chars) };
+    let path = name && chars.contains(&'/');
+    let parts = match name {
+        true if path => folders(&chars),
+        true => Vec::new(),
+        false => parts(&chars),
+    };
     // What the algorithm sees: the line, with an isolate around each part.
     let mut seen: Vec<(BidiClass, Option<usize>)> = Vec::with_capacity(chars.len() + 2 * parts.len());
     let mut shown = String::with_capacity(text.len());
@@ -161,7 +167,7 @@ pub fn line(text: &str, name: bool) -> Line {
         }
     }
     let classes: Vec<BidiClass> = seen.iter().map(|s| s.0).collect();
-    let (base, got) = resolve(&classes, None, |k| seen[k].1.and_then(|i| bracket(chars[i])));
+    let (base, got) = resolve(&classes, path.then_some(0), |k| seen[k].1.and_then(|i| bracket(chars[i])));
     let mut levels = vec![REMOVED; chars.len()];
     let mut last = base;
     for ((_, i), level) in seen.iter().zip(got) {
@@ -182,9 +188,40 @@ struct Part {
     marks: [Option<usize>; 2],
 }
 
+/// The folders in a path.
+fn folders(chars: &[char]) -> Vec<Part> {
+    let mut from = 0;
+    let parts = chars.split(|&c| c == '/').map(|f| {
+        let part = Part { from, to: from + f.len(), marks: [None; 2] };
+        from = part.to + 1;
+        part
+    });
+    parts.filter(|p| p.from < p.to).collect()
+}
+
+/// Where the mark that closes the one at `at` is, if the one there is the app's. A name in “”
+/// can have a ” and then marks of its own, which mustn't reach the words after it. What
+/// [`gannet_core::bidi::isolate`] marks has no other control in it, so one from a name that isn't
+/// closed is told apart by the next one, and by the quotes when there's no next one.
+fn closes(chars: &[char], at: usize) -> Option<Option<usize>> {
+    use gannet_core::bidi::{CLOSE, is_control};
+    let rest = &chars[at + 1..];
+    match rest.iter().position(|&c| is_control(c)) {
+        Some(n) if rest[n] == CLOSE => {
+            // From one name in “” to another takes in the words between them.
+            let ends = rest[..n].iter().position(|&c| c == '”');
+            let crosses = ends.is_some_and(|e| rest[e..n].contains(&'“'));
+            (!crosses).then_some(Some(at + 1 + n))
+        }
+        Some(_) => None,
+        // The rest of it is on the next line.
+        None => (!chars[..at].contains(&'”')).then_some(None),
+    }
+}
+
 /// The names in the app's words. A title or message is drawn a line at a time, so one can start
-/// or end on another line. Names can have any of these characters in them too: the worst that
-/// does is to order a line's names together.
+/// or end on another line. Names can have any of these characters in them too. The worst that
+/// does is to order parts of the name by themselves, or two names in “” as one.
 fn parts(chars: &[char]) -> Vec<Part> {
     use gannet_core::bidi::{CLOSE, OPEN};
     let mut out: Vec<Part> = Vec::new();
@@ -193,12 +230,16 @@ fn parts(chars: &[char]) -> Vec<Part> {
         let floor = out.last().map_or(0, |p| p.to);
         match chars[i] {
             OPEN => {
-                let end = chars[i..].iter().position(|&c| c == CLOSE).map(|n| i + n);
+                let Some(end) = closes(chars, i) else {
+                    i += 1;
+                    continue;
+                };
                 let to = end.unwrap_or(chars.len());
                 out.push(Part { from: i + 1, to, marks: [Some(i), end] });
                 i = to;
             }
-            CLOSE => out.push(Part { from: floor, to: i, marks: [None, Some(i)] }),
+            // Opened on the line before. One in a name in “” still has its ” to come.
+            CLOSE if !chars[i..].contains(&'”') => out.push(Part { from: floor, to: i, marks: [None, Some(i)] }),
             '“' => {
                 // To the last one that closes it, so a name with its own is taken whole.
                 let (mut depth, mut end) = (1, None);
@@ -592,6 +633,14 @@ mod tests {
     }
 
     #[test]
+    fn a_path_has_its_outermost_folder_on_the_left() {
+        assert_eq!(seen("/home/אב/גד/", true), "/home/בא/דג/");
+        assert_eq!(seen("אב/גד 2", true), "בא/2 דג");
+        assert_eq!(seen("~/a\u{202e}b/אב", true), "~/a\u{fffd}b/בא");
+        assert_eq!(seen("//אב//", true), "//בא//");
+    }
+
+    #[test]
     fn a_name_looks_the_same_inside_a_sentence_and_leaves_the_rest_alone() {
         use gannet_core::bidi::isolate;
         let name = "דוח 7.pdf";
@@ -603,6 +652,11 @@ mod tests {
         assert_eq!(seen("“אב” and “גד” would both be named “הו”", false), "“בא” and “דג” would both be named “וה”");
         assert_eq!(seen(&format!("{} · {}", isolate("אב"), isolate("גד")), false), "בא · דג");
         assert_eq!(seen(&gannet_core::bidi::isolate_path("~/אב/גד"), false), "~/בא/דג");
+        // A name that ends its “” early can't order what's after it.
+        assert_eq!(seen("Delete “x”\u{2068}א” for good?", false), "Delete “x”\u{fffd}א” for good?");
+        assert_eq!(seen("Delete “x”\u{2069}א” for good?", false), "Delete “x”\u{fffd}א” for good?");
+        assert_eq!(seen(&format!("Made “x”\u{2068}א” in {}", isolate("גד")), false), "Made “x”\u{fffd}א” in דג");
+        assert_eq!(seen("“x”\u{2068}א” and “ב\u{2069}y” are one", false), "“x”\u{fffd}א” and “y\u{fffd}ב” are one");
         // Over two lines, the name starts on one and ends on the other.
         assert_eq!(seen("Delete “דוח שנתי", false), "Delete “יתנש חוד");
         assert_eq!(seen("סופי.pdf” for good?", false), "pdf.יפוס” for good?");

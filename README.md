@@ -862,9 +862,11 @@ In a message, each name keeps its own order. So does each folder in a path, with
 the left. A name too long for its space loses its middle as it's read, so its start and its
 extension still show.
 
-Unicode also has invisible characters that change the order of the text around them, which can make
+Unicode also has invisible characters that turn the text around them around, which can make
 `photo-gpj.exe` look like `photo-exe.jpg`. Gannet doesn't obey them in a name: it draws each as �
-(U+FFFD) where it is. Nothing on disk changes, and screen readers, copied paths and
+(U+FFFD) where it is. The exceptions are the weaker marks that real Arabic and Hebrew names use
+(U+200E, U+200F and U+061C). They work as Unicode says, but only in a name with a right-to-left
+letter. Nothing on disk changes, and screen readers, copied paths and
 `--json` output are given the name as it is.
 
 ## Known gaps

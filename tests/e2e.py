@@ -8753,7 +8753,7 @@ def right_to_left_names_are_in_order_everywhere_they_show(h):
     # In the folder's crumb, a tab and a tab beside one of the same name, and a search's places.
     a.click(ROW_X, row_y(a.state()["names"].index("מסמכים")))
     a.key("Return", mods=["ctrl"])
-    a.wait(lambda s: s["targets"]["tabs"] == ["fs", "\u2068מסמכים\u2069"], "its tab")
+    a.wait(lambda s: s["targets"]["tabs"] == ["fs", "מסמכים"], "its tab")
     a.key("Return")
     a.wait(lambda s: s["dir"].endswith("מסמכים") and s["count"] == 2, "in it")
     a.shot("rtl-crumb")
@@ -8762,6 +8762,20 @@ def right_to_left_names_are_in_order_everywhere_they_show(h):
     s = a.wait(lambda s: s["names"] == ["x.txt"] and s["found"]["complete"], "found")
     seen(a, "םיכמסמ/בא")
     a.shot("rtl-search")
+    a.key("Escape")
+    a.wait(lambda s: not s["searching"], "the folder again")
+
+    # In the path bar, the outermost folder is on the left. What it suggests is a name.
+    a.key("l", mods=["ctrl"])
+    a.wait(lambda s: s["edit"], "the path bar")
+    a.key("End")
+    a.type("/")
+    a.wait(lambda s: s["suggest"], "what it suggests")
+    seen(a, f"{fs}/םיכמסמ/", "בא")
+    a.key("Down")
+    a.wait(lambda s: s["suggest"]["at"] == 0, "the one it suggests")
+    seen(a, f"{fs}/םיכמסמ/בא/")
+    a.shot("rtl-path")
     assert a.alive()
     a.close()
 

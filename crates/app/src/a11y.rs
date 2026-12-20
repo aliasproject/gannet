@@ -290,7 +290,8 @@ pub struct TextGeometry {
     /// the place past the last one. Measured once for each text and size: the field scrolling with
     /// its caret only moves it.
     measured: Arc<Measured>,
-    /// The left and right edges of each character, and of the empty place past the last one.
+    /// Where each character starts and ends as it's read, so from right to left in right-to-left
+    /// text, and the empty place past the last one.
     pub edges: Vec<(i32, i32)>,
     /// The line the text is on.
     pub line: Rect,
@@ -309,9 +310,8 @@ impl TextGeometry {
             Some(m) => m.clone(),
             None => {
                 let s = &f.text;
-                let boxes = if text.is_ordered(s) {
+                let boxes = if let Some(mut boxes) = text.char_sides(s) {
                     // The character after one can be on its left, and it's all shaped at once.
-                    let mut boxes: Vec<_> = s.char_indices().map(|(i, c)| text.spans(s, i, i + c.len_utf8()).first().copied().unwrap_or_default()).collect();
                     let end = text.caret_x(s, s.len());
                     boxes.push((end, end));
                     boxes
@@ -341,14 +341,16 @@ impl TextGeometry {
     pub fn char_rect(&self, at: usize) -> Rect {
         let last = self.edges.len().saturating_sub(1);
         let (a, b) = self.edges.get(at.min(last)).copied().unwrap_or_default();
-        Rect::new(a, self.line.y, b - a, self.line.h)
+        Rect::new(a.min(b), self.line.y, (b - a).abs(), self.line.h)
     }
 
     /// The box around the characters from `a` to `b`, or an empty one at `a` with none between.
     pub fn range_rect(&self, a: usize, b: usize) -> Rect {
         let first = self.char_rect(a);
         if b <= a {
-            return Rect::new(first.x, first.y, 0, first.h);
+            // Where the caret is drawn: the side that's read first.
+            let x = self.edges.get(a.min(self.edges.len().saturating_sub(1))).map_or(0, |e| e.0);
+            return Rect::new(x, first.y, 0, first.h);
         }
         let boxes = (a..b).map(|i| self.char_rect(i));
         let (left, right) = boxes.fold((first.x, first.right()), |(l, r), c| (l.min(c.x), r.max(c.right())));
@@ -360,7 +362,7 @@ impl TextGeometry {
         if y < self.line.y || y >= self.line.y + self.line.h {
             return None;
         }
-        self.edges.iter().position(|e| x >= e.0 && x < e.1)
+        self.edges.iter().position(|e| x >= e.0.min(e.1) && x < e.0.max(e.1))
     }
 }
 

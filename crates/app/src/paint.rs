@@ -1235,7 +1235,7 @@ impl App {
             // Folders' icons are coloured as they are in the list.
             let (shape, tint) = if s.folders { (Icon::Folder, if picked { fg } else { co.accent_mark }) } else { (Icon::Server, fg) };
             self.icons.draw(c, shape, r.x + self.px(spacing::SPACE_12), y + (h - icon) / 2, icon, tint);
-            self.text.draw_fitted(c, s.label(i), tx, self.baseline(y, h), room, fg);
+            self.text.draw_fitted(c, name(s.label(i)), tx, self.baseline(y, h), room, fg);
         }
         self.paint_scroll_cues(c, &sc);
         c.set_clip(old);

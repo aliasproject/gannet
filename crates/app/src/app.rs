@@ -6092,10 +6092,10 @@ impl App {
         Some(Rect::new(l.sidebar.right() - self.px(spacing::SPACE_7) - self.side_bar_room() - w, self.place_top(i), w, self.place_h()))
     }
 
-    /// What a place's eject or disconnect button does, as its tooltip and a screen reader say it.
+    /// What a place's eject or disconnect button does, as a screen reader says it.
     pub fn eject_label(&self, i: usize) -> Option<String> {
         let p = self.places.get(i)?;
-        Some(format!("{} {}", if p.kind == PlaceKind::Network { "Disconnect" } else { "Eject" }, gannet_core::bidi::isolate(&p.label)))
+        Some(format!("{} {}", if p.kind == PlaceKind::Network { "Disconnect" } else { "Eject" }, p.label))
     }
 
     /// Where an eject button's icon is drawn: in the middle of the space that takes its clicks,
