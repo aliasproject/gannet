@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use gannet_core::bidi::isolate;
 use gannet_core::history::{History, Stop};
 use gannet_core::places::PlaceKind;
 use gannet_core::tokens::{radius, size, spacing};
@@ -210,8 +211,8 @@ impl App {
                 let dir = self.tab_dir(i);
                 let shared = (0..names.len()).any(|j| names[j] == names[i] && self.tab_dir(j) != dir);
                 match dir.parent().filter(|_| shared) {
-                    Some(up) => format!("{} · {}", names[i], self.crumb_label(up)),
-                    None => names[i].clone(),
+                    Some(up) => format!("{} · {}", isolate(&names[i]), isolate(&self.crumb_label(up))),
+                    None => isolate(&names[i]).into_owned(),
                 }
             })
             .collect()
@@ -299,7 +300,7 @@ impl App {
             return self.invalidate_all();
         }
         self.tabs.said.1 = match dirs.as_slice() {
-            [one] => format!("Opened {} in a new tab", self.crumb_label(one)),
+            [one] => format!("Opened {} in a new tab", isolate(&self.crumb_label(one))),
             many => format!("Opened {} folders in new tabs", many.len()),
         };
         self.tabs.said.0 += 1;

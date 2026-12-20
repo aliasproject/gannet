@@ -4,6 +4,7 @@
 
 pub mod apps;
 pub mod archive;
+pub mod bidi;
 pub mod bookmarks;
 pub mod bus;
 pub mod cli;

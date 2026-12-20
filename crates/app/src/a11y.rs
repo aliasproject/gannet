@@ -280,15 +280,18 @@ pub const fn click(description: &'static str, keys: &'static str) -> Action {
     Action::new("click", description, keys)
 }
 
+/// A field's text, its width, and its characters' sides. See [`TextGeometry::measured`].
+type Measured = (String, f32, Vec<(f32, f32)>);
+
 /// Where a field's characters are drawn, for a screen reader that shows or magnifies them.
 #[derive(Clone, PartialEq, Debug)]
 pub struct TextGeometry {
-    /// The text, its width, and how far from its start each character's left edge is, and the
-    /// last one's right edge. Measured once for each text and size: the field scrolling with
+    /// The text, its width, and how far from its left each character's two sides are, and then
+    /// the place past the last one. Measured once for each text and size: the field scrolling with
     /// its caret only moves it.
-    measured: Arc<(String, f32, Vec<f32>)>,
-    /// The left edge of each character, and the right edge of the last.
-    pub edges: Vec<i32>,
+    measured: Arc<Measured>,
+    /// The left and right edges of each character, and of the empty place past the last one.
+    pub edges: Vec<(i32, i32)>,
     /// The line the text is on.
     pub line: Rect,
 }
@@ -301,33 +304,55 @@ impl TextGeometry {
     /// so a longer text, such as a deep path, is measured a character at a time. That can be a
     /// pixel or two off where letters kern.
     pub fn measure(text: &mut crate::text::Text, f: &Field, x0: f32, line: Rect, prev: Option<&TextGeometry>) -> Self {
-        let width = text.measure(&f.text);
+        let width = text.measure(crate::text::name(&f.text));
         let measured = match prev.map(|g| &g.measured).filter(|m| m.0 == f.text && m.1 == width) {
             Some(m) => m.clone(),
             None => {
                 let s = &f.text;
-                let mut offsets = vec![0.0];
-                if s.len() <= 128 {
-                    offsets.extend(s.char_indices().map(|(i, c)| text.measure(&s[..i + c.len_utf8()])));
+                let boxes = if text.is_ordered(s) {
+                    // The character after one can be on its left, and it's all shaped at once.
+                    let mut boxes: Vec<_> = s.char_indices().map(|(i, c)| text.spans(s, i, i + c.len_utf8()).first().copied().unwrap_or_default()).collect();
+                    let end = text.caret_x(s, s.len());
+                    boxes.push((end, end));
+                    boxes
                 } else {
-                    let mut x = 0.0;
-                    for c in s.chars() {
-                        x += text.measure(c.encode_utf8(&mut [0; 4]));
-                        offsets.push(x);
+                    let mut offsets = vec![0.0];
+                    if s.len() <= 128 {
+                        offsets.extend(s.char_indices().map(|(i, c)| text.measure(&s[..i + c.len_utf8()])));
+                    } else {
+                        let mut x = 0.0;
+                        for c in s.chars() {
+                            x += text.measure(&*c.encode_utf8(&mut [0; 4]));
+                            offsets.push(x);
+                        }
                     }
-                }
-                Arc::new((s.clone(), width, offsets))
+                    let last = offsets[offsets.len() - 1];
+                    offsets.push(last);
+                    offsets.windows(2).map(|o| (o[0], o[1])).collect()
+                };
+                Arc::new((s.clone(), width, boxes))
             }
         };
-        let edges = measured.2.iter().map(|o| (x0 + o).round() as i32).collect();
+        let edges = measured.2.iter().map(|b| ((x0 + b.0).round() as i32, (x0 + b.1).round() as i32)).collect();
         TextGeometry { measured, edges, line }
     }
 
     /// A character's box, or an empty box at the end, past the last one.
     pub fn char_rect(&self, at: usize) -> Rect {
         let last = self.edges.len().saturating_sub(1);
-        let (a, b) = (self.edges.get(at.min(last)).copied().unwrap_or(0), self.edges.get((at + 1).min(last)).copied().unwrap_or(0));
+        let (a, b) = self.edges.get(at.min(last)).copied().unwrap_or_default();
         Rect::new(a, self.line.y, b - a, self.line.h)
+    }
+
+    /// The box around the characters from `a` to `b`, or an empty one at `a` with none between.
+    pub fn range_rect(&self, a: usize, b: usize) -> Rect {
+        let first = self.char_rect(a);
+        if b <= a {
+            return Rect::new(first.x, first.y, 0, first.h);
+        }
+        let boxes = (a..b).map(|i| self.char_rect(i));
+        let (left, right) = boxes.fold((first.x, first.right()), |(l, r), c| (l.min(c.x), r.max(c.right())));
+        Rect::new(left, first.y, right - left, first.h)
     }
 
     /// The character at a point on the line, if there's one there.
@@ -335,7 +360,7 @@ impl TextGeometry {
         if y < self.line.y || y >= self.line.y + self.line.h {
             return None;
         }
-        self.edges.windows(2).position(|e| x >= e[0] && x < e[1])
+        self.edges.iter().position(|e| x >= e.0 && x < e.1)
     }
 }
 
@@ -1595,7 +1620,7 @@ mod tests {
 
     #[test]
     fn a_fields_characters_are_found_by_place() {
-        let g = TextGeometry { measured: Arc::default(), edges: vec![10, 17, 25, 31], line: Rect::new(0, 20, 100, 16) };
+        let g = TextGeometry { measured: Arc::default(), edges: vec![(10, 17), (17, 25), (25, 31), (31, 31)], line: Rect::new(0, 20, 100, 16) };
         assert_eq!(g.char_rect(1), Rect::new(17, 20, 8, 16));
         assert_eq!(g.char_rect(3), Rect::new(31, 20, 0, 16), "past the end, an empty box");
         assert_eq!(g.char_at(17, 20), Some(1));

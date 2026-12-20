@@ -8700,6 +8700,120 @@ def a_screen_reader_uses_the_preview_pane(h):
         sr.stop()
 
 
+def seen(a, *texts, what=None):
+    """Waits for each text to have been drawn, as it looks from left to right."""
+    for t in texts:
+        a.wait(lambda s: t in s["drawn"], what or f"{t!r} drawn")
+
+
+@check
+def right_to_left_names_are_in_order_everywhere_they_show(h):
+    fs = fresh_fs()
+    # Each name, and how it looks from left to right, worked out by hand from UAX #9.
+    names = {
+        "تقرير 2026.pdf": "pdf.2026 ريرقت",
+        "סיכום פגישה.docx": "docx.השיגפ םוכיס",
+        "IMG_12 שלום.jpg": "IMG_12 םולש.jpg",
+        "עותק (2).txt": "txt.(2) קתוע",
+        # One that says to draw what's after it backwards, to end in "exe.jpg". It isn't obeyed.
+        "חשבון \u202egpj.exe": "gpj.exe\ufffd ןובשח",
+    }
+    tree(fs, {**{n: n for n in names}, "plain-\u202egpj.exe": "", "מסמכים/אב/x.txt": "", "מסמכים/y.md": "", "zz-last.txt": ""})
+    a = App(h, fs)
+    a.wait(lambda s: s["count"] == 8, "listing")
+    seen(a, *names.values(), "םיכמסמ")
+    a.shot("rtl-list")
+    s = a.state()
+    # What a screen reader or another program is given is still the name as it's read.
+    assert set(names) < set(s["names"]), s["names"]
+    assert not any("plain" in d for d in s["drawn"]), "a name with no right-to-left letters is drawn as ever"
+
+    # In a question, beside English, and the list is as it was once it's answered.
+    at = s["names"].index("تقرير 2026.pdf")
+    a.click(ROW_X, row_y(at))
+    a.key("Delete", mods=["shift"])
+    a.wait(lambda s: s["dialog"], "the question")
+    seen(a, "Delete “pdf.2026 ريرقت” for good?")
+    a.shot("rtl-dialog")
+    a.key("Escape")
+    a.wait(lambda s: not s["dialog"], "gone")
+
+    # In the preview window.
+    a.click(ROW_X, row_y(a.state()["names"].index("עותק (2).txt")))
+    a.key("space")
+    a.wait(lambda s: s["preview"], "its preview")
+    end = time.monotonic() + 5
+    while "txt.(2) קתוע" not in json.loads(a.preview_file.read_text())["drawn"]:
+        assert time.monotonic() < end, f"its title in the preview: {a.preview_file.read_text()}"
+        time.sleep(0.02)
+    a.shot("rtl-preview")
+    a.key("Escape")
+    a.wait(lambda s: s["previewing"] is None, "the preview closed")
+
+    # In the folder's crumb, a tab and a tab beside one of the same name, and a search's places.
+    a.click(ROW_X, row_y(a.state()["names"].index("מסמכים")))
+    a.key("Return", mods=["ctrl"])
+    a.wait(lambda s: s["targets"]["tabs"] == ["fs", "\u2068מסמכים\u2069"], "its tab")
+    a.key("Return")
+    a.wait(lambda s: s["dir"].endswith("מסמכים") and s["count"] == 2, "in it")
+    a.shot("rtl-crumb")
+    a.key("f", mods=["ctrl"])
+    a.type("x")
+    s = a.wait(lambda s: s["names"] == ["x.txt"] and s["found"]["complete"], "found")
+    seen(a, "םיכמסמ/בא")
+    a.shot("rtl-search")
+    assert a.alive()
+    a.close()
+
+
+@check
+def a_rename_to_a_mixed_name_shows_it_in_order_while_typing_and_after(h):
+    fs = fresh_fs()
+    tree(fs, {"old.txt": "x", "other.txt": ""})
+    a = App(h, fs)
+    a.wait(lambda s: s["count"] == 2, "listing")
+    a.click(ROW_X, row_y(0))
+    a.key("F2")
+    a.wait(lambda s: s["edit"] == "rename:old.txt", "renaming")
+    # Over the stem, which is what's selected.
+    a.type("דוח שנתי 2026")
+    s = a.wait(lambda s: s["edit"] == "rename:דוח שנתי 2026.txt", "typed")
+    seen(a, "txt.2026 יתנש חוד")
+    # The caret's where the next letter goes: after the number, with the extension on its left.
+    # So it's inside the field, off its left edge, and left of where the name starts.
+    x, y, w, field_h = s["targets"]["name_field"]
+    caret = a.wait(lambda s: s["targets"]["caret"], "the caret")["targets"]["caret"]
+    assert x + 8 < caret[0] < x + 150, (s["targets"]["name_field"], caret)
+    a.shot("rtl-rename")
+    a.key("Home")
+    a.wait(lambda s: s["targets"]["caret"][0] > caret[0] + 60, "its start is on the right")
+    a.key("Return")
+    s = a.wait(lambda s: s["edit"] == "none" and "דוח שנתי 2026.txt" in s["names"], "renamed")
+    assert (fs / "דוח שנתי 2026.txt").read_text() == "x" and not (fs / "old.txt").exists()
+    a.shot("rtl-renamed")
+    a.close()
+
+
+@check
+def a_right_to_left_name_too_long_for_its_row_is_cut_in_order(h):
+    fs = fresh_fs()
+    words = "אבגדה"
+    long_name = " ".join([words] * 22) + ".pdf"
+    assert len(long_name.encode()) <= 255
+    tree(fs, {long_name: "", "b.txt": ""})
+    a = App(h, fs)
+    a.sway("floating enable, resize set 700 500")
+    s = a.wait(lambda s: s["count"] == 2 and any("…" in d for d in s["drawn"]), "cut")
+    # Its end is on the left, where the extension is, and its start on the right.
+    for d in (d for d in s["drawn"] if "…" in d):
+        left, right = d.split("…")
+        assert left.startswith("pdf.הדגבא ") and right.endswith(" הדגבא") and len(right) > len(left), d
+        whole = " ".join([words[::-1]] * 22)
+        assert whole.startswith(left.removeprefix("pdf.")) and whole.endswith(right), d
+    a.shot("rtl-cut")
+    a.close()
+
+
 def main():
     # Off the desktop's session and accessibility buses, or not at all.
     isolate()

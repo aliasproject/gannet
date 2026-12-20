@@ -409,7 +409,7 @@ fn label_for(r: &Request) -> String {
         }
     }
     fn folder(p: &Path) -> String {
-        p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned()
+        crate::bidi::isolate(&p.file_name().unwrap_or(p.as_os_str()).to_string_lossy()).into_owned()
     }
     match r {
         Request::Copy { sources, dest } => format!("Copying {} to {}", count(sources), folder(dest)),
@@ -942,7 +942,7 @@ impl Run {
                     self.touch_parent(&t.file);
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    let at = t.original.parent().map_or_else(String::new, |p| format!(" in {}", p.display()));
+                    let at = t.original.parent().map_or_else(String::new, |p| format!(" in {}", crate::bidi::isolate_path(&p.to_string_lossy())));
                     self.report(&t.original, format!("Something with this name is already{at}, so it stayed in the Trash"));
                 }
                 Err(e) => self.fail(&t.original, &e),

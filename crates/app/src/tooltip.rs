@@ -314,12 +314,12 @@ impl App {
                 // it give way whole.
                 let (x, w, path) = self.crumbs().into_iter().nth(i)?;
                 let end = self.filter_rect().map_or(self.w, |r| r.x);
-                (x + w > end).then(|| About { text: self.crumb_label(&path), anchor: Rect::new(x, l.toolbar.y, end - x, l.toolbar.h), side: Side::Below })
+                (x + w > end).then(|| About { text: gannet_core::bidi::isolate(&self.crumb_label(&path)).into_owned(), anchor: Rect::new(x, l.toolbar.y, end - x, l.toolbar.h), side: Side::Below })
             }
             Hit::Place(i) => {
                 let label = self.places.get(i)?.label.clone();
                 let (x, max) = self.place_name_room(i);
-                if self.text.measure(&label) <= max {
+                if self.text.measure(crate::text::name(&label)) <= max {
                     return None;
                 }
                 let row = Rect::new(x, self.place_top(i), max as i32, self.place_h());
@@ -328,7 +328,7 @@ impl App {
                     return None;
                 }
                 // Over the name, it would cover an eject button beside it.
-                about(label, row, if self.eject_rect(i).is_some() { Side::Below } else { Side::Over })
+                about(gannet_core::bidi::isolate(&label).into_owned(), row, if self.eject_rect(i).is_some() { Side::Below } else { Side::Over })
             }
             Hit::Row(row) if !matches!(self.edit, Edit::Rename { .. }) => {
                 let listing = self.listing.clone()?;
@@ -337,7 +337,7 @@ impl App {
                 let size = self.size_text(&cols, &listing, id);
                 let size_w = if size.is_empty() { 0.0 } else { self.text.measure(&size) };
                 let name = String::from_utf8_lossy(listing.name(id)).into_owned();
-                if self.text.measure(&name) <= self.name_room(&cols, size_w) {
+                if self.text.measure(crate::text::name(&name)) <= self.name_room(&cols, size_w) {
                     return None;
                 }
                 let y = l.list.y + (row as f64 * l.row_h as f64 - self.scroll) as i32;
@@ -346,7 +346,7 @@ impl App {
                 if !row.intersects(l.list) {
                     return None;
                 }
-                about(name, row, Side::Over)
+                about(gannet_core::bidi::isolate(&name).into_owned(), row, Side::Over)
             }
             _ => None,
         }

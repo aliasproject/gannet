@@ -2716,7 +2716,7 @@ impl App {
         let max = (r.w - pad * 2).max(0) as f32;
         let name = display_name(&p.path);
         let title_y = self.baseline(r.y, self.px(TITLE_H));
-        self.text.draw_fitted(c, &name, (r.x + pad) as f32, title_y, max, co.foreground);
+        self.text.draw_fitted(c, crate::text::name(&name), (r.x + pad) as f32, title_y, max, co.foreground);
         if !area.is_empty() {
             c.fill(area, co.base);
             self.paint_content(c, area, &mut p, open);
@@ -3103,7 +3103,7 @@ impl App {
             return;
         }
         let hub = self.hub.clone();
-        gannet_core::open::open_with_default(&path, move |p, why| hub.send(Msg::Notice(format!("Couldn't open {}: {why}", display_name(&p)))));
+        gannet_core::open::open_with_default(&path, move |p, why| hub.send(Msg::Notice(format!("Couldn't open {}: {why}", gannet_core::bidi::isolate(&display_name(&p))))));
     }
 
     // ---- The preview window's side ----

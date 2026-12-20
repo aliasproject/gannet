@@ -1,5 +1,6 @@
 //! Drawing the window. Each part checks the clip first, so a small change repaints little.
 
+use gannet_core::bidi::{isolate, isolate_path};
 use gannet_core::listing::{SortKey, Stat};
 use gannet_core::places::PlaceKind;
 use gannet_core::time;
@@ -16,6 +17,7 @@ use crate::format;
 use crate::icons::Icon;
 use crate::ime::Composing;
 use crate::rename_many::{Focus, RenameMany};
+use crate::text::name;
 use crate::connect::{AskKind, ServerAsk, Stop as ServerStop, more_label};
 use crate::format_drive::{FormatAsk, Stop as FormatStop};
 
@@ -149,8 +151,8 @@ impl App {
         let tx = (row.x + self.px(size::GHOST_NAME_INSET)) as f32;
         let right = row.right() - self.px(spacing::SPACE_8) - if badge_w > 0 { badge_w + self.px(spacing::SPACE_6) } else { 0 };
         let by = self.baseline(row.y, row.h);
-        let name = String::from_utf8_lossy(&g.name).into_owned();
-        self.text.draw_fitted(c, &name, tx, by, right as f32 - tx, co.on_selection);
+        let shown = String::from_utf8_lossy(&g.name).into_owned();
+        self.text.draw_fitted(c, name(&shown), tx, by, right as f32 - tx, co.on_selection);
         if badge_w > 0 {
             let h = self.px(size::BADGE_HEIGHT);
             let pill = Rect::new(row.right() - self.px(spacing::SPACE_6) - badge_w, row.y + (row.h - h) / 2, badge_w, h);
@@ -308,8 +310,8 @@ impl App {
                 }
                 let label = self.crumb_label(&path);
                 // In the middle, for a crumb made wider than its name.
-                let tx = x as f32 + (w as f32 - self.text.measure(&label)) / 2.0;
-                self.text.draw_str(c, &label, tx.max((x + self.px(spacing::SPACE_6)) as f32), y, if i == last { co.foreground } else { co.muted });
+                let tx = x as f32 + (w as f32 - self.text.measure(name(&label))) / 2.0;
+                self.text.draw_str(c, name(&label), tx.max((x + self.px(spacing::SPACE_6)) as f32), y, if i == last { co.foreground } else { co.muted });
                 if i != last {
                     self.icons.draw(c, Icon::Crumb, x + w + (gap - self.px(size::CRUMB_ARROW)) / 2, (l.toolbar.h - self.px(size::CRUMB_ARROW)) / 2, self.px(size::CRUMB_ARROW), co.muted);
                 }
@@ -350,10 +352,10 @@ impl App {
         c.frame(r, HAIRLINE, if f.error.is_some() { co.danger } else if focused { co.accent_mark } else { co.control_border });
         let inner = Rect::new(r.x + self.px(spacing::SPACE_8), r.y, r.w - self.px(spacing::SPACE_16), r.h);
         let y = self.baseline(r.y, r.h);
-        let caret_x = self.text.measure(&f.text[..f.caret]);
+        let caret_x = self.text.caret_x(&f.text, f.caret);
         let x0 = self.field_text_x(r, f);
         let (a, b) = f.selection();
-        let (sa, sb) = (self.text.measure(&f.text[..a]), self.text.measure(&f.text[..b]));
+        let selected = self.text.spans(&f.text, a, b);
         let Rect { y: line_y, h: line, .. } = self.field_line(r);
         if focused && self.typing_drawn.is_some_and(|(at, ..)| at == place) {
             // Kept inside the box, as the caret is drawn.
@@ -361,15 +363,17 @@ impl App {
             self.caret_drawn = self.typing_drawn_id.map(|id| (id, caret));
         }
         // The text being composed is underlined, whatever part of it is being chosen.
-        let underline = under.map(|(a, b)| (self.text.measure(&f.text[..a]), self.text.measure(&f.text[..b])));
+        let underline = under.map(|(a, b)| self.text.spans(&f.text, a, b)).unwrap_or_default();
         let thick = self.px(HAIRLINE).max(1);
         let text = &mut self.text;
         Self::with_clip(c, inner, |c| {
-            if focused && a != b {
-                c.fill(Rect::new((x0 + sa) as i32, line_y, (sb - sa) as i32, line), co.selection);
+            if focused {
+                for (sa, sb) in selected {
+                    c.fill(Rect::new((x0 + sa) as i32, line_y, (sb - sa) as i32, line), co.selection);
+                }
             }
-            text.draw_str(c, &f.text, x0, y, co.foreground);
-            if let Some((ua, ub)) = underline {
+            text.draw_str(c, name(&f.text), x0, y, co.foreground);
+            for (ua, ub) in underline {
                 c.fill(Rect::new((x0 + ua) as i32, line_y + line - thick, (ub - ua) as i32, thick), co.foreground);
             }
             if focused && composing.as_ref().is_none_or(|p| p.cursor.is_some()) {
@@ -382,7 +386,7 @@ impl App {
     /// longer than the box.
     pub(crate) fn field_text_x(&mut self, r: Rect, f: &Field) -> f32 {
         let inner_w = r.w - self.px(spacing::SPACE_16);
-        let shift = (self.text.measure(&f.text[..f.caret]) - inner_w as f32 + 2.0).max(0.0);
+        let shift = (self.text.caret_x(&f.text, f.caret) - inner_w as f32 + 2.0).max(0.0);
         (r.x + self.px(spacing::SPACE_8)) as f32 - shift
     }
 
@@ -576,7 +580,7 @@ impl App {
             let color = if here { co.on_selection } else if off { co.border } else if waiting { co.muted } else { co.foreground };
             let eject = ejects[i];
             let by = self.baseline(y, row);
-            self.text.draw_fitted(c, &p.label, tx as f32, by, max, color);
+            self.text.draw_fitted(c, name(&p.label), tx as f32, by, max, color);
             if let Some(area) = eject {
                 // The highlight covers all of the space that takes the button's clicks, so what
                 // lights up is what a click there does. The icon stays where it was.
@@ -771,13 +775,13 @@ impl App {
                     covered = (name_x + room + self.px(spacing::SPACE_4)) as f32 > size_left;
                     self.paint_field(c, Rect::new(name_x - self.px(spacing::SPACE_4), y + 1, room + self.px(spacing::SPACE_8), box_h), &f, true, FieldIn::Window);
                 } else if clip.x < name_x + row_name_max.ceil() as i32 {
-                    self.text.draw_fitted(c, &String::from_utf8_lossy(name), name_x as f32, by, row_name_max, if is_cut { dim } else { fg });
+                    self.text.draw_fitted(c, crate::text::name(&String::from_utf8_lossy(name)), name_x as f32, by, row_name_max, if is_cut { dim } else { fg });
                 }
                 if let Some((ox, ow)) = origin
                     && let Some(folder) = listing.location(id)
                 {
                     let shown = if listing.search().is_some() { self.search_location(folder) } else { crate::app::home_location(folder, home.as_deref()) };
-                    self.text.draw_fitted(c, &shown, ox as f32, by, ow as f32, dim);
+                    self.text.draw_fitted(c, &isolate_path(&shown), ox as f32, by, ow as f32, dim);
                 }
                 // Only the names are being drawn.
                 if clip.right() < size_left as i32 - self.px(spacing::SPACE_4) {
@@ -809,7 +813,7 @@ impl App {
                 let y = self.new_folder_row_y();
                 c.fill(Rect::new(area.x, y, area.w, row_h), co.hover);
                 self.icons.draw(c, crate::icons::Icon::Folder, area.x + self.px(spacing::SPACE_14), y + (row_h - icon) / 2, icon, co.accent_mark);
-                self.text.draw_fitted(c, &name, name_x as f32, self.baseline(y, row_h), name_max, co.foreground);
+                self.text.draw_fitted(c, crate::text::name(&name), name_x as f32, self.baseline(y, row_h), name_max, co.foreground);
             }
             self.paint_name_error(c);
             if thumb_room > 0 {
@@ -876,7 +880,7 @@ impl App {
             let size_text = self.size_text(&cols, &listing, id);
             let size_w = if size_text.is_empty() { 0.0 } else { self.text.measure(&size_text) };
             let name = String::from_utf8_lossy(listing.name(id));
-            left = left.max(cols.name_x as f32 + self.text.measure(&name).min(self.name_room(&cols, size_w)));
+            left = left.max(cols.name_x as f32 + self.text.measure(crate::text::name(&name)).min(self.name_room(&cols, size_w)));
             right = right.min((cols.date_x - self.px(spacing::SPACE_16)) as f32 - size_w);
             let (selected, hover, cursor) = (self.is_selected(id), self.hover == Hit::Row(first + vis), cursor_shown && first + vis == self.cursor);
             if selected || hover || cursor {
@@ -1308,10 +1312,10 @@ impl App {
             if problem {
                 c.fill(Rect::new(l.list.x, top, l.list.w, l.row_h), co.danger_tint);
             }
-            self.text.draw_fitted(c, &String::from_utf8_lossy(&d.names[i]), l.list.x as f32, by, col_w, if same { co.muted } else { co.foreground });
+            self.text.draw_fitted(c, name(&String::from_utf8_lossy(&d.names[i])), l.list.x as f32, by, col_w, if same { co.muted } else { co.foreground });
             self.text.draw_str(c, "→", arrow_x, by, co.muted);
             let color = if problem { co.danger } else if same { co.muted } else { co.foreground };
-            self.text.draw_fitted(c, &String::from_utf8_lossy(&d.new[i]), new_x as f32, by, col_w, color);
+            self.text.draw_fitted(c, name(&String::from_utf8_lossy(&d.new[i])), new_x as f32, by, col_w, color);
         }
         if d.names.len() > shown {
             // Where the rows shown are in the whole list.
@@ -1343,7 +1347,7 @@ impl App {
         let mut s = match found {
             Some(f) if f.truncated => format!("The first {} found. Type more to narrow it", format::count(total, "item", "items").replace(" items", "").replace(" item", "")),
             Some(_) if self.loading => format!("{} found so far, searching…", format::count(total, "item", "items")),
-            Some(_) => format!("{} found in {} and the folders in it", format::count(total, "item", "items"), self.crumb_label(&self.dir)),
+            Some(_) => format!("{} found in {} and the folders in it", format::count(total, "item", "items"), isolate(&self.crumb_label(&self.dir))),
             None if self.search_query().is_some() => "Searching…".to_string(),
             None => format::count(total, "item", "items"),
         };
